@@ -208,7 +208,7 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 |---|---|---|---|
 | `mon-nginx` | mon-nginx | `127.0.0.1:8090:80` | `monitoring-service/nginx.conf` |
 | `mon-backend` | mon-backend | 8080 | `monitoring-service/backend/main.go`（Docker ソケットはマウントせず、`DOCKER_HOST=tcp://mon-docker-proxy:2375`。全ルートで HTTP Basic 認証。参加するネットワークは `monitoring-network`・`mon-docker-net`（`internal: true`。mon-docker-proxy 用）と `atmosidea-network`（MinIO 操作用）。`sfsp-isolated-net` には参加しない） |
-| `mon-docker-proxy` | mon-docker-proxy | 2375 | `tecnativa/docker-socket-proxy:v0.5.0`（compose で定義） | mon-backend 専用の読み取り専用 Docker API プロキシ。`CONTAINERS` / `VOLUMES` / `PING` の GET/HEAD のみ（`POST=0`） |
+| `mon-docker-proxy` | mon-docker-proxy | 2375 | `tecnativa/docker-socket-proxy:3.4`（HAProxy 3.4.9、ダイジェスト固定）（compose で定義） | mon-backend 専用の読み取り専用 Docker API プロキシ。`CONTAINERS` / `VOLUMES` / `PING` の GET/HEAD のみ（`POST=0`） |
 | `mon-frontend` | mon-frontend-builder | — | `monitoring-service/frontend/`（ビルドして `dist/` に出力するだけ） |
 
 ### 4.1. フロントエンドのルート（`frontend/src/App.tsx`）

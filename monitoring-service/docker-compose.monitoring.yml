@@ -1,8 +1,8 @@
 services:
   mon-nginx:
     # 版を固定する（nginx:alpine のままだと古いイメージが残っていても pull されない）。
-    # 1.31.9 は NGINX2Root（CVE-2026-123007 ほか 4 件）の修正版
-    image: nginx:1.31.9-alpine
+    # 1.31.9 以上は NGINX2Root（CVE-2026-123007 ほか 4 件）の修正版
+    image: nginx:1.31.10-alpine
     container_name: mon-nginx
     restart: always
     ports:
@@ -26,7 +26,7 @@ services:
   # ここから読むので、もともと必要）・ログ・archive / export でのファイルの読み取りなど）。
   # GET の /containers/{id}/attach/ws（WebSocket）も通るので、stdin_open のコンテナがあればその標準入力には書き込める（今は無い）
   mon-docker-proxy:
-    image: tecnativa/docker-socket-proxy:v0.5.0 # ルートの docker-compose.yml の sfsp-docker-proxy と同じ版
+    image: tecnativa/docker-socket-proxy:3.4@sha256:176254e4ac5b6d95baa498748b832b7473708154724c5208fbb788efa38a5c28 # ルートの docker-compose.yml の sfsp-docker-proxy と同じ版
     container_name: mon-docker-proxy
     restart: always
     # ログの追従（/ws/logs）が、ログの出ないコンテナで HAProxy の既定のタイムアウト（10 分）で切れないよう 24 時間に延ばしてから
