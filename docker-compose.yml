@@ -71,6 +71,60 @@ x-postgres-healthcheck: &postgres-healthcheck
 
 services:
   # ==========================================
+  # 秘密値の確認（起動のたびに実行して終了する）
+  # .env の秘密値が空・短すぎ・公開されている見本のままなら失敗し、DB・redis・minio と、それに依存するサービスを起動させない
+  # ==========================================
+  secret-check:
+    image: postgres:16 # sh が動けばよいので、DB と同じイメージを使う
+    container_name: atmosidea-secret-check
+    restart: "no"
+    network_mode: none
+    read_only: true
+    user: "65534:65534"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["sh", "/secret-check/check-secrets.sh"]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      AUTH_SERVICE_DB_PASSWORD: ${AUTH_SERVICE_DB_PASSWORD:-}
+      TEAM_SERVICE_DB_PASSWORD: ${TEAM_SERVICE_DB_PASSWORD:-}
+      SFSP_WORKER_DB_PASSWORD: ${SFSP_WORKER_DB_PASSWORD:-}
+      JWT_SECRET: ${JWT_SECRET:-}
+      ADMIN_REGISTRATION_CODE: ${ADMIN_REGISTRATION_CODE:-}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
+      GAME_MINIO_ACCESS_KEY_ID: ${GAME_MINIO_ACCESS_KEY_ID:-}
+      GAME_MINIO_SECRET_ACCESS_KEY: ${GAME_MINIO_SECRET_ACCESS_KEY:-}
+      PROFILE_MINIO_ACCESS_KEY_ID: ${PROFILE_MINIO_ACCESS_KEY_ID:-}
+      PROFILE_MINIO_SECRET_ACCESS_KEY: ${PROFILE_MINIO_SECRET_ACCESS_KEY:-}
+      VIDEO_MINIO_ACCESS_KEY_ID: ${VIDEO_MINIO_ACCESS_KEY_ID:-}
+      VIDEO_MINIO_SECRET_ACCESS_KEY: ${VIDEO_MINIO_SECRET_ACCESS_KEY:-}
+      STATIC_SITE_MINIO_ACCESS_KEY_ID: ${STATIC_SITE_MINIO_ACCESS_KEY_ID:-}
+      STATIC_SITE_MINIO_SECRET_ACCESS_KEY: ${STATIC_SITE_MINIO_SECRET_ACCESS_KEY:-}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      SFSP_API_KEY: ${SFSP_API_KEY:-}
+      SFSP_WORKER_RAW_ACCESS_KEY: ${SFSP_WORKER_RAW_ACCESS_KEY:-}
+      SFSP_WORKER_RAW_SECRET_KEY: ${SFSP_WORKER_RAW_SECRET_KEY:-}
+      SFSP_WORKER_CLEAN_ACCESS_KEY: ${SFSP_WORKER_CLEAN_ACCESS_KEY:-}
+      SFSP_WORKER_CLEAN_SECRET_KEY: ${SFSP_WORKER_CLEAN_SECRET_KEY:-}
+      SFSP_API_ACCESS_KEY: ${SFSP_API_ACCESS_KEY:-}
+      SFSP_API_SECRET_KEY: ${SFSP_API_SECRET_KEY:-}
+      SFSP_GAME_WORKER_ACCESS_KEY: ${SFSP_GAME_WORKER_ACCESS_KEY:-}
+      SFSP_GAME_WORKER_SECRET_KEY: ${SFSP_GAME_WORKER_SECRET_KEY:-}
+      SFSP_STATIC_SITE_WORKER_ACCESS_KEY: ${SFSP_STATIC_SITE_WORKER_ACCESS_KEY:-}
+      SFSP_STATIC_SITE_WORKER_SECRET_KEY: ${SFSP_STATIC_SITE_WORKER_SECRET_KEY:-}
+      SFSP_PROFILE_WORKER_ACCESS_KEY: ${SFSP_PROFILE_WORKER_ACCESS_KEY:-}
+      SFSP_PROFILE_WORKER_SECRET_KEY: ${SFSP_PROFILE_WORKER_SECRET_KEY:-}
+      SFSP_VIDEO_WORKER_ACCESS_KEY: ${SFSP_VIDEO_WORKER_ACCESS_KEY:-}
+      SFSP_VIDEO_WORKER_SECRET_KEY: ${SFSP_VIDEO_WORKER_SECRET_KEY:-}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
+      MONITOR_PASSWORD: ${MONITOR_PASSWORD:-}
+    volumes:
+      - ./backend/secret-check/check-secrets.sh:/secret-check/check-secrets.sh:ro
+
+  # ==========================================
   # Database Services (内部接続のみ)
   # DB も .env 全体を受け取らない（必要な変数だけを environment で渡す）
   # ==========================================
@@ -78,6 +132,9 @@ services:
     image: postgres:16
     container_name: atmosidea-auth-db
     restart: always
+    depends_on:
+      secret-check:
+        condition: service_completed_successfully
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
@@ -93,6 +150,9 @@ services:
     image: postgres:16
     container_name: atmosidea-app-db
     restart: always
+    depends_on:
+      secret-check:
+        condition: service_completed_successfully
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
@@ -108,6 +168,9 @@ services:
     image: postgres:16
     container_name: atmosidea-profile-db
     restart: always
+    depends_on:
+      secret-check:
+        condition: service_completed_successfully
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
@@ -123,6 +186,9 @@ services:
     image: postgres:16
     container_name: atmosidea-team-db
     restart: always
+    depends_on:
+      secret-check:
+        condition: service_completed_successfully
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
@@ -139,6 +205,9 @@ services:
     image: postgres:16
     container_name: sfsp-db
     restart: always
+    depends_on:
+      secret-check:
+        condition: service_completed_successfully
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
@@ -185,6 +254,9 @@ services:
     image: redis:7.4.12-alpine
     container_name: atmosidea-redis
     restart: always
+    depends_on:
+      secret-check:
+        condition: service_completed_successfully
     deploy: *limits-medium
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
@@ -210,6 +282,9 @@ services:
     image: atmosidea-minio:RELEASE.2025-10-15T17-29-55Z
     container_name: atmosidea-minio
     restart: always
+    depends_on:
+      secret-check:
+        condition: service_completed_successfully
     deploy:
       resources:
         limits:
