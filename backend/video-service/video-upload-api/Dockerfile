@@ -14,7 +14,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -o main .
 
 # --- Final Stage ---
 FROM alpine:3.24.4
-RUN apk --no-cache add ca-certificates tzdata ffmpeg
+# ffmpeg はアップロードされた動画を読むので、修正版の下限を指定する（これより古い版しか無ければビルドが失敗する）
+RUN apk --no-cache add ca-certificates tzdata 'ffmpeg>=8.1.4-r0'
 
 WORKDIR /app
 COPY --from=builder /app/backend/video-service/video-upload-api/main ./main

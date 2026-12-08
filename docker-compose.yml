@@ -808,7 +808,8 @@ services:
   # リクエスト本文（Privileged や Binds など）は検査しないので、sfsp-worker からは直接つながず、
   # 本文まで検査する sfsp-docker-guard を間に置く。ここに届くのは sfsp-docker-guard だけ（sfsp-docker-net）
   sfsp-docker-proxy:
-    image: tecnativa/docker-socket-proxy:v0.5.0
+    # HAProxy 3.4.9 入り（v0.6.0 のソース）。v0.5.0 のような版のタグは廃止され、3.4 は毎週作り直されるので、ダイジェストで固定する
+    image: tecnativa/docker-socket-proxy:3.4@sha256:176254e4ac5b6d95baa498748b832b7473708154724c5208fbb788efa38a5c28
     container_name: sfsp-docker-proxy
     restart: always
     # 既定の HAProxy のタイムアウト（10 分）はサンドボックスの上限（sandboxTimeout = 30 分）より短く、
