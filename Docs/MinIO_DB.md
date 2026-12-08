@@ -138,7 +138,7 @@ Atomosideaは**1つのMinIOインスタンス**で全オブジェクトストレ
 |---|---|---|---|---|
 | `minio` | `atmosidea-minio` | `:9001`（ホスト非公開） | `./backend/storage_data`（バインドマウント） | バケットごとに設定（後述） |
 
-- rootの認証は`MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD`（`.env`）。`.env.example`の値は公開済みのため、必ず変更すること。
+- rootの認証は`MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD`（`.env`）。`.env.example`では空で、空や以前の見本の値のままだと`secret-check`が起動を止める。
 - `MINIO_USE_SSL`は`false`（内部通信は平文・内部ネットワーク限定）。
 - コンソール（`:9001`）はホストにポートを公開していないため、`http://localhost:9001`では開けません。バケット・オブジェクトの確認は監視ダッシュボード（`monitoring-service`、`http://127.0.0.1:8090`）のStorage機能を使います。
 - healthcheckはMinIOのライブエンドポイント（`/minio/health/live`）を`curl`で確認します。MinIOイメージには`mc`クライアントは同梱されていません。

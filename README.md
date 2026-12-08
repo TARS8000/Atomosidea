@@ -57,11 +57,17 @@
 
 ### 1. 環境変数を用意する
 
+`.env.example` の秘密値（パスワード・鍵・MinIO のキー名）は空です。`setup.bat` を使う場合は、Google の認証情報を入力するだけで、全部ランダムに作られます。自分で作る場合は、次のコマンドで空の秘密値を全部ランダムな値にした `.env` を作れます（Google の値は、使うなら後で書きます）。
+
 ```bash
-cp .env.example .env
+(umask 077; while IFS= read -r l; do case "$l" in
+  *PASSWORD=|*_KEY=|*_KEY_ID=|JWT_SECRET=|ADMIN_REGISTRATION_CODE=|MINIO_ROOT_USER=) l="$l$(openssl rand -hex 32)" ;;
+esac; printf '%s\n' "$l"; done < .env.example > .env)
 ```
 
-`.env` を開き、少なくとも次の値を自分用の値に変更してください（そのままでもローカルでは動きますが、例の値は公開されています）。`setup.bat` を使う場合は、Google の認証情報を入力するだけで、パスワード・鍵類は乱数で自動生成されます。
+秘密値が空・短すぎ・以前の見本の値（`your-…`、`change-me…`、`minioadmin…` など。公開されている）のままだと、`secret-check` が失敗して何も起動しません。どの変数かは `docker logs atmosidea-secret-check` に出ます（値は出ません）。
+
+主な変数：
 
 | 変数 | 内容 |
 |---|---|
@@ -78,6 +84,23 @@ cp .env.example .env
 | （任意）`SFSP_MAX_UPLOAD_BYTES`、`SFSP_CLAMAV_*`、`SFSP_MAX_EXTRACTED_BYTES` / `SFSP_MAX_ZIP_*` | SFSP のスキャン・zip 展開の上限。`.env.example` にコメントアウトで既定値を載せています（書かなければ既定値） |
 
 `.env` の内容がそのままコンテナに渡るわけではありません。`docker-compose.yml` が各サービスの `environment:` に、そのサービスが使う変数だけを `${変数名}` で展開して渡します（`env_file` は使っていません）。また `.env` はイメージには入りません（`.dockerignore` で除外）。Redis の接続先（`redis:6379`）や sfsp-api の URL など、環境で変わらない値は compose に直接書いてあります。
+
+#### 秘密値を替える
+
+データを残したまま秘密値を替える手順です（`.env` を作り直すだけだと、DB に入れなくなります）。先に `.env` と DB をバックアップし、`.env` の値を書き換えてから、次を順に実行します。
+
+```bash
+# 1. DB のコンテナを新しい .env で作り直し、スーパーユーザーのパスワードを合わせる
+#    （POSTGRES_PASSWORD は最初の起動でしか効かない。*_DB_PASSWORD は db-role-init が自動で合わせる）
+docker compose up -d auth-db app-db profile-db team-db sfsp-db
+sh backend/db-init/sync-superuser-password.sh
+# 2. 残りを起動し直す（JWT_SECRET を替えると、全員がログインし直しになる）
+docker compose up -d
+docker exec atmosidea-frontend nginx -s reload   # 作り直したコンテナの IP を読み直す
+# 3. MinIO のサービス用のキー名を替えたときは、古いユーザーが残るので消す（minio-init は足すだけ）
+docker exec atmosidea-minio sh -c 'MC_HOST_l="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@localhost:9000" mc admin user ls l'
+docker exec atmosidea-minio sh -c 'MC_HOST_l="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@localhost:9000" mc admin user rm l <古いキー名>'
+```
 
 ### 2. 起動する
 
@@ -227,6 +250,7 @@ graph LR
 | `sfsp-docker-proxy` | 2375 | Docker API プロキシ（URL とメソッドでコンテナ・イメージの API だけ許可）。届くのは `sfsp-docker-guard` だけ | `tecnativa/docker-socket-proxy`（compose で定義） |
 | `sfsp-clamav-client` / `sfsp-yara-client` | — | スキャナーのイメージをビルドするだけのサービス（ネットワーク無し。YARA ルールは `sfsp-yara-client` のイメージに焼き込まれる） | `backend/security/sfsp/docker/` |
 | `auth-db` / `app-db` / `profile-db` / `team-db` / `sfsp-db` | 5432 | PostgreSQL | 各 `init.sql` |
+| `secret-check` | — | 起動のたびに 1 回だけ動き、`.env` の秘密値が空・短すぎ・見本のままなら失敗する（DB・redis・minio が成功を待つので、何も起動しない） | `backend/secret-check/check-secrets.sh` |
 | `db-role-init` | — | 起動のたびに 1 回だけ動き、`.env` の値で DB ロールのパスワードを設定 | `backend/db-init/sync-role-passwords.sh` |
 | `redis` | 6379 | ジョブキュー、JWT ブロックリスト、OAuth ワンタイムコード（パスワード必須） | — |
 | `minio` / `minio-init` | 9000 | オブジェクトストレージ／バケット・ユーザー・ポリシーの初期化 | `backend/minio-init/` |
@@ -496,6 +520,7 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 │   │   ├── sfsp/                     # SFSP（cmd/、internal/、docker/、yara-rules/、docs/）
 │   │   └── sfsp-db/                  # sfsp-db のスキーマ
 │   ├── datebase/app-db/              # app-db の init.sql
+│   ├── secret-check/                 # secret-check が使う .env の秘密値の確認スクリプト
 │   ├── db-init/                      # db-role-init が使う DB ロールのパスワード同期スクリプト
 │   ├── minio-init/                   # MinIO のポリシー JSON
 │   ├── shared/                       # Go の共通パッケージ（キュー名・イベント型など）

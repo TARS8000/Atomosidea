@@ -196,6 +196,7 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `sfsp-scan-volume-init` | sfsp-scan-volume-init | — | docker-compose.yml（`sfsp-yara-client` イメージを root で一時利用） | 起動のたびに 1 回だけ動き、スキャン用ボリューム `sfsp_temp_scan` の所有者を 10001 に揃える（非 root 化前に作られた既存ボリューム用）。`CHOWN` / `FOWNER` / `DAC_READ_SEARCH` のみ許可、ネットワークなし、読み取り専用ルート。`sfsp-worker` はこの完了を待つ |
 | `sfsp-docker-guard` | sfsp-docker-guard | 2375 | `backend/security/sfsp-docker-guard/` | sfsp-worker と sfsp-docker-proxy の間の検査プロキシ（Go 標準ライブラリのみ）。`internal/sandbox/docker.go` が送るリクエストだけを通し、コンテナ作成の本文は許可した項目だけで作り直す。資源の上限は docker.go と同じ値ちょうど、/tmp の tmpfs は noexec に作り直す。サンドボックスは同時に 2 つ・停止済みを含めて 32 まで（`SFSP_GUARD_MAX_ACTIVE_SANDBOXES` / `SFSP_GUARD_MAX_SANDBOXES`）。許可するイメージ・スキャン用ボリュームは `SFSP_GUARD_ALLOWED_IMAGES` / `SFSP_GUARD_SCAN_VOLUME` |
 | `sfsp-docker-proxy` | sfsp-docker-proxy | 2375 | `tecnativa/docker-socket-proxy`（compose で定義） | Docker API プロキシ（届くのは sfsp-docker-guard だけ）。`CONTAINERS` / `IMAGES` / `POST` / `PING` のみ許可 |
+| `secret-check` | atmosidea-secret-check | — | `backend/secret-check/check-secrets.sh` | 起動のたびに 1 回だけ動き、`.env` の秘密値が空・短すぎ・見本のままなら失敗する。DB・redis・minio が `service_completed_successfully` で待つ。秘密値の変数を足したら、ここと `.env.example`・`setup.bat` にも足す |
 | `db-role-init` | atmosidea-db-role-init | — | `backend/db-init/sync-role-passwords.sh` | 起動のたびに 1 回だけ動き、`.env` の値で DB ロールのパスワードを `ALTER ROLE` する |
 | `auth-db` ほか DB | atmosidea-*-db / sfsp-db | 5432 | 各 `init.sql` | [5 章](#5-データベース) |
 | `redis` | atmosidea-redis | 6379 | — | [7 章](#7-redis-と共有パッケージshared) |

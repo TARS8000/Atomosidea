@@ -151,7 +151,7 @@
 | **DB (PostgreSQL ×5)** | `auth-db`(ユーザー), `app-db`(コンテンツメタ), `profile-db`(プロフィール), `team-db`(チーム), `sfsp-db`(スキャン結果) |
 | **MinIO ×1** | 1インスタンス（`minio:9000`）。バケット: `videos`, `games`, `static-sites`, `user-profiles`, `raw-files`, `clean-files`, `quarantine`。サービスごとに別ユーザー・別ポリシー |
 | **Redis** | ジョブキュー＋完了イベント＋JWTブロックリスト＋OAuthの一時コード（`requirepass` あり） |
-| **初期化用** | `minio-init`（バケット・ユーザー・ポリシー作成）, `db-role-init`（DBロールのパスワード設定） |
+| **初期化用** | `secret-check`（`.env` の秘密値が空・見本のままなら起動を止める）, `minio-init`（バケット・ユーザー・ポリシー作成）, `db-role-init`（DBロールのパスワード設定） |
 | **monitoring-service** | 運用ダッシュボード（任意。別composeで起動、Basic認証あり） |
 
 ⚠️ **数字を覚える理由:** 「5基のDB」「1基のMinIO（バケットとユーザーで分離）」は、このプロジェクトの構成を示す指標です。AIが「DBを増やす」「新規ストレージ追加」を提案・実装する際は、この数字と各サービスの依存関係を正しく理解しているかが問われます。古い資料にある「4基のDB」「6基のMinIO」は誤りです。
