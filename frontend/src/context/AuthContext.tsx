@@ -1,7 +1,15 @@
 import { createContext, useState, useContext, useEffect, ReactNode, useCallback } from 'react';
 import { jwtDecode } from 'jwt-decode';
-import axios from 'axios';
-import { useNavigate } from 'react-router-dom';
+import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
+import { useLocation, useNavigate } from 'react-router-dom';
+import {
+  SESSION_EXPIRED_EVENT,
+  getStoredToken,
+  mustChangePassword,
+  refreshAccessToken,
+  setMustChangePassword,
+  tokenExpiresSoon,
+} from '../api/session';
 
 // ★ UUID v7 化に伴い userID を string に変更
 // ログイン中ユーザーの情報。プロフィール API と JWT の内容から組み立てる。
@@ -34,26 +42,64 @@ interface AuthContextType {
 // 認証状態を配るコンテキスト。AuthProvider の外では undefined になる。
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+// 更新しなくてよい（ログイン前・ログアウト・更新そのもの）API。ここへの 401 は「ログインが切れた」ではない
+const isPublicAuthUrl = (url?: string): boolean =>
+  !!url && /^\/api\/auth\/(login|login\/mfa|register|refresh|logout|config|oauth\/exchange)$/.test(url.split('?')[0]);
+
+const setAuthHeader = (config: InternalAxiosRequestConfig, token: string) => {
+  // AxiosHeaders なら set() を使い、プレーンなオブジェクトなら直接代入する
+  if (config.headers && typeof config.headers.set === 'function') {
+    config.headers.set('Authorization', `Bearer ${token}`);
+  } else {
+    config.headers = (config.headers || {}) as InternalAxiosRequestConfig['headers'];
+    (config.headers as Record<string, string>)['Authorization'] = `Bearer ${token}`;
+  }
+};
+
+const notifyExpired = () => window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+
 // ★ Axios Interceptor: リクエスト送信時に確実に Authorization ヘッダーを付与
 // localStorage のトークンをリクエストごとに読み直して付与する。
 // そのため、呼び出し側で個別に指定した Authorization ヘッダーもこの値で上書きされる。
+// トークンが切れかけていたら、送る前に更新用 Cookie で作り直す（api/session.ts）。
 axios.interceptors.request.use(
-    (config) => {
-      const token = localStorage.getItem('token');
-      if (token) {
-        // AxiosHeaders なら set() を使い、プレーンなオブジェクトなら直接代入する
-        if (config.headers && typeof config.headers.set === 'function') {
-          config.headers.set('Authorization', `Bearer ${token}`);
-        } else {
-          config.headers = config.headers || {};
-          config.headers['Authorization'] = `Bearer ${token}`;
+    async (config) => {
+      let token = getStoredToken();
+      if (token && !isPublicAuthUrl(config.url) && tokenExpiresSoon(token)) {
+        const result = await refreshAccessToken();
+        if ('token' in result) {
+          token = result.token;
+        } else if (result.error === 'expired') {
+          notifyExpired();
         }
-      } else {
-        console.warn('[Axios Interceptor] No token found in localStorage for:', config.url);
+      }
+      if (token) {
+        setAuthHeader(config, token);
       }
       return config;
     },
     (error) => {
+      return Promise.reject(error);
+    }
+);
+
+// 401 が返ったら一度だけトークンを作り直して送り直す（別の端末でログアウトさせられた、などのとき）。
+axios.interceptors.response.use(
+    (response) => response,
+    async (error: AxiosError) => {
+      const config = error.config as (InternalAxiosRequestConfig & { _atmRetried?: boolean }) | undefined;
+      if (error.response?.status !== 401 || !config || config._atmRetried || isPublicAuthUrl(config.url) || !getStoredToken()) {
+        return Promise.reject(error);
+      }
+      config._atmRetried = true;
+      const result = await refreshAccessToken();
+      if ('token' in result) {
+        setAuthHeader(config, result.token);
+        return axios.request(config);
+      }
+      if (result.error === 'expired') {
+        notifyExpired();
+      }
       return Promise.reject(error);
     }
 );
@@ -69,57 +115,66 @@ interface DecodedToken {
   is_admin?: boolean;
 }
 
-// JWT の exp（秒）を現在時刻と比べて期限切れかを判定する。デコードできないトークンも期限切れとして扱う。
-// 署名は検証しない（クライアント側での判定のみ）。
-const isTokenExpired = (token: string): boolean => {
-  try {
-    const decoded: DecodedToken = jwtDecode(token);
-    return Date.now() >= decoded.exp * 1000;
-  } catch {
-    return true;
-  }
-};
-
 /**
  * 認証状態を管理するプロバイダー。localStorage のトークンからユーザー情報を読み込み、
  * login / logout / updateUser を提供する。useNavigate を使うため Router の内側に置く必要がある。
  */
 export const AuthProvider = ({ children }: { children: ReactNode }) => {
   // 初期値は localStorage に保存済みのトークン
-  const [token, setToken] = useState<string | null>(localStorage.getItem('token'));
+  const [token, setToken] = useState<string | null>(getStoredToken());
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const navigate = useNavigate();
+  const location = useLocation();
 
   // サーバーに問い合わせずにローカルの認証状態だけを破棄する
   const clearSession = useCallback(() => {
     localStorage.removeItem('token');
+    setMustChangePassword(false);
     delete axios.defaults.headers.common['Authorization'];
     setToken(null);
     setUser(null);
   }, []);
 
-  // トークンが有効期限内ならログアウト API でサーバー側のトークンを無効化し（失敗しても続行）、
-  // ローカルの認証状態を破棄してログイン画面へ遷移する。
+  // ログアウト API でサーバー側のセッション（更新用 Cookie）とトークンを無効化し（失敗しても続行）、
+  // ローカルの認証状態を破棄してログイン画面へ遷移する。トークンが切れていても Cookie でログアウトできる。
   const logout = useCallback(async () => {
-    const currentToken = localStorage.getItem('token');
-    if (currentToken && !isTokenExpired(currentToken)) {
-      try {
-        await axios.post('/api/auth/logout', {});
-      } catch (error) {
-        console.error('Logout API call failed:', error);
-      }
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getStoredToken() ? { Authorization: `Bearer ${getStoredToken()}` } : {},
+      });
+    } catch (error) {
+      console.error('Logout API call failed:', error);
     }
     clearSession();
     navigate('/login', { replace: true });
   }, [navigate, clearSession]);
 
+  // 更新もできず、ログインが切れたとき（別の端末からログアウトさせられた、パスワードが変わった、など）
+  useEffect(() => {
+    const onExpired = () => {
+      if (getStoredToken()) {
+        clearSession();
+      }
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, [clearSession]);
+
+  // 仮パスワードでログインしているあいだは、パスワードを変える画面へ案内する
+  useEffect(() => {
+    if (token && mustChangePassword() && location.pathname !== '/settings/security') {
+      navigate('/settings/security?force=1', { replace: true });
+    }
+  }, [token, location.pathname, navigate]);
+
   // トークンが変わるたび（起動時・login 後・セッション破棄後）にユーザー情報を読み込み直す。
   useEffect(() => {
     // 保存済みトークンを確認し、プロフィールと認証情報を取得して user を組み立てる。
     const loadUser = async () => {
-      const storedToken = localStorage.getItem('token');
-      console.log('[AuthProvider] Stored token check:', storedToken ? 'EXISTS' : 'NULL');
+      let storedToken = getStoredToken();
 
       // トークンが無ければ未ログインとして終了する
       if (!storedToken) {
@@ -129,19 +184,25 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       }
 
       try {
+        // 切れていたら、更新用 Cookie で作り直す。作り直せなければログインし直してもらう
+        if (tokenExpiresSoon(storedToken, 0)) {
+          const result = await refreshAccessToken();
+          if ('token' in result) {
+            storedToken = result.token;
+          } else if (result.error === 'expired') {
+            console.warn('[AuthProvider] Session expired');
+            clearSession();
+            navigate('/login', { replace: true });
+            setIsLoading(false);
+            return;
+          }
+          // 通信できなかったときは、ログイン状態のまま続ける（各 API が 401 になれば、そこで作り直す）
+        }
+
         // デフォルトヘッダーの同期セット
         axios.defaults.headers.common['Authorization'] = `Bearer ${storedToken}`;
 
         const decoded: DecodedToken = jwtDecode(storedToken);
-
-        // 期限切れチェック（期限切れトークンでは logout API が 401 になるため、ローカルの破棄のみ行う）
-        if (isTokenExpired(storedToken)) {
-          console.warn('[AuthProvider] Token expired');
-          clearSession();
-          navigate('/login', { replace: true });
-          setIsLoading(false);
-          return;
-        }
 
         // JWTからのuserID取得 (sub, userID, user_id の優先順位でパース)
         const currentUserID = decoded.sub || decoded.userID || decoded.user_id || '';
@@ -175,8 +236,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
         setUser(currentUser);
 
-        // 初回プロフィール設定が完了していない場合は編集画面へ
-        if (currentUser.status === 'pending') {
+        // 初回プロフィール設定が完了していない場合は編集画面へ（パスワードの変更が先）
+        if (currentUser.status === 'pending' && !mustChangePassword()) {
           navigate('/edit-profile', { replace: true });
         }
       } catch (error) {
@@ -206,10 +267,9 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     loadUser();
   }, [token, clearSession, navigate]);
 
-  // 新しいトークンを保存してヘッダーに設定する。
+  // 新しいトークンを保存してヘッダーに設定する（更新用 Cookie はログイン API のレスポンスで付いている）。
   // token の変更で上の useEffect が再実行され、ユーザー情報が読み込まれる。
   const login = useCallback((newToken: string) => {
-    console.log('[AuthProvider] login() called with token');
     localStorage.setItem('token', newToken);
     axios.defaults.headers.common['Authorization'] = `Bearer ${newToken}`;
     setToken(newToken);

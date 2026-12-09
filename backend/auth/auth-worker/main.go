@@ -29,7 +29,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
-	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -79,7 +78,6 @@ const oauthStateCookiePath = "/api/auth/google"
 const oauthStateMaxAge = 10 * 60 // 秒
 const oauthCodeKeyPrefix = "oauth_code:"
 const oauthCodeTTL = 60 * time.Second
-const minAdminPasswordLength = 8
 
 // errAccountDisabled は、ユーザーは存在するが status がログインを許可しない場合に返すエラー。
 var errAccountDisabled = errors.New("account is disabled")
@@ -172,9 +170,21 @@ func authMiddleware() gin.HandlerFunc {
 				return
 			}
 
-			// 5. 削除済み・無効なアカウントのトークンを拒否する（DB エラー時も拒否する Fail-Closed）
+			// 5. 削除済み・無効なアカウントのトークンと、ログアウト済みのセッションのトークンを拒否する（DB エラー時も拒否する Fail-Closed）
+			// sid（セッション ID）は 2026-12 以降のトークンにだけある。古いトークンは有効期限まで今までどおり通す
+			sessionID := uuid.Nil
+			if sidStr, ok := claims["sid"].(string); ok && sidStr != "" {
+				sessionID, err = uuid.Parse(sidStr)
+				if err != nil {
+					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid token"})
+					return
+				}
+			}
 			var status string
-			err = dbAuth.QueryRow(c.Request.Context(), "SELECT status FROM users WHERE id = $1", parsedUUID).Scan(&status)
+			var sessionAlive bool
+			err = dbAuth.QueryRow(c.Request.Context(),
+				`SELECT u.status, EXISTS (SELECT 1 FROM auth_sessions s WHERE s.id = $2 AND s.user_id = u.id)
+				   FROM users u WHERE u.id = $1`, parsedUUID, sessionID).Scan(&status, &sessionAlive)
 			if err == pgx.ErrNoRows {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "User not found"})
 				return
@@ -187,6 +197,13 @@ func authMiddleware() gin.HandlerFunc {
 			if !isLoginAllowedStatus(status) {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Account is disabled"})
 				return
+			}
+			if sessionID != uuid.Nil && !sessionAlive {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Session has ended"})
+				return
+			}
+			if sessionID != uuid.Nil {
+				c.Set("sessionID", sessionID)
 			}
 
 			// 6. 後続ハンドラ向けにユーザー情報をコンテキストへ格納する
@@ -309,6 +326,18 @@ func main() {
 	defer dbApp.Close()
 	log.Println("Successfully connected to app PostgreSQL!")
 
+	// セッション・二段階認証などのテーブルを用意する（session.go）
+	if err := ensureAuthSchema(context.Background()); err != nil {
+		log.Fatalf("Unable to prepare auth tables: %v", err)
+	}
+	go cleanupExpiredSessions(context.Background())
+	if !mfaAvailable() {
+		log.Println("WARNING: MFA_ENCRYPTION_KEY is not set (or shorter than 32 chars); two-factor authentication is disabled.")
+	}
+	if localRegistrationEnabled() {
+		log.Println("INFO: local (email + password) registration is enabled for everyone.")
+	}
+
 	// 6. 用途別の MinIO クライアントを初期化する
 	// プロフィール画像用（minio.New は接続確認をしないため、ここで失敗するのは設定不備の場合）
 	minioClientProfile, err = minio.New(minioEndpoint, &minio.Options{
@@ -361,9 +390,13 @@ func main() {
 	// 8. /api/auth 以下のルートを登録する（logout と /me は認証必須）
 	authRoutes := r.Group("/api/auth")
 	{
+		authRoutes.GET("/config", configHandler)
 		authRoutes.POST("/register", registerHandler)
 		authRoutes.POST("/login", loginHandler)
-		authRoutes.POST("/logout", authMiddleware(), logoutHandler)
+		authRoutes.POST("/login/mfa", loginMFAHandler)
+		authRoutes.POST("/refresh", refreshHandler)
+		// ログアウトはアクセストークンが切れていても、更新用 Cookie だけでできるようにする
+		authRoutes.POST("/logout", logoutHandler)
 		authRoutes.POST("/oauth/exchange", oauthExchangeHandler)
 
 		// Google のクライアント ID とシークレットが両方設定されている場合のみ Google ログインを有効にする
@@ -388,6 +421,18 @@ func main() {
 		}
 		authRoutes.GET("/me", authMiddleware(), getMeHandler)
 		authRoutes.DELETE("/me", authMiddleware(), deleteAccountHandler)
+
+		// パスワード・二段階認証・ログイン中の端末（account.go / mfa.go / session.go）
+		authRoutes.POST("/password", authMiddleware(), changePasswordHandler)
+		authRoutes.GET("/mfa", authMiddleware(), mfaStatusHandler)
+		authRoutes.POST("/mfa/setup", authMiddleware(), mfaSetupHandler)
+		authRoutes.POST("/mfa/enable", authMiddleware(), mfaEnableHandler)
+		authRoutes.POST("/mfa/disable", authMiddleware(), mfaDisableHandler)
+		authRoutes.POST("/mfa/recovery-codes", authMiddleware(), mfaRecoveryCodesHandler)
+		authRoutes.GET("/sessions", authMiddleware(), listSessionsHandler)
+		authRoutes.DELETE("/sessions/:id", authMiddleware(), deleteSessionHandler)
+		authRoutes.POST("/sessions/revoke-others", authMiddleware(), revokeOtherSessionsHandler)
+		authRoutes.POST("/admin/temp-password", authMiddleware(), adminTempPasswordHandler)
 	}
 
 	// 9. HTTP サーバーを起動する
@@ -407,205 +452,38 @@ func main() {
 	}
 }
 
-// logoutHandler は POST /api/auth/logout を処理する。
-// 現在のトークンの jti を、トークンの残り有効期間を TTL として Redis のブロックリストに登録し、以後の利用を無効化する。
+// logoutHandler は POST /api/auth/logout を処理する（ログイン不要）。
+// 更新用 Cookie があればそのセッションを消し、Authorization のトークンが正しければその jti もブロックリストに入れる。
+// どちらも無くても 200 を返す（ログアウトは失敗させない）。
 func logoutHandler(c *gin.Context) {
-	tokenString, exists := c.Get("tokenString")
-	if !exists {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Token not found in context"})
-		return
-	}
-
-	// 署名は authMiddleware で検証済みのため、ここでは検証なしでクレームだけを取り出す
-	token, _, err := new(jwt.Parser).ParseUnverified(tokenString.(string), jwt.MapClaims{})
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid token format"})
-		return
-	}
-
-	claims, ok := token.Claims.(jwt.MapClaims)
-	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid token claims"})
-		return
-	}
-
-	jti, ok := claims["jti"].(string)
-	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "jti not found in token"})
-		return
-	}
-
-	exp, ok := claims["exp"].(float64)
-	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "exp not found in token"})
-		return
-	}
-
-	// 期限切れ後はブロックリストに残す必要がないため、TTL はトークンの残り有効期間にする
-	ttl := time.Until(time.Unix(int64(exp), 0))
-	if ttl <= 0 {
-		c.JSON(http.StatusOK, gin.H{"message": "Token already expired"})
-		return
-	}
-
-	err = redisClient.Set(c.Request.Context(), fmt.Sprintf("blocklist:%s", jti), true, ttl).Err()
-	if err != nil {
-		log.Printf("Redis error setting blocklist: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to invalidate token"})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"message": "Successfully logged out"})
-}
-
-// registerHandler は POST /api/auth/register を処理し、ローカル（メール＋パスワード）の管理者アカウントを作成する。
-// 正しい管理者コードがなければ拒否するため、一般ユーザーのローカル登録はできない。
-// 作成後は profile-service に初期プロフィールの作成を依頼する。
-func registerHandler(c *gin.Context) {
-	var req struct {
-		Email     string `json:"email"`
-		Password  string `json:"password"`
-		AdminCode string `json:"adminCode"`
-	}
-
-	if err := c.ShouldBindJSON(&req); err != nil {
-		log.Printf("DEBUG: registerHandler JSON bind error: %v", err)
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Invalid request format: %v", err)})
-		return
-	}
-
-	// ローカルアカウント登録は管理者コードを入力した場合（管理者アカウント）のみ許可
-	// (入力されたコードはログに残さない)
-	// タイミング攻撃でコードを推測されないよう定数時間比較を使う。サーバー側のコードが未設定なら常に拒否する
-	if adminRegistrationCode == "" || subtle.ConstantTimeCompare([]byte(req.AdminCode), []byte(adminRegistrationCode)) != 1 {
-		log.Printf("WARN: Rejected admin registration attempt with invalid admin code")
-		c.JSON(http.StatusForbidden, gin.H{"error": "Invalid Admin Code."})
-		return
-	}
-
-	// メールアドレス・パスワードは必須（既定のパスワードは使わない）
-	email := strings.ToLower(strings.TrimSpace(req.Email))
-	password := req.Password
-	if !strings.Contains(email, "@") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "A valid email is required."})
-		return
-	}
-	if len(password) < minAdminPasswordLength {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Password must be at least %d characters.", minAdminPasswordLength)})
-		return
-	}
-
-	// 同じメールアドレスのローカルアカウントが既に存在しないか確認する
-	var existingID uuid.UUID
-	err := dbAuth.QueryRow(context.Background(), "SELECT id FROM users WHERE email = $1 AND provider = 'local'", email).Scan(&existingID)
-	if err == nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "An account with this email already exists."})
-		return
-	}
-	if err != pgx.ErrNoRows {
-		log.Printf("Database error while checking for existing account: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database error while checking for existing account."})
-		return
-	}
-
-	// パスワードのハッシュ化
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to hash password"})
-		return
-	}
-
-	// UUID v7 の手動生成
-	newID, err := uuid.NewV7()
-	if err != nil {
-		log.Printf("Failed to generate UUIDv7: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate user ID"})
-		return
-	}
-
-	// ユーザー名はメールアドレスのローカル部（プロフィール画面で変更可能）
-	username := strings.SplitN(email, "@", 2)[0]
-
-	// is_admin = true、status = 'active' でユーザー行を作成する
-	var userID uuid.UUID
-	err = dbAuth.QueryRow(context.Background(),
-		"INSERT INTO users (id, username, email, password_hash, provider, is_admin, status) VALUES ($1, $2, $3, $4, 'local', $5, 'active') RETURNING id",
-		newID, username, email, string(hashedPassword), true).Scan(&userID)
-	if err != nil {
-		log.Printf("Failed to create admin user: %v", err)
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Failed to create admin user. Email might already be in use."})
-		return
-	}
-
-	// profile-service へ管理者の初期プロフィール作成を同期で要求する（失敗時はログ出力）
-	if err := createProfile(c.Request.Context(), userID.String(), username); err != nil {
-		log.Printf("ERROR: Failed to create profile for admin %s: %v", userID.String(), err)
-	} else {
-		log.Printf("INFO: Profile created for admin %s", userID.String())
-	}
-
-	c.JSON(http.StatusCreated, gin.H{"message": "Admin user created successfully", "userID": userID.String()})
-}
-
-// loginHandler は POST /api/auth/login を処理する。
-// ローカルアカウントのメールアドレスとパスワードを照合し、成功すれば JWT を {"token": ...} で返す。
-func loginHandler(c *gin.Context) {
-	var req struct {
-		Email    string `json:"email" binding:"required"`
-		Password string `json:"password" binding:"required"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	// 0. 同じアカウントへのログインの失敗が続いていたら、しばらく受け付けない（パスワードの総当たり対策）
-	if blocked, retry := loginLockedOut(c.Request.Context(), req.Email); blocked {
-		c.Header("Retry-After", strconv.Itoa(int(retry/time.Second)+1))
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": fmt.Sprintf("ログインの失敗が続いたため、このアカウントには %d 分ほどログインできません。", int((retry+time.Minute-1)/time.Minute))})
-		return
-	}
-
-	// 1. メールアドレスでローカルアカウントを検索する（password_hash は NULL の可能性があるため NullString で受ける）
-	var user User
-	var status string
-	var passwordHash sql.NullString
-	err := dbAuth.QueryRow(context.Background(),
-		"SELECT id, username, email, password_hash, is_admin, status FROM users WHERE email = $1 AND provider = 'local'", req.Email).Scan(&user.ID, &user.Username, &user.Email, &passwordHash, &user.IsAdmin, &status)
-	user.PasswordHash = passwordHash.String
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			recordLoginFailure(c.Request.Context(), req.Email)
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials"})
-			return
+	ctx := c.Request.Context()
+	if raw, err := c.Cookie(refreshCookieName); err == nil && raw != "" {
+		if sid, secret, ok := splitRefreshToken(raw); ok {
+			// 本人の Cookie であることを確かめてから消す（セッション ID だけで他人を消せないように）
+			var hash []byte
+			if err := dbAuth.QueryRow(ctx, "SELECT token_hash FROM auth_sessions WHERE id = $1", sid).Scan(&hash); err == nil &&
+				subtle.ConstantTimeCompare(hash, hashSecret(secret)) == 1 {
+				if _, err := revokeSessions(ctx, "id = $1", sid); err != nil {
+					log.Printf("WARN: logout revoke session: %v", err)
+				}
+			}
 		}
-		log.Printf("Database error during login: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database error during login"})
-		return
 	}
+	clearRefreshCookie(c)
 
-	// 2. パスワードを照合する（ユーザー不在と同じ "Invalid credentials" を返し、どちらで失敗したかを区別させない）
-	if user.PasswordHash == "" || bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)) != nil {
-		recordLoginFailure(c.Request.Context(), req.Email)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials"})
-		return
+	if tokenString := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer "); tokenString != "" {
+		token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
+			return jwtSecret, nil
+		}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
+		if err == nil && token.Valid {
+			if claims, ok := token.Claims.(jwt.MapClaims); ok {
+				jti, _ := claims["jti"].(string)
+				exp, _ := claims["exp"].(float64)
+				blocklistJTI(ctx, jti, time.Unix(int64(exp), 0))
+			}
+		}
 	}
-	clearLoginFailures(c.Request.Context(), req.Email)
-
-	// 削除済み・無効なアカウントはログインさせない（パスワード照合後に判定し、存在の有無を漏らさない）
-	if !isLoginAllowedStatus(status) {
-		c.JSON(http.StatusForbidden, gin.H{"error": "Account is disabled"})
-		return
-	}
-
-	// 3. JWT を発行して返す
-	token, err := generateJWT(user.ID, user.Username.String, user.IsAdmin)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate token"})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"token": token})
+	c.JSON(http.StatusOK, gin.H{"message": "Successfully logged out"})
 }
 
 // googleUserInfo は https://www.googleapis.com/oauth2/v2/userinfo のレスポンスのうち、このサービスで使う項目だけを持つ。
@@ -732,24 +610,16 @@ func googleCallbackHandler(c *gin.Context) {
 		}
 	}
 
-	// 4. JWT を発行する
-	token, err := generateJWT(user.ID, user.Username.String, user.IsAdmin)
-	if err != nil {
-		log.Printf("ERROR: Failed to generate JWT for user %s: %v", user.ID.String(), err)
-		c.Redirect(http.StatusTemporaryRedirect, "/login?error=jwt_failed")
-		return
-	}
-
-	// 5. ワンタイムコードを発行してフロントエンドへリダイレクトする
-	// JWT を URL に載せず、60 秒・1 回限りのコードを Redis に保存してコードだけを渡す。
-	// フロントエンドは POST /api/auth/oauth/exchange でトークンに交換する。
+	// 4. ワンタイムコードを発行してフロントエンドへリダイレクトする
+	// トークンを URL に載せず、60 秒・1 回限りのコードを Redis に保存してコードだけを渡す（中身はユーザー ID）。
+	// フロントエンドが POST /api/auth/oauth/exchange で交換したときに、セッションを作ってトークンを出す。
 	oneTimeCode, err := randomURLToken(32)
 	if err != nil {
 		log.Printf("ERROR: Failed to generate one-time code: %v", err)
 		c.Redirect(http.StatusTemporaryRedirect, "/login?error=jwt_failed")
 		return
 	}
-	if err := redisClient.Set(c.Request.Context(), oauthCodeKeyPrefix+oneTimeCode, token, oauthCodeTTL).Err(); err != nil {
+	if err := redisClient.Set(c.Request.Context(), oauthCodeKeyPrefix+oneTimeCode, user.ID.String(), oauthCodeTTL).Err(); err != nil {
 		log.Printf("ERROR: Failed to store one-time code: %v", err)
 		c.Redirect(http.StatusTemporaryRedirect, "/login?error=jwt_failed")
 		return
@@ -759,7 +629,7 @@ func googleCallbackHandler(c *gin.Context) {
 	c.Redirect(http.StatusTemporaryRedirect, "/login/success?code="+oneTimeCode)
 }
 
-// oauthExchangeHandler: POST /api/auth/oauth/exchange {"code"} → 200 {"token"}
+// oauthExchangeHandler: POST /api/auth/oauth/exchange {"code"} → 200 {"token"}（更新用 Cookie も付ける）
 // コードは GETDEL で取り出すため 1 回しか使えない。
 func oauthExchangeHandler(c *gin.Context) {
 	var req struct {
@@ -771,7 +641,7 @@ func oauthExchangeHandler(c *gin.Context) {
 		return
 	}
 
-	token, err := redisClient.GetDel(c.Request.Context(), oauthCodeKeyPrefix+req.Code).Result()
+	idStr, err := redisClient.GetDel(c.Request.Context(), oauthCodeKeyPrefix+req.Code).Result()
 	if err == redis.Nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired code"})
 		return
@@ -781,8 +651,23 @@ func oauthExchangeHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to exchange code"})
 		return
 	}
-
-	c.JSON(http.StatusOK, gin.H{"token": token})
+	userID, err := uuid.Parse(idStr)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired code"})
+		return
+	}
+	var (
+		username sql.NullString
+		isAdmin  bool
+		status   string
+	)
+	err = dbAuth.QueryRow(c.Request.Context(), "SELECT username, COALESCE(is_admin, FALSE), status FROM users WHERE id = $1", userID).
+		Scan(&username, &isAdmin, &status)
+	if err != nil || !isLoginAllowedStatus(status) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired code"})
+		return
+	}
+	respondWithLogin(c, http.StatusOK, sessionUser{ID: userID, Username: username.String, IsAdmin: isAdmin}, nil)
 }
 
 // googleLoginHandler は GET /api/auth/google/login を処理する。
@@ -1024,6 +909,12 @@ func deleteAccountHandler(c *gin.Context) {
 		}
 	}
 
+	// セッション・二段階認証などを消し、全端末のログインを切る（各セッションの最後のトークンもブロックリストに入る）
+	if err := deleteAuthExtras(ctx, userID); err != nil {
+		fail("auth-sessions", err)
+	}
+	clearRefreshCookie(c)
+
 	// 使用中のトークンも無効化する（他サービスもブロックリストを参照する）
 	if tokenString := c.GetString("tokenString"); tokenString != "" {
 		if token, _, err := new(jwt.Parser).ParseUnverified(tokenString, jwt.MapClaims{}); err == nil {
@@ -1093,14 +984,16 @@ func getMeHandler(c *gin.Context) {
 	})
 }
 
-// generateJWT は HS256 で署名した有効期限 7 日の JWT を生成する。
+// generateJWT は HS256 で署名したアクセストークンを作る。有効期限は accessTokenTTL（既定 15 分）で、
+// 切れたら更新用 Cookie で作り直す（session.go）。sid はそのトークンを出したセッションの ID。
 // ログアウト時のブロックリスト登録に使うため、jti にランダムな UUID を設定する。
-// JWT 生成処理で userID (uuid.UUID) を文字列としてセット
-func generateJWT(userID uuid.UUID, username string, isAdmin bool) (string, error) {
+// 戻り値はトークン・jti・有効期限。
+func generateJWT(userID uuid.UUID, username string, isAdmin bool, sid uuid.UUID) (string, string, time.Time, error) {
 	jti, err := uuid.NewRandom()
 	if err != nil {
-		return "", fmt.Errorf("failed to generate jti: %w", err)
+		return "", "", time.Time{}, fmt.Errorf("failed to generate jti: %w", err)
 	}
+	exp := time.Now().Add(accessTokenTTL())
 
 	userIDStr := userID.String()
 
@@ -1112,8 +1005,9 @@ func generateJWT(userID uuid.UUID, username string, isAdmin bool) (string, error
 		"id":       userIDStr,
 		"username": username,
 		"isAdmin":  isAdmin,
-		"exp":      time.Now().Add(time.Hour * 24 * 7).Unix(),
+		"exp":      exp.Unix(),
 		"jti":      jti.String(),
+		"sid":      sid.String(),
 	}
 	// アカウントを作った時刻（Unix 秒）。アップロード API が「作ったばかりのアカウント」の制限に使う。
 	// 読めなければ入れない（読む側は、無ければ既存のアカウントとして扱う）
@@ -1129,7 +1023,8 @@ func generateJWT(userID uuid.UUID, username string, isAdmin bool) (string, error
 		claims["acctCreated"] = createdAt.Unix()
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString(jwtSecret)
+	signed, err := token.SignedString(jwtSecret)
+	return signed, jti.String(), exp, err
 }
 
 // getGoogleUserData は認可コードをアクセストークンに交換し、Google の userinfo API からユーザー情報を取得する。

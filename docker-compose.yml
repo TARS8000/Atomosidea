@@ -121,6 +121,7 @@ services:
       SFSP_VIDEO_WORKER_SECRET_KEY: ${SFSP_VIDEO_WORKER_SECRET_KEY:-}
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
       MONITOR_PASSWORD: ${MONITOR_PASSWORD:-}
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
     volumes:
       - ./backend/secret-check/check-secrets.sh:/secret-check/check-secrets.sh:ro
 
@@ -493,6 +494,16 @@ services:
       # 同じアカウントへのログインに LOGIN_MAX_FAILURES 回失敗したら、LOGIN_LOCKOUT_MINUTES 分ロックする（総当たり対策）
       LOGIN_MAX_FAILURES: ${LOGIN_MAX_FAILURES:-10}
       LOGIN_LOCKOUT_MINUTES: ${LOGIN_LOCKOUT_MINUTES:-15}
+      # 一般ユーザーのメールアドレス＋パスワードでの登録（true で受け付ける。確認メールは送らない）
+      LOCAL_REGISTRATION_ENABLED: ${LOCAL_REGISTRATION_ENABLED:-false}
+      # 接続元 IP ごとの 1 時間あたりの登録数（Tailscale のあいだは全員が同じ IP なのでサイト全体の上限）
+      REGISTER_LIMIT_PER_HOUR: ${REGISTER_LIMIT_PER_HOUR:-10}
+      # 二段階認証の鍵を DB で暗号化する鍵（32 文字以上のランダムな値。空なら二段階認証は使えない）
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
+      # ログイン状態：アクセストークンの寿命（分）・更新用 Cookie の寿命（最後に使ってからの日数）・ログインからの最長日数
+      ACCESS_TOKEN_TTL_MINUTES: ${ACCESS_TOKEN_TTL_MINUTES:-15}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-30}
+      SESSION_MAX_DAYS: ${SESSION_MAX_DAYS:-90}
       PROFILE_SERVICE_URL: "http://profile-service:8084"
       DATABASE_URL: "postgres://auth_service_user:${AUTH_SERVICE_DB_PASSWORD}@auth-db:5432/auth_db?sslmode=disable"
       APP_DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@app-db:5432/app_db?sslmode=disable"

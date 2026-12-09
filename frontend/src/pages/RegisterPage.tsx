@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
+import { useAuth } from '../context/AuthContext';
 import {
   Container,
   Button,
@@ -15,39 +16,85 @@ import {
 } from '@mui/material';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 
+interface AuthConfig {
+  local_registration: boolean;
+  google_login: boolean;
+}
+
+const serverError = (err: unknown): string => {
+  if (axios.isAxiosError(err) && err.response) {
+    return (err.response.data as { error?: string })?.error || '登録に失敗しました。';
+  }
+  return '不明なエラーが発生しました。';
+};
+
 /**
- * 新規登録画面。一般ユーザーは Google で登録し、管理者は管理者コードを入力して
- * メールアドレスとパスワードで登録する（ローカル登録は管理者アカウントのみ）。
+ * 新規登録画面。Google での登録と、メールアドレスとパスワードでの登録（サーバーで有効なときだけ表示）。
+ * 管理者コードを持つ人は、下の欄から管理者アカウントを作れる。
+ * 登録できたら、そのままログインした状態になる。
  */
 const RegisterPage = () => {
-  const [adminCode, setAdminCode] = useState('');
+  const [config, setConfig] = useState<AuthConfig | null>(null);
+  const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [passwordConfirm, setPasswordConfirm] = useState('');
   const [error, setError] = useState('');
-  const [success, setSuccess] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const [adminCode, setAdminCode] = useState('');
+  const [adminEmail, setAdminEmail] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminError, setAdminError] = useState('');
+
   const navigate = useNavigate();
+  const { login } = useAuth();
+
+  useEffect(() => {
+    axios
+      .get<AuthConfig>('/api/auth/config')
+      .then((res) => setConfig(res.data))
+      .catch(() => setConfig({ local_registration: false, google_login: true }));
+  }, []);
 
   // Google での登録はログインと同じ OAuth 開始エンドポイントへ遷移する（初回ログイン時にアカウントが作られる）。
   const handleGoogleLogin = () => {
     window.location.href = '/api/auth/google/login';
   };
 
-  // 管理者コード付きで管理者アカウントを登録し、成功したら 2 秒後にログイン画面へ遷移する。
-  // 管理者コードが一致しない場合などはサーバーのエラーメッセージを表示する。
-  const handleAdminSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    setSuccess('');
+    if (password !== passwordConfirm) {
+      setError('確認用のパスワードが一致しません。');
+      return;
+    }
+    setSubmitting(true);
     try {
-      await axios.post('/api/auth/register', { email, password, adminCode });
-      setSuccess('管理者アカウントを作成しました。ログインページにリダイレクトします...');
-      setTimeout(() => navigate('/login'), 2000);
+      const res = await axios.post<{ token: string }>('/api/auth/register', { username, email, password });
+      login(res.data.token);
+      navigate('/mypage');
     } catch (err) {
-      if (axios.isAxiosError(err) && err.response) {
-        setError(err.response.data.error || '登録に失敗しました。');
-      } else {
-        setError('不明なエラーが発生しました。');
-      }
+      setError(serverError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // 管理者コード付きで管理者アカウントを登録する。管理者コードが一致しない場合などはサーバーのエラーメッセージを表示する。
+  const handleAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminError('');
+    try {
+      const res = await axios.post<{ token: string }>('/api/auth/register', {
+        email: adminEmail,
+        password: adminPassword,
+        adminCode,
+      });
+      login(res.data.token);
+      navigate('/mypage');
+    } catch (err) {
+      setAdminError(serverError(err));
     }
   };
 
@@ -67,9 +114,67 @@ const RegisterPage = () => {
           Googleで登録
         </Button>
 
-        <Divider sx={{ width: '100%', my: 2 }}>または</Divider>
+        {config?.local_registration && (
+          <>
+            <Divider sx={{ width: '100%', my: 2 }}>または メールアドレスで</Divider>
+            <Box component="form" onSubmit={handleSubmit} sx={{ width: '100%' }}>
+              <TextField
+                margin="normal"
+                required
+                fullWidth
+                id="username"
+                label="ユーザー名（30 文字まで、あとで変えられます）"
+                autoComplete="nickname"
+                inputProps={{ maxLength: 30 }}
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+              />
+              <TextField
+                margin="normal"
+                required
+                fullWidth
+                id="email"
+                label="メールアドレス"
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+              <TextField
+                margin="normal"
+                required
+                fullWidth
+                id="password"
+                label="パスワード（8 文字以上）"
+                type="password"
+                autoComplete="new-password"
+                inputProps={{ minLength: 8 }}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+              <TextField
+                margin="normal"
+                required
+                fullWidth
+                id="password-confirm"
+                label="パスワード（確認）"
+                type="password"
+                autoComplete="new-password"
+                value={passwordConfirm}
+                onChange={(e) => setPasswordConfirm(e.target.value)}
+              />
+              <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+                試験運用中のため、確認メールは送りません。パスワードを忘れたときは管理者に連絡してください。
+              </Typography>
+              {error && <Alert severity="error" sx={{ mt: 2, mb: 1 }}>{error}</Alert>}
+              <Button type="submit" fullWidth variant="contained" sx={{ mt: 3, mb: 2 }} disabled={submitting}>
+                登録する
+              </Button>
+            </Box>
+          </>
+        )}
 
-        <Accordion sx={{ width: '100%' }}>
+        <Accordion sx={{ width: '100%', mt: 2 }}>
           <AccordionSummary
             expandIcon={<ExpandMoreIcon />}
             aria-controls="admin-register-content"
@@ -83,27 +188,24 @@ const RegisterPage = () => {
                 margin="normal"
                 required
                 fullWidth
-                id="email"
+                id="admin-email"
                 label="メールアドレス"
-                name="email"
                 type="email"
                 autoComplete="email"
-                autoFocus
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                value={adminEmail}
+                onChange={(e) => setAdminEmail(e.target.value)}
               />
               <TextField
                 margin="normal"
                 required
                 fullWidth
-                id="password"
-                label="パスワード（8文字以上）"
-                name="password"
+                id="admin-password"
+                label="パスワード（8 文字以上）"
                 type="password"
                 autoComplete="new-password"
                 inputProps={{ minLength: 8 }}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                value={adminPassword}
+                onChange={(e) => setAdminPassword(e.target.value)}
               />
               {/* 管理者コード。バックエンドの設定値と照合され、一致しなければ登録は拒否される */}
               <TextField
@@ -112,19 +214,12 @@ const RegisterPage = () => {
                 fullWidth
                 id="adminCode"
                 label="管理者コード"
-                name="adminCode"
                 type="password"
                 value={adminCode}
                 onChange={(e) => setAdminCode(e.target.value)}
               />
-              {error && <Alert severity="error" sx={{ mt: 2, mb: 1 }}>{error}</Alert>}
-              {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
-              <Button
-                type="submit"
-                fullWidth
-                variant="contained"
-                sx={{ mt: 3, mb: 2 }}
-              >
+              {adminError && <Alert severity="error" sx={{ mt: 2, mb: 1 }}>{adminError}</Alert>}
+              <Button type="submit" fullWidth variant="contained" sx={{ mt: 3, mb: 2 }}>
                 管理者登録
               </Button>
             </Box>

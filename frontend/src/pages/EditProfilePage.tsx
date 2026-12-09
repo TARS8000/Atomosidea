@@ -274,6 +274,11 @@ const EditProfilePage = () => {
         </Button>
       </form>
 
+      {/* パスワード・二段階認証・ログイン中の端末（SecuritySettingsPage） */}
+      <Button variant="outlined" fullWidth sx={{ mt: 2, mb: 4 }} onClick={() => navigate('/settings/security')}>
+        セキュリティ設定（パスワード・二段階認証・ログイン中の端末）
+      </Button>
+
       {/* 画像トリミング用モーダル（一度でも画像を選択した後にマウントする） */}
       {imageToCrop && (
         <ImageCropperModal

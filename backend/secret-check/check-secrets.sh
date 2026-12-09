@@ -55,6 +55,11 @@ if [ -n "${MONITOR_PASSWORD:-}" ]; then
   check MONITOR_PASSWORD 16
 fi
 
+# 二段階認証の鍵の暗号化キー（空なら二段階認証を使わないだけ。入れるなら 32 文字以上）
+if [ -n "${MFA_ENCRYPTION_KEY:-}" ]; then
+  check MFA_ENCRYPTION_KEY 32
+fi
+
 if [ "$ng" -ne 0 ]; then
   echo "secret-check: .env を直してください。新しく始めるなら setup.bat（または README の「環境変数を用意する」）で全部ランダムに作れます。" >&2
   echo "secret-check: すでにデータがあるなら、README の「秘密値を替える」の手順で替えてください（.env を作り直すだけだと DB に入れなくなります）。" >&2

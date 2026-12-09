@@ -17,6 +17,7 @@ import StaticSiteDetailPage from './pages/StaticSiteDetailPage';
 import EditStaticSitePage from './pages/EditStaticSitePage';
 import TeamListPage from './pages/TeamListPage';
 import TeamDetailPage from './pages/TeamDetailPage'; // 新しく追加したページをインポートする
+import SecuritySettingsPage from './pages/SecuritySettingsPage';
 import { Container, CssBaseline, ThemeProvider } from '@mui/material';
 import theme from './theme';
 
@@ -52,6 +53,7 @@ function App() {
               <Route path="/login/success" element={<LoginSuccessPage />} />
               <Route path="/mypage" element={<MyPage />} />
               <Route path="/edit-profile" element={<EditProfilePage />} />
+              <Route path="/settings/security" element={<SecuritySettingsPage />} />
               <Route path="/teams" element={<TeamListPage />} />
               <Route path="/teams/:token" element={<TeamDetailPage />} />
             </Routes>
