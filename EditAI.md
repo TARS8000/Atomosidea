@@ -86,7 +86,7 @@
 | | jwt-decode | JWT のデコード（期限切れ判定・ユーザー情報） |
 | | react-image-crop | アイコン・背景画像の切り抜き |
 | | ESLint（`frontend/.eslintrc.cjs`） | `npm run lint`（`monitoring-service/frontend` にも同じく `.eslintrc.cjs` がある） |
-| バックエンド | Go 1.27（go.mod は go 1.27.4、ビルドは golang:1.27.4-alpine3.24） | 全サービス |
+| バックエンド | Go 1.27（go.mod は go 1.27.5、ビルドは golang:1.27.5-alpine3.24） | 全サービス |
 | | Gin | HTTP ルーター（監視サービスのみ gorilla/mux + gorilla/websocket） |
 | | pgx/v5 | PostgreSQL（プレースホルダ `$1` を使用。static-site-upload-api / static-site-worker は lib/pq） |
 | | minio-go/v7 | MinIO |
@@ -879,7 +879,7 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 4. **最終イメージ**: `alpine:3.24.4`（版を固定）に `ca-certificates` と `tzdata`。**`.env` はイメージにコピーしない**（設定は実行時に compose の `environment:` から渡る）ので、`.env` が無くてもビルドはできる（`docker compose` が `${...:?}` の変数を要求するので `up` には必要）。`EXPOSE` は実際の待ち受けポートに合わせてあり（static-site-upload-api は 8085）、ポートを持たないワーカー（game-worker、static-site-worker）には `EXPOSE` が無い。
    - frontend は `npm ci --legacy-peer-deps`（`package-lock.json` どおりに入れる）→ `npm run build` → `nginx:stable-alpine` に `dist` と `nginx.conf`（`/etc/nginx/nginx.conf`）をコピー。依存を変えたら `package-lock.json` も更新する。
    - sfsp-worker のイメージにはワーカーのバイナリだけが入る（docker-cli・yara は入れない）。
-5. **ローカルに Go が無い場合**: `docker run --rm -v "<リポジトリ>:/src:ro" -v atomosidea-gomodcache:/go/pkg/mod golang:1.27.4-alpine3.24 sh -c 'cd /src/<モジュール> && go build ./... && go vet ./...'` でビルドと vet を確認できる。
+5. **ローカルに Go が無い場合**: `docker run --rm -v "<リポジトリ>:/src:ro" -v atomosidea-gomodcache:/go/pkg/mod golang:1.27.5-alpine3.24 sh -c 'cd /src/<モジュール> && go build ./... && go vet ./...'` でビルドと vet を確認できる。
 6. **改行コード**: リポジトリのソースは LF。Windows の Python などで書き換えると CRLF になることがあるので注意する。
 7. **フロントエンドの lint**: `frontend/` と `monitoring-service/frontend/` に ESLint の設定（`.eslintrc.cjs`）があり、`npm run lint` が通る状態にしてある。
 

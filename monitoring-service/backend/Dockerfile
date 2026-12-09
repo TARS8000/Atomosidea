@@ -1,5 +1,5 @@
 # ビルドステージ
-FROM golang:1.27.4-alpine3.24 AS builder
+FROM golang:1.27.5-alpine3.24 AS builder
 
 # Git や証明書など依存ライブラリの取得に必要なツールをインストール
 RUN apk add --no-cache git ca-certificates

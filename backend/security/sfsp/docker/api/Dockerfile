@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.4
-# Go 1.27 系（go.mod の go 1.27.4 と揃える。上げるときは全 Dockerfile と go.mod をまとめて変える）
-FROM golang:1.27.4-alpine3.24 AS builder
+# Go 1.27 系（go.mod の go 1.27.5 と揃える。上げるときは全 Dockerfile と go.mod をまとめて変える）
+FROM golang:1.27.5-alpine3.24 AS builder
 
 WORKDIR /app
 

@@ -2,7 +2,7 @@
 # MinIO は Docker Hub（minio/minio・minio/mc）と quay.io でのイメージ配布をやめ、ソースだけの配布になったので、
 # 今まで使っていた版（minio/minio:latest・minio/mc:latest の最後の版）をソースからビルドする。
 # 版を上げるときは下の ARG を変え、Version は ReleaseTag の時刻部分を「YYYY-MM-DDTHH:MM:SSZ」にしたものにする
-FROM golang:1.27.4-alpine3.24 AS build
+FROM golang:1.27.5-alpine3.24 AS build
 ARG MINIO_RELEASE=RELEASE.2025-10-15T17-29-55Z
 ARG MINIO_VERSION=2025-10-15T17:29:55Z
 ARG MC_RELEASE=RELEASE.2025-08-13T08-35-41Z
