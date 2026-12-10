@@ -68,8 +68,12 @@ Atomosideaの永続層は、データベースはインスタンス単位（物�
 - **テーブル: `users`**
   - `id` UUID（PK）, `username`, `google_name`, `email`（NOT NULL）, `password_hash`, `provider`（`local`/`google`）, `provider_id`, `is_admin` BOOLEAN, `status`, `created_at`
   - `UNIQUE(provider, email)` と `UNIQUE(provider, provider_id)` でGoogle認証の重複を防止
+  - **`provider='local'` の行の `email` は、メールアドレスではなくログイン ID（ユーザー名）です。** `users` を ALTER できないため、わざとこの列に入れています。`UNIQUE(provider, email)` がユーザー名の重複も防ぎます。2026-12 より前に登録したローカルのアカウントだけはメールアドレスが入っています。`username` は表示名です。詳細は [Auth.md](Auth.md) の「ユーザー名（ログイン ID）と表示名」
+- **auth-service が起動時に作るテーブル**（`init.sql` には無い。`CREATE TABLE IF NOT EXISTS`）
+  - `auth_sessions`（ログイン中のセッション）、`auth_mfa`（二段階認証の鍵。暗号化して保存）、`auth_recovery_codes`（予備コードの HMAC）、`auth_password_state`（仮パスワードのままか）、`auth_retired_login_ids`（削除したアカウントのユーザー名。使い回させない）
+  - `users` はスーパーユーザーの持ち物で `auth_service_user` からは ALTER できないため、列を足さずに `user_id` で結ぶ別のテーブルにしています。外部キーは無く、アカウント削除のときに `auth-service` が行を消します。詳細は [Auth.md](Auth.md)
 - **デフォルト管理者はありません**
-  - `init.sql`は管理者アカウントを投入しません（既知のパスワードが公開されるため）。管理者は`POST /api/auth/register`と`ADMIN_REGISTRATION_CODE`で作成します。
+  - `init.sql`は管理者アカウントを投入しません（既知のパスワードが公開されるため）。管理者は`POST /api/auth/register`と`ADMIN_REGISTRATION_CODE`で作成します（一般ユーザーのユーザー名での登録は`LOCAL_REGISTRATION_ENABLED=true`のときだけ）。
 - **権限**
   - `auth_service_user`に`users`テーブルのSELECT/INSERT/UPDATE/DELETEを付与。`public`スキーマのUSAGE/CREATEも付与。
 
