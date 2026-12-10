@@ -529,7 +529,7 @@ SFSP（`backend/security/sfsp/`）も shared を使う（`go.mod` に `replace g
    - 上限は `MAX_VIDEO_UPLOAD_BYTES`（既定 1 GiB、超過は 413）。sfsp-api へは io.Pipe でストリーミング送信する。
 2. **video-upload-api 内の goroutine**（`videoWorker`）が `sfsp:completed:stream` を `DequeueReliable` で取り出す → `clean` なら `processVideoAsync` を goroutine で実行:
    - `clean-files` から `UPLOAD_DIR`（`./backend/video-service/upload_workdir` を `/storage` にマウント）の `job-<id>-*` 一時ディレクトリへダウンロード（ユーザーのファイル名は使わない）。
-   - FFmpeg で 360p / 480p / 720p / 1080p の HLS とマスタープレイリストを作成し、サムネイルを生成（最初のセグメント、無ければ元動画から。生成に失敗したら ERROR ログを出し、サムネイル無しで公開を続ける）。同時実行数は `FFMPEG_MAX_CONCURRENCY`（既定 2）、ffmpeg 1 回ごとのタイムアウトは `FFMPEG_TIMEOUT`（既定 2h）。
+   - FFmpeg で 360p / 480p / 720p / 1080p のうち元の動画の高さ以下の画質（360p は必ず）の HLS とマスタープレイリストを作成し（ffprobe で高さを調べ、縦向きは回転を考える。ffmpeg 1 回で元を 1 回だけ読んで全画質を出す。x264 は preset veryfast）、サムネイルを生成（最初のセグメント、無ければ元動画から。生成に失敗したら ERROR ログを出し、サムネイル無しで公開を続ける）。同時実行数は `FFMPEG_MAX_CONCURRENCY`（既定 2）、ffmpeg 1 回ごとのタイムアウトは `FFMPEG_TIMEOUT`（既定 2h）。
    - 処理中に動画が削除されると、削除ハンドラーがジョブをキャンセルし、ジョブ側も行の存在を再確認して `videos/<id>/` と `thumbnails/<id>` を消す。
    - `videos/<id>/...` と `videos/thumbnails/<id>` にアップロード（失敗時は最大 5 回までバックオフしてリトライ）。
    - `filename = /videos/<id>/playlist.m3u8`、`status = 'public'` に更新し、ローカルの一時ファイルを削除。
