@@ -31,13 +31,17 @@
     *   リクエストを受け取ると、`auth-db`（PostgreSQL）に保存されているユーザー情報を検索します。
     *   提供されたパスワードと、データベースに保存されているパスワードハッシュを `bcrypt` を用いて比較・検証します。
     *   ユーザーの `status` が `active` または `pending` であることも確認します（`deleted_data` などのユーザーはログインできません）。
+    *   同じアカウントへのログインの失敗が `LOGIN_MAX_FAILURES` 回続くと、`LOGIN_LOCKOUT_MINUTES` 分ロックします。Redisに届かず失敗の回数を確かめられないときは、ログインを受け付けません（503）。
+    *   二段階認証を有効にしているアカウントには、ここでトークンを出さず、短い引換券（5分・5回まで）を返します。`frontend` は認証アプリの6桁のコード（または予備コード）を `/api/auth/login/mfa` に送り、合えば次に進みます。
 
 4.  **[`auth-service` → `frontend`]**
-    *   認証に成功した場合、`auth-service`はユーザーID・トークンID（`jti`）・有効期限（7日）を含むペイロードを持つJWT（JSON Web Token）を生成します。
+    *   認証に成功した場合、`auth-service`はセッション（`auth_sessions`）を作り、ユーザーID・トークンID（`jti`）・セッションID（`sid`）・有効期限（15分）を含むペイロードを持つJWT（JSON Web Token）を生成します。
     *   このJWTに、`.env` ファイルで管理されている `JWT_SECRET` を使って署名し、レスポンスとして `frontend` に返します。
+    *   あわせて、更新用トークンを HttpOnly の Cookie（`atm_refresh`、`Path=/api/auth`、`SameSite=Strict`）で渡します。DBには更新用トークンのハッシュだけを置きます。
 
 5.  **[`frontend`]**
-    *   受け取ったJWTをブラウザの `localStorage`（キー `token`）に保存します。Cookieは使わないため、CSRFは原理的に起きません。一方、XSSが1つでも成立するとトークンを盗まれるため、ユーザーがアップロードしたHTML/JSをメインオリジンで実行させない設計にしています（3.2参照）。
+    *   受け取ったJWTをブラウザの `localStorage`（キー `token`）に保存します。APIの呼び出しにはCookieを使わないため、CSRFは起きません（更新用Cookieが届くのは `/api/auth` だけで、`SameSite=Strict` です）。一方、XSSが1つでも成立するとJWTを盗まれるため、ユーザーがアップロードしたHTML/JSをメインオリジンで実行させない設計にしています（3.2参照）。JWTの寿命を15分にして、盗まれたときの被害を短くしています。
+    *   JWTが切れかけたら、`POST /api/auth/refresh` で作り直します。更新用トークンも毎回作り直します。1つ前のトークンが60秒より後にもう一度使われたら、盗まれたとみなしてそのセッションと、そのセッションで出したJWTを全部無効にします。
 
 6.  **[`frontend` → `mypage-service` (保護されたAPI)]**
     *   ユーザーがマイページにアクセスすると、`frontend`は `mypage-service` の `/api/my/videos` エンドポイントにGETリクエストを送信します。
@@ -49,10 +53,15 @@
     *   署名の検証後、Redisのブロックリスト（`blocklist:<jti>`）を確認し、ログアウト済みのトークンを拒否します。Redisでエラーが起きた場合も拒否します（fail closed）。この確認は、JWTを検証するすべてのサービスが行います。
     *   署名が有効で、かつ有効期限内であれば、ペイロードからユーザーIDを抽出し、そのユーザーに関連するデータ（この場合は動画一覧）を `app-db` から取得して返します。
     *   署名が無効、トークンが期限切れ、または失効済み（ログアウト済み）の場合、`401 Unauthorized` エラーを即座に返します。
+    *   ログアウト・ログイン中の端末の削除・パスワード変更・二段階認証の有効化でセッションを消すと、そのセッションで出したJWTの `jti` もブロックリストに入ります。
+
+**補足: 登録・パスワードを忘れたとき・二段階認証**
+
+一般ユーザーのメールアドレス＋パスワードの登録は、`LOCAL_REGISTRATION_ENABLED=true` のときだけ受け付けます。確認メールは送らないので、メールアドレスの持ち主かどうかは確かめていません（登録はIPごとに1時間 `REGISTER_LIMIT_PER_HOUR` 回、サイト全体で `REGISTER_GLOBAL_LIMIT_PER_HOUR` 回まで。管理者コードの照合もこの上限の内側で行います）。メールでのパスワード再設定は無く、管理者が自分のパスワード（と二段階認証のコード）を入れ直したうえで仮パスワードを出し、本人は次のログインで変更します（管理者のアカウントには出せません）。二段階認証の鍵は `MFA_ENCRYPTION_KEY` でAES-256-GCM暗号化し、予備コードは同じ鍵から作ったHMACでDBに置きます。詳細と運用手順は [`Docs/Auth.md`](Docs/Auth.md) を参照してください。
 
 **補足: Googleログインの場合**
 
-JWTをURLに載せません。`auth-service` は、Cookieに保存した `state` とURLの `state` を定数時間で照合したうえでGoogleのユーザー情報を確認し、60秒・1回限りの `oauth_code:<code>` をRedisに保存して `/login/success?code=...` にリダイレクトします。`frontend` はURLからコードを消し、`POST /api/auth/oauth/exchange` でJWTを受け取ります。
+JWTをURLに載せません。`auth-service` は、Cookieに保存した `state` とURLの `state` を定数時間で照合したうえでGoogleのユーザー情報を確認し、60秒・1回限りの `oauth_code:<code>` をRedisに保存して `/login/success?code=...` にリダイレクトします。`frontend` はURLからコードを消し、`POST /api/auth/oauth/exchange` でJWTを受け取ります（このときセッションを作り、更新用Cookieも渡します）。
 
 ### 2.2. ワークフロー2: 安全なファイルアップロードとスキャン
 

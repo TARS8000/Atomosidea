@@ -5,13 +5,17 @@ package main
 // - アクセストークン（JWT）は短命（既定 15 分、ACCESS_TOKEN_TTL_MINUTES）。各サービスはこれまでどおり JWT だけを見る。
 // - 更新用トークンは HttpOnly Cookie（atm_refresh、Path=/api/auth、SameSite=Strict）に入れ、JavaScript からは読めない。
 //   値は "<セッション ID>.<乱数>" で、DB には乱数の SHA-256 だけを置く。
-// - POST /api/auth/refresh のたびに更新用トークンを作り直す（ローテーション）。作り直した後の古いトークンが
-//   もう一度使われたら盗用とみなし、そのセッションを消す。ただしタブ 2 つが同時に更新したときのために、
-//   作り直してから refreshReuseGrace の間は 409 を返して送り直してもらう。
+// - POST /api/auth/refresh のたびに更新用トークンを作り直す（ローテーション）。
+//   - 同じセッションの更新が同時に来たら、後のほうは行ロックを待たずに 409 を返し、少し待って送り直してもらう。
+//   - 作り直してから refreshReuseGrace の間に「1 つ前」のトークンが来たら、応答を受け取れなかった（通信が切れた）か、
+//     同時に送られたものとみなして、もう一度作り直して渡す（1 つ前 := 今、今 := 新しいもの）。
+//   - 猶予を過ぎた 1 つ前のトークンは盗用とみなし、そのセッションを消す。
+//   - それ以外の値（でたらめ、または 2 つ以上前）は 401 を返すだけで消さない（セッション ID は JWT に入っていて
+//     秘密ではないので、これで消すと他人を好きにログアウトさせられてしまう）。
 // - セッションは最後に使ってから REFRESH_TOKEN_TTL_DAYS 日（既定 30）で切れ、ログインから
 //   SESSION_MAX_DAYS 日（既定 90）たつと使い続けていても切れる。
-// - セッションを消すときは、そのセッションで最後に出したアクセストークンの jti をブロックリストに入れる
-//   （他のサービスもブロックリストを見るので、すぐ使えなくなる）。
+// - セッションを消すときは、そのセッションで出したまだ有効なアクセストークンの jti を全部ブロックリストに入れる
+//   （Redis の sess_jti:<セッション ID> に控えておく。他のサービスもブロックリストを見るので、すぐ使えなくなる）。
 
 import (
 	"context"
@@ -30,6 +34,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const refreshCookieName = "atm_refresh"
@@ -83,23 +88,27 @@ func ensureAuthSchema(ctx context.Context) error {
 	return err
 }
 
-func envDuration(name string, def time.Duration, unit time.Duration) time.Duration {
+// envDuration は環境変数を unit 単位の正の整数として読む（max を超える値は max にする）。
+func envDuration(name string, def time.Duration, unit time.Duration, max int64) time.Duration {
 	if v, err := strconv.ParseInt(os.Getenv(name), 10, 64); err == nil && v > 0 {
+		if v > max {
+			v = max
+		}
 		return time.Duration(v) * unit
 	}
 	return def
 }
 
 func accessTokenTTL() time.Duration {
-	return envDuration("ACCESS_TOKEN_TTL_MINUTES", 15*time.Minute, time.Minute)
+	return envDuration("ACCESS_TOKEN_TTL_MINUTES", 15*time.Minute, time.Minute, 24*60)
 }
 
 func refreshIdleTTL() time.Duration {
-	return envDuration("REFRESH_TOKEN_TTL_DAYS", 30*24*time.Hour, 24*time.Hour)
+	return envDuration("REFRESH_TOKEN_TTL_DAYS", 30*24*time.Hour, 24*time.Hour, 3650)
 }
 
 func sessionMaxAge() time.Duration {
-	return envDuration("SESSION_MAX_DAYS", 90*24*time.Hour, 24*time.Hour)
+	return envDuration("SESSION_MAX_DAYS", 90*24*time.Hour, 24*time.Hour, 3650)
 }
 
 func hashSecret(s string) []byte {
@@ -155,11 +164,95 @@ func clientUserAgent(c *gin.Context) string {
 	return strings.ToValidUTF8(ua, "")
 }
 
-// sessionUser はトークンを作るのに要るユーザーの情報。
+// sessionUser はトークンを作るのに要るユーザーの情報（CreatedAt は「作ったばかりのアカウント」の制限に使う）。
 type sessionUser struct {
-	ID       uuid.UUID
-	Username string
-	IsAdmin  bool
+	ID        uuid.UUID
+	Username  string
+	IsAdmin   bool
+	CreatedAt time.Time
+}
+
+// ---- セッションで出したアクセストークンの控え（消すときに全部ブロックリストへ入れる） ----
+
+func sessionJTIKey(sid uuid.UUID) string { return "sess_jti:" + sid.String() }
+
+// trackSessionJTI はセッションで出したアクセストークンの jti を控える（トークンが切れるころに控えも消える）。
+func trackSessionJTI(ctx context.Context, sid uuid.UUID, jti string) {
+	key := sessionJTIKey(sid)
+	pipe := redisClient.TxPipeline()
+	pipe.SAdd(ctx, key, jti)
+	pipe.Expire(ctx, key, accessTokenTTL()+time.Minute)
+	if _, err := pipe.Exec(ctx); err != nil {
+		log.Printf("WARN: failed to track session jti: %v", err)
+	}
+}
+
+// blocklistJTI はアクセストークンを期限まで使えなくする（他のサービスもこのキーを見る）。
+func blocklistJTI(ctx context.Context, jti string, exp time.Time) {
+	ttl := time.Until(exp)
+	if jti == "" || ttl <= 0 {
+		return
+	}
+	if err := redisClient.Set(ctx, fmt.Sprintf("blocklist:%s", jti), true, ttl).Err(); err != nil {
+		log.Printf("WARN: failed to blocklist jti: %v", err)
+	}
+}
+
+// blocklistSession は消したセッションで出したアクセストークンを全部使えなくする。
+func blocklistSession(ctx context.Context, sid uuid.UUID, lastJTI string, lastExp *time.Time) {
+	if lastExp != nil {
+		blocklistJTI(ctx, lastJTI, *lastExp)
+	}
+	jtis, err := redisClient.SMembers(ctx, sessionJTIKey(sid)).Result()
+	if err != nil {
+		log.Printf("WARN: failed to read session jtis: %v", err)
+		return
+	}
+	exp := time.Now().Add(accessTokenTTL())
+	for _, j := range jtis {
+		if j != lastJTI {
+			blocklistJTI(ctx, j, exp)
+		}
+	}
+	redisClient.Del(ctx, sessionJTIKey(sid))
+}
+
+// revokedSession は DELETE ... RETURNING で消したセッションの情報。
+type revokedSession struct {
+	id  uuid.UUID
+	jti string
+	exp *time.Time
+}
+
+type rowQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func deleteSessions(ctx context.Context, q rowQuerier, where string, args ...any) ([]revokedSession, error) {
+	rows, err := q.Query(ctx, "DELETE FROM auth_sessions WHERE "+where+" RETURNING id, access_jti, access_expires_at", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []revokedSession
+	for rows.Next() {
+		var r revokedSession
+		if err := rows.Scan(&r.id, &r.jti, &r.exp); err != nil {
+			return out, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// revokeSessions は条件に合うセッションを消し、それぞれで出したアクセストークンも使えなくする。
+// where は "user_id = $1" のような条件（呼び出し側で固定の文字列だけを渡す）。
+func revokeSessions(ctx context.Context, where string, args ...any) (int, error) {
+	list, err := deleteSessions(ctx, dbAuth, where, args...)
+	for _, r := range list {
+		blocklistSession(ctx, r.id, r.jti, r.exp)
+	}
+	return len(list), err
 }
 
 // issueTokens は新しいセッションを作り、更新用 Cookie を付けて、アクセストークンを返す。
@@ -177,7 +270,7 @@ func issueTokens(c *gin.Context, u sessionUser) (string, error) {
 	absolute := now.Add(sessionMaxAge())
 	expires := minTime(now.Add(refreshIdleTTL()), absolute)
 
-	token, jti, accessExp, err := generateJWT(u.ID, u.Username, u.IsAdmin, sid)
+	token, jti, accessExp, err := generateJWT(u.ID, u.Username, u.IsAdmin, sid, u.CreatedAt)
 	if err != nil {
 		return "", err
 	}
@@ -188,6 +281,7 @@ func issueTokens(c *gin.Context, u sessionUser) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("insert session: %w", err)
 	}
+	trackSessionJTI(ctx, sid, jti)
 	setRefreshCookie(c, sid.String()+"."+secret, time.Until(expires))
 	return token, nil
 }
@@ -224,8 +318,14 @@ func mustChangePassword(ctx context.Context, userID uuid.UUID) bool {
 	return must
 }
 
+// isLockNotAvailable は FOR UPDATE NOWAIT でロックを取れなかったときのエラーか。
+func isLockNotAvailable(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
+}
+
 // refreshHandler: POST /api/auth/refresh（本文なし、Cookie だけ）→ 200 {"token", "must_change_password"}
-// 401 は「もう一度ログインが要る」、409 は「別のタブが先に更新したので、少し待って送り直す」。
+// 401 は「もう一度ログインが要る」、409 は「同じセッションの更新が同時に来たので、少し待って送り直す」。
 func refreshHandler(c *gin.Context) {
 	raw, err := c.Cookie(refreshCookieName)
 	if err != nil || raw == "" {
@@ -240,13 +340,28 @@ func refreshHandler(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
+	failed := func() {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログイン状態の更新に失敗しました。"})
+	}
 	tx, err := dbAuth.Begin(ctx)
 	if err != nil {
 		log.Printf("ERROR: refresh begin tx: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログイン状態の更新に失敗しました。"})
+		failed()
 		return
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // コミット後の Rollback は何もしない
+
+	// endSession はこのセッションを消し（出したアクセストークンも止める）、401 を返す。
+	endSession := func(msg string) {
+		list, err := deleteSessions(ctx, tx, "id = $1", sid)
+		if err == nil && tx.Commit(ctx) == nil {
+			for _, r := range list {
+				blocklistSession(ctx, r.id, r.jti, r.exp)
+			}
+		}
+		clearRefreshCookie(c)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": msg})
+	}
 
 	var (
 		userID                 uuid.UUID
@@ -254,10 +369,15 @@ func refreshHandler(c *gin.Context) {
 		rotatedAt              *time.Time
 		expiresAt, absoluteExp time.Time
 	)
+	// ロックを待たない（待つあいだ DB の接続を握りっぱなしにしないため）。取れなければ 409 で送り直してもらう
 	err = tx.QueryRow(ctx,
 		`SELECT user_id, token_hash, prev_token_hash, rotated_at, expires_at, absolute_expires_at
-		   FROM auth_sessions WHERE id = $1 FOR UPDATE`, sid).
+		   FROM auth_sessions WHERE id = $1 FOR UPDATE NOWAIT`, sid).
 		Scan(&userID, &tokenHash, &prevHash, &rotatedAt, &expiresAt, &absoluteExp)
+	if isLockNotAvailable(err) {
+		c.JSON(http.StatusConflict, gin.H{"error": "retry"})
+		return
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		clearRefreshCookie(c)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "ログインの有効期限が切れました。もう一度ログインしてください。"})
@@ -265,7 +385,7 @@ func refreshHandler(c *gin.Context) {
 	}
 	if err != nil {
 		log.Printf("ERROR: refresh lookup: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログイン状態の更新に失敗しました。"})
+		failed()
 		return
 	}
 
@@ -273,60 +393,56 @@ func refreshHandler(c *gin.Context) {
 	presented := hashSecret(secret)
 	switch {
 	case subtle.ConstantTimeCompare(presented, tokenHash) == 1:
-		// 正しい。下で作り直す
+		// 今のトークン。下で作り直す
 	case prevHash != nil && subtle.ConstantTimeCompare(presented, prevHash) == 1 &&
 		rotatedAt != nil && now.Sub(*rotatedAt) < refreshReuseGrace:
-		// 別のタブが直前に作り直した。新しい Cookie はもうブラウザに入っているので、送り直してもらう
-		c.JSON(http.StatusConflict, gin.H{"error": "retry"})
+		// 1 つ前のトークン（応答を受け取れなかった、または同時に送られた）。もう一度作り直して渡す。
+		// 下の UPDATE で「1 つ前」は今のトークンになるので、先に届いたほうの Cookie も猶予のあいだは使える
+	case prevHash != nil && subtle.ConstantTimeCompare(presented, prevHash) == 1:
+		// 猶予を過ぎた 1 つ前のトークン。本物が 2 か所で使われている＝盗まれた可能性があるので、セッションごと消す
+		log.Printf("WARN: refresh token reuse detected for session %s (user %s); revoking session", sid, userID)
+		endSession("安全のためログアウトしました。もう一度ログインしてください。")
 		return
 	default:
-		// 作り直す前の古いトークン（またはでたらめな値）が使われた。盗まれた可能性があるので、このセッションを消す
-		log.Printf("WARN: refresh token reuse detected for session %s (user %s); revoking session", sid, userID)
-		if _, err := tx.Exec(ctx, "DELETE FROM auth_sessions WHERE id = $1", sid); err == nil {
-			_ = tx.Commit(ctx)
-		}
-		clearRefreshCookie(c)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "安全のためログアウトしました。もう一度ログインしてください。"})
-		return
-	}
-
-	if now.After(expiresAt) || now.After(absoluteExp) {
-		_, _ = tx.Exec(ctx, "DELETE FROM auth_sessions WHERE id = $1", sid)
-		_ = tx.Commit(ctx)
+		// でたらめな値（またはもっと古いトークン）。セッション ID は JWT に入っていて秘密ではないので、
+		// これだけでセッションを消すと、他人を好きにログアウトさせられてしまう。消さずに断るだけにする
 		clearRefreshCookie(c)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "ログインの有効期限が切れました。もう一度ログインしてください。"})
 		return
 	}
 
+	if now.After(expiresAt) || now.After(absoluteExp) {
+		endSession("ログインの有効期限が切れました。もう一度ログインしてください。")
+		return
+	}
+
 	// ユーザーの今の状態から作る（管理者を外された・アカウントを止められた、がすぐ効くように）
 	var (
-		username sql.NullString
-		isAdmin  bool
-		status   string
+		username  sql.NullString
+		isAdmin   bool
+		status    string
+		createdAt time.Time
 	)
-	err = tx.QueryRow(ctx, "SELECT username, COALESCE(is_admin, FALSE), status FROM users WHERE id = $1", userID).
-		Scan(&username, &isAdmin, &status)
+	err = tx.QueryRow(ctx, "SELECT username, COALESCE(is_admin, FALSE), status, created_at FROM users WHERE id = $1", userID).
+		Scan(&username, &isAdmin, &status, &createdAt)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !isLoginAllowedStatus(status)) {
-		_, _ = tx.Exec(ctx, "DELETE FROM auth_sessions WHERE id = $1", sid)
-		_ = tx.Commit(ctx)
-		clearRefreshCookie(c)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "このアカウントは使えません。"})
+		endSession("このアカウントは使えません。")
 		return
 	}
 	if err != nil {
 		log.Printf("ERROR: refresh user lookup: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログイン状態の更新に失敗しました。"})
+		failed()
 		return
 	}
 
 	newSecret, err := randomURLToken(32)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログイン状態の更新に失敗しました。"})
+		failed()
 		return
 	}
-	token, jti, accessExp, err := generateJWT(userID, username.String, isAdmin, sid)
+	token, jti, accessExp, err := generateJWT(userID, username.String, isAdmin, sid, createdAt)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログイン状態の更新に失敗しました。"})
+		failed()
 		return
 	}
 	newExpires := minTime(now.Add(refreshIdleTTL()), absoluteExp)
@@ -338,50 +454,17 @@ func refreshHandler(c *gin.Context) {
 		sid, hashSecret(newSecret), now, newExpires, jti, accessExp)
 	if err != nil {
 		log.Printf("ERROR: refresh rotate: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログイン状態の更新に失敗しました。"})
+		failed()
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
 		log.Printf("ERROR: refresh commit: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログイン状態の更新に失敗しました。"})
+		failed()
 		return
 	}
+	trackSessionJTI(ctx, sid, jti)
 	setRefreshCookie(c, sid.String()+"."+newSecret, time.Until(newExpires))
 	c.JSON(http.StatusOK, gin.H{"token": token, "must_change_password": mustChangePassword(ctx, userID)})
-}
-
-// blocklistJTI はアクセストークンを期限まで使えなくする（他のサービスもこのキーを見る）。
-func blocklistJTI(ctx context.Context, jti string, exp time.Time) {
-	ttl := time.Until(exp)
-	if jti == "" || ttl <= 0 {
-		return
-	}
-	if err := redisClient.Set(ctx, fmt.Sprintf("blocklist:%s", jti), true, ttl).Err(); err != nil {
-		log.Printf("WARN: failed to blocklist jti: %v", err)
-	}
-}
-
-// revokeSessions は条件に合うセッションを消し、それぞれの最後のアクセストークンも使えなくする。
-// where は "user_id = $1" のような条件（呼び出し側で固定の文字列だけを渡す）。
-func revokeSessions(ctx context.Context, where string, args ...any) (int, error) {
-	rows, err := dbAuth.Query(ctx, "DELETE FROM auth_sessions WHERE "+where+" RETURNING access_jti, access_expires_at", args...)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-	n := 0
-	for rows.Next() {
-		var jti string
-		var exp *time.Time
-		if err := rows.Scan(&jti, &exp); err != nil {
-			return n, err
-		}
-		if exp != nil {
-			blocklistJTI(ctx, jti, *exp)
-		}
-		n++
-	}
-	return n, rows.Err()
 }
 
 // currentSessionID は authMiddleware が置いたセッション ID（古いトークンには無い）。
@@ -498,4 +581,13 @@ func cleanupExpiredSessions(ctx context.Context) {
 		case <-t.C:
 		}
 	}
+}
+
+// incrWithTTL は Redis のカウンターを 1 増やし、最初の 1 回目だけ期限を付ける（INCR と EXPIRE を 1 つの操作で）。
+var incrWithTTLScript = redisScript(`local n = redis.call('INCR', KEYS[1])
+if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+return n`)
+
+func incrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error) {
+	return incrWithTTLScript.Run(ctx, redisClient, []string{key}, ttl.Milliseconds()).Int64()
 }

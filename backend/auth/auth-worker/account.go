@@ -5,8 +5,8 @@ package main
 // - 一般ユーザーのメール登録は LOCAL_REGISTRATION_ENABLED=true のときだけ受け付ける。メールは送らないので、
 //   メールアドレスの持ち主かどうかは確かめていない（作って 7 日未満のアカウントの制限で抑える）。
 // - 管理者コードを付けた登録は今までどおり管理者アカウントになる。
-// - 登録は接続元 IP ごとに 1 時間 REGISTER_LIMIT_PER_HOUR 回（既定 10）まで。Tailscale のあいだは全員が同じ IP に
-//   見えるので、サイト全体の上限になる。
+// - 登録は接続元 IP ごとに 1 時間 REGISTER_LIMIT_PER_HOUR 回（既定 10）まで、サイト全体でも 1 時間
+//   REGISTER_GLOBAL_LIMIT_PER_HOUR 回（既定 50）まで（IP を偽ったり変えたりして数を増やすのを抑える）。
 // - パスワードを忘れた人には、管理者が仮パスワードを出す（次のログインで変更を求める）。
 
 import (
@@ -54,13 +54,42 @@ func normalizeEmail(email string) string {
 }
 
 // validEmail は形だけを確かめる（届くかどうかはメールを送らないので分からない）。
+// 見た目の似た文字（キリル文字の а など）や見えない文字で別人になりすませないよう、半角英数字と記号だけにする。
 func validEmail(email string) bool {
-	if len(email) > 254 || strings.ContainsAny(email, " \t\r\n<>\"'") {
+	if len(email) > 254 {
 		return false
 	}
+	for i := 0; i < len(email); i++ {
+		b := email[i]
+		if b <= ' ' || b >= 0x7f || strings.IndexByte("<>\"'(),;:\\[]", b) >= 0 {
+			return false
+		}
+	}
 	local, domain, ok := strings.Cut(email, "@")
-	return ok && local != "" && strings.Contains(domain, ".") && !strings.HasPrefix(domain, ".") &&
-		!strings.HasSuffix(domain, ".") && !strings.Contains(domain, "@")
+	if !ok || local == "" || len(local) > 64 || strings.Contains(domain, "@") {
+		return false
+	}
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, l := range labels {
+		if l == "" || len(l) > 63 || strings.HasPrefix(l, "-") || strings.HasSuffix(l, "-") {
+			return false
+		}
+		for i := 0; i < len(l); i++ {
+			b := l[i]
+			if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// lookupableEmail は DB の検索に渡してよい文字列か（ログイン用。形の正しさまでは見ない）。
+func lookupableEmail(email string) bool {
+	return email != "" && len(email) <= 254 && utf8.ValidString(email) && !strings.ContainsRune(email, 0)
 }
 
 // passwordProblem は使えないパスワードなら理由を返す。
@@ -87,32 +116,49 @@ func usernameProblem(name string) string {
 		return fmt.Sprintf("ユーザー名は %d 文字までにしてください。", maxUsernameRunes)
 	}
 	for _, r := range name {
-		if unicode.IsControl(r) {
-			return "ユーザー名に使えない文字が入っています。"
+		// 制御文字・書式文字（ゼロ幅スペース、文字の向きを変える U+202E、BOM など）・行区切り・私用領域は使えない
+		if r == utf8.RuneError || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs, unicode.Zl, unicode.Zp) {
+			return "ユーザー名に使えない文字（見えない文字など）が入っています。"
 		}
 	}
 	return ""
 }
 
-// allowRegistration は接続元 IP ごとの登録回数を数え、上限を超えたら false と待ち時間を返す。Redis に届かなければ通す。
+func envInt(name string, def int64) int64 {
+	if v, err := strconv.ParseInt(os.Getenv(name), 10, 64); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+// allowRegistration は接続元 IP ごとと、サイト全体の登録回数を数え、どちらかが上限を超えたら false と待ち時間を返す。
+// Redis に届かなければ false と 0 を返す（受け付けない）。
 func allowRegistration(ctx context.Context, ip string) (bool, time.Duration) {
-	limit := int64(10)
-	if v, err := strconv.ParseInt(os.Getenv("REGISTER_LIMIT_PER_HOUR"), 10, 64); err == nil && v > 0 {
-		limit = v
-	}
 	sum := sha256.Sum256([]byte(ip))
-	key := "register_rate:" + hex.EncodeToString(sum[:8])
-	n, err := redisClient.Incr(ctx, key).Result()
-	if err != nil {
-		log.Printf("WARN: register rate limit unavailable: %v", err)
-		return true, 0
+	limits := []struct {
+		key   string
+		limit int64
+	}{
+		{"register_rate:all", envInt("REGISTER_GLOBAL_LIMIT_PER_HOUR", 50)},
+		{"register_rate:" + hex.EncodeToString(sum[:8]), envInt("REGISTER_LIMIT_PER_HOUR", 10)},
 	}
-	if n == 1 {
-		redisClient.Expire(ctx, key, time.Hour)
-	}
-	if n > limit {
-		ttl, _ := redisClient.TTL(ctx, key).Result()
-		return false, ttl
+	for _, l := range limits {
+		n, err := incrWithTTL(ctx, l.key, time.Hour)
+		if err != nil {
+			// 数えられないときは受け付けない（大量登録を止められないため）。待ち時間 0 は「一時的に使えない」
+			log.Printf("WARN: register rate limit unavailable: %v", err)
+			return false, 0
+		}
+		if n > l.limit {
+			ttl, err := redisClient.PTTL(ctx, l.key).Result()
+			if err != nil || ttl <= 0 {
+				ttl = time.Minute
+			}
+			if l.key == "register_rate:all" && n == l.limit+1 {
+				log.Printf("WARN: site-wide registration limit reached (%d per hour)", l.limit)
+			}
+			return false, ttl
+		}
 	}
 	return true, 0
 }
@@ -140,24 +186,9 @@ func registerHandler(c *gin.Context) {
 		return
 	}
 
-	// 管理者コードが入っていれば管理者の登録。入力されたコードはログに残さない。
-	// タイミング攻撃でコードを推測されないよう定数時間比較を使う。サーバー側のコードが未設定なら常に拒否する
-	isAdmin := false
-	if req.AdminCode != "" {
-		if adminRegistrationCode == "" || subtle.ConstantTimeCompare([]byte(req.AdminCode), []byte(adminRegistrationCode)) != 1 {
-			log.Printf("WARN: Rejected admin registration attempt with invalid admin code")
-			c.JSON(http.StatusForbidden, gin.H{"error": "管理者コードが違います。"})
-			return
-		}
-		isAdmin = true
-	} else if !localRegistrationEnabled() {
+	wantsAdmin := req.AdminCode != ""
+	if !wantsAdmin && !localRegistrationEnabled() {
 		c.JSON(http.StatusForbidden, gin.H{"error": "メールアドレスでの登録は今は受け付けていません。"})
-		return
-	}
-
-	if ok, retry := allowRegistration(c.Request.Context(), clientIP(c)); !ok {
-		c.Header("Retry-After", strconv.Itoa(int(retry/time.Second)+1))
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "登録が集中しています。しばらくしてからお試しください。"})
 		return
 	}
 
@@ -171,13 +202,37 @@ func registerHandler(c *gin.Context) {
 		return
 	}
 	username := strings.TrimSpace(req.Username)
-	if username == "" && isAdmin {
+	if username == "" && wantsAdmin {
 		// 管理者は今までどおり、省略したらメールアドレスのローカル部にする（プロフィール画面で変えられる）
 		username = strings.SplitN(email, "@", 2)[0]
 	}
 	if msg := usernameProblem(username); msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
+	}
+
+	// 回数は形の正しい申し込みだけ数える（壊れたリクエストで他の人の登録枠を使い切られないように）。
+	// 管理者コードの総当たりもここで止まるよう、コードの照合より先に数える
+	if ok, retry := allowRegistration(c.Request.Context(), clientIP(c)); !ok {
+		if retry <= 0 {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは登録を受け付けられません。しばらくしてからお試しください。"})
+			return
+		}
+		c.Header("Retry-After", strconv.Itoa(int(retry/time.Second)+1))
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "登録が集中しています。しばらくしてからお試しください。"})
+		return
+	}
+
+	// 管理者コードが入っていれば管理者の登録。入力されたコードはログに残さない。
+	// タイミング攻撃でコードを推測されないよう定数時間比較を使う。サーバー側のコードが未設定なら常に拒否する
+	isAdmin := false
+	if wantsAdmin {
+		if adminRegistrationCode == "" || subtle.ConstantTimeCompare([]byte(req.AdminCode), []byte(adminRegistrationCode)) != 1 {
+			log.Printf("WARN: Rejected admin registration attempt with invalid admin code")
+			c.JSON(http.StatusForbidden, gin.H{"error": "管理者コードが違います。"})
+			return
+		}
+		isAdmin = true
 	}
 
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
@@ -192,18 +247,19 @@ func registerHandler(c *gin.Context) {
 		return
 	}
 
-	// 同じメールアドレスのローカルアカウントがあれば、UNIQUE(provider, email) で失敗する
-	tag, err := dbAuth.Exec(c.Request.Context(),
+	// 同じメールアドレスのローカルアカウントがあれば、UNIQUE(provider, email) で何も入らない（行が返らない）
+	var createdAt time.Time
+	err = dbAuth.QueryRow(c.Request.Context(),
 		`INSERT INTO users (id, username, email, password_hash, provider, is_admin, status)
-		 VALUES ($1, $2, $3, $4, 'local', $5, 'active') ON CONFLICT DO NOTHING`,
-		newID, username, email, string(hashedPassword), isAdmin)
+		 VALUES ($1, $2, $3, $4, 'local', $5, 'active') ON CONFLICT DO NOTHING RETURNING created_at`,
+		newID, username, email, string(hashedPassword), isAdmin).Scan(&createdAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusConflict, gin.H{"error": "このメールアドレスはもう登録されています。"})
+		return
+	}
 	if err != nil {
 		log.Printf("ERROR: Failed to create local user: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "登録に失敗しました。"})
-		return
-	}
-	if tag.RowsAffected() == 0 {
-		c.JSON(http.StatusConflict, gin.H{"error": "このメールアドレスはもう登録されています。"})
 		return
 	}
 	log.Printf("INFO: local user %s registered (admin=%v)", newID, isAdmin)
@@ -212,7 +268,7 @@ func registerHandler(c *gin.Context) {
 		log.Printf("ERROR: Failed to create profile for %s: %v", newID, err)
 	}
 
-	respondWithLogin(c, http.StatusCreated, sessionUser{ID: newID, Username: username, IsAdmin: isAdmin}, gin.H{"userID": newID.String()})
+	respondWithLogin(c, http.StatusCreated, sessionUser{ID: newID, Username: username, IsAdmin: isAdmin, CreatedAt: createdAt}, gin.H{"userID": newID.String()})
 }
 
 // loginHandler: POST /api/auth/login {email, password}
@@ -235,16 +291,22 @@ func loginHandler(c *gin.Context) {
 	}
 
 	// 1. メールアドレスでローカルアカウントを検索する（password_hash は NULL の可能性があるため NullString で受ける）
+	//    DB に渡せない文字列（NUL・壊れた UTF-8 など）は問い合わせず「いない」と同じに扱う
+	//    （ここで validEmail を使うと、規則を厳しくする前に登録した人がログインできなくなるので使わない）
 	var (
 		userID       uuid.UUID
 		username     sql.NullString
 		passwordHash sql.NullString
 		isAdmin      bool
 		status       string
+		createdAt    time.Time
 	)
-	err := dbAuth.QueryRow(c.Request.Context(),
-		"SELECT id, username, password_hash, COALESCE(is_admin, FALSE), status FROM users WHERE email = $1 AND provider = 'local'", email).
-		Scan(&userID, &username, &passwordHash, &isAdmin, &status)
+	err := pgx.ErrNoRows
+	if lookupableEmail(email) {
+		err = dbAuth.QueryRow(c.Request.Context(),
+			"SELECT id, username, password_hash, COALESCE(is_admin, FALSE), status, created_at FROM users WHERE email = $1 AND provider = 'local'", email).
+			Scan(&userID, &username, &passwordHash, &isAdmin, &status, &createdAt)
+	}
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		log.Printf("Database error during login: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログインの処理に失敗しました。"})
@@ -252,11 +314,13 @@ func loginHandler(c *gin.Context) {
 	}
 
 	// 2. パスワードを照合する。ユーザーがいなくても同じ時間がかかるよう、ダミーのハッシュと照合する
+	//    bcrypt は 72 バイトより後ろを見ないので、それより長いもの（登録では受け付けていない）は違うものとして扱う
 	hash := passwordHash.String
 	if err != nil || hash == "" {
 		hash = dummyPasswordHash
 	}
-	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil || err != nil || passwordHash.String == "" {
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil || err != nil || passwordHash.String == "" ||
+		len(req.Password) > maxPasswordBytes {
 		recordLoginFailure(c.Request.Context(), email)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "メールアドレスかパスワードが違います。"})
 		return
@@ -287,7 +351,7 @@ func loginHandler(c *gin.Context) {
 	}
 
 	clearLoginFailures(c.Request.Context(), email)
-	respondWithLogin(c, http.StatusOK, sessionUser{ID: userID, Username: username.String, IsAdmin: isAdmin}, nil)
+	respondWithLogin(c, http.StatusOK, sessionUser{ID: userID, Username: username.String, IsAdmin: isAdmin, CreatedAt: createdAt}, nil)
 }
 
 // dummyPasswordHash は、存在しないアカウントでも bcrypt の照合に同じ時間をかけるためのハッシュ（中身に意味はない）。
@@ -302,13 +366,24 @@ var dummyPasswordHash = func() string {
 }()
 
 func respondLockedOut(c *gin.Context, retry time.Duration) {
+	if retry <= 0 {
+		// 失敗の回数を確かめられない（Redis に届かない）
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまはログインを受け付けられません。しばらくしてからお試しください。"})
+		return
+	}
 	c.Header("Retry-After", strconv.Itoa(int(retry/time.Second)+1))
 	c.JSON(http.StatusTooManyRequests, gin.H{"error": fmt.Sprintf("ログインの失敗が続いたため、このアカウントには %d 分ほどログインできません。", int((retry+time.Minute-1)/time.Minute))})
 }
 
-// checkCurrentPassword はログイン中のローカルアカウントのパスワードを確かめる。
+// checkCurrentPassword はログイン中のローカルアカウントのパスワードを確かめ、メールアドレスと今のハッシュを返す。
 // 間違いはログインの失敗と同じく数え、続けばロックする。ok=false のときはレスポンスを書き終えている。
+// 間違いは 400 で返す（401 にすると、フロントエンドが「ログインが切れた」と見なして送り直してしまう）。
 func checkCurrentPassword(c *gin.Context, userID uuid.UUID, password string) (email string, ok bool) {
+	email, _, ok = checkCurrentPasswordHash(c, userID, password)
+	return email, ok
+}
+
+func checkCurrentPasswordHash(c *gin.Context, userID uuid.UUID, password string) (email, currentHash string, ok bool) {
 	ctx := c.Request.Context()
 	var provider string
 	var hash sql.NullString
@@ -316,22 +391,22 @@ func checkCurrentPassword(c *gin.Context, userID uuid.UUID, password string) (em
 	if err != nil {
 		log.Printf("ERROR: read user for password check: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
-		return "", false
+		return "", "", false
 	}
 	if provider != "local" || !hash.Valid || hash.String == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Google でログインするアカウントでは使えません。"})
-		return "", false
+		return "", "", false
 	}
 	if blocked, retry := loginLockedOut(ctx, email); blocked {
 		respondLockedOut(c, retry)
-		return "", false
+		return "", "", false
 	}
 	if bcrypt.CompareHashAndPassword([]byte(hash.String), []byte(password)) != nil {
 		recordLoginFailure(ctx, email)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "今のパスワードが違います。"})
-		return "", false
+		c.JSON(http.StatusBadRequest, gin.H{"error": "今のパスワードが違います。"})
+		return "", "", false
 	}
-	return email, true
+	return email, hash.String, true
 }
 
 // changePasswordHandler: POST /api/auth/password {current_password, new_password}
@@ -346,7 +421,7 @@ func changePasswordHandler(c *gin.Context) {
 		return
 	}
 	userID := c.MustGet("userUUID").(uuid.UUID)
-	email, ok := checkCurrentPassword(c, userID, req.CurrentPassword)
+	email, oldHash, ok := checkCurrentPasswordHash(c, userID, req.CurrentPassword)
 	if !ok {
 		return
 	}
@@ -364,7 +439,10 @@ func changePasswordHandler(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	if err := setPassword(ctx, userID, string(hashed), false); err != nil {
+	if err := setPassword(ctx, userID, string(hashed), false, oldHash); errors.Is(err, errPasswordChanged) {
+		c.JSON(http.StatusConflict, gin.H{"error": "パスワードはほかの操作で変わりました。画面を読み込み直してください。"})
+		return
+	} else if err != nil {
 		log.Printf("ERROR: change password: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "パスワードを変えられませんでした。"})
 		return
@@ -379,15 +457,24 @@ func changePasswordHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "パスワードを変えました。", "revoked_sessions": n})
 }
 
+var errPasswordChanged = errors.New("password was changed concurrently")
+
 // setPassword はパスワードのハッシュと「次に変更を求めるか」を書き込む。
-func setPassword(ctx context.Context, userID uuid.UUID, hash string, mustChange bool) error {
+// expectedOld が空でなければ、今のハッシュがそれと同じときだけ書き込む（同時に 2 回変えられたら片方だけ通す）。
+func setPassword(ctx context.Context, userID uuid.UUID, hash string, mustChange bool, expectedOld string) error {
 	tx, err := dbAuth.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	if _, err := tx.Exec(ctx, "UPDATE users SET password_hash = $2 WHERE id = $1 AND provider = 'local'", userID, hash); err != nil {
+	tag, err := tx.Exec(ctx,
+		"UPDATE users SET password_hash = $2 WHERE id = $1 AND provider = 'local' AND ($3 = '' OR password_hash = $3)",
+		userID, hash, expectedOld)
+	if err != nil {
 		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errPasswordChanged
 	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO auth_password_state (user_id, must_change, changed_at) VALUES ($1, $2, now())
@@ -438,26 +525,94 @@ func randomFromAlphabet(alphabet string, n int) (string, error) {
 	return string(out), nil
 }
 
-// adminTempPasswordHandler: POST /api/auth/admin/temp-password {email, reset_mfa}
+// recentLoginWindow は、パスワードを持たない（Google の）管理者が「ログインし直したばかり」とみなす時間。
+const recentLoginWindow = 10 * time.Minute
+
+// reauthenticate は大事な操作の前に、本人かどうかを確かめ直す。ok=false のときはレスポンスを書き終えている。
+//   - メール登録のアカウント: 今のパスワード（二段階認証が有効なら 6 桁のコードか予備コードも）
+//   - Google のアカウント: この端末で recentLoginWindow 以内にログインし直したこと
+func reauthenticate(c *gin.Context, userID uuid.UUID, password, code string) bool {
+	ctx := c.Request.Context()
+	var provider string
+	if err := dbAuth.QueryRow(ctx, "SELECT provider FROM users WHERE id = $1", userID).Scan(&provider); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return false
+	}
+	if provider != "local" {
+		sid, ok := currentSessionID(c)
+		var createdAt time.Time
+		if ok {
+			_ = dbAuth.QueryRow(ctx, "SELECT created_at FROM auth_sessions WHERE id = $1 AND user_id = $2", sid, userID).Scan(&createdAt)
+		}
+		if createdAt.IsZero() || time.Since(createdAt) > recentLoginWindow {
+			c.JSON(http.StatusForbidden, gin.H{"error": "安全のため、いったんログアウトしてログインし直してから（10 分以内に）もう一度お試しください。", "reauth_required": true})
+			return false
+		}
+		return true
+	}
+	if password == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "あなたのパスワードを入れてください。"})
+		return false
+	}
+	email, ok := checkCurrentPassword(c, userID, password)
+	if !ok {
+		return false
+	}
+	enabled, err := mfaEnabled(ctx, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return false
+	}
+	if !enabled {
+		return true
+	}
+	if strings.TrimSpace(code) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "認証アプリの 6 桁のコード（または予備コード）も入れてください。", "mfa_required": true})
+		return false
+	}
+	ok, _, err = checkSecondFactor(ctx, userID, code)
+	if err != nil {
+		log.Printf("ERROR: reauth second factor: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return false
+	}
+	if !ok {
+		recordLoginFailure(ctx, email)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "コードが合いません。", "mfa_required": true})
+		return false
+	}
+	return true
+}
+
+// adminTempPasswordHandler: POST /api/auth/admin/temp-password {email, reset_mfa, admin_password, admin_code}
 // パスワードを忘れた人に仮パスワードを出す。その人のログインは全部切り、次のログインで変更を求める。
 // reset_mfa=true なら二段階認証も外す（スマホをなくして予備コードもない人用）。
+// 乗っ取られた管理者のログインで使われないよう、管理者本人の確認（reauthenticate）をし直す。
+// 管理者のアカウントには出せない（管理者どうしで乗っ取りが広がらないように。管理者は DB で直す）。
 func adminTempPasswordHandler(c *gin.Context) {
 	if !requireAdmin(c) {
 		return
 	}
 	var req struct {
-		Email    string `json:"email"`
-		ResetMFA bool   `json:"reset_mfa"`
+		Email         string `json:"email"`
+		ResetMFA      bool   `json:"reset_mfa"`
+		AdminPassword string `json:"admin_password"`
+		AdminCode     string `json:"admin_code"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Email) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "メールアドレスを入れてください。"})
+		return
+	}
+	adminID := c.MustGet("userUUID").(uuid.UUID)
+	if !reauthenticate(c, adminID, req.AdminPassword, req.AdminCode) {
 		return
 	}
 	ctx := c.Request.Context()
 	email := normalizeEmail(req.Email)
 	var target uuid.UUID
 	var status string
-	err := dbAuth.QueryRow(ctx, "SELECT id, status FROM users WHERE email = $1 AND provider = 'local'", email).Scan(&target, &status)
+	var targetAdmin bool
+	err := dbAuth.QueryRow(ctx, "SELECT id, status, COALESCE(is_admin, FALSE) FROM users WHERE email = $1 AND provider = 'local'", email).Scan(&target, &status, &targetAdmin)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "そのメールアドレスのアカウント（メール登録）はありません。"})
 		return
@@ -471,6 +626,10 @@ func adminTempPasswordHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "このアカウントは削除済みです。"})
 		return
 	}
+	if targetAdmin {
+		c.JSON(http.StatusForbidden, gin.H{"error": "管理者のアカウントには仮パスワードを出せません。"})
+		return
+	}
 	temp, err := newTempPassword()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
@@ -481,7 +640,7 @@ func adminTempPasswordHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 		return
 	}
-	if err := setPassword(ctx, target, string(hashed), true); err != nil {
+	if err := setPassword(ctx, target, string(hashed), true, ""); err != nil {
 		log.Printf("ERROR: admin temp password set: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 		return

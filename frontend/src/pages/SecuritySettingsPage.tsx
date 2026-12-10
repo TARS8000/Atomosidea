@@ -36,6 +36,7 @@ interface MfaStatus {
   enabled: boolean;
   recovery_codes_left: number;
   provider: string;
+  email?: string;
   must_change_password: boolean;
 }
 
@@ -79,13 +80,13 @@ const describeDevice = (ua: string): string => {
 
 /** 予備コードの表示（この画面を閉じると二度と見られない）。 */
 const RecoveryCodes = ({ codes, onDone }: { codes: string[]; onDone: () => void }) => {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<'' | 'ok' | 'failed'>('');
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(codes.join('\n'));
-      setCopied(true);
+      setCopied('ok');
     } catch {
-      setCopied(false);
+      setCopied('failed');
     }
   };
   return (
@@ -98,19 +99,21 @@ const RecoveryCodes = ({ codes, onDone }: { codes: string[]; onDone: () => void 
       </Typography>
       <Box
         component="pre"
-        sx={{ fontFamily: 'monospace', fontSize: '1rem', my: 1, display: 'grid', gridTemplateColumns: 'repeat(2, max-content)', columnGap: 3 }}
+        sx={{ fontFamily: 'monospace', fontSize: '1rem', my: 1, display: 'grid', gridTemplateColumns: { xs: 'max-content', sm: 'repeat(2, max-content)' }, columnGap: 3 }}
       >
         {codes.map((c) => <span key={c}>{c}</span>)}
       </Box>
       <Stack direction="row" spacing={1}>
-        <Button size="small" variant="outlined" onClick={copy}>{copied ? 'コピーしました' : 'コピー'}</Button>
+        <Button size="small" variant="outlined" onClick={copy}>
+          {copied === 'ok' ? 'コピーしました' : copied === 'failed' ? 'コピーできませんでした（手で写してください）' : 'コピー'}
+        </Button>
         <Button size="small" variant="contained" onClick={onDone}>保存しました</Button>
       </Stack>
     </Alert>
   );
 };
 
-const PasswordSection = ({ force, onChanged }: { force: boolean; onChanged: () => void }) => {
+const PasswordSection = ({ force, email, onChanged }: { force: boolean; email?: string; onChanged: () => void }) => {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -122,6 +125,7 @@ const PasswordSection = ({ force, onChanged }: { force: boolean; onChanged: () =
     e.preventDefault();
     setError('');
     setMessage('');
+    if (busy) return;
     if (next !== confirm) {
       setError('確認用のパスワードが一致しません。');
       return;
@@ -149,6 +153,8 @@ const PasswordSection = ({ force, onChanged }: { force: boolean; onChanged: () =
   return (
     <Box component="form" onSubmit={submit}>
       <Typography variant="h6" gutterBottom>パスワードの変更</Typography>
+      {/* パスワード管理アプリがどのアカウントのパスワードか分かるように（画面には出さない） */}
+      <input type="text" name="username" autoComplete="username" value={email ?? ''} readOnly hidden />
       {force && (
         <Alert severity="info" sx={{ mb: 1 }}>
           仮のパスワードでログインしています。新しいパスワードに変えてください。
@@ -296,9 +302,14 @@ const MfaSection = ({ status, reload, recoveryUsed }: { status: MfaStatus; reloa
           <Typography variant="body2" sx={{ mb: 1 }}>
             残りの予備コード：{status.recovery_codes_left} 個
           </Typography>
-          {(recoveryUsed || status.recovery_codes_left <= 3) && (
+          {recoveryUsed && (
             <Alert severity="warning" sx={{ mb: 1 }}>
-              予備コードを使いました（残りが少なくなっています）。作り直しておくと安心です。
+              予備コードを使ってログインしました（使った予備コードはもう使えません）。スマホをなくしたなら、二段階認証を設定し直してください。
+            </Alert>
+          )}
+          {!recoveryUsed && status.recovery_codes_left <= 3 && (
+            <Alert severity="warning" sx={{ mb: 1 }}>
+              予備コードの残りが少なくなっています。作り直しておくと安心です。
             </Alert>
           )}
           <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
@@ -378,7 +389,14 @@ const SessionsSection = ({ sessions, reload }: { sessions: SessionItem[]; reload
             disableGutters
             secondaryAction={
               s.current ? <Chip size="small" color="primary" label="この端末" />
-                : <Button size="small" onClick={() => revoke(s.id)} disabled={busy}>ログアウトさせる</Button>
+                : (
+                  <Button
+                    size="small" onClick={() => revoke(s.id)} disabled={busy}
+                    aria-label={`${describeDevice(s.user_agent)}（最後に使った日時 ${formatDate(s.last_used_at)}）をログアウトさせる`}
+                  >
+                    ログアウトさせる
+                  </Button>
+                )
             }
           >
             <ListItemText
@@ -402,18 +420,24 @@ const SessionsSection = ({ sessions, reload }: { sessions: SessionItem[]; reload
   );
 };
 
-const AdminTempPasswordSection = () => {
+const AdminTempPasswordSection = ({ isLocal, mfaEnabled }: { isLocal: boolean; mfaEnabled: boolean }) => {
   const [email, setEmail] = useState('');
   const [resetMfa, setResetMfa] = useState(false);
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminCode, setAdminCode] = useState('');
+  // 「発行する」を押したあとの確認（もう一度押すと実行）
+  const [confirming, setConfirming] = useState(false);
   const [result, setResult] = useState<{ email: string; password: string; mfaReset: boolean } | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setError('');
     setResult(null);
-    if (!window.confirm(`${email} のパスワードを仮のものに替え、その人のログインをすべて切ります。よろしいですか？`)) {
+    if (!confirming) {
+      setConfirming(true);
       return;
     }
     setBusy(true);
@@ -421,6 +445,8 @@ const AdminTempPasswordSection = () => {
       const res = await axios.post<{ temp_password: string; mfa_reset: boolean }>('/api/auth/admin/temp-password', {
         email,
         reset_mfa: resetMfa,
+        admin_password: adminPassword,
+        admin_code: adminCode,
       });
       setResult({ email, password: res.data.temp_password, mfaReset: res.data.mfa_reset });
       setEmail('');
@@ -428,6 +454,9 @@ const AdminTempPasswordSection = () => {
     } catch (err) {
       setError(errorText(err));
     } finally {
+      setAdminPassword('');
+      setAdminCode('');
+      setConfirming(false);
       setBusy(false);
     }
   };
@@ -437,16 +466,34 @@ const AdminTempPasswordSection = () => {
       <Typography variant="h6" gutterBottom>仮パスワードの発行（管理者）</Typography>
       <Typography variant="body2" color="text.secondary">
         パスワードを忘れた人（メール登録のアカウント）に、仮のパスワードを出します。本人は次のログインで新しいパスワードに変えます。
-        本人確認をしてから使ってください。
+        本人確認をしてから使ってください。管理者のアカウントには出せません。
       </Typography>
       <TextField
-        margin="dense" fullWidth required type="email" label="その人のメールアドレス"
-        value={email} onChange={(e) => setEmail(e.target.value)}
+        margin="dense" fullWidth required type="email" label="その人のメールアドレス" autoComplete="off"
+        value={email} onChange={(e) => { setEmail(e.target.value); setConfirming(false); }}
       />
       <FormControlLabel
-        control={<Checkbox checked={resetMfa} onChange={(e) => setResetMfa(e.target.checked)} />}
+        control={<Checkbox checked={resetMfa} onChange={(e) => { setResetMfa(e.target.checked); setConfirming(false); }} />}
         label="二段階認証も外す（スマホをなくし、予備コードもない場合だけ）"
       />
+      {isLocal ? (
+        <>
+          <TextField
+            margin="dense" fullWidth required type="password" label="あなた（管理者）のパスワード" autoComplete="current-password"
+            value={adminPassword} onChange={(e) => setAdminPassword(e.target.value)}
+          />
+          {mfaEnabled && (
+            <TextField
+              margin="dense" fullWidth required label="あなたの 6 桁のコード または 予備コード" autoComplete="one-time-code"
+              value={adminCode} onChange={(e) => setAdminCode(e.target.value)}
+            />
+          )}
+        </>
+      ) : (
+        <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+          Google でログインしている管理者は、ログインし直してから 10 分以内だけ使えます。
+        </Typography>
+      )}
       {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
       {result && (
         <Alert severity="success" sx={{ mt: 1 }}>
@@ -456,7 +503,17 @@ const AdminTempPasswordSection = () => {
           {result.mfaReset && ' 二段階認証も外しました。'}
         </Alert>
       )}
-      <Button type="submit" variant="contained" color="warning" sx={{ mt: 1 }} disabled={busy}>仮パスワードを出す</Button>
+      {confirming && (
+        <Alert severity="warning" sx={{ mt: 1 }}>
+          {email} のパスワードを仮のものに替え、その人のログインをすべて切ります。よければもう一度「発行する」を押してください。
+        </Alert>
+      )}
+      <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
+        <Button type="submit" variant="contained" color="warning" disabled={busy}>
+          {confirming ? '発行する（確定）' : '仮パスワードを発行する'}
+        </Button>
+        {confirming && <Button onClick={() => setConfirming(false)} disabled={busy}>やめる</Button>}
+      </Stack>
     </Box>
   );
 };
@@ -496,7 +553,13 @@ const SecuritySettingsPage = () => {
   if (!status) {
     return (
       <Container maxWidth="sm" sx={{ py: 4 }}>
-        {loadError ? <Alert severity="error">{loadError}</Alert> : <CircularProgress />}
+        {loadError ? (
+          <Alert severity="error" action={<Button color="inherit" size="small" onClick={load}>再読み込み</Button>}>
+            {loadError}
+          </Alert>
+        ) : (
+          <CircularProgress />
+        )}
       </Container>
     );
   }
@@ -508,20 +571,21 @@ const SecuritySettingsPage = () => {
   return (
     <Container maxWidth="sm" sx={{ py: { xs: 2, sm: 4 } }}>
       <Typography variant="h4" component="h1" gutterBottom>セキュリティ設定</Typography>
+      {loadError && <Alert severity="error" sx={{ mb: 2 }}>{loadError}</Alert>}
       <Paper sx={{ p: { xs: 2, sm: 3 } }}>
+        {/* Stack の区切り線は直下の子ごとに入るので、フラグメントでまとめずに並べる */}
         <Stack spacing={3} divider={<Divider flexItem />}>
-          {isLocal ? (
-            <>
-              <PasswordSection force={force} onChanged={load} />
-              {!force && <MfaSection status={status} reload={load} recoveryUsed={searchParams.get('recovery') === '1'} />}
-            </>
-          ) : (
+          {isLocal && <PasswordSection force={force} email={status.email} onChanged={load} />}
+          {isLocal && !force && (
+            <MfaSection status={status} reload={load} recoveryUsed={searchParams.get('recovery') === '1'} />
+          )}
+          {!isLocal && (
             <Typography variant="body2" color="text.secondary">
               Google でログインしているので、パスワードと二段階認証は Google アカウントの設定で管理してください。
             </Typography>
           )}
           {!force && <SessionsSection sessions={sessions} reload={load} />}
-          {!force && user?.isAdmin && <AdminTempPasswordSection />}
+          {!force && user?.isAdmin && <AdminTempPasswordSection isLocal={isLocal} mfaEnabled={status.enabled} />}
         </Stack>
       </Paper>
     </Container>

@@ -181,3 +181,48 @@ func TestRandomFromAlphabet(t *testing.T) {
 		}
 	}
 }
+
+func TestValidEmailRejectsLookalikes(t *testing.T) {
+	for _, e := range []string{
+		"\u0430dmin@example.com", // キリル文字の а
+		"admin\u200b@example.com",
+		"a@ex..com",
+		"a@-ex.com",
+		"a@ex-.com",
+		"a\x00b@ex.com",
+		"a b@ex.com",
+		"a@example",
+	} {
+		if validEmail(e) {
+			t.Errorf("validEmail(%q) = true, want false", e)
+		}
+	}
+	for _, e := range []string{"user.name+tag@example.co.jp", "a_b@sub-domain.example.com"} {
+		if !validEmail(e) {
+			t.Errorf("validEmail(%q) = false, want true", e)
+		}
+	}
+	if lookupableEmail("a\x00b@ex.com") || lookupableEmail(string([]byte{0xff})) || !lookupableEmail("a@b.c") {
+		t.Error("lookupableEmail wrong")
+	}
+}
+
+func TestUsernameRejectsInvisible(t *testing.T) {
+	for _, n := range []string{"admin\u200b", "\u202eevil", "\ufeffname", "a\u2028b", "x\ue000"} {
+		if usernameProblem(n) == "" {
+			t.Errorf("usernameProblem(%q) accepted", n)
+		}
+	}
+	if usernameProblem("やまだ 太郎") != "" {
+		t.Error("normal Japanese name rejected")
+	}
+}
+
+func TestNormalizeCodeFullWidth(t *testing.T) {
+	if got := normalizeCode("１２３　４５６"); got != "123456" {
+		t.Errorf("normalizeCode full-width = %q", got)
+	}
+	if got := normalizeCode("ＡＢＣＤＥ－ｆｇｈｊｋ"); got != "ABCDEfghjk" {
+		t.Errorf("normalizeCode recovery full-width = %q", got)
+	}
+}

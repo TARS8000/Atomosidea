@@ -112,7 +112,11 @@ func totpAt(secret []byte, step int64) string {
 // normalizeCode は入力から空白とハイフンを除く。
 func normalizeCode(code string) string {
 	return strings.Map(func(r rune) rune {
-		if r == ' ' || r == '-' || r == '　' {
+		// 日本語入力のまま打った全角の数字・英字・ハイフンは半角にする
+		if r >= '！' && r <= '～' {
+			r -= '！' - '!'
+		}
+		if r == ' ' || r == '-' || r == '　' || r == 'ー' || r == '−' {
 			return -1
 		}
 		return r
@@ -166,10 +170,13 @@ func newRecoveryCode() (string, error) {
 	return s[:5] + "-" + s[5:], nil
 }
 
-// recoveryCodeHash はユーザー ID と合わせてハッシュにする（コード自体が十分ランダムなので bcrypt は使わない）。
+// recoveryCodeHash はユーザー ID と合わせて HMAC-SHA256 にする（コード自体が十分ランダムなので bcrypt は使わない）。
+// HMAC の鍵は MFA_ENCRYPTION_KEY から作るので、DB だけが漏れても予備コードを総当たりで割り出せない。
+// MFA_ENCRYPTION_KEY を変えると、それまでの予備コードも使えなくなる（6 桁のコードと同じ）。
 func recoveryCodeHash(userID uuid.UUID, code string) []byte {
 	code = strings.ToLower(normalizeCode(code))
-	h := sha256.New()
+	key := sha256.Sum256([]byte("atomosidea-recovery-v1:" + os.Getenv("MFA_ENCRYPTION_KEY")))
+	h := hmac.New(sha256.New, key[:])
 	h.Write(userID[:])
 	h.Write([]byte(code))
 	return h.Sum(nil)

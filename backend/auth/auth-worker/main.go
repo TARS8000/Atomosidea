@@ -120,12 +120,16 @@ func authMiddleware() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Authorization header is missing"})
 			return
 		}
-		tokenString := strings.TrimPrefix(authHeader, "Bearer ")
+		tokenString, found := strings.CutPrefix(authHeader, "Bearer ")
+		if !found || tokenString == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid token"})
+			return
+		}
 
-		// 2. 署名と有効期限を検証する（alg 差し替え攻撃を防ぐため HS256 のみ許可）
+		// 2. 署名と有効期限を検証する（alg 差し替え攻撃を防ぐため HS256 のみ許可。exp の無いトークンは受け付けない）
 		token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
 			return jwtSecret, nil
-		}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
+		}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired())
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid token"})
 			return
@@ -173,7 +177,12 @@ func authMiddleware() gin.HandlerFunc {
 			// 5. 削除済み・無効なアカウントのトークンと、ログアウト済みのセッションのトークンを拒否する（DB エラー時も拒否する Fail-Closed）
 			// sid（セッション ID）は 2026-12 以降のトークンにだけある。古いトークンは有効期限まで今までどおり通す
 			sessionID := uuid.Nil
-			if sidStr, ok := claims["sid"].(string); ok && sidStr != "" {
+			if rawSID, present := claims["sid"]; present {
+				sidStr, ok := rawSID.(string)
+				if !ok {
+					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid token"})
+					return
+				}
 				sessionID, err = uuid.Parse(sidStr)
 				if err != nil {
 					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid token"})
@@ -183,7 +192,8 @@ func authMiddleware() gin.HandlerFunc {
 			var status string
 			var sessionAlive bool
 			err = dbAuth.QueryRow(c.Request.Context(),
-				`SELECT u.status, EXISTS (SELECT 1 FROM auth_sessions s WHERE s.id = $2 AND s.user_id = u.id)
+				`SELECT u.status, EXISTS (SELECT 1 FROM auth_sessions s WHERE s.id = $2 AND s.user_id = u.id
+				                             AND s.expires_at > now() AND s.absolute_expires_at > now())
 				   FROM users u WHERE u.id = $1`, parsedUUID, sessionID).Scan(&status, &sessionAlive)
 			if err == pgx.ErrNoRows {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "User not found"})
@@ -259,7 +269,11 @@ func main() {
 
 	// 2. Redis クライアントを初期化する（起動順の差を吸収するため 5 秒間隔で最大 5 回試行）
 	for i := 0; i < 5; i++ {
-		redisClient = redis.NewClient(&redis.Options{Addr: redisAddr, Password: redisPassword, DB: redisDB})
+		// Redis が落ちているときに 1 リクエストが何秒も待たないよう、タイムアウトを短くする
+		redisClient = redis.NewClient(&redis.Options{
+			Addr: redisAddr, Password: redisPassword, DB: redisDB,
+			DialTimeout: 2 * time.Second, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, MaxRetries: 1,
+		})
 		_, err = redisClient.Ping(context.Background()).Result()
 		if err == nil {
 			break
@@ -386,6 +400,13 @@ func main() {
 	config.AllowMethods = []string{"GET", "POST", "OPTIONS", "DELETE"}
 	config.AllowHeaders = []string{"Origin", "Content-Type", "Authorization"}
 	r.Use(cors.New(config))
+	// 認証の API は小さな JSON しか受け取らないので、本文は 64KiB までにする（大きな本文でメモリを使わせない）
+	r.Use(func(c *gin.Context) {
+		if c.Request.Body != nil {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+		}
+		c.Next()
+	})
 
 	// 8. /api/auth 以下のルートを登録する（logout と /me は認証必須）
 	authRoutes := r.Group("/api/auth")
@@ -657,17 +678,18 @@ func oauthExchangeHandler(c *gin.Context) {
 		return
 	}
 	var (
-		username sql.NullString
-		isAdmin  bool
-		status   string
+		username  sql.NullString
+		isAdmin   bool
+		status    string
+		createdAt time.Time
 	)
-	err = dbAuth.QueryRow(c.Request.Context(), "SELECT username, COALESCE(is_admin, FALSE), status FROM users WHERE id = $1", userID).
-		Scan(&username, &isAdmin, &status)
+	err = dbAuth.QueryRow(c.Request.Context(), "SELECT username, COALESCE(is_admin, FALSE), status, created_at FROM users WHERE id = $1", userID).
+		Scan(&username, &isAdmin, &status, &createdAt)
 	if err != nil || !isLoginAllowedStatus(status) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired code"})
 		return
 	}
-	respondWithLogin(c, http.StatusOK, sessionUser{ID: userID, Username: username.String, IsAdmin: isAdmin}, nil)
+	respondWithLogin(c, http.StatusOK, sessionUser{ID: userID, Username: username.String, IsAdmin: isAdmin, CreatedAt: createdAt}, nil)
 }
 
 // googleLoginHandler は GET /api/auth/google/login を処理する。
@@ -987,13 +1009,16 @@ func getMeHandler(c *gin.Context) {
 // generateJWT は HS256 で署名したアクセストークンを作る。有効期限は accessTokenTTL（既定 15 分）で、
 // 切れたら更新用 Cookie で作り直す（session.go）。sid はそのトークンを出したセッションの ID。
 // ログアウト時のブロックリスト登録に使うため、jti にランダムな UUID を設定する。
+// createdAt はアカウントを作った時刻（アップロード API が「作ったばかりのアカウント」の制限に使う。ゼロなら入れない）。
+// iat は発行時刻で、フロントエンドが端末の時計のずれを見積もるのに使う。
 // 戻り値はトークン・jti・有効期限。
-func generateJWT(userID uuid.UUID, username string, isAdmin bool, sid uuid.UUID) (string, string, time.Time, error) {
+func generateJWT(userID uuid.UUID, username string, isAdmin bool, sid uuid.UUID, createdAt time.Time) (string, string, time.Time, error) {
 	jti, err := uuid.NewRandom()
 	if err != nil {
 		return "", "", time.Time{}, fmt.Errorf("failed to generate jti: %w", err)
 	}
-	exp := time.Now().Add(accessTokenTTL())
+	now := time.Now()
+	exp := now.Add(accessTokenTTL())
 
 	userIDStr := userID.String()
 
@@ -1005,19 +1030,10 @@ func generateJWT(userID uuid.UUID, username string, isAdmin bool, sid uuid.UUID)
 		"id":       userIDStr,
 		"username": username,
 		"isAdmin":  isAdmin,
+		"iat":      now.Unix(),
 		"exp":      exp.Unix(),
 		"jti":      jti.String(),
 		"sid":      sid.String(),
-	}
-	// アカウントを作った時刻（Unix 秒）。アップロード API が「作ったばかりのアカウント」の制限に使う。
-	// 読めなければ入れない（読む側は、無ければ既存のアカウントとして扱う）
-	var createdAt time.Time
-	if dbAuth != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if err := dbAuth.QueryRow(ctx, "SELECT created_at FROM users WHERE id = $1", userID).Scan(&createdAt); err != nil {
-			log.Printf("WARN: could not read created_at for %s: %v", userIDStr, err)
-		}
 	}
 	if !createdAt.IsZero() {
 		claims["acctCreated"] = createdAt.Unix()
@@ -1096,6 +1112,7 @@ func loginLimitSettings() (maxFailures int64, window time.Duration) {
 }
 
 // loginLockedOut は、このアカウントがロック中なら true と残り時間を返す。
+// Redis に届かないときは、総当たりを止められないので「ロック中」と同じに扱う（ログインできなくする）。
 func loginLockedOut(ctx context.Context, email string) (bool, time.Duration) {
 	if redisClient == nil || email == "" {
 		return false, 0
@@ -1103,7 +1120,11 @@ func loginLockedOut(ctx context.Context, email string) (bool, time.Duration) {
 	maxFailures, _ := loginLimitSettings()
 	key := loginFailureKey(email)
 	n, err := redisClient.Get(ctx, key).Int64()
-	if err != nil || n < maxFailures {
+	if err != nil && !errors.Is(err, redis.Nil) {
+		log.Printf("WARN: login lockout check unavailable: %v", err)
+		return true, 0
+	}
+	if n < maxFailures {
 		return false, 0
 	}
 	ttl, err := redisClient.TTL(ctx, key).Result()
@@ -1120,13 +1141,10 @@ func recordLoginFailure(ctx context.Context, email string) {
 	}
 	maxFailures, window := loginLimitSettings()
 	key := loginFailureKey(email)
-	n, err := redisClient.Incr(ctx, key).Result()
+	n, err := incrWithTTL(ctx, key, window)
 	if err != nil {
 		log.Printf("WARN: failed to record login failure: %v", err)
 		return
-	}
-	if n == 1 {
-		redisClient.Expire(ctx, key, window)
 	}
 	if n == maxFailures {
 		log.Printf("WARN: login locked for %s after %d failures", key, n)

@@ -31,6 +31,9 @@ const mfaSetupTTL = 10 * time.Minute
 const mfaChallengeTTL = 5 * time.Minute
 const mfaChallengeMaxTries = 5
 
+// redisScript は Lua スクリプトを用意する（初回だけ本文を送り、あとは SHA で呼ぶ）。
+func redisScript(src string) *redis.Script { return redis.NewScript(src) }
+
 func mfaEnabled(ctx context.Context, userID uuid.UUID) (bool, error) {
 	var one int
 	err := dbAuth.QueryRow(ctx, "SELECT 1 FROM auth_mfa WHERE user_id = $1", userID).Scan(&one)
@@ -62,6 +65,9 @@ func checkSecondFactor(ctx context.Context, userID uuid.UUID, code string) (ok b
 		var enc []byte
 		var lastStep int64
 		err := dbAuth.QueryRow(ctx, "SELECT secret_enc, last_step FROM auth_mfa WHERE user_id = $1", userID).Scan(&enc, &lastStep)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, false, nil // そのあいだに外された
+		}
 		if err != nil {
 			return false, false, err
 		}
@@ -127,8 +133,8 @@ func mfaSetupKey(userID uuid.UUID) string { return "mfa_setup:" + userID.String(
 func mfaStatusHandler(c *gin.Context) {
 	ctx := c.Request.Context()
 	userID := c.MustGet("userUUID").(uuid.UUID)
-	var provider string
-	if err := dbAuth.QueryRow(ctx, "SELECT provider FROM users WHERE id = $1", userID).Scan(&provider); err != nil {
+	var provider, email string
+	if err := dbAuth.QueryRow(ctx, "SELECT provider, COALESCE(email, '') FROM users WHERE id = $1", userID).Scan(&provider, &email); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "状態を読めませんでした。"})
 		return
 	}
@@ -146,6 +152,7 @@ func mfaStatusHandler(c *gin.Context) {
 		"enabled":              enabled,
 		"recovery_codes_left":  left,
 		"provider":             provider,
+		"email":                email,
 		"must_change_password": mustChangePassword(ctx, userID),
 	})
 }
@@ -253,8 +260,14 @@ func mfaEnableHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "有効にしましたが、予備コードを作れませんでした。予備コードの作り直しをしてください。"})
 		return
 	}
-	log.Printf("INFO: mfa enabled for %s", userID)
-	c.JSON(http.StatusOK, gin.H{"enabled": true, "recovery_codes": codes})
+	// 有効にする前からログインしていたほかの端末（乗っ取られていたかもしれない）は切る
+	current, _ := currentSessionID(c)
+	n, err := revokeSessions(ctx, "user_id = $1 AND id <> $2", userID, current)
+	if err != nil {
+		log.Printf("WARN: revoke sessions after enabling mfa: %v", err)
+	}
+	log.Printf("INFO: mfa enabled for %s (other sessions revoked: %d)", userID, n)
+	c.JSON(http.StatusOK, gin.H{"enabled": true, "recovery_codes": codes, "revoked_sessions": n})
 }
 
 // requirePasswordAndSecondFactor は「外す」「予備コードを作り直す」の前に、パスワードと 2 段目を確かめる。
@@ -285,7 +298,7 @@ func requirePasswordAndSecondFactor(c *gin.Context) (uuid.UUID, bool) {
 	}
 	if !ok {
 		recordLoginFailure(ctx, email)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "コードが合いません。"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "コードが合いません。"})
 		return uuid.Nil, false
 	}
 	return userID, true
@@ -354,7 +367,7 @@ func loginMFAHandler(c *gin.Context) {
 	key := challengeKey(req.MFAToken)
 	val, err := redisClient.Get(ctx, key).Result()
 	if errors.Is(err, redis.Nil) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "時間が切れました。もう一度ログインしてください。"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "時間が切れました。もう一度ログインしてください。", "retryable": false})
 		return
 	}
 	if err != nil {
@@ -374,9 +387,10 @@ func loginMFAHandler(c *gin.Context) {
 		return
 	}
 	// 引換券 1 枚あたりの試行回数
-	tries, err := redisClient.Incr(ctx, key+":tries").Result()
-	if err == nil && tries == 1 {
-		redisClient.Expire(ctx, key+":tries", mfaChallengeTTL)
+	tries, err := incrWithTTL(ctx, key+":tries", mfaChallengeTTL)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログインの処理に失敗しました。"})
+		return
 	}
 	if tries > mfaChallengeMaxTries {
 		redisClient.Del(ctx, key, key+":tries")
@@ -392,18 +406,26 @@ func loginMFAHandler(c *gin.Context) {
 	}
 	if !ok {
 		recordLoginFailure(ctx, email)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": fmt.Sprintf("コードが合いません（あと %d 回）。", max(0, mfaChallengeMaxTries-int(tries)))})
+		left := max(0, mfaChallengeMaxTries-int(tries))
+		if left == 0 {
+			redisClient.Del(ctx, key, key+":tries")
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "間違いが続いたので、もう一度ログインからやり直してください。", "retryable": false})
+			return
+		}
+		// retryable=true なら同じ引換券でもう一度コードを入れられる（画面はコード入力のまま）
+		c.JSON(http.StatusUnauthorized, gin.H{"error": fmt.Sprintf("コードが合いません（あと %d 回）。", left), "retryable": true})
 		return
 	}
 	redisClient.Del(ctx, key, key+":tries")
 
 	var (
-		username string
-		isAdmin  bool
-		status   string
+		username  string
+		isAdmin   bool
+		status    string
+		createdAt time.Time
 	)
-	err = dbAuth.QueryRow(ctx, "SELECT COALESCE(username, ''), COALESCE(is_admin, FALSE), status FROM users WHERE id = $1", userID).
-		Scan(&username, &isAdmin, &status)
+	err = dbAuth.QueryRow(ctx, "SELECT COALESCE(username, ''), COALESCE(is_admin, FALSE), status, created_at FROM users WHERE id = $1", userID).
+		Scan(&username, &isAdmin, &status, &createdAt)
 	if err != nil || !isLoginAllowedStatus(status) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "Account is disabled"})
 		return
@@ -412,5 +434,5 @@ func loginMFAHandler(c *gin.Context) {
 	if usedRecovery {
 		log.Printf("INFO: user %s logged in with a recovery code", userID)
 	}
-	respondWithLogin(c, http.StatusOK, sessionUser{ID: userID, Username: username, IsAdmin: isAdmin}, gin.H{"used_recovery_code": usedRecovery})
+	respondWithLogin(c, http.StatusOK, sessionUser{ID: userID, Username: username, IsAdmin: isAdmin, CreatedAt: createdAt}, gin.H{"used_recovery_code": usedRecovery})
 }

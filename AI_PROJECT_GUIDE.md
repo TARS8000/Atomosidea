@@ -104,7 +104,7 @@
 | **MQ (メッセージキュー)** | サービス間で非同期にメッセージをやり取りする仕組み。Redisで実装。 |
 | **S3 / MinIO** | Amazon S3互換のオブジェクトストレージ。画像・動画・ゲームファイルを保存。 |
 | **HLS** | 動画を小さな区切り(.ts)に分け、品質に応じて配信する方式。`.m3u8`は再生リスト。 |
-| **JWT** | 認証トークン。署名付きの小さなデータ。提示することで「本人確認」。本プロジェクトでは HS256・有効期限7日。 |
+| **JWT** | 認証トークン。署名付きの小さなデータ。提示することで「本人確認」。本プロジェクトでは HS256・有効期限15分（更新用のCookieで作り直す）。 |
 | **Sandbox (サンドボックス)** | 不正プログラムを隔離して実行する安全な箱。本プロジェクトではネットワーク無しのDockerコンテナ。 |
 | **ClamAV / YARA** | アンチウイルス(ClamAV)とマルウェアパターン検出(YARA)のツール。 |
 | **Nginx** | ウェブサーバー。リクエストを振り分ける「受付係」的役割も担う。 |
@@ -122,7 +122,7 @@
 | サービス | 役割 | 入口パス |
 |---|---|---|
 | `frontend` | Nginx＋React。全体の入口。 | ホスト3001 |
-| `auth-service` | ログイン/登録/Googleログイン/JWT/ログアウト/アカウント削除 | `/api/auth/*` |
+| `auth-service` | ログイン/登録/Googleログイン/JWTとセッション/二段階認証/パスワード変更/ログアウト/アカウント削除 | `/api/auth/*` |
 | `profile-service` | プロフィール管理＋アイコンスキャン | `/api/profile/*` |
 | `mypage-service` | マイページ（自分の投稿一覧） | `/api/my/*` |
 | `team-service` | チーム管理＋トークンベースのクローズドコンテンツ共有（閲覧・投稿権限の判定） | `/api/teams/*` |
@@ -202,15 +202,19 @@
 ユーザー → /api/auth/login → auth-service → auth-db 検証
                                     │ 成功
                                     ▼
-                             JWT発行（HS256・有効期限7日・jti付き）→ frontendがlocalStorageに保存
+                             （二段階認証があれば /api/auth/login/mfa で6桁のコードを確認）
+                             JWT発行（HS256・有効期限15分・jti・sid付き）→ frontendがlocalStorageに保存
+                             更新用トークンは HttpOnly Cookie（atm_refresh、Path=/api/auth）
                                     │ 以降のAPIで Authorization: Bearer <token> を付与
                                     ▼
                          各サービスがJWT署名を検証し、Redisのブロックリスト(blocklist:<jti>)も確認
                                     → アクセス許可/拒否
 ```
 
-- ログアウトすると `jti` がRedisのブロックリストに入り、全サービスでそのトークンが使えなくなる（Redisエラー時は拒否）。
-- Googleログインでは、JWTをURLに載せない。auth-serviceが60秒・1回限りのコードを発行し、フロントが `POST /api/auth/oauth/exchange` でJWTに引き換える。
+- JWTが切れかけたら、frontendが `POST /api/auth/refresh` で作り直す（更新用トークンも毎回作り直し、1つ前のものが60秒より後に使われたら盗用とみなしてセッションを消す）。端末の時計のずれはJWTの `iat` から見積もる。
+- ログアウトすると、セッションが消え、`jti` がRedisのブロックリストに入り、全サービスでそのトークンが使えなくなる（Redisエラー時は拒否）。
+- 一般ユーザーのメール登録は `LOCAL_REGISTRATION_ENABLED=true` のときだけ（確認メールは送らない）。パスワードを忘れた人には管理者が仮パスワードを出す。詳細は [`Docs/Auth.md`](Docs/Auth.md)。
+- Googleログインでは、JWTをURLに載せない。auth-serviceが60秒・1回限りのコードを発行し、フロントが `POST /api/auth/oauth/exchange` でJWTに引き換える（このときセッションと更新用Cookieも作る）。
 - サービス間の内部API（例: `/internal/create`、`/internal/users/:userId`）は `X-Internal-Key` で守られ、Nginxからは届かない。
 
 ### 6.3. SFSPスキャン（セキュリティの中核）
@@ -281,8 +285,8 @@ AIが変更を行う際、特に注意すべき**プロジェクト固有の制�
 ## 8. セキュリティ（理解すべき3点）
 
 ### 8.1. JWT + localStorage のトレードオフ
-- **メリット**: CSRF攻撃を原理的に阻止（Cookie自動送信に依存しない）。
-- **デメリット**: XSSが1箇所でも成功すると `localStorage` のJWTが一瞬で盗まれる。
+- **メリット**: APIへのCSRF攻撃を阻止（APIはCookie自動送信に依存しない。更新用Cookieは `/api/auth` だけに届き、`SameSite=Strict`）。
+- **デメリット**: XSSが1箇所でも成功すると `localStorage` のJWTが一瞬で盗まれる（寿命は15分。更新用CookieはHttpOnlyなので読めない）。
 - **対策**: Reactの自動エスケープ（`dangerouslySetInnerHTML` は使わない）、ユーザーがアップロードしたHTML/JSをメインオリジンで実行させない（サブドメイン分離、`CSP: sandbox` と `nosniff`）、`npm audit`。なおメインページのCSPは `script-src` に `unsafe-inline` / `unsafe-eval` を含むため、CSPだけに頼れる強さではない。
 
 ### 8.2. iframe sandbox

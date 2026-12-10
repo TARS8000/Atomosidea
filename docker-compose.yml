@@ -498,6 +498,8 @@ services:
       LOCAL_REGISTRATION_ENABLED: ${LOCAL_REGISTRATION_ENABLED:-false}
       # 接続元 IP ごとの 1 時間あたりの登録数（Tailscale のあいだは全員が同じ IP なのでサイト全体の上限）
       REGISTER_LIMIT_PER_HOUR: ${REGISTER_LIMIT_PER_HOUR:-10}
+      # サイト全体の 1 時間あたりの登録数（IP を変えて数を増やされても、ここで止まる）
+      REGISTER_GLOBAL_LIMIT_PER_HOUR: ${REGISTER_GLOBAL_LIMIT_PER_HOUR:-50}
       # 二段階認証の鍵を DB で暗号化する鍵（32 文字以上のランダムな値。空なら二段階認証は使えない）
       MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
       # ログイン状態：アクセストークンの寿命（分）・更新用 Cookie の寿命（最後に使ってからの日数）・ログインからの最長日数

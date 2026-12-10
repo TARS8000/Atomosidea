@@ -113,7 +113,8 @@ const LoginPage = () => {
       const msg = serverError(err, 'ログインに失敗しました。');
       setError(msg);
       // 引換券が切れた・使えなくなったときは、パスワードの入力からやり直す
-      if (axios.isAxiosError(err) && err.response?.status === 401 && !msg.includes('あと')) {
+      const retryable = axios.isAxiosError(err) && (err.response?.data as { retryable?: boolean } | undefined)?.retryable;
+      if (axios.isAxiosError(err) && (err.response?.status === 401 || err.response?.status === 429) && !retryable) {
         setMfaToken('');
         setPassword('');
       }
