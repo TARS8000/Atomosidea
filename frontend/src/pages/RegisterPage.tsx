@@ -29,23 +29,26 @@ const serverError = (err: unknown): string => {
 };
 
 /**
- * 新規登録画面。Google での登録と、メールアドレスとパスワードでの登録（サーバーで有効なときだけ表示）。
+ * 新規登録画面。Google での登録と、ユーザー名とパスワードでの登録（サーバーで有効なときだけ表示）。
+ * メールアドレスは使わない。ユーザー名はログインに使う名前（半角英数字と _、あとで変えられない）で、
+ * 画面に出す名前（表示名）は別に決められる（省略したらユーザー名。プロフィールであとから変えられる）。
  * 管理者コードを持つ人は、下の欄から管理者アカウントを作れる。
  * 登録できたら、そのままログインした状態になる。
  */
 const RegisterPage = () => {
   const [config, setConfig] = useState<AuthConfig | null>(null);
   const [username, setUsername] = useState('');
-  const [email, setEmail] = useState('');
+  const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [passwordConfirm, setPasswordConfirm] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   const [adminCode, setAdminCode] = useState('');
-  const [adminEmail, setAdminEmail] = useState('');
+  const [adminUsername, setAdminUsername] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
   const [adminError, setAdminError] = useState('');
+  const [adminSubmitting, setAdminSubmitting] = useState(false);
 
   const navigate = useNavigate();
   const { login } = useAuth();
@@ -64,6 +67,7 @@ const RegisterPage = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setError('');
     if (password !== passwordConfirm) {
       setError('確認用のパスワードが一致しません。');
@@ -71,7 +75,11 @@ const RegisterPage = () => {
     }
     setSubmitting(true);
     try {
-      const res = await axios.post<{ token: string }>('/api/auth/register', { username, email, password });
+      const res = await axios.post<{ token: string }>('/api/auth/register', {
+        username,
+        password,
+        display_name: displayName,
+      });
       login(res.data.token);
       navigate('/mypage');
     } catch (err) {
@@ -84,10 +92,12 @@ const RegisterPage = () => {
   // 管理者コード付きで管理者アカウントを登録する。管理者コードが一致しない場合などはサーバーのエラーメッセージを表示する。
   const handleAdminSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (adminSubmitting) return;
     setAdminError('');
+    setAdminSubmitting(true);
     try {
       const res = await axios.post<{ token: string }>('/api/auth/register', {
-        email: adminEmail,
+        username: adminUsername,
         password: adminPassword,
         adminCode,
       });
@@ -95,6 +105,8 @@ const RegisterPage = () => {
       navigate('/mypage');
     } catch (err) {
       setAdminError(serverError(err));
+    } finally {
+      setAdminSubmitting(false);
     }
   };
 
@@ -116,29 +128,30 @@ const RegisterPage = () => {
 
         {config?.local_registration && (
           <>
-            <Divider sx={{ width: '100%', my: 2 }}>または メールアドレスで</Divider>
+            <Divider sx={{ width: '100%', my: 2 }}>または ユーザー名で</Divider>
             <Box component="form" onSubmit={handleSubmit} sx={{ width: '100%' }}>
               <TextField
                 margin="normal"
                 required
                 fullWidth
                 id="username"
-                label="ユーザー名（30 文字まで、あとで変えられます）"
-                autoComplete="nickname"
-                inputProps={{ maxLength: 30 }}
+                label="ユーザー名（ログイン用）"
+                helperText="半角の英字・数字・_ で 3〜20 文字。あとで変えられません"
+                autoComplete="username"
+                inputProps={{ maxLength: 20, autoCapitalize: 'none', spellCheck: false }}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
               />
               <TextField
                 margin="normal"
-                required
                 fullWidth
-                id="email"
-                label="メールアドレス"
-                type="email"
-                autoComplete="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                id="display-name"
+                label="表示名（任意）"
+                helperText="ほかの人に見える名前。日本語も使えます。省略したらユーザー名になり、あとで変えられます"
+                autoComplete="nickname"
+                inputProps={{ maxLength: 30 }}
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
               />
               <TextField
                 margin="normal"
@@ -164,7 +177,7 @@ const RegisterPage = () => {
                 onChange={(e) => setPasswordConfirm(e.target.value)}
               />
               <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-                試験運用中のため、確認メールは送りません。パスワードを忘れたときは管理者に連絡してください。
+                メールアドレスは使いません。パスワードを忘れたときは管理者に連絡してください（本人確認のうえ仮パスワードを出します）。
               </Typography>
               {error && <Alert severity="error" sx={{ mt: 2, mb: 1 }}>{error}</Alert>}
               <Button type="submit" fullWidth variant="contained" sx={{ mt: 3, mb: 2 }} disabled={submitting}>
@@ -188,12 +201,13 @@ const RegisterPage = () => {
                 margin="normal"
                 required
                 fullWidth
-                id="admin-email"
-                label="メールアドレス"
-                type="email"
-                autoComplete="email"
-                value={adminEmail}
-                onChange={(e) => setAdminEmail(e.target.value)}
+                id="admin-username"
+                label="ユーザー名（ログイン用）"
+                helperText="半角の英字・数字・_ で 3〜20 文字"
+                autoComplete="username"
+                inputProps={{ maxLength: 20, autoCapitalize: 'none', spellCheck: false }}
+                value={adminUsername}
+                onChange={(e) => setAdminUsername(e.target.value)}
               />
               <TextField
                 margin="normal"
@@ -219,7 +233,7 @@ const RegisterPage = () => {
                 onChange={(e) => setAdminCode(e.target.value)}
               />
               {adminError && <Alert severity="error" sx={{ mt: 2, mb: 1 }}>{adminError}</Alert>}
-              <Button type="submit" fullWidth variant="contained" sx={{ mt: 3, mb: 2 }}>
+              <Button type="submit" fullWidth variant="contained" sx={{ mt: 3, mb: 2 }} disabled={adminSubmitting}>
                 管理者登録
               </Button>
             </Box>

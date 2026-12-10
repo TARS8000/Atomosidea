@@ -40,10 +40,10 @@
 | **動画** | アップロードした動画を 360p / 480p / 720p / 1080p の HLS に変換して配信（hls.js で再生） |
 | **ゲーム** | Unity WebGL ビルドの zip を展開し、ゲームごとのサブドメイン（`<id>.localhost`）で配信。表示倍率・位置の調整も可能 |
 | **静的サイト** | HTML/CSS/JS の zip を展開し、サイトごとのサブドメインで配信 |
-| **プロフィール** | ユーザー名・自己紹介・アイコン・背景画像（画像もスキャンしてから反映） |
+| **プロフィール** | 表示名・自己紹介・アイコン・背景画像（画像もスキャンしてから反映） |
 | **マイページ** | 自分が投稿した動画・ゲーム・静的サイトの一覧と編集・削除 |
 | **チーム** | Discord の招待リンクのような、URL（トークン）ベースのグループ。チーム限定公開のコンテンツや投稿を共有 |
-| **認証** | Google OAuth2、メールアドレス＋パスワード（一般ユーザーは `LOCAL_REGISTRATION_ENABLED=true` のときだけ）、管理者コードによる管理者アカウント。二段階認証（認証アプリ）とログイン中の端末の管理。詳細は [`Docs/Auth.md`](Docs/Auth.md) |
+| **認証** | Google OAuth2、ユーザー名＋パスワード（一般ユーザーは `LOCAL_REGISTRATION_ENABLED=true` のときだけ。メールアドレスは使いません）、管理者コードによる管理者アカウント。二段階認証（認証アプリ）とログイン中の端末の管理。詳細は [`Docs/Auth.md`](Docs/Auth.md) |
 | **マルウェアスキャン** | すべてのアップロードを ClamAV と YARA で検査（隔離されたサンドボックスで実行） |
 | **監視ダッシュボード（開発者用）** | コンテナの状態・リソース・ログ・MinIO の中身をブラウザで確認（HTTP Basic 認証あり） |
 
@@ -81,7 +81,7 @@ esac; printf '%s\n' "$l"; done < .env.example > .env)
 | `MAX_VIDEO_UPLOAD_BYTES`、`MAX_GAME_UPLOAD_BYTES`、`MAX_SITE_UPLOAD_BYTES`、`MAX_IMAGE_UPLOAD_BYTES` | アップロードサイズの上限（バイト）。超えると 413 |
 | `MONITOR_USERNAME` / `MONITOR_PASSWORD` | 監視ダッシュボードのログイン（HTTP Basic）。未設定だとダッシュボードは全リクエストを拒否します |
 | `MFA_ENCRYPTION_KEY` | 二段階認証の鍵の暗号化と予備コードの HMAC に使う鍵（32 文字以上のランダムな値）。空なら二段階認証は使えません。**一度入れたら替えない**（替えると今の二段階認証の設定と予備コードが全部使えなくなる。[`Docs/Auth.md`](Docs/Auth.md)） |
-| `LOCAL_REGISTRATION_ENABLED` | `true` で一般ユーザーのメールアドレス＋パスワードの登録を受け付けます（既定 `false`。確認メールは送りません） |
+| `LOCAL_REGISTRATION_ENABLED` | `true` で一般ユーザーのユーザー名＋パスワードの登録を受け付けます（既定 `false`。メールアドレスは聞きません） |
 | （任意）`REGISTER_LIMIT_PER_HOUR` / `REGISTER_GLOBAL_LIMIT_PER_HOUR` | 1 時間あたりの登録数の上限。接続元 IP ごと（既定 10。Tailscale のあいだは全員が同じ IP なので、これもサイト全体の上限）とサイト全体（既定 50） |
 | （任意）`ACCESS_TOKEN_TTL_MINUTES`、`REFRESH_TOKEN_TTL_DAYS`、`SESSION_MAX_DAYS` | ログイン状態の長さ。アクセストークン 15 分・更新用 Cookie は最後に使ってから 30 日・ログインから最長 90 日（既定） |
 | （任意）`LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_MINUTES` | 同じアカウントへのログイン（二段階認証のコードを含む）の失敗がこの回数続いたら、この分だけロック（既定 10 回・15 分） |
@@ -135,10 +135,13 @@ docker compose up -d --build
 初期データの管理者アカウントはありません。次の手順で管理者アカウントを作ってください（以前のバージョンで作った DB に `admin@internal.local` が残っている場合は、`EditAI.md` 5.1 の SQL で削除してください）。
 
 1. 「新規登録」→「管理者として登録」を開く
-2. メールアドレス・パスワード（8 文字以上）・`ADMIN_REGISTRATION_CODE` を入力して登録
+2. ユーザー名（ログイン用。半角の英字・数字・`_` で 3〜20 文字。あとで変えられない）・パスワード（8 文字以上）・`ADMIN_REGISTRATION_CODE` を入力して登録
+   - `admin` などの予約された名前は、管理者コードを付けた登録でだけ使えます
 3. 登録するとそのままログインした状態になる
 
-一般ユーザーにメールアドレスで登録してもらうなら、`.env` に `LOCAL_REGISTRATION_ENABLED=true` を書いて `docker compose up -d` します。パスワードを忘れた人には、管理者が `/settings/security` から仮パスワードを出します（メールでの再設定はありません。[`Docs/Auth.md`](Docs/Auth.md)）。
+一般ユーザーにユーザー名で登録してもらうなら、`.env` に `LOCAL_REGISTRATION_ENABLED=true` を書いて `docker compose up -d` します。メールアドレスは聞きません。
+
+**パスワードを忘れた人を戻す方法は、管理者の仮パスワードだけです。** メールアドレスを持っていないので、メールでの再設定も、本人が自分で戻す手段もありません。管理者が本人を確かめてから、`/settings/security` で仮パスワードを出します（[`Docs/Auth.md`](Docs/Auth.md) の「パスワードを忘れた」と言われたとき）。2026-12 より前にメールアドレスで登録した人は、ユーザー名の欄にそのメールアドレスを入れてログインします。
 
 ### 5. （任意）監視ダッシュボードを起動する
 
@@ -331,7 +334,7 @@ sequenceDiagram
 
 | DB | 主なテーブル | 初期化スクリプト |
 |---|---|---|
-| `auth-db` | `users`（ログイン情報・プロバイダー・管理者フラグ）。`auth_sessions`・`auth_mfa`・`auth_recovery_codes`・`auth_password_state` は auth-service が起動時に作る（[`Docs/Auth.md`](Docs/Auth.md)） | `backend/auth/auth-datebase/auth-db/init.sql` |
+| `auth-db` | `users`（ログイン情報・プロバイダー・管理者フラグ。ローカルのアカウントの `email` の列にはユーザー名が入る）。`auth_sessions`・`auth_mfa`・`auth_recovery_codes`・`auth_password_state` は auth-service が起動時に作る（[`Docs/Auth.md`](Docs/Auth.md)） | `backend/auth/auth-datebase/auth-db/init.sql` |
 | `profile-db` | `users`（ユーザー名・自己紹介・画像 URL） | `backend/profile-service/profile-db/init.sql` |
 | `app-db` | `videos`、`games`、`static_sites` | `backend/datebase/app-db/init.sql` |
 | `team-db` | `teams`、`team_members`、`team_join_requests`、`team_posts` | `backend/team-service/team-db/init.sql` |
@@ -381,20 +384,20 @@ Redis は `REDIS_PASSWORD` によるパスワード必須の設定で、ホス�
 | メソッド | パス | 認証 | 説明 |
 |---|---|---|---|
 | GET | `/config` | — | 画面の出し分け用。`{"local_registration", "google_login", "mfa_available"}` |
-| POST | `/register` | —（管理者は管理者コード） | `{"email", "password", "username", "adminCode"?}`。`adminCode` 付きは管理者アカウント。付けない登録は `LOCAL_REGISTRATION_ENABLED=true` のときだけ（それ以外は 403）。成功するとそのままログイン（201 `{"token", ...}` + Cookie）。同じメールは 409、IP ごと・サイト全体の上限を超えると 429、Redis に届かなければ 503 |
-| POST | `/login` | — | ローカルログイン。`{"email", "password"}` → `{"token", "must_change_password"}` + Cookie。二段階認証があれば `{"mfa_required": true, "mfa_token"}` |
+| POST | `/register` | —（管理者は管理者コード） | `{"username", "password", "display_name"?, "adminCode"?}`。`username` はログイン用（半角の英字・数字・`_`、3〜20 文字、大文字・小文字を区別しない）、`display_name` は画面に出す名前（省略するとユーザー名）。`adminCode` 付きは管理者アカウント（`admin` などの予約名もこのときだけ使える）。付けない登録は `LOCAL_REGISTRATION_ENABLED=true` のときだけ（それ以外は 403）。成功するとそのままログイン（201 `{"token", ...}` + Cookie）。同じユーザー名は 409、IP ごと・サイト全体の上限を超えると 429、Redis に届かなければ 503 |
+| POST | `/login` | — | ローカルログイン。`{"username", "password"}`（古いアカウントは `username` にメールアドレス。`"email"` のキーでも受け付ける）→ `{"token", "must_change_password"}` + Cookie。二段階認証があれば `{"mfa_required": true, "mfa_token"}` |
 | POST | `/login/mfa` | — | ログインの 2 段目。`{"mfa_token", "code"}`（6 桁か予備コード）→ `{"token", ...}` + Cookie。間違いの 401 には `retryable`（もう一度入れられるか）が付く |
 | POST | `/refresh` | Cookie | 更新用 Cookie（`atm_refresh`）で新しいアクセストークンを出す（Cookie も作り直す）。401 はログインし直し、409 は同じセッションの更新が同時に来たので少し待って送り直す |
 | GET | `/google/login` | — | Google ログイン開始（Google の認証情報が設定されている場合のみ有効） |
 | GET | `/google/callback` | — | Google からのコールバック。成功すると `/login/success?code=...` にリダイレクト（コードは 60 秒・1 回限り。JWT は URL に載せない） |
 | POST | `/oauth/exchange` | — | ワンタイムコードを JWT に交換。`{"code"}` → `{"token"}` + Cookie（無効・期限切れは 401） |
 | POST | `/logout` | Cookie（あれば JWT も） | セッションとトークンを無効化（トークンが切れていてもできる） |
-| GET | `/me` | JWT | 自分のアカウント情報 `{"id", "email", "username", "provider", "isAdmin", "status"}`（`provider` は `local` / `google`） |
+| GET | `/me` | JWT | 自分のアカウント情報 `{"id", "email", "login_id", "username", "provider", "isAdmin", "status"}`（`provider` は `local` / `google`。`login_id` はローカルのアカウントのログイン ID。`email` は Google と古いアカウントだけで、新しいローカルのアカウントは `""`。`username` は表示名） |
 | DELETE | `/me` | JWT | アカウントと投稿コンテンツを削除 |
 | POST | `/password` | JWT | パスワード変更。`{"current_password", "new_password"}`。ほかの端末のログインは全部切れる。今のパスワードが違えば 400 |
 | GET / POST | `/mfa`、`/mfa/setup`、`/mfa/enable`、`/mfa/disable`、`/mfa/recovery-codes` | JWT | 二段階認証の状態・設定・解除・予備コードの作り直し（有効にするとほかの端末のログインは切れる） |
 | GET / DELETE / POST | `/sessions`、`/sessions/:id`、`/sessions/revoke-others` | JWT | ログイン中の端末の一覧・1 つをログアウト・この端末以外をログアウト |
-| POST | `/admin/temp-password` | JWT（管理者） | 仮パスワードを出す。`{"email", "reset_mfa", "admin_password", "admin_code"?}` → `{"temp_password", "mfa_reset"}`。管理者本人の確認し直しが要る（Google の管理者は 10 分以内にログインし直す）。管理者のアカウントには出せない（403） |
+| POST | `/admin/temp-password` | JWT（管理者） | 仮パスワードを出す（パスワードを忘れた人を戻すただ 1 つの方法）。`{"username", "reset_mfa", "admin_password", "admin_code"?}`（`username` は相手のユーザー名。古いアカウントはメールアドレス。`"email"` のキーでも受け付ける）→ `{"temp_password", "mfa_reset"}`。管理者本人の確認し直しが要る（Google の管理者は 10 分以内にログインし直す）。管理者のアカウントには出せない（403） |
 
 リクエストの本文は 64KiB までです。リクエストとレスポンスの詳細は [`Docs/Auth.md`](Docs/Auth.md) にあります。
 
@@ -405,7 +408,7 @@ Redis は `REDIS_PASSWORD` によるパスワード必須の設定で、ホス�
 | GET | `/me` | JWT | 自分のプロフィール（無ければ自動作成） |
 | GET | `/status` | JWT | 自分のアカウント状態 |
 | GET | `/:userId` | — | 指定ユーザーの公開プロフィール |
-| PUT | （ベースパス） | JWT | ユーザー名・自己紹介の更新。`{"username", "bio"}` |
+| PUT | （ベースパス） | JWT | 表示名・自己紹介の更新。`{"username", "bio"}`（この `username` は表示名。ログイン用のユーザー名は変えられない） |
 | PUT | `/icon` | JWT | アイコン更新（multipart `icon`、スキャン後に反映） |
 | PUT | `/background` | JWT | 背景画像更新（multipart `background`、スキャン後に反映） |
 
@@ -595,7 +598,7 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 | ユーザーのファイルの配信 | サムネイル・プロフィール画像・HLS には `Content-Security-Policy: sandbox` と `X-Content-Type-Options: nosniff` を付与。サムネイル等は画像形式のみ保存 |
 | 認証・認可 | JWT（HS256 固定、`jti` 必須、15 分）。編集・削除は投稿者本人か管理者のみ。ログアウトしたトークンは Redis のブロックリストで無効化し、JWT を検証する全サービスが確認（Redis エラー時は拒否） |
 | ログイン状態 | 更新用トークンは HttpOnly・`SameSite=Strict` の Cookie（`Path=/api/auth`）。使うたびに作り直し、1 つ前のものが 60 秒より後に使われたら盗用とみなしてセッションを消す。ログイン中の端末を一覧・ログアウトできる |
-| ログイン | パスワードは bcrypt。同じアカウントへの失敗が続くとロック。登録は IP ごと・サイト全体で回数を制限（Redis に届かなければ登録・ログインとも断る）。認証アプリの二段階認証（鍵は `MFA_ENCRYPTION_KEY` で暗号化）。確認メールは送らない（[`Docs/Auth.md`](Docs/Auth.md)） |
+| ログイン | パスワードは bcrypt。同じアカウントへの失敗が続くとロック。登録は IP ごと・サイト全体で回数を制限（Redis に届かなければ登録・ログインとも断る）。認証アプリの二段階認証（鍵は `MFA_ENCRYPTION_KEY` で暗号化）。ログインはユーザー名（半角の英字・数字・`_` だけにして、見た目の似た文字でのなりすましを防ぐ。`admin` などは予約名）。メールアドレスは集めない（[`Docs/Auth.md`](Docs/Auth.md)） |
 | Google ログイン | state を Cookie と定数時間で照合。JWT は URL に載せず、60 秒・1 回限りのコードを `POST /api/auth/oauth/exchange` で交換 |
 | ストレージの権限 | MinIO はサービスごとのユーザーで、各自のバケットのみ操作可能 |
 | ネットワーク分離 | `atmosidea-network` 以外は `internal: true`。sfsp-db は専用ネットワーク。DB・Redis・MinIO はホストに公開しない |

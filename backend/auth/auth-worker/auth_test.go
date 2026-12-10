@@ -146,8 +146,8 @@ func TestPasswordAndUsernameRules(t *testing.T) {
 	if passwordProblem(strings.Repeat("a", 73), "") == "" {
 		t.Error("over 72 bytes should fail")
 	}
-	if passwordProblem("User@Example.com", "user@example.com") == "" {
-		t.Error("password equal to email should fail")
+	if passwordProblem("TaroTaro", "tarotaro") == "" {
+		t.Error("password equal to username should fail")
 	}
 	if usernameProblem("") == "" || usernameProblem(strings.Repeat("あ", 31)) == "" || usernameProblem("a\nb") == "" {
 		t.Error("bad usernames should fail")
@@ -157,16 +157,29 @@ func TestPasswordAndUsernameRules(t *testing.T) {
 	}
 }
 
-func TestValidEmail(t *testing.T) {
-	for _, ok := range []string{"a@example.com", "a.b+c@sub.example.jp"} {
-		if !validEmail(ok) {
-			t.Errorf("%q should be valid", ok)
+func TestLoginID(t *testing.T) {
+	for _, ok := range []string{"taro", "abc", "user_01", "a_very_long_name_20c"} {
+		if msg := loginIDProblem(ok, false); msg != "" {
+			t.Errorf("%q should be valid: %s", ok, msg)
 		}
 	}
-	for _, bad := range []string{"", "a", "a@b", "@example.com", "a@.com", "a@example.", "a b@example.com", "a@b@example.com"} {
-		if validEmail(bad) {
+	for _, bad := range []string{
+		"", "ab", "a_very_long_name_21ch", "Taro", "ta ro", "ta-ro", "ta.ro", "a@b.c", "たろう",
+		"\u0430dmin", // キリル文字の \u0430
+		"admin\u200b", "a\x00bc",
+	} {
+		if loginIDProblem(bad, false) == "" {
 			t.Errorf("%q should be invalid", bad)
 		}
+	}
+	if loginIDProblem("admin", false) == "" || loginIDProblem("admin", true) != "" {
+		t.Error("reserved names: only allowed with admin code")
+	}
+	if normalizeLoginID("  TaRo ") != "taro" {
+		t.Error("normalizeLoginID")
+	}
+	if lookupableLoginID("a\x00b@ex.com") || lookupableLoginID(string([]byte{0xff})) || !lookupableLoginID("old@example.com") || !lookupableLoginID("taro") {
+		t.Error("lookupableLoginID wrong")
 	}
 }
 
@@ -179,31 +192,6 @@ func TestRandomFromAlphabet(t *testing.T) {
 		if !strings.ContainsRune(tempPasswordAlphabet, r) {
 			t.Fatalf("bad char %q", r)
 		}
-	}
-}
-
-func TestValidEmailRejectsLookalikes(t *testing.T) {
-	for _, e := range []string{
-		"\u0430dmin@example.com", // キリル文字の а
-		"admin\u200b@example.com",
-		"a@ex..com",
-		"a@-ex.com",
-		"a@ex-.com",
-		"a\x00b@ex.com",
-		"a b@ex.com",
-		"a@example",
-	} {
-		if validEmail(e) {
-			t.Errorf("validEmail(%q) = true, want false", e)
-		}
-	}
-	for _, e := range []string{"user.name+tag@example.co.jp", "a_b@sub-domain.example.com"} {
-		if !validEmail(e) {
-			t.Errorf("validEmail(%q) = false, want true", e)
-		}
-	}
-	if lookupableEmail("a\x00b@ex.com") || lookupableEmail(string([]byte{0xff})) || !lookupableEmail("a@b.c") {
-		t.Error("lookupableEmail wrong")
 	}
 }
 

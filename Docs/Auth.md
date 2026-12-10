@@ -1,6 +1,7 @@
 # ログインの仕組み（auth-service）
 
-Atomosidea の自前のログイン（メールアドレス＋パスワード）、ログイン状態（セッション）、二段階認証、管理者の仮パスワードをまとめる。
+Atomosidea の自前のログイン（ユーザー名＋パスワード）、ログイン状態（セッション）、二段階認証、管理者の仮パスワードをまとめる。
+メールアドレスは集めないし、使わない（2026-12 より前の古いアカウントだけは例外。下の「ユーザー名（ログイン ID）と表示名」）。
 実装は `backend/auth/auth-worker/`（`account.go`・`session.go`・`mfa.go`・`totp.go`・`main.go`）。各ファイルの先頭のコメントにも設計を書いてある。
 画面は `frontend/src/pages/LoginPage.tsx`・`RegisterPage.tsx`・`SecuritySettingsPage.tsx`（`/settings/security`）、トークンの更新は `frontend/src/api/session.ts` と `context/AuthContext.tsx`。
 
@@ -36,14 +37,15 @@ Atomosidea の自前のログイン（メールアドレス＋パスワード）
 
 ### ログインの流れ
 
-1. `POST /api/auth/login` でメールアドレスとパスワードを送る。
+1. `POST /api/auth/login` でユーザー名とパスワードを送る（`{"username", "password"}`。古い画面のため `"email"` のキーでも受け付ける）。
 2. 二段階認証が無ければ、セッションを作って `{token, must_change_password}` を返す（Cookie も付く）。
 3. 二段階認証があれば `{mfa_required: true, mfa_token}` を返す。`mfa_token` は 5 分・5 回まで使える引換券。
    `POST /api/auth/login/mfa` に 6 桁のコードか予備コードを付けて送ると、2 と同じ形で返る。
    間違いの 401 には `retryable` が付く（`true` ならもう一度コードを入れられる、`false` ならパスワードからやり直し）。
 4. `must_change_password` が true（管理者が出した仮パスワードのまま）なら、画面は `/settings/security?force=1` に移り、パスワードの変更を求める。
 
-- ログインのメールアドレスは、登録の規則を厳しくする前のアカウントも入れるよう、NUL と壊れた UTF-8 だけを断る。
+- 入れた名前は前後の空白を取って小文字にしてから探す（大文字・小文字は区別しない）。
+- ログインでは、登録のときのユーザー名の規則は当てない。古いアカウント（メールアドレスで登録した人）も入れるよう、NUL と壊れた UTF-8 だけを断る。古いアカウントの人は、ユーザー名の欄にメールアドレスを入れる。
 - 72 バイトより長いパスワードは、bcrypt が後ろを見ないので、違うものとして断る。
 - Redis に届かず失敗の回数を確かめられないときは、ログインを受け付けない（503）。
 
@@ -51,8 +53,8 @@ Google ログインは今までどおり。`/login/success?code=...` のコー�
 
 ### 登録
 
-- 一般ユーザーのメール登録は `LOCAL_REGISTRATION_ENABLED=true` のときだけ受け付ける（既定は false）。画面は `GET /api/auth/config` を見て、登録の欄を出すか決める。
-- 確認メールは送らない。メールアドレスの持ち主かどうかは確かめていない。
+- `POST /api/auth/register` に `{"username", "password", "display_name"?, "adminCode"?}` を送る。メールアドレスは聞かない。
+- 一般ユーザーのユーザー名での登録は `LOCAL_REGISTRATION_ENABLED=true` のときだけ受け付ける（既定は false）。画面は `GET /api/auth/config` を見て、登録の欄を出すか決める。
 - 管理者コード（`ADMIN_REGISTRATION_CODE`）を付けた登録は、`LOCAL_REGISTRATION_ENABLED` に関係なく管理者アカウントになる（今までどおり）。
 - 回数の上限：接続元 IP ごとに 1 時間 `REGISTER_LIMIT_PER_HOUR` 回（既定 10）、サイト全体で 1 時間 `REGISTER_GLOBAL_LIMIT_PER_HOUR` 回（既定 50）。超えたら 429。
   - 数えるのは形の正しい申し込みだけ（壊れたリクエストで、ほかの人の枠を使い切られないように）。
@@ -60,13 +62,47 @@ Google ログインは今までどおり。`/login/success?code=...` のコー�
   - Redis に届かず数えられないときは受け付けない（503）。
   - Tailscale のあいだは全員が同じ IP に見えるので、IP ごとの上限もサイト全体の上限として働く。
 - 登録できたら、そのままログインした状態になる（セッションを作って `{token}` を返す）。
-- メールアドレスは半角の英数字と記号だけ。ドメインは英小文字・数字・`-` の区切りを確かめる。見た目の似た文字（キリル文字の а など）や見えない文字のアドレスは断る。
-- パスワードは 8 文字以上・72 バイトまで。メールアドレスと同じものは使えない。
-- ユーザー名は 30 文字まで（管理者は省略するとメールアドレスの `@` より前）。制御文字・書式文字（ゼロ幅スペース、向きを変える U+202E、BOM など）・行区切り・私用領域の文字は使えない。
+- ユーザー名の規則は下の「ユーザー名（ログイン ID）と表示名」。同じユーザー名がもうあれば 409「このユーザー名はもう使われています。別の名前にしてください。」。
+- パスワードは 8 文字以上・72 バイトまで。ユーザー名と同じもの（大文字・小文字の違いだけのものも）は使えない。
+
+### ユーザー名（ログイン ID）と表示名
+
+ローカルのアカウントには、名前が 2 つある。
+
+| | ユーザー名（ログイン ID） | 表示名 |
+|---|---|---|
+| 使い道 | ログインに使う。ほかの人には見せない | 画面に出す名前 |
+| 文字 | 半角の英字・数字・`_` だけ。3〜20 文字 | 30 文字まで。日本語も使える |
+| 大文字・小文字 | 区別しない（小文字にそろえて保存する） | そのまま |
+| あとで変えられるか | 変えられない | プロフィールの画面で変えられる（変わるのは profile-service のほう。auth-db の `users.username` と JWT の `username` は登録のときのまま） |
+| 置き場所 | auth-db の `users.email` の列（下の注意） | auth-db の `users.username` と、profile-service のプロフィールの名前 |
+
+- 表示名は登録のときに `display_name` で決める（任意）。省略したらユーザー名と同じになる。制御文字・書式文字（ゼロ幅スペース、向きを変える U+202E、BOM など）・行区切り・私用領域の文字は使えない。
+- 次のユーザー名は、運営や管理者になりすませないよう、管理者コードを付けた登録でしか使えない（`account.go` の `reservedLoginIDs`）。
+
+  `admin`、`administrator`、`root`、`system`、`support`、`staff`、`official`、`moderator`、`operator`、`owner`、`atomosidea`、`security`、`help`、`info`、`api`、`null`、`undefined`、`anonymous`、`guest`
+
+- 見た目の似た文字（キリル文字の а など）や見えない文字でのなりすましは、使える文字を半角の英数字と `_` に絞ることで防ぐ。運営らしい名前は上の予約名で防ぐ。
+
+#### ユーザー名を `users.email` の列に入れている理由（わざとそうしている）
+
+- `users` は DB のスーパーユーザーの持ち物で、アプリのロールからは ALTER できない。ユーザー名の列を足せないので、メールアドレスを入れなくなった `email` の列を使っている。
+- 入れるのは `provider='local'` の行だけ。Google のアカウントの行の `email` は、今までどおり Google のメールアドレス。
+- 今ある `UNIQUE(provider, email)` が、そのままユーザー名の重複を防ぐ。登録は `ON CONFLICT DO NOTHING` で入れ、入らなければ 409 を返す。
+- ユーザー名には `@` が入らないので、古いアカウントのメールアドレスとはぶつからない。
+- **このコードを直す人へ：`provider='local'` の行の `email` は「メールアドレス」ではなく「ログイン ID」。** 新しいアカウントではメールアドレスではないので、メールを送る・アドレスとして形を確かめる・画面に「メールアドレス」として出す、といった使い方をしない。`GET /api/auth/me` はこの列を `login_id` として返し、`@` を含むときだけ `email` にも入れる。
+- 削除したアカウントの名前の扱い：Google のアカウントは削除しても行が残る（`status = 'deleted_data'`）。ローカルのアカウントは `DELETE /api/auth/me` で行ごと消えるが、そのユーザー名は `auth_retired_login_ids` に控える（`account.go` の `deleteLocalUser`）ので、**あとから別の人が同じ名前で登録することはできない**（なりすまし防止。登録は 409 になる）。以前のメールアドレスのアカウントは、メールアドレスを残さないよう控えない（"@" を含む名前は新しく登録できないので問題ない）。控えた名前を解放したいときは、DB で `DELETE FROM auth_retired_login_ids WHERE login_id = '<名前>'` を流す。
+
+#### 古いアカウント（2026-12 より前にメールアドレスで登録した人）
+
+- `users.email` の列にメールアドレスが入ったまま。ログインの画面で、ユーザー名の欄にそのメールアドレスを入れてログインする。
+- ログインは登録の規則を当てないので、そのまま入れる。仮パスワードの発行も、そのメールアドレスで相手を指定する。
+- ユーザー名に変える手順は無い（ユーザー名は変えられないため）。
 
 ### 二段階認証（TOTP）
 
-- メールアドレスとパスワードのアカウントだけが使える。Google でログインする人は Google の二段階認証を使う。
+- ユーザー名とパスワードのアカウント（古いメールアドレスのアカウントも）だけが使える。Google でログインする人は Google の二段階認証を使う。
+- 認証アプリに出るアカウント名は `Atomosidea:<ログイン ID>`（ユーザー名。古いアカウントはメールアドレス）。
 - 認証アプリ（Google Authenticator など）の 6 桁のコード。SHA-1・6 桁・30 秒。前後 30 秒のずれまで通す。同じ 30 秒の枠のコードは 2 回使えない。全角の数字やハイフンで入れても通る。
 - 鍵は DB に AES-256-GCM で暗号化して置く。暗号化の鍵は `MFA_ENCRYPTION_KEY` から作る。追加データにユーザー ID を入れるので、暗号文を別のユーザーの行に写しても復号できない。
 - 予備コードは 10 個（`xxxxx-xxxxx`。1 回ずつ使える）。DB には `MFA_ENCRYPTION_KEY` から作った鍵の HMAC-SHA256 だけを置く（DB だけが漏れても割り出せない）。
@@ -87,6 +123,7 @@ Google ログインは今までどおり。`/login/success?code=...` のコー�
 ### テーブル（auth-db）
 
 auth-worker が起動のたびに `CREATE TABLE IF NOT EXISTS` で作る（`init.sql` には無い）。`users` は DB のスーパーユーザーの持ち物でアプリのロールからは ALTER できないので、列を足さずに `user_id` で結ぶ別のテーブルにしている。外部キーも張れないので、アカウント削除のときに auth-worker が行を消す。
+同じ理由で、ユーザー名は `users.email` の列に入れている（`provider='local'` の行の `email` はログイン ID。上の「ユーザー名を `users.email` の列に入れている理由」）。
 
 | テーブル | 内容 |
 |---|---|
@@ -94,6 +131,7 @@ auth-worker が起動のたびに `CREATE TABLE IF NOT EXISTS` で作る（`init
 | `auth_mfa` | 二段階認証の鍵（暗号化したもの）と、最後に使った 30 秒の枠 |
 | `auth_recovery_codes` | 予備コードの HMAC と使った日時 |
 | `auth_password_state` | 仮パスワードのままか（`must_change`）と、変えた日時 |
+| `auth_retired_login_ids` | 削除したローカルのアカウントのユーザー名（同じ名前で登録させない） |
 
 ### Redis のキー
 
@@ -116,17 +154,17 @@ Redis への接続・読み書きのタイムアウトは 2 秒。
 | メソッド | パス | 認証 | リクエスト | レスポンス |
 |---|---|---|---|---|
 | GET | `/config` | — | — | `{"local_registration", "google_login", "mfa_available"}` |
-| POST | `/register` | —（管理者は管理者コード） | `{"email", "password", "username", "adminCode"?}` | 201 `{"token", "must_change_password", "userID"}` + Cookie / 400 / 403（登録を受け付けていない・コード違い）/ 409 / 429 / 503 |
-| POST | `/login` | — | `{"email", "password"}` | 200 `{"token", "must_change_password"}` + Cookie、または 200 `{"mfa_required": true, "mfa_token"}` / 401 / 403（無効なアカウント）/ 429（ロック中）/ 503 |
+| POST | `/register` | —（管理者は管理者コード） | `{"username", "password", "display_name"?, "adminCode"?}`（`username` はログイン用。`display_name` は省略するとユーザー名） | 201 `{"token", "must_change_password", "userID"}` + Cookie / 400（ユーザー名・パスワード・表示名の規則に合わない、予約名）/ 403（登録を受け付けていない・コード違い）/ 409（そのユーザー名はもう使われている）/ 429 / 503 |
+| POST | `/login` | — | `{"username", "password"}`（古いアカウントは `username` にメールアドレス。`"email"` のキーでも受け付ける） | 200 `{"token", "must_change_password"}` + Cookie、または 200 `{"mfa_required": true, "mfa_token"}` / 401 / 403（無効なアカウント）/ 429（ロック中）/ 503 |
 | POST | `/login/mfa` | — | `{"mfa_token", "code"}` | 200 `{"token", "must_change_password", "used_recovery_code"}` + Cookie / 401 `{"error", "retryable"}` / 429 |
 | POST | `/refresh` | Cookie | — | 200 `{"token", "must_change_password"}` + 新しい Cookie / 401（ログインし直し）/ 409（同じセッションの更新が同時に来た。少し待って送り直す） |
 | POST | `/logout` | Cookie（あれば JWT も） | — | 200。Cookie のセッションを消し、JWT が正しければその `jti` もブロックリストへ。トークンが切れていてもできる |
 | POST | `/oauth/exchange` | — | `{"code"}` | 200 `{"token", "must_change_password"}` + Cookie / 400 / 401 |
 | GET | `/google/login`、`/google/callback` | — | — | 今までどおり（Google の認証情報があるときだけ） |
-| GET | `/me` | JWT | — | 今までどおり |
+| GET | `/me` | JWT | — | `{"id", "email", "login_id", "username", "provider", "isAdmin", "status"}`。`login_id` はローカルのアカウントのログイン ID（Google は `""`）。`email` は Google のアカウントと古いアカウントだけ本物のアドレスで、新しいローカルのアカウントは `""`。`username` は表示名（auth-db のもの） |
 | DELETE | `/me` | JWT | — | 今までどおり。セッション・二段階認証・予備コード・パスワードの状態の行も消す |
 | POST | `/password` | JWT | `{"current_password", "new_password"}` | 200 `{"message", "revoked_sessions"}` / 400（今のパスワードが違う、など）/ 409（同時に変えられた）/ 429 |
-| GET | `/mfa` | JWT | — | `{"available", "enabled", "recovery_codes_left", "provider", "email", "must_change_password"}` |
+| GET | `/mfa` | JWT | — | `{"available", "enabled", "recovery_codes_left", "provider", "login_id", "must_change_password"}`（`login_id` は画面がパスワード管理アプリに渡すため。以前の `email` は無くなった） |
 | POST | `/mfa/setup` | JWT | — | `{"secret", "otpauth_uri", "expires_in"}`（まだ有効にしない）/ 409（もう有効）/ 503（鍵が未設定） |
 | POST | `/mfa/enable` | JWT | `{"password", "code"}` | `{"enabled": true, "recovery_codes": [...], "revoked_sessions"}`（予備コードはこの 1 回しか見せない。ほかの端末はログアウト） |
 | POST | `/mfa/disable` | JWT | `{"password", "code"}` | `{"enabled": false}` / 400（パスワードかコードが違う） |
@@ -134,10 +172,10 @@ Redis への接続・読み書きのタイムアウトは 2 秒。
 | GET | `/sessions` | JWT | — | `{"sessions": [{"id", "created_at", "last_used_at", "user_agent", "current"}]}` |
 | DELETE | `/sessions/:id` | JWT | — | `{"revoked"}` / 404 |
 | POST | `/sessions/revoke-others` | JWT | — | `{"revoked"}`（`sid` の無い古いトークンから呼ぶと全部消える） |
-| POST | `/admin/temp-password` | JWT（管理者。DB の `is_admin` で確かめる） | `{"email", "reset_mfa", "admin_password", "admin_code"?}` | `{"temp_password", "mfa_reset"}` / 400（管理者本人の確認に失敗）/ 403（管理者でない・相手が管理者・Google の管理者で再ログインが要る）/ 404（そのメールのアカウントが無い） |
+| POST | `/admin/temp-password` | JWT（管理者。DB の `is_admin` で確かめる） | `{"username", "reset_mfa", "admin_password", "admin_code"?}`（`username` は相手のユーザー名。古いアカウントはメールアドレス。`"email"` のキーでも受け付ける） | `{"temp_password", "mfa_reset"}` / 400（相手の名前が空・管理者本人の確認に失敗・相手が削除済み）/ 403（管理者でない・相手が管理者・Google の管理者で再ログインが要る）/ 404（そのユーザー名のローカルのアカウントが無い） |
 
 - `/admin/temp-password` は、乗っ取られた管理者のログインで使われないよう、管理者本人を確かめ直す。
-  メール登録の管理者は自分のパスワード（`admin_password`）、二段階認証があれば 6 桁のコードか予備コード（`admin_code`）も要る。
+  ユーザー名で登録した管理者は自分のパスワード（`admin_password`）、二段階認証があれば 6 桁のコードか予備コード（`admin_code`）も要る。
   Google の管理者は、その端末で 10 分以内にログインし直していること（でなければ 403 `reauth_required`）。
 - 管理者のアカウントには仮パスワードを出せない（管理者どうしで乗っ取りが広がらないように）。管理者は下の「管理者自身が忘れたとき」のとおり DB で直す。
 
@@ -149,7 +187,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 
 | 変数 | 既定 | 内容 |
 |---|---|---|
-| `LOCAL_REGISTRATION_ENABLED` | `false` | `true` で一般ユーザーのメール登録を受け付ける |
+| `LOCAL_REGISTRATION_ENABLED` | `false` | `true` で一般ユーザーのユーザー名での登録を受け付ける |
 | `REGISTER_LIMIT_PER_HOUR` | `10` | IP ごとの 1 時間あたりの登録数 |
 | `REGISTER_GLOBAL_LIMIT_PER_HOUR` | `50` | サイト全体の 1 時間あたりの登録数 |
 | `MFA_ENCRYPTION_KEY` | 空 | 二段階認証の鍵の暗号化と予備コードの HMAC に使う鍵。32 文字以上のランダムな値。空なら二段階認証は使えない。**替えると今の二段階認証の設定と予備コードが全部使えなくなる** |
@@ -166,11 +204,11 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 
 古い 7 日のトークン（`sid` 無し）は、セッションを消しても止まらない。このリリースを入れるときに `JWT_SECRET` を替えて、全員にログインし直してもらうのがよい（README の「秘密値を替える」）。替えなければ、古いトークンは出してから 7 日で切れる。
 
-### メール登録を始める・止める
+### ユーザー名での登録を始める・止める
 
 1. `.env` に `LOCAL_REGISTRATION_ENABLED=true` を書く（止めるなら `false`）。
 2. `docker compose up -d`（変わった auth-service だけ作り直される）。
-3. 起動ログに `INFO: local (email + password) registration is enabled for everyone.` が出る。新規登録の画面にメールアドレスの欄が出る。
+3. 起動ログに `INFO: local (username + password) registration is enabled for everyone.` が出る。新規登録の画面にユーザー名の欄が出る。
 
 止めても、もう作ったアカウントはそのまま使える。サイト全体の上限に届くと、auth-service のログに `WARN: site-wide registration limit reached` が出る。
 
@@ -185,10 +223,10 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 
 ### 「パスワードを忘れた」と言われたとき
 
-メールでの再設定は無い。管理者が仮パスワードを出す。
+**管理者が仮パスワードを出すのが、ただ 1 つの戻し方。** メールアドレスを持っていないので、メールでの再設定はできないし、本人が自分で戻す手段も無い。登録の画面にも「忘れたときは管理者に連絡してください」と出している。
 
-1. 本人であることを、メール以外の方法（顔を知っている・Discord など）で確かめる。
-2. 管理者でログインし、`/settings/security` の「仮パスワードの発行（管理者）」にその人のメールアドレスと、自分（管理者）のパスワード（二段階認証があれば自分のコードも）を入れて出す。
+1. 本人であることを、サイトの外の方法（顔を知っている・Discord など）で確かめる。
+2. 管理者でログインし、`/settings/security` の「仮パスワードの発行（管理者）」にその人のユーザー名（古いアカウントはメールアドレス）と、自分（管理者）のパスワード（二段階認証があれば自分のコードも）を入れて出す。
    Google でログインしている管理者は、いったんログアウトしてログインし直してから 10 分以内に行う。
 3. 出た仮パスワード（14 文字）を本人に直接渡す。画面にはこの 1 回しか出ない。
 4. その人のログインは全部切れ、ログイン失敗のロックも消える。本人が仮パスワードでログインすると、パスワードの変更を求められる。
@@ -203,6 +241,7 @@ Google でログインする人のパスワードは Google 側の話なので�
 ### 管理者自身が忘れたとき・スマホをなくしたとき
 
 管理者のアカウントには仮パスワードを出せないので、DB で直す。
+`<管理者のログイン ID>` には管理者のユーザー名（古いアカウントならメールアドレス）を小文字で入れる。ローカルの行では `email` の列がログイン ID だから（上の「ユーザー名を `users.email` の列に入れている理由」）。
 
 ```sh
 # 1. 新しいパスワードの bcrypt ハッシュを作る（入力したパスワードは表示されない。出力の "x:" より後ろがハッシュ）
@@ -213,13 +252,13 @@ docker exec -it atmosidea-auth-db psql -U <POSTGRES_USER> -d auth_db
 
 ```sql
 -- パスワードを替え、次のログインで変更を求め、ログインを全部切る（<...> を埋める）
-UPDATE users SET password_hash = '<ハッシュ>' WHERE email = '<管理者のメール>' AND provider = 'local';
-INSERT INTO auth_password_state (user_id, must_change) SELECT id, TRUE FROM users WHERE email = '<管理者のメール>' AND provider = 'local'
+UPDATE users SET password_hash = '<ハッシュ>' WHERE email = '<管理者のログイン ID>' AND provider = 'local';
+INSERT INTO auth_password_state (user_id, must_change) SELECT id, TRUE FROM users WHERE email = '<管理者のログイン ID>' AND provider = 'local'
   ON CONFLICT (user_id) DO UPDATE SET must_change = TRUE, changed_at = now();
-DELETE FROM auth_sessions WHERE user_id = (SELECT id FROM users WHERE email = '<管理者のメール>' AND provider = 'local');
+DELETE FROM auth_sessions WHERE user_id = (SELECT id FROM users WHERE email = '<管理者のログイン ID>' AND provider = 'local');
 -- スマホをなくしたなら、二段階認証も外す
-DELETE FROM auth_mfa WHERE user_id = (SELECT id FROM users WHERE email = '<管理者のメール>' AND provider = 'local');
-DELETE FROM auth_recovery_codes WHERE user_id = (SELECT id FROM users WHERE email = '<管理者のメール>' AND provider = 'local');
+DELETE FROM auth_mfa WHERE user_id = (SELECT id FROM users WHERE email = '<管理者のログイン ID>' AND provider = 'local');
+DELETE FROM auth_recovery_codes WHERE user_id = (SELECT id FROM users WHERE email = '<管理者のログイン ID>' AND provider = 'local');
 ```
 
 `htpasswd` のハッシュ（`$2y$`）は Go の bcrypt でも読める。DB で消したセッションのアクセストークンはブロックリストに入らないので、最長 15 分残る。
@@ -247,7 +286,9 @@ docker exec atmosidea-auth-db psql -U <POSTGRES_USER> -d auth_db -c "DELETE FROM
 
 ## セキュリティの注意と、分かっている制限
 
-- **メールアドレスを確かめていない。** 他人のメールアドレスでも登録できる（その人は同じアドレスで登録できなくなる）。作って `NEW_ACCOUNT_DAYS` 日未満のアカウントのアップロード制限（[DoS.md](DoS.md)）と、登録の回数の上限で抑えている。
+- **登録で本人を確かめていない。** だれでもユーザー名とパスワードだけでアカウントを作れる。作って `NEW_ACCOUNT_DAYS` 日未満のアカウントのアップロード制限（[DoS.md](DoS.md)）と、登録の回数の上限で抑えている。
+- **パスワードを忘れたら、管理者の仮パスワードでしか戻せない。** メールアドレスを持っていないため。管理者は本人をサイトの外の方法で確かめてから出す。
+- **ユーザー名が使われているかは、登録の 409 で分かる。** 登録の回数の上限で、大量に調べられないようにしている。ユーザー名はほかの人に見せないが、秘密ではない前提で扱う。
 - **Tailscale のあいだは IP で人を区別できない。** deskmini が送信元を書き換えるので全員が `172.16.2.1` に見え、IP ごとの登録の上限はサイト全体の上限になる（だれかが 10 回登録すると、1 時間ほかの人も登録できない）。
   nginx は `CF-Connecting-IP` を信じない設定なので、このヘッダーで IP を偽ることはできない。Cloudflare を前に置いたら、下の「これからやること」のとおり有効にする。
 - **古い 7 日のトークン（`sid` 無し）は止められない。** セッションを消しても、パスワードを変えても、期限まで使える（ログアウトしたときのブロックリストだけが効く）。デプロイのときに `JWT_SECRET` を替えるのがよい。
@@ -260,11 +301,10 @@ docker exec atmosidea-auth-db psql -U <POSTGRES_USER> -d auth_db -c "DELETE FROM
 - Redis に届かないときは、登録とログインを受け付けない（503）。総当たりや大量登録を止められないため。
 - 二段階認証の鍵は 1 つ（`MFA_ENCRYPTION_KEY`）だけで、鍵を替える手順（作り直し）は無い。
 - パスワードの照合は bcrypt。アカウントが無いときもダミーのハッシュと照合して、かかる時間を揃えている。
-- メールの送信はしない。自宅の回線は外向きの 25 番ポートが塞がれているため。
+- メールは集めないし、送らない。登録の確認やパスワードの再設定をメールでする仕組みも無い。
 
 ## これからやること
 
-- **メールの送信**：無料の中継サービス（SMTP リレー）を使って、登録の確認とパスワードの再設定をメールでできるようにする。そうなったら管理者の仮パスワードは予備の手段にする。
 - **パスキー（WebAuthn）**：https のドメインが要る。Cloudflare を前に置いて（[DoS.md](DoS.md) の「Cloudflare を前に置くとき」）https になってから入れる。
 - **Cloudflare にしたら**：
   - `frontend/nginx.conf` で、cloudflared（固定 IP にする）からのリクエストに限って `CF-Connecting-IP` を接続元として使う。プライベート IP をまとめて書くと、だれでもヘッダーで IP を偽れるので、cloudflared の IP だけを書く。

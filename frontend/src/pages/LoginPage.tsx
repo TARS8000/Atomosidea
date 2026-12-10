@@ -40,14 +40,14 @@ const serverError = (err: unknown, fallback: string): string => {
 };
 
 /**
- * ログイン画面。Google ログインと、メールアドレスとパスワードのログイン。
+ * ログイン画面。Google ログインと、ユーザー名とパスワードのログイン（以前にメールアドレスで登録した人はメールアドレスで）。
  * 二段階認証を有効にしているアカウントは、パスワードのあとに認証アプリのコード（または予備コード）を入れる。
  * Google ログイン失敗時に付く ?error=<code> を読み取ってエラーを表示する。
  */
 const LoginPage = () => {
   const [searchParams] = useSearchParams();
   const oauthError = searchParams.get('error');
-  const [email, setEmail] = useState('');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   // 二段階認証の 2 段目（パスワードが合ったあと）
   const [mfaToken, setMfaToken] = useState('');
@@ -88,7 +88,7 @@ const LoginPage = () => {
     setError('');
     setSubmitting(true);
     try {
-      const response = await axios.post<LoginResponse>('/api/auth/login', { email, password });
+      const response = await axios.post<LoginResponse>('/api/auth/login', { username, password });
       if (response.data.mfa_required && response.data.mfa_token) {
         setMfaToken(response.data.mfa_token);
         setMfaCode('');
@@ -179,20 +179,22 @@ const LoginPage = () => {
           Googleでログイン
         </Button>
 
-        <Divider sx={{ width: '100%', my: 2 }}>または メールアドレスで</Divider>
+        <Divider sx={{ width: '100%', my: 2 }}>または ユーザー名で</Divider>
 
         <Box component="form" onSubmit={handlePasswordSubmit} sx={{ mt: 1, width: '100%' }}>
           <TextField
             margin="normal"
             required
             fullWidth
-            id="email"
-            label="メールアドレス"
-            name="email"
-            type="email"
-            autoComplete="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
+            id="username"
+            label="ユーザー名"
+            helperText="以前にメールアドレスで登録した人は、メールアドレスを入れてください"
+            name="username"
+            autoComplete="username"
+            autoCapitalize="none"
+            spellCheck={false}
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
           />
           <TextField
             margin="normal"

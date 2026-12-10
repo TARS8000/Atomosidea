@@ -17,7 +17,7 @@ Atomosidea に入れてある DoS 対策と、Cloudflare を前に置くとき�
 | ディスクの空き・処理待ちの確認 | ディスクが埋まる・検査や動画の変換が際限なく溜まる | 同上 |
 | 画像の差し替えの回数 | アイコン・背景・サムネイルの連続変更 | 各サービスの `imageLimitMiddleware` |
 | ログインのロック | パスワード・二段階認証のコードの総当たり（IP を変えながらでも） | `backend/auth/auth-worker`（`login_fail:*`） |
-| 登録の回数 | メール登録でアカウントを大量に作る・管理者コードの総当たり | `backend/auth/auth-worker`（`register_rate:*`。IP ごと `REGISTER_LIMIT_PER_HOUR`、サイト全体 `REGISTER_GLOBAL_LIMIT_PER_HOUR`。[Auth.md](Auth.md)） |
+| 登録の回数 | ユーザー名での登録でアカウントを大量に作る・管理者コードの総当たり | `backend/auth/auth-worker`（`register_rate:*`。IP ごと `REGISTER_LIMIT_PER_HOUR`、サイト全体 `REGISTER_GLOBAL_LIMIT_PER_HOUR`。[Auth.md](Auth.md)） |
 | auth-service の本文の上限 | 大きな本文でメモリを使わせる | `backend/auth/auth-worker`（64KiB） |
 | コンテナの CPU・メモリの上限 | 1 つのサービスが VM 全体を止める | `docker-compose.yml`（`deploy.resources`） |
 | 分割アップロード | Cloudflare の 1 リクエスト 100 MB 制限 | `backend/shared/chunkupload`・`frontend/src/api/chunkedUpload.ts` |
@@ -37,7 +37,7 @@ Atomosidea に入れてある DoS 対策と、Cloudflare を前に置くとき�
 Tailscale 経由では deskmini が送信元を書き換えるので、nginx からは全員が `172.16.2.1` に見える。
 そのため「IP ごと」の制限は、いまはサイト全体の上限として働く（値はそれを前提に高めにしてある）。
 ログインしている人はトークンごとに数えるので、ほかの人が叩き続けても巻き込まれない。
-メール登録（`LOCAL_REGISTRATION_ENABLED=true` のとき）の IP ごとの上限（1 時間 10 回）も、いまはサイト全体で 10 回になる（別にサイト全体の上限 50 回もある）。
+ユーザー名での登録（`LOCAL_REGISTRATION_ENABLED=true` のとき）の IP ごとの上限（1 時間 10 回）も、いまはサイト全体で 10 回になる（別にサイト全体の上限 50 回もある）。
 nginx は `CF-Connecting-IP` を信じない設定にしてある（プライベート IP から来るリクエストで信じると、だれでもヘッダーで IP を偽れるため）。
 
 ### アップロードの判定（既定値）
@@ -72,7 +72,7 @@ nginx は `CF-Connecting-IP` を信じない設定にしてある（プライベ
    `set_real_ip_from` に書き、`real_ip_header CF-Connecting-IP;` を有効にする（コメントに書いてある）。プライベート IP をまとめて書くと、だれでもヘッダーで IP を偽れる
 3. **nginx の値を下げる**：1 人ずつの制限として働くようになるので、`req_ip`（200/秒）・`req_static`（100/秒）・`conn_ip` などを、実際のアクセスを見ながら下げる
 4. **Cloudflare 側の設定**（無料プランでできるもの）
-   - Security → WAF → Rate limiting rules：`/api/auth/login` に 1 分 10 回など（無料は 1 ルール。メール登録を開けているなら `/api/auth/register` も候補）
+   - Security → WAF → Rate limiting rules：`/api/auth/login` に 1 分 10 回など（無料は 1 ルール。ユーザー名での登録を開けているなら `/api/auth/register` も候補）
    - Security → Bots：Bot Fight Mode を有効にする
    - Security → Settings：Security Level を Medium 以上。攻撃を受けているときは「Under Attack Mode」
    - Caching → Cache Rules：サブドメイン（ゲーム・静的サイト）と `/api/videos/*/stream/*` を短い時間キャッシュする
@@ -81,5 +81,5 @@ nginx は `CF-Connecting-IP` を信じない設定にしてある（プライベ
    画面を通さず API に 100 MB を超えるファイルを直接送ると Cloudflare に 413 で断られる
 6. **Google ログイン**：https のドメインになるので、Google Cloud の OAuth クライアントにリダイレクト先（`https://<ドメイン>/api/auth/google/callback`）を登録すれば使えるようになる。
    アカウントはいくらでも作れるので、作ったばかりのアカウントの制限（`NEW_ACCOUNT_DAYS` など）を必要に応じて厳しくする。
-   メール登録（`LOCAL_REGISTRATION_ENABLED=true`）も確認メールを送らないので同じ。`REGISTER_LIMIT_PER_HOUR` は 1 人ずつの値になるので見直す
+   ユーザー名での登録（`LOCAL_REGISTRATION_ENABLED=true`）も本人を確かめないので同じ。`REGISTER_LIMIT_PER_HOUR` は 1 人ずつの値になるので見直す
 7. **パスキー・Cookie**：https になると更新用 Cookie に `Secure` が付き、パスキーも入れられるようになる（[Auth.md](Auth.md) の「これからやること」）

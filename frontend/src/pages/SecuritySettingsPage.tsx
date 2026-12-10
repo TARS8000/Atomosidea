@@ -25,8 +25,8 @@ import { setMustChangePassword } from '../api/session';
 
 /**
  * セキュリティ設定（auth-worker の account.go / mfa.go / session.go）。
- *  - パスワードの変更（メール登録のアカウントだけ）
- *  - 二段階認証（認証アプリの 6 桁のコードと予備コード。メール登録のアカウントだけ）
+ *  - パスワードの変更（ユーザー名で登録したアカウントだけ。Google のアカウントは Google で）
+ *  - 二段階認証（認証アプリの 6 桁のコードと予備コード。同上）
  *  - ログイン中の端末（一覧と、ほかの端末のログアウト）
  *  - 管理者だけ：パスワードを忘れた人への仮パスワードの発行
  */
@@ -36,7 +36,7 @@ interface MfaStatus {
   enabled: boolean;
   recovery_codes_left: number;
   provider: string;
-  email?: string;
+  login_id?: string;
   must_change_password: boolean;
 }
 
@@ -113,7 +113,7 @@ const RecoveryCodes = ({ codes, onDone }: { codes: string[]; onDone: () => void 
   );
 };
 
-const PasswordSection = ({ force, email, onChanged }: { force: boolean; email?: string; onChanged: () => void }) => {
+const PasswordSection = ({ force, loginId, onChanged }: { force: boolean; loginId?: string; onChanged: () => void }) => {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -154,7 +154,7 @@ const PasswordSection = ({ force, email, onChanged }: { force: boolean; email?: 
     <Box component="form" onSubmit={submit}>
       <Typography variant="h6" gutterBottom>パスワードの変更</Typography>
       {/* パスワード管理アプリがどのアカウントのパスワードか分かるように（画面には出さない） */}
-      <input type="text" name="username" autoComplete="username" value={email ?? ''} readOnly hidden />
+      <input type="text" name="username" autoComplete="username" value={loginId ?? ''} readOnly hidden />
       {force && (
         <Alert severity="info" sx={{ mb: 1 }}>
           仮のパスワードでログインしています。新しいパスワードに変えてください。
@@ -421,13 +421,13 @@ const SessionsSection = ({ sessions, reload }: { sessions: SessionItem[]; reload
 };
 
 const AdminTempPasswordSection = ({ isLocal, mfaEnabled }: { isLocal: boolean; mfaEnabled: boolean }) => {
-  const [email, setEmail] = useState('');
+  const [target, setTarget] = useState('');
   const [resetMfa, setResetMfa] = useState(false);
   const [adminPassword, setAdminPassword] = useState('');
   const [adminCode, setAdminCode] = useState('');
   // 「発行する」を押したあとの確認（もう一度押すと実行）
   const [confirming, setConfirming] = useState(false);
-  const [result, setResult] = useState<{ email: string; password: string; mfaReset: boolean } | null>(null);
+  const [result, setResult] = useState<{ target: string; password: string; mfaReset: boolean } | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -442,14 +442,14 @@ const AdminTempPasswordSection = ({ isLocal, mfaEnabled }: { isLocal: boolean; m
     }
     setBusy(true);
     try {
-      const res = await axios.post<{ temp_password: string; mfa_reset: boolean }>('/api/auth/admin/temp-password', {
-        email,
+      const res = await axios.post<{ temp_password: string; mfa_reset: boolean; username?: string }>('/api/auth/admin/temp-password', {
+        username: target,
         reset_mfa: resetMfa,
         admin_password: adminPassword,
         admin_code: adminCode,
       });
-      setResult({ email, password: res.data.temp_password, mfaReset: res.data.mfa_reset });
-      setEmail('');
+      setResult({ target: res.data.username || target, password: res.data.temp_password, mfaReset: res.data.mfa_reset });
+      setTarget('');
       setResetMfa(false);
     } catch (err) {
       setError(errorText(err));
@@ -465,12 +465,13 @@ const AdminTempPasswordSection = ({ isLocal, mfaEnabled }: { isLocal: boolean; m
     <Box component="form" onSubmit={submit}>
       <Typography variant="h6" gutterBottom>仮パスワードの発行（管理者）</Typography>
       <Typography variant="body2" color="text.secondary">
-        パスワードを忘れた人（メール登録のアカウント）に、仮のパスワードを出します。本人は次のログインで新しいパスワードに変えます。
+        パスワードを忘れた人（ユーザー名で登録したアカウント）に、仮のパスワードを出します。本人は次のログインで新しいパスワードに変えます。
         本人確認をしてから使ってください。管理者のアカウントには出せません。
       </Typography>
       <TextField
-        margin="dense" fullWidth required type="email" label="その人のメールアドレス" autoComplete="off"
-        value={email} onChange={(e) => { setEmail(e.target.value); setConfirming(false); }}
+        margin="dense" fullWidth required label="その人のユーザー名（以前のアカウントはメールアドレス）" autoComplete="off"
+        inputProps={{ autoCapitalize: 'none', spellCheck: false }}
+        value={target} onChange={(e) => { setTarget(e.target.value); setConfirming(false); }}
       />
       <FormControlLabel
         control={<Checkbox checked={resetMfa} onChange={(e) => { setResetMfa(e.target.checked); setConfirming(false); }} />}
@@ -497,7 +498,7 @@ const AdminTempPasswordSection = ({ isLocal, mfaEnabled }: { isLocal: boolean; m
       {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
       {result && (
         <Alert severity="success" sx={{ mt: 1 }}>
-          {result.email} の仮パスワード：<Box component="code" sx={{ fontSize: '1.05rem' }}>{result.password}</Box>
+          {result.target} の仮パスワード：<Box component="code" sx={{ fontSize: '1.05rem' }}>{result.password}</Box>
           <br />
           この画面を閉じると二度と表示できません。安全な方法で本人に伝えてください。
           {result.mfaReset && ' 二段階認証も外しました。'}
@@ -505,7 +506,7 @@ const AdminTempPasswordSection = ({ isLocal, mfaEnabled }: { isLocal: boolean; m
       )}
       {confirming && (
         <Alert severity="warning" sx={{ mt: 1 }}>
-          {email} のパスワードを仮のものに替え、その人のログインをすべて切ります。よければもう一度「発行する」を押してください。
+          {target} のパスワードを仮のものに替え、その人のログインをすべて切ります。よければもう一度「発行する」を押してください。
         </Alert>
       )}
       <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
@@ -575,7 +576,7 @@ const SecuritySettingsPage = () => {
       <Paper sx={{ p: { xs: 2, sm: 3 } }}>
         {/* Stack の区切り線は直下の子ごとに入るので、フラグメントでまとめずに並べる */}
         <Stack spacing={3} divider={<Divider flexItem />}>
-          {isLocal && <PasswordSection force={force} email={status.email} onChanged={load} />}
+          {isLocal && <PasswordSection force={force} loginId={status.login_id} onChanged={load} />}
           {isLocal && !force && (
             <MfaSection status={status} reload={load} recoveryUsed={searchParams.get('recovery') === '1'} />
           )}

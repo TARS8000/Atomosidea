@@ -75,6 +75,12 @@ CREATE TABLE IF NOT EXISTS auth_recovery_codes (
     PRIMARY KEY (user_id, code_hash)
 );
 
+-- 削除したアカウントのユーザー名（別の人が同じ名前で登録して、なりすませないように。account.go）
+CREATE TABLE IF NOT EXISTS auth_retired_login_ids (
+    login_id   TEXT PRIMARY KEY,
+    retired_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS auth_password_state (
     user_id     UUID PRIMARY KEY,
     must_change BOOLEAN NOT NULL DEFAULT FALSE,

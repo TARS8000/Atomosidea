@@ -1,6 +1,6 @@
 package main
 
-// 二段階認証（認証アプリの 6 桁のコード）の設定とログイン。メールアドレスとパスワードのアカウントだけが使える
+// 二段階認証（認証アプリの 6 桁のコード）の設定とログイン。ユーザー名とパスワードのアカウント（provider=local）だけが使える
 // （Google でログインする人は Google 側の二段階認証を使う）。
 //
 //   GET  /api/auth/mfa                 状態
@@ -133,8 +133,8 @@ func mfaSetupKey(userID uuid.UUID) string { return "mfa_setup:" + userID.String(
 func mfaStatusHandler(c *gin.Context) {
 	ctx := c.Request.Context()
 	userID := c.MustGet("userUUID").(uuid.UUID)
-	var provider, email string
-	if err := dbAuth.QueryRow(ctx, "SELECT provider, COALESCE(email, '') FROM users WHERE id = $1", userID).Scan(&provider, &email); err != nil {
+	var provider, loginID string
+	if err := dbAuth.QueryRow(ctx, "SELECT provider, COALESCE(email, '') FROM users WHERE id = $1", userID).Scan(&provider, &loginID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "状態を読めませんでした。"})
 		return
 	}
@@ -148,11 +148,12 @@ func mfaStatusHandler(c *gin.Context) {
 		_ = dbAuth.QueryRow(ctx, "SELECT count(*) FROM auth_recovery_codes WHERE user_id = $1 AND used_at IS NULL", userID).Scan(&left)
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"available":            mfaAvailable() && provider == "local",
-		"enabled":              enabled,
-		"recovery_codes_left":  left,
-		"provider":             provider,
-		"email":                email,
+		"available":           mfaAvailable() && provider == "local",
+		"enabled":             enabled,
+		"recovery_codes_left": left,
+		"provider":            provider,
+		// ローカルのアカウントはユーザー名（以前のアカウントはメールアドレス）。パスワード管理アプリに渡す
+		"login_id":             loginID,
 		"must_change_password": mustChangePassword(ctx, userID),
 	})
 }
@@ -427,7 +428,7 @@ func loginMFAHandler(c *gin.Context) {
 	err = dbAuth.QueryRow(ctx, "SELECT COALESCE(username, ''), COALESCE(is_admin, FALSE), status, created_at FROM users WHERE id = $1", userID).
 		Scan(&username, &isAdmin, &status, &createdAt)
 	if err != nil || !isLoginAllowedStatus(status) {
-		c.JSON(http.StatusForbidden, gin.H{"error": "Account is disabled"})
+		c.JSON(http.StatusForbidden, gin.H{"error": "このアカウントは使えません（削除済みか、止められています）。"})
 		return
 	}
 	clearLoginFailures(ctx, email)

@@ -494,7 +494,7 @@ services:
       # 同じアカウントへのログインに LOGIN_MAX_FAILURES 回失敗したら、LOGIN_LOCKOUT_MINUTES 分ロックする（総当たり対策）
       LOGIN_MAX_FAILURES: ${LOGIN_MAX_FAILURES:-10}
       LOGIN_LOCKOUT_MINUTES: ${LOGIN_LOCKOUT_MINUTES:-15}
-      # 一般ユーザーのメールアドレス＋パスワードでの登録（true で受け付ける。確認メールは送らない）
+      # 一般ユーザーのユーザー名＋パスワードでの登録（true で受け付ける。メールアドレスは使わない）
       LOCAL_REGISTRATION_ENABLED: ${LOCAL_REGISTRATION_ENABLED:-false}
       # 接続元 IP ごとの 1 時間あたりの登録数（Tailscale のあいだは全員が同じ IP なのでサイト全体の上限）
       REGISTER_LIMIT_PER_HOUR: ${REGISTER_LIMIT_PER_HOUR:-10}

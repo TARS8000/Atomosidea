@@ -213,7 +213,8 @@
 
 - JWTが切れかけたら、frontendが `POST /api/auth/refresh` で作り直す（更新用トークンも毎回作り直し、1つ前のものが60秒より後に使われたら盗用とみなしてセッションを消す）。端末の時計のずれはJWTの `iat` から見積もる。
 - ログアウトすると、セッションが消え、`jti` がRedisのブロックリストに入り、全サービスでそのトークンが使えなくなる（Redisエラー時は拒否）。
-- 一般ユーザーのメール登録は `LOCAL_REGISTRATION_ENABLED=true` のときだけ（確認メールは送らない）。パスワードを忘れた人には管理者が仮パスワードを出す。詳細は [`Docs/Auth.md`](Docs/Auth.md)。
+- 一般ユーザーのユーザー名での登録は `LOCAL_REGISTRATION_ENABLED=true` のときだけ（メールアドレスは集めない）。ユーザー名は半角の英小文字・数字・`_` の3〜20文字で変えられず、`admin` などの予約名は管理者コードが要る。表示名は別。パスワードを忘れた人を戻す方法は、管理者が出す仮パスワードだけ。詳細は [`Docs/Auth.md`](Docs/Auth.md)。
+- auth-db の `users.email` の列は、`provider='local'` の行ではログイン ID（ユーザー名）。`users` を ALTER できないための、わざとの使い方。メールアドレスとして扱わないこと。
 - Googleログインでは、JWTをURLに載せない。auth-serviceが60秒・1回限りのコードを発行し、フロントが `POST /api/auth/oauth/exchange` でJWTに引き換える（このときセッションと更新用Cookieも作る）。
 - サービス間の内部API（例: `/internal/create`、`/internal/users/:userId`）は `X-Internal-Key` で守られ、Nginxからは届かない。
 

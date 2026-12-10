@@ -1,9 +1,13 @@
 package main
 
-// メールアドレスとパスワードのアカウント（登録・ログイン・パスワード変更・管理者の仮パスワード発行）。
+// ユーザー名とパスワードのアカウント（登録・ログイン・パスワード変更・管理者の仮パスワード発行）。
 //
-// - 一般ユーザーのメール登録は LOCAL_REGISTRATION_ENABLED=true のときだけ受け付ける。メールは送らないので、
-//   メールアドレスの持ち主かどうかは確かめていない（作って 7 日未満のアカウントの制限で抑える）。
+// - メールアドレスは使わない。ログインには「ユーザー名」（半角の英小文字・数字・_、3〜20 文字、あとで変えられない）を使う。
+//   users テーブルはアプリのロールから ALTER できないので、ユーザー名は users.email の列に入れる
+//   （provider='local' の行だけ。UNIQUE(provider, email) で重複を防げる）。
+//   2026-12 より前にメールアドレスで登録したアカウントは、この列にメールアドレスが入っており、それでログインできる。
+// - 画面に出す名前（表示名）は users.username とプロフィールのほうで、ユーザー名とは別（あとで変えられる）。
+// - 一般ユーザーの登録は LOCAL_REGISTRATION_ENABLED=true のときだけ受け付ける（作って 7 日未満のアカウントの制限で抑える）。
 // - 管理者コードを付けた登録は今までどおり管理者アカウントになる。
 // - 登録は接続元 IP ごとに 1 時間 REGISTER_LIMIT_PER_HOUR 回（既定 10）まで、サイト全体でも 1 時間
 //   REGISTER_GLOBAL_LIMIT_PER_HOUR 回（既定 50）まで（IP を偽ったり変えたりして数を増やすのを抑える）。
@@ -49,76 +53,72 @@ func clientIP(c *gin.Context) string {
 	return c.RemoteIP()
 }
 
-func normalizeEmail(email string) string {
-	return strings.ToLower(strings.TrimSpace(email))
+// normalizeLoginID はログインに使う名前（ユーザー名、または以前のメールアドレス）をそろえる（大文字・小文字を区別しない）。
+func normalizeLoginID(id string) string {
+	return strings.ToLower(strings.TrimSpace(id))
 }
 
-// validEmail は形だけを確かめる（届くかどうかはメールを送らないので分からない）。
-// 見た目の似た文字（キリル文字の а など）や見えない文字で別人になりすませないよう、半角英数字と記号だけにする。
-func validEmail(email string) bool {
-	if len(email) > 254 {
-		return false
-	}
-	for i := 0; i < len(email); i++ {
-		b := email[i]
-		if b <= ' ' || b >= 0x7f || strings.IndexByte("<>\"'(),;:\\[]", b) >= 0 {
-			return false
-		}
-	}
-	local, domain, ok := strings.Cut(email, "@")
-	if !ok || local == "" || len(local) > 64 || strings.Contains(domain, "@") {
-		return false
-	}
-	labels := strings.Split(domain, ".")
-	if len(labels) < 2 {
-		return false
-	}
-	for _, l := range labels {
-		if l == "" || len(l) > 63 || strings.HasPrefix(l, "-") || strings.HasSuffix(l, "-") {
-			return false
-		}
-		for i := 0; i < len(l); i++ {
-			b := l[i]
-			if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-') {
-				return false
-			}
-		}
-	}
-	return true
+const minLoginIDLength = 3
+const maxLoginIDLength = 20
+
+// reservedLoginIDs は、運営や管理者になりすませないよう、一般の登録では使えないユーザー名。
+var reservedLoginIDs = map[string]bool{
+	"admin": true, "administrator": true, "root": true, "system": true, "support": true, "staff": true,
+	"official": true, "moderator": true, "operator": true, "owner": true, "atomosidea": true, "security": true,
+	"help": true, "info": true, "api": true, "null": true, "undefined": true, "anonymous": true, "guest": true,
 }
 
-// lookupableEmail は DB の検索に渡してよい文字列か（ログイン用。形の正しさまでは見ない）。
-func lookupableEmail(email string) bool {
-	return email != "" && len(email) <= 254 && utf8.ValidString(email) && !strings.ContainsRune(email, 0)
+// loginIDProblem は新しく登録するユーザー名に使えなければ理由を返す（normalizeLoginID のあとの値を渡す）。
+// 見た目の似た文字や見えない文字でなりすませないよう、半角の英小文字・数字・_ だけにする。
+// "@" を含まないので、以前のメールアドレスのアカウントとはぶつからない。
+func loginIDProblem(id string, allowReserved bool) string {
+	if len(id) < minLoginIDLength || len(id) > maxLoginIDLength {
+		return fmt.Sprintf("ユーザー名は %d〜%d 文字にしてください。", minLoginIDLength, maxLoginIDLength)
+	}
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_') {
+			return "ユーザー名に使えるのは、半角の英字・数字・_（アンダーバー）だけです。"
+		}
+	}
+	if !allowReserved && reservedLoginIDs[id] {
+		return "このユーザー名は使えません。別の名前にしてください。"
+	}
+	return ""
+}
+
+// lookupableLoginID は DB の検索に渡してよい文字列か（ログイン用。以前のメールアドレスも通すので、形の正しさまでは見ない）。
+func lookupableLoginID(id string) bool {
+	return id != "" && len(id) <= 254 && utf8.ValidString(id) && !strings.ContainsRune(id, 0)
 }
 
 // passwordProblem は使えないパスワードなら理由を返す。
-func passwordProblem(password, email string) string {
+func passwordProblem(password, loginID string) string {
 	if utf8.RuneCountInString(password) < minPasswordLength {
 		return fmt.Sprintf("パスワードは %d 文字以上にしてください。", minPasswordLength)
 	}
 	if len(password) > maxPasswordBytes {
 		return fmt.Sprintf("パスワードが長すぎます（半角 %d 文字まで）。", maxPasswordBytes)
 	}
-	if email != "" && strings.EqualFold(password, email) {
-		return "メールアドレスと同じパスワードは使えません。"
+	if loginID != "" && strings.EqualFold(password, loginID) {
+		return "ユーザー名と同じパスワードは使えません。"
 	}
 	return ""
 }
 
-// usernameProblem は使えないユーザー名なら理由を返す。
+// usernameProblem は使えない表示名なら理由を返す（users.username とプロフィールの名前。日本語も使える）。
 func usernameProblem(name string) string {
 	n := utf8.RuneCountInString(name)
 	if n == 0 {
-		return "ユーザー名を入れてください。"
+		return "表示名を入れてください。"
 	}
 	if n > maxUsernameRunes {
-		return fmt.Sprintf("ユーザー名は %d 文字までにしてください。", maxUsernameRunes)
+		return fmt.Sprintf("表示名は %d 文字までにしてください。", maxUsernameRunes)
 	}
 	for _, r := range name {
 		// 制御文字・書式文字（ゼロ幅スペース、文字の向きを変える U+202E、BOM など）・行区切り・私用領域は使えない
 		if r == utf8.RuneError || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs, unicode.Zl, unicode.Zp) {
-			return "ユーザー名に使えない文字（見えない文字など）が入っています。"
+			return "表示名に使えない文字（見えない文字など）が入っています。"
 		}
 	}
 	return ""
@@ -172,14 +172,40 @@ func configHandler(c *gin.Context) {
 	})
 }
 
-// registerHandler: POST /api/auth/register {email, password, username, adminCode?}
+// deleteLocalUser はローカルアカウントの行を消し、そのユーザー名を auth_retired_login_ids に控える
+// （別の人があとから同じ名前で登録して、なりすませないように）。以前のメールアドレスのアカウントは控えない
+// （"@" を含む名前は新しく登録できないので要らず、メールアドレスを残さないため）。
+func deleteLocalUser(ctx context.Context, userID uuid.UUID) error {
+	tx, err := dbAuth.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	var loginID string
+	err = tx.QueryRow(ctx, "DELETE FROM users WHERE id = $1 AND provider = 'local' RETURNING email", userID).Scan(&loginID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(loginID, "@") {
+		if _, err := tx.Exec(ctx, "INSERT INTO auth_retired_login_ids (login_id) VALUES ($1) ON CONFLICT DO NOTHING", loginID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// registerHandler: POST /api/auth/register {username, password, display_name?, adminCode?}
+// username はログインに使うユーザー名、display_name は画面に出す名前（省略したらユーザー名と同じ）。
 // 成功すればそのままログインした状態にして 201 {token} を返す。
 func registerHandler(c *gin.Context) {
 	var req struct {
-		Email     string `json:"email"`
-		Password  string `json:"password"`
-		Username  string `json:"username"`
-		AdminCode string `json:"adminCode"`
+		Username    string `json:"username"`
+		Password    string `json:"password"`
+		DisplayName string `json:"display_name"`
+		AdminCode   string `json:"adminCode"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "入力の形式が正しくありません。"})
@@ -188,23 +214,23 @@ func registerHandler(c *gin.Context) {
 
 	wantsAdmin := req.AdminCode != ""
 	if !wantsAdmin && !localRegistrationEnabled() {
-		c.JSON(http.StatusForbidden, gin.H{"error": "メールアドレスでの登録は今は受け付けていません。"})
+		c.JSON(http.StatusForbidden, gin.H{"error": "ユーザー名での登録は今は受け付けていません。"})
 		return
 	}
 
-	email := normalizeEmail(req.Email)
-	if !validEmail(email) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "メールアドレスの形が正しくありません。"})
-		return
-	}
-	if msg := passwordProblem(req.Password, email); msg != "" {
+	// 予約された名前（admin など）は、管理者コードが合ったときだけ使える（コードの照合はあとでする）
+	loginID := normalizeLoginID(req.Username)
+	if msg := loginIDProblem(loginID, wantsAdmin); msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
-	username := strings.TrimSpace(req.Username)
-	if username == "" && wantsAdmin {
-		// 管理者は今までどおり、省略したらメールアドレスのローカル部にする（プロフィール画面で変えられる）
-		username = strings.SplitN(email, "@", 2)[0]
+	if msg := passwordProblem(req.Password, loginID); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return
+	}
+	username := strings.TrimSpace(req.DisplayName)
+	if username == "" {
+		username = loginID
 	}
 	if msg := usernameProblem(username); msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
@@ -247,14 +273,17 @@ func registerHandler(c *gin.Context) {
 		return
 	}
 
-	// 同じメールアドレスのローカルアカウントがあれば、UNIQUE(provider, email) で何も入らない（行が返らない）
+	// ユーザー名は email の列に入れる（ファイルの先頭のコメント）。同じ名前があれば UNIQUE(provider, email) で
+	// 何も入らない（行が返らない）。削除したアカウントの名前（auth_retired_login_ids）も使えない
 	var createdAt time.Time
 	err = dbAuth.QueryRow(c.Request.Context(),
 		`INSERT INTO users (id, username, email, password_hash, provider, is_admin, status)
-		 VALUES ($1, $2, $3, $4, 'local', $5, 'active') ON CONFLICT DO NOTHING RETURNING created_at`,
-		newID, username, email, string(hashedPassword), isAdmin).Scan(&createdAt)
+		 SELECT $1, $2, $3::text, $4, 'local', $5, 'active'
+		  WHERE NOT EXISTS (SELECT 1 FROM auth_retired_login_ids WHERE login_id = $3::text)
+		 ON CONFLICT DO NOTHING RETURNING created_at`,
+		newID, username, loginID, string(hashedPassword), isAdmin).Scan(&createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		c.JSON(http.StatusConflict, gin.H{"error": "このメールアドレスはもう登録されています。"})
+		c.JSON(http.StatusConflict, gin.H{"error": "このユーザー名はもう使われています。別の名前にしてください。"})
 		return
 	}
 	if err != nil {
@@ -271,28 +300,33 @@ func registerHandler(c *gin.Context) {
 	respondWithLogin(c, http.StatusCreated, sessionUser{ID: newID, Username: username, IsAdmin: isAdmin, CreatedAt: createdAt}, gin.H{"userID": newID.String()})
 }
 
-// loginHandler: POST /api/auth/login {email, password}
+// loginHandler: POST /api/auth/login {username, password}
+// username にはユーザー名か、以前に登録したメールアドレスを入れる（古い画面のため "email" でも受け付ける）。
 // → 200 {token, must_change_password}、二段階認証が有効なら 200 {mfa_required: true, mfa_token}
 func loginHandler(c *gin.Context) {
 	var req struct {
-		Email    string `json:"email" binding:"required"`
-		Password string `json:"password" binding:"required"`
+		Username string `json:"username"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "メールアドレスとパスワードを入れてください。"})
+	if err := c.ShouldBindJSON(&req); err != nil || (req.Username == "" && req.Email == "") || req.Password == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ユーザー名とパスワードを入れてください。"})
 		return
 	}
-	email := normalizeEmail(req.Email)
+	if req.Username == "" {
+		req.Username = req.Email
+	}
+	loginID := normalizeLoginID(req.Username)
 
 	// 0. 同じアカウントへのログインの失敗が続いていたら、しばらく受け付けない（パスワードの総当たり対策）
-	if blocked, retry := loginLockedOut(c.Request.Context(), email); blocked {
+	if blocked, retry := loginLockedOut(c.Request.Context(), loginID); blocked {
 		respondLockedOut(c, retry)
 		return
 	}
 
-	// 1. メールアドレスでローカルアカウントを検索する（password_hash は NULL の可能性があるため NullString で受ける）
+	// 1. ユーザー名でローカルアカウントを検索する（password_hash は NULL の可能性があるため NullString で受ける）
 	//    DB に渡せない文字列（NUL・壊れた UTF-8 など）は問い合わせず「いない」と同じに扱う
-	//    （ここで validEmail を使うと、規則を厳しくする前に登録した人がログインできなくなるので使わない）
+	//    （loginIDProblem は使わない。以前のメールアドレスのアカウントもログインできるように）
 	var (
 		userID       uuid.UUID
 		username     sql.NullString
@@ -302,9 +336,9 @@ func loginHandler(c *gin.Context) {
 		createdAt    time.Time
 	)
 	err := pgx.ErrNoRows
-	if lookupableEmail(email) {
+	if lookupableLoginID(loginID) {
 		err = dbAuth.QueryRow(c.Request.Context(),
-			"SELECT id, username, password_hash, COALESCE(is_admin, FALSE), status, created_at FROM users WHERE email = $1 AND provider = 'local'", email).
+			"SELECT id, username, password_hash, COALESCE(is_admin, FALSE), status, created_at FROM users WHERE email = $1 AND provider = 'local'", loginID).
 			Scan(&userID, &username, &passwordHash, &isAdmin, &status, &createdAt)
 	}
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -321,14 +355,14 @@ func loginHandler(c *gin.Context) {
 	}
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil || err != nil || passwordHash.String == "" ||
 		len(req.Password) > maxPasswordBytes {
-		recordLoginFailure(c.Request.Context(), email)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "メールアドレスかパスワードが違います。"})
+		recordLoginFailure(c.Request.Context(), loginID)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "ユーザー名かパスワードが違います。"})
 		return
 	}
 
 	// 削除済み・無効なアカウントはログインさせない（パスワード照合後に判定し、存在の有無を漏らさない）
 	if !isLoginAllowedStatus(status) {
-		c.JSON(http.StatusForbidden, gin.H{"error": "Account is disabled"})
+		c.JSON(http.StatusForbidden, gin.H{"error": "このアカウントは使えません（削除済みか、止められています）。"})
 		return
 	}
 
@@ -340,7 +374,7 @@ func loginHandler(c *gin.Context) {
 		return
 	}
 	if enabled {
-		token, err := createMFAChallenge(c.Request.Context(), userID, email)
+		token, err := createMFAChallenge(c.Request.Context(), userID, loginID)
 		if err != nil {
 			log.Printf("ERROR: create mfa challenge: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "ログインの処理に失敗しました。"})
@@ -350,7 +384,7 @@ func loginHandler(c *gin.Context) {
 		return
 	}
 
-	clearLoginFailures(c.Request.Context(), email)
+	clearLoginFailures(c.Request.Context(), loginID)
 	respondWithLogin(c, http.StatusOK, sessionUser{ID: userID, Username: username.String, IsAdmin: isAdmin, CreatedAt: createdAt}, nil)
 }
 
@@ -375,19 +409,19 @@ func respondLockedOut(c *gin.Context, retry time.Duration) {
 	c.JSON(http.StatusTooManyRequests, gin.H{"error": fmt.Sprintf("ログインの失敗が続いたため、このアカウントには %d 分ほどログインできません。", int((retry+time.Minute-1)/time.Minute))})
 }
 
-// checkCurrentPassword はログイン中のローカルアカウントのパスワードを確かめ、メールアドレスと今のハッシュを返す。
+// checkCurrentPassword はログイン中のローカルアカウントのパスワードを確かめ、ユーザー名（以前のアカウントはメールアドレス）と今のハッシュを返す。
 // 間違いはログインの失敗と同じく数え、続けばロックする。ok=false のときはレスポンスを書き終えている。
 // 間違いは 400 で返す（401 にすると、フロントエンドが「ログインが切れた」と見なして送り直してしまう）。
-func checkCurrentPassword(c *gin.Context, userID uuid.UUID, password string) (email string, ok bool) {
-	email, _, ok = checkCurrentPasswordHash(c, userID, password)
-	return email, ok
+func checkCurrentPassword(c *gin.Context, userID uuid.UUID, password string) (loginID string, ok bool) {
+	loginID, _, ok = checkCurrentPasswordHash(c, userID, password)
+	return loginID, ok
 }
 
-func checkCurrentPasswordHash(c *gin.Context, userID uuid.UUID, password string) (email, currentHash string, ok bool) {
+func checkCurrentPasswordHash(c *gin.Context, userID uuid.UUID, password string) (loginID, currentHash string, ok bool) {
 	ctx := c.Request.Context()
 	var provider string
 	var hash sql.NullString
-	err := dbAuth.QueryRow(ctx, "SELECT email, provider, password_hash FROM users WHERE id = $1", userID).Scan(&email, &provider, &hash)
+	err := dbAuth.QueryRow(ctx, "SELECT email, provider, password_hash FROM users WHERE id = $1", userID).Scan(&loginID, &provider, &hash)
 	if err != nil {
 		log.Printf("ERROR: read user for password check: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
@@ -397,16 +431,16 @@ func checkCurrentPasswordHash(c *gin.Context, userID uuid.UUID, password string)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Google でログインするアカウントでは使えません。"})
 		return "", "", false
 	}
-	if blocked, retry := loginLockedOut(ctx, email); blocked {
+	if blocked, retry := loginLockedOut(ctx, loginID); blocked {
 		respondLockedOut(c, retry)
 		return "", "", false
 	}
 	if bcrypt.CompareHashAndPassword([]byte(hash.String), []byte(password)) != nil {
-		recordLoginFailure(ctx, email)
+		recordLoginFailure(ctx, loginID)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "今のパスワードが違います。"})
 		return "", "", false
 	}
-	return email, hash.String, true
+	return loginID, hash.String, true
 }
 
 // changePasswordHandler: POST /api/auth/password {current_password, new_password}
@@ -421,11 +455,11 @@ func changePasswordHandler(c *gin.Context) {
 		return
 	}
 	userID := c.MustGet("userUUID").(uuid.UUID)
-	email, oldHash, ok := checkCurrentPasswordHash(c, userID, req.CurrentPassword)
+	loginID, oldHash, ok := checkCurrentPasswordHash(c, userID, req.CurrentPassword)
 	if !ok {
 		return
 	}
-	if msg := passwordProblem(req.NewPassword, email); msg != "" {
+	if msg := passwordProblem(req.NewPassword, loginID); msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
@@ -447,7 +481,7 @@ func changePasswordHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "パスワードを変えられませんでした。"})
 		return
 	}
-	clearLoginFailures(ctx, email)
+	clearLoginFailures(ctx, loginID)
 	current, _ := currentSessionID(c)
 	n, err := revokeSessions(ctx, "user_id = $1 AND id <> $2", userID, current)
 	if err != nil {
@@ -529,7 +563,7 @@ func randomFromAlphabet(alphabet string, n int) (string, error) {
 const recentLoginWindow = 10 * time.Minute
 
 // reauthenticate は大事な操作の前に、本人かどうかを確かめ直す。ok=false のときはレスポンスを書き終えている。
-//   - メール登録のアカウント: 今のパスワード（二段階認証が有効なら 6 桁のコードか予備コードも）
+//   - ユーザー名で登録したアカウント（provider=local）: 今のパスワード（二段階認証が有効なら 6 桁のコードか予備コードも）
 //   - Google のアカウント: この端末で recentLoginWindow 以内にログインし直したこと
 func reauthenticate(c *gin.Context, userID uuid.UUID, password, code string) bool {
 	ctx := c.Request.Context()
@@ -554,7 +588,7 @@ func reauthenticate(c *gin.Context, userID uuid.UUID, password, code string) boo
 		c.JSON(http.StatusBadRequest, gin.H{"error": "あなたのパスワードを入れてください。"})
 		return false
 	}
-	email, ok := checkCurrentPassword(c, userID, password)
+	loginID, ok := checkCurrentPassword(c, userID, password)
 	if !ok {
 		return false
 	}
@@ -577,7 +611,7 @@ func reauthenticate(c *gin.Context, userID uuid.UUID, password, code string) boo
 		return false
 	}
 	if !ok {
-		recordLoginFailure(ctx, email)
+		recordLoginFailure(ctx, loginID)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "コードが合いません。", "mfa_required": true})
 		return false
 	}
@@ -594,13 +628,17 @@ func adminTempPasswordHandler(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Email         string `json:"email"`
+		Username      string `json:"username"`
+		Email         string `json:"email"` // 古い画面のため
 		ResetMFA      bool   `json:"reset_mfa"`
 		AdminPassword string `json:"admin_password"`
 		AdminCode     string `json:"admin_code"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Email) == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "メールアドレスを入れてください。"})
+	if err := c.ShouldBindJSON(&req); err == nil && strings.TrimSpace(req.Username) == "" {
+		req.Username = req.Email
+	}
+	if strings.TrimSpace(req.Username) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "その人のユーザー名を入れてください。"})
 		return
 	}
 	adminID := c.MustGet("userUUID").(uuid.UUID)
@@ -608,13 +646,17 @@ func adminTempPasswordHandler(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	email := normalizeEmail(req.Email)
+	loginID := normalizeLoginID(req.Username)
+	if !lookupableLoginID(loginID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "そのユーザー名のアカウントはありません（Google でログインする人には出せません）。"})
+		return
+	}
 	var target uuid.UUID
 	var status string
 	var targetAdmin bool
-	err := dbAuth.QueryRow(ctx, "SELECT id, status, COALESCE(is_admin, FALSE) FROM users WHERE email = $1 AND provider = 'local'", email).Scan(&target, &status, &targetAdmin)
+	err := dbAuth.QueryRow(ctx, "SELECT id, status, COALESCE(is_admin, FALSE) FROM users WHERE email = $1 AND provider = 'local'", loginID).Scan(&target, &status, &targetAdmin)
 	if errors.Is(err, pgx.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "そのメールアドレスのアカウント（メール登録）はありません。"})
+		c.JSON(http.StatusNotFound, gin.H{"error": "そのユーザー名のアカウントはありません（Google でログインする人には出せません）。"})
 		return
 	}
 	if err != nil {
@@ -655,7 +697,7 @@ func adminTempPasswordHandler(c *gin.Context) {
 			return
 		}
 	}
-	clearLoginFailures(ctx, email)
+	clearLoginFailures(ctx, loginID)
 	log.Printf("WARN: admin %s issued a temporary password for %s (reset_mfa=%v)", c.GetString("userID"), target, req.ResetMFA)
-	c.JSON(http.StatusOK, gin.H{"temp_password": temp, "mfa_reset": req.ResetMFA})
+	c.JSON(http.StatusOK, gin.H{"temp_password": temp, "mfa_reset": req.ResetMFA, "username": loginID})
 }

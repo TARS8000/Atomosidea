@@ -6,7 +6,7 @@ import { Container, TextField, Button, Typography, Box, Alert, CircularProgress,
 import ImageCropperModal from '../components/ImageCropperModal';
 
 /**
- * ログイン中ユーザーのプロフィール（ユーザー名・自己紹介・アイコン・背景画像）を編集するページ。
+ * ログイン中ユーザーのプロフィール（表示名・自己紹介・アイコン・背景画像）を編集するページ。
  * 画像は選択後にトリミングモーダルで切り抜き、送信時に SFSP のセキュリティスキャンを経て保存される。
  */
 const EditProfilePage = () => {
@@ -129,7 +129,7 @@ const EditProfilePage = () => {
     const controller = new AbortController();
 
     try {
-      // 1. ユーザー名と自己紹介を更新する
+      // 1. 表示名と自己紹介を更新する
       await axios.put('/api/profile', { username, bio }, {
         headers: { Authorization: `Bearer ${token}` },
         signal: controller.signal,
@@ -251,7 +251,7 @@ const EditProfilePage = () => {
           </Box>
         </Box>
         <TextField
-          label="ユーザー名"
+          label="表示名（ほかの人に見える名前）"
           fullWidth
           required
           value={username}

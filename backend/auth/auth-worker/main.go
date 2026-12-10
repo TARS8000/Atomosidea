@@ -349,7 +349,7 @@ func main() {
 		log.Println("WARNING: MFA_ENCRYPTION_KEY is not set (or shorter than 32 chars); two-factor authentication is disabled.")
 	}
 	if localRegistrationEnabled() {
-		log.Println("INFO: local (email + password) registration is enabled for everyone.")
+		log.Println("INFO: local (username + password) registration is enabled for everyone.")
 	}
 
 	// 6. 用途別の MinIO クライアントを初期化する
@@ -913,10 +913,10 @@ func deleteAccountHandler(c *gin.Context) {
 	}
 
 	// --- 最後に auth-db のユーザーレコードを処理する ---
-	// ローカルアカウントは行ごと削除する。Google アカウントは行を残して status を 'deleted_data' にし、
+	// ローカルアカウントは行ごと削除する（ユーザー名は使い回されないよう控える）。Google アカウントは行を残して status を 'deleted_data' にし、
 	// ユーザー名と Google 名を消す（以後の Google ログインは isLoginAllowedStatus で拒否される）
 	if provider == "local" {
-		_, err = dbAuth.Exec(ctx, "DELETE FROM users WHERE id = $1", userID)
+		err = deleteLocalUser(ctx, userID)
 		if err != nil {
 			log.Printf("Error deleting local user account from auth-db: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "アカウントの削除に失敗しました。", "cleanupErrors": cleanupErrors})
@@ -996,9 +996,18 @@ func getMeHandler(c *gin.Context) {
 	if username.Valid {
 		usernameValue = username.String
 	}
+	// ローカルのアカウントの email の列はユーザー名（account.go の先頭のコメント）。メールアドレスのときだけ email として返す
+	loginID, emailValue := "", email
+	if provider == "local" {
+		loginID = email
+		if !strings.Contains(email, "@") {
+			emailValue = ""
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"id":       userID.(uuid.UUID).String(),
-		"email":    email,
+		"email":    emailValue,
+		"login_id": loginID,
 		"username": usernameValue,
 		"provider": provider,
 		"isAdmin":  isAdmin,
@@ -1093,7 +1102,7 @@ func getGoogleUserData(parent context.Context, code string) (*googleUserInfo, er
 // ---- ログインの失敗が続いたアカウントのロック（パスワードの総当たり対策） ----
 // nginx の制限は接続元 IP ごとなので、IP を変えながら 1 つのアカウントを狙う攻撃はここで止める。
 // LOGIN_MAX_FAILURES 回（既定 10）失敗すると、最初の失敗から LOGIN_LOCKOUT_MINUTES 分（既定 15）は受け付けない。
-// Redis に届かないときは判定せずに通す。キーはメールアドレスそのものではなくハッシュにする
+// Redis に届かないときはロック中と同じに扱う（受け付けない）。キーはユーザー名そのものではなくハッシュにする
 
 func loginFailureKey(email string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
