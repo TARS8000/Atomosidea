@@ -596,8 +596,15 @@ func processStaticSiteJob(siteID string, ev event.ScanCompletionEvent) error {
 
 	// 7. DB ステータスを 'public' に更新（エントリポイントは常に "index.html"）
 	entryPointPath := "index.html"
-	if _, err = db.Exec("UPDATE static_sites SET status = 'public', entry_point_path = $1, processing_details = NULL WHERE id = $2", entryPointPath, siteID); err != nil {
+	res, err := db.Exec("UPDATE static_sites SET status = 'public', entry_point_path = $1, processing_details = NULL WHERE id = $2", entryPointPath, siteID)
+	if err != nil {
 		return fail("error", fmt.Sprintf("Failed to update static site status to public: %v", err))
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		// 処理中にサイト（またはアカウント）が削除された。上げたファイルを片付けて終える
+		// （削除側は行を先に消してからファイルを消すので、その後で上げたファイルはここで消す。元ファイルは下で消す）
+		logger.Infof("%s Static site was deleted during processing; removing uploaded files", logPrefix)
+		removeSitePrefix(ctx, siteID)
 	}
 
 	// 8. 本番化成功後に SFSP MinIO (clean-files) からファイルを削除（失敗しても警告のみ）

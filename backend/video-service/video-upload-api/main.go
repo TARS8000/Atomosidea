@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/atmosidea/shared/accountdeletion"
 	"github.com/atmosidea/shared/config"
 	"github.com/atmosidea/shared/event"
 	"github.com/atmosidea/shared/queue"
@@ -693,6 +694,21 @@ func uploadHandler(c *gin.Context) {
 		return
 	}
 
+	// 削除中・削除済みのアカウントからのアップロード（削除の前に認証を通り、削除の後に行を作った）なら、
+	// 作った行を消して断る。元ファイルは SFSP の片付けが消す（accountdeletion パッケージの説明を参照）。
+	if deleting, err := accountdeletion.IsDeleting(context.Background(), queue.RedisClient, uploaderUUID.String()); err != nil || deleting {
+		if _, delErr := db.Exec(context.Background(), "DELETE FROM videos WHERE id = $1", videoID); delErr != nil {
+			logger.Errorf("[VideoID: %s] Failed to delete video record of deleted account: %v", videoID, delErr)
+		}
+		if err != nil {
+			logger.Errorf("Redis error checking account deletion: %v", err)
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Failed to verify account"})
+			return
+		}
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "This account has been deleted"})
+		return
+	}
+
 	// 10. 既存クリーンファイルの場合はスキャンが走らない想定のため、完了イベントをこちらで作り直して
 	// キューに積み、videoWorker に変換させる。積めなかった場合はログのみで、応答は成功のまま返す。
 	if videoStatus == StatusProcessing {
@@ -878,6 +894,31 @@ func cleanupDeletedVideo(videoID string) {
 	logger.Infof("[VideoID: %s] Video was deleted during processing; removed its converted output.", videoID)
 }
 
+// videoDeletedPollInterval は変換中の動画の行がまだあるかを確かめる間隔。
+var videoDeletedPollInterval = 10 * time.Second
+
+// watchVideoDeleted は jobCtx が終わるまで、動画の行が消えていないかを一定間隔で確かめ、消えていれば cancel を呼ぶ。
+// DB に問い合わせられないときは止めない（消えたと確かめられたときだけ止める）。
+func watchVideoDeleted(jobCtx context.Context, videoID string, cancel context.CancelFunc) {
+	ticker := time.NewTicker(videoDeletedPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-jobCtx.Done():
+			return
+		case <-ticker.C:
+			ctx, done := context.WithTimeout(jobCtx, 5*time.Second)
+			exists, err := videoExists(ctx, videoID)
+			done()
+			if err == nil && !exists {
+				logger.Infof("[VideoID: %s] Video record disappeared during processing; cancelling the job", videoID)
+				cancel()
+				return
+			}
+		}
+	}
+}
+
 // processVideoAsync はクリーンな動画をダウンロードして HLS に変換し、MinIO へ展開する。
 // 戻り値は「DB が終端状態になった（または動画が削除済み）ためイベントを Ack してよいか」。
 func processVideoAsync(videoID, fileIDStr, filename string) bool {
@@ -905,6 +946,10 @@ func processVideoAsync(videoID, fileIDStr, filename string) bool {
 		logger.Errorf("[VideoID: %s] Processing failed: %s", videoID, details)
 		return updateVideoStatus(bg, videoID, StatusError, details) == nil
 	}
+
+	// 処理中に行が消えたら（アカウント削除など、この API を通らない削除も含む）変換を止める。
+	// 動画 1 本の削除はすぐ止める（cancelJob）が、アカウント削除は別のサービスから行を消すだけなので、ここで気づく。
+	go watchVideoDeleted(jobCtx, videoID, cancel)
 
 	// 1. ffmpeg の同時実行枠を確保する（待機中に削除されたら後始末して終える）
 	_ = updateVideoStatus(bg, videoID, StatusProcessing, "動画変換の順番待ち...")

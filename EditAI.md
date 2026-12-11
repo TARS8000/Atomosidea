@@ -451,6 +451,7 @@ MinIO は **1 インスタンス**（`atmosidea-minio`、`minio:9000`）。デ�
 | `sfsp:completed:<target>` | List | sfsp-worker（LPUSH） | 各サービス（`DequeueReliable`） |
 | `<queue>:processing` | List | `DequeueReliable`（BRPOPLPUSH） | `Ack`（LREM）、`RecoverProcessing`（起動時に元のキューへ戻す） |
 | `sfsp:scan_queue:dead` | List | sfsp-worker（5 回失敗し、`failed` の確定もできなかったジョブ） | 手動確認用 |
+| `account_deleting:<ユーザー ID>` | String（TTL 24 時間） | auth-service（アカウント削除の最初。アカウントを消せなかったら外す） | video / game / static-site の upload-api（投稿の行を作った直後に確認し、付いていれば行を消して 401。Redis に届かなければ 503）。キーの形は `backend/shared/accountdeletion` |
 | `blocklist:<jti>` | String（TTL = JWT の残り有効期限） | auth-service（ログアウト、セッションの削除、パスワード変更・仮パスワードで切ったセッション、アカウント削除） | JWT を検証する全サービスの `authMiddleware` |
 | `sess_jti:<セッション ID>` | セッションで出したアクセストークンの jti の控え（トークンが切れるころに消える） | auth-service（ログイン・更新のたび） | auth-service（セッションを消すとき、全部 `blocklist:` へ） |
 | `oauth_code:<code>` | String（TTL 60 秒。中身はユーザー ID） | auth-service（Google コールバック） | auth-service `POST /api/auth/oauth/exchange`（GETDEL で 1 回だけ） |
@@ -578,6 +579,9 @@ SFSP（`backend/security/sfsp/`）も shared を使う（`go.mod` に `replace g
 ### 8.8. アカウント削除
 
 `DELETE /api/auth/me` → ローカルアカウントは物理削除、Google アカウントは `deleted_data` として扱い、app-db の投稿・MinIO（`user-profiles` / `games` / `static-sites` / `videos` の `<id>/` と `thumbnails/<id>`）を削除する。さらに `X-Internal-Key` 付きで次を呼ぶ。
+- 最初に Redis に `account_deleting:<ユーザー ID>`（24 時間）を付ける。付けられなければ何も消さずに 503。削除の前に認証を通ったアップロードが削除の後に投稿の行を作っても、各 upload-api がこの印を見て行を消し 401 を返す（`backend/shared/accountdeletion`）。auth-db の更新に失敗してアカウントが残るときは印を外す。
+- 投稿は「app-db の行 → MinIO のファイル」の順に消す（動画 1 本の削除と同じ）。処理中のワーカーは行が消えたことに気づいて自分の出力を片付ける：video-upload-api は変換中も 10 秒ごとに行を確かめ、消えていれば ffmpeg を止めて片付ける。game-worker / static-site-worker は公開の UPDATE が 0 行なら上げたファイルを消す。
+- 元ファイル（SFSP の `clean-files`）は 8.9 の片付けで消える。
 - profile-service `DELETE /internal/users/:userId` → profile-db の行と icon / background を削除。
 - team-service `DELETE /internal/users/:userId` → メンバー情報・加入申請・本人のチーム投稿を削除。唯一の owner だったチームは、最もロールが強く最も早く参加したメンバーに移譲し、誰もいなければチームごと削除。
 - どこかが失敗しても残りは続け、200 `{"message","cleanupErrors":[...]}` で失敗箇所を返す。使用中のトークンの jti はブロックリストに入れる。
@@ -585,7 +589,12 @@ SFSP（`backend/security/sfsp/`）も shared を使う（`go.mod` に `replace g
 
 ### 8.9. SFSP のクリーンアップ
 
-sfsp-worker は 30 秒ごとに app-db を見て、`public` になったコンテンツの `clean-files` オブジェクトを削除し、`scan_jobs.is_cleaned_up` を立てる（`profile` は対象外）。
+sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100 件（毎回ランダムに。消せないジョブが先頭に溜まって他を止めないように）選び、app-db を見て次の場合に `clean-files` のオブジェクトを削除し、`scan_jobs.is_cleaned_up` を立てる（`cleanupAction`）。
+- `public` になった → すぐ消す。
+- 検査中・変換中（`scanning` / `processing`）→ 消さない。
+- 行が無い（公開前に投稿やアカウントが消された、差し替え済みのサムネイル）・失敗で止まった（`error` / `failed` / `quarantined` など）→ スキャンが終わってから 1 時間経てば消す。
+- `profile`（app-db に行が無い。profile-service はスキャン後すぐ公開用バケットへ写す）→ 24 時間経てば消す。
+- 知らない `target_service` → 消さない。
 
 ---
 

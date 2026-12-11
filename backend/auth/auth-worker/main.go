@@ -779,8 +779,16 @@ func queryIDs(ctx context.Context, query string, args ...interface{}) ([]string,
 	return ids, rows.Err()
 }
 
+// accountDeletingTTL は「削除中」の印を残す時間。削除の前に認証を通ったアップロードの最後のリクエストが
+// 終わるまで残っていればよい（大きなファイルの送信やスキャンへの転送を見て長めにとる）。
+const accountDeletingTTL = 24 * time.Hour
+
+// accountDeletingKey は「このアカウントは削除中・削除済み」の印の Redis キーを返す。
+// 各アップロード API が読む shared/accountdeletion の Key と同じ形にすること。
+func accountDeletingKey(userID string) string { return "account_deleting:" + userID }
+
 // deleteAccountHandler は DELETE /api/auth/me を処理し、ログイン中ユーザーのアカウントと関連データを削除する。
-// profile-service / team-service のデータ、MinIO 上のファイル、app-db の行を順に削除し、
+// 「削除中」の印を付けてから、profile-service / team-service のデータ、投稿（app-db の行 → MinIO 上のファイルの順）を削除し、
 // 最後に auth-db のユーザーを処理する（ローカルは行を削除、Google は status を 'deleted_data' にして個人情報を消す）。
 // 途中の後始末が失敗しても処理は続け、失敗した項目名を cleanupErrors としてレスポンスに含める。
 func deleteAccountHandler(c *gin.Context) {
@@ -809,6 +817,22 @@ func deleteAccountHandler(c *gin.Context) {
 		return
 	}
 
+	// 投稿を消し始める前に「削除中」の印を付ける。削除の前に認証を通ったアップロードが、
+	// 削除の後に投稿の行を作っても、アップロード API がこの印を見て自分で消す（shared/accountdeletion）。
+	// 印を付けられなければ何も消さずに断る（付けないまま消すと、その隙間の投稿が残りうる）。
+	deletingKey := accountDeletingKey(userID.String())
+	if err := redisClient.Set(ctx, deletingKey, "1", accountDeletingTTL).Err(); err != nil {
+		log.Printf("Error marking account %s as deleting: %v", userID, err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "アカウントの削除を始められませんでした。時間をおいてやり直してください。"})
+		return
+	}
+	// アカウント自体を消せなかったとき（アカウントは残る）は印を外し、投稿できる状態に戻す
+	unmark := func() {
+		if err := redisClient.Del(context.Background(), deletingKey).Err(); err != nil {
+			log.Printf("Warning: failed to clear deleting mark for %s: %v", userID, err)
+		}
+	}
+
 	// 失敗した後始末の項目（レスポンスの cleanupErrors に入れる。詳細はログのみ）
 	cleanupErrors := []string{}
 	fail := func(step string, err error) {
@@ -835,31 +859,35 @@ func deleteAccountHandler(c *gin.Context) {
 		}
 	}
 
-	// --- ゲーム: MinIO の games/<id>/ と thumbnails/<id> を消してから app-db の行を削除する ---
+	// 投稿は「行を先に消す → ファイル」の順にする（動画 1 本の削除と同じ）。処理中のワーカーは行が消えたことに
+	// 気づいて自分の出力を片付けるので、ファイルを先に消すと、その後でワーカーが上げたファイルが残ることがある。
+
+	// --- ゲーム: app-db の行を削除してから MinIO の games/<id>/ と thumbnails/<id> を消す ---
 	gameIDs, err := queryIDs(ctx, "SELECT id::text FROM games WHERE user_id = $1", userID)
 	if err != nil {
 		fail("games", err)
 	}
 	for _, gameID := range gameIDs {
+		if _, err := dbApp.Exec(ctx, "DELETE FROM games WHERE id = $1", gameID); err != nil {
+			fail("game-record:"+gameID, err)
+		}
 		if err := removeObjectsWithPrefix(ctx, minioClientGame, gameBucketName, gameID+"/"); err != nil {
 			fail("game:"+gameID, err)
 		}
 		if err := minioClientGame.RemoveObject(ctx, gameBucketName, "thumbnails/"+gameID, minio.RemoveObjectOptions{}); err != nil {
 			fail("game-thumbnail:"+gameID, err)
 		}
-		if _, err := dbApp.Exec(ctx, "DELETE FROM games WHERE id = $1", gameID); err != nil {
-			fail("game-record:"+gameID, err)
-		}
 	}
 
-	// --- 静的サイト: MinIO の static-sites/<id>/ とサムネイル（thumbnail_url から求める）を消してから app-db の行を削除する ---
+	// --- 静的サイト: app-db の行を削除してから MinIO の static-sites/<id>/ とサムネイル（消した行の thumbnail_url から求める）を消す ---
 	// siteRow は削除対象の静的サイトの ID とサムネイル URL を保持する。
 	type siteRow struct {
 		id        string
 		thumbnail sql.NullString
 	}
+	// 行を消すときに thumbnail_url を受け取る（先に一覧した値だと、その後でワーカーが差し替えた新しいサムネイルを取りこぼす）
 	sites := []siteRow{}
-	if rows, err := dbApp.Query(ctx, "SELECT id::text, thumbnail_url FROM static_sites WHERE user_id = $1", userID); err != nil {
+	if rows, err := dbApp.Query(ctx, "DELETE FROM static_sites WHERE user_id = $1 RETURNING id::text, thumbnail_url", userID); err != nil {
 		fail("static-sites", err)
 	} else {
 		for rows.Next() {
@@ -871,6 +899,9 @@ func deleteAccountHandler(c *gin.Context) {
 			sites = append(sites, s)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			fail("static-sites", err)
+		}
 	}
 	for _, site := range sites {
 		if err := removeObjectsWithPrefix(ctx, minioClientStaticSite, staticSiteBucketName, site.id+"/"); err != nil {
@@ -885,18 +916,19 @@ func deleteAccountHandler(c *gin.Context) {
 				}
 			}
 		}
-		if _, err := dbApp.Exec(ctx, "DELETE FROM static_sites WHERE id = $1", site.id); err != nil {
-			fail("static-site-record:"+site.id, err)
-		}
 	}
 
-	// --- 動画: MinIO の videos/<id>/（HLS）と thumbnails/<id> を消してから app-db の行を削除する ---
+	// --- 動画: app-db の行を削除してから MinIO の videos/<id>/（HLS）と thumbnails/<id> を消す ---
+	// 変換中の動画は、video-upload-api が行の消えたことに気づいて変換を止め、上げたファイルを片付ける。
 	// 動画用 MinIO クライアントが未設定の場合はファイル削除を失敗扱いにし、DB の行だけ削除する
 	videoIDs, err := queryIDs(ctx, "SELECT id::text FROM videos WHERE uploader_id = $1", userID)
 	if err != nil {
 		fail("videos", err)
 	}
 	for _, videoID := range videoIDs {
+		if _, err := dbApp.Exec(ctx, "DELETE FROM videos WHERE id = $1", videoID); err != nil {
+			fail("video-record:"+videoID, err)
+		}
 		if minioClientVideo == nil {
 			fail("video:"+videoID, errors.New("video MinIO credentials are not configured"))
 		} else {
@@ -907,9 +939,6 @@ func deleteAccountHandler(c *gin.Context) {
 				fail("video-thumbnail:"+videoID, err)
 			}
 		}
-		if _, err := dbApp.Exec(ctx, "DELETE FROM videos WHERE id = $1", videoID); err != nil {
-			fail("video-record:"+videoID, err)
-		}
 	}
 
 	// --- 最後に auth-db のユーザーレコードを処理する ---
@@ -919,6 +948,7 @@ func deleteAccountHandler(c *gin.Context) {
 		err = deleteLocalUser(ctx, userID)
 		if err != nil {
 			log.Printf("Error deleting local user account from auth-db: %v", err)
+			unmark()
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "アカウントの削除に失敗しました。", "cleanupErrors": cleanupErrors})
 			return
 		}
@@ -926,6 +956,7 @@ func deleteAccountHandler(c *gin.Context) {
 		_, err = dbAuth.Exec(ctx, "UPDATE users SET status = 'deleted_data', username = NULL, google_name = NULL WHERE id = $1", userID)
 		if err != nil {
 			log.Printf("Error updating Google user status after data deletion: %v", err)
+			unmark()
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "アカウントデータの削除に失敗しました。", "cleanupErrors": cleanupErrors})
 			return
 		}

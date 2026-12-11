@@ -392,8 +392,16 @@ func processGame(ctx context.Context, event *event.ScanCompletionEvent) error {
 
 	// 10. URL と解像度を保存して公開状態にする
 	logger.Infof("[GameID: %s] Updating game status in DB to 'public'...", gameID)
-	if err := updateGameStatusWithResolution(ctx, gameID, "public", gameURL, nativeWidth, nativeHeight); err != nil {
+	published, err := updateGameStatusWithResolution(ctx, gameID, "public", gameURL, nativeWidth, nativeHeight)
+	if err != nil {
 		return fmt.Errorf("CRITICAL: failed to update DB status to public for game %s: %w", gameID, err)
+	}
+	if !published {
+		// 処理中にゲーム（またはアカウント）が削除された。上げたファイルを片付けて終える
+		// （削除側は行を先に消してからファイルを消すので、その後で上げたファイルはここで消す）
+		logger.Infof("[GameID: %s] Game was deleted during processing; removing uploaded files", gameID)
+		removeGamePrefix(ctx, gameID)
+		return nil
 	}
 
 	logger.Infof("[GameID: %s] Processing complete. Game is now public.", gameID)
@@ -481,9 +489,22 @@ func processGameThumbnail(ctx context.Context, event *event.ScanCompletionEvent)
 
 	// 7. URL を保存し、同時にジョブ ID を NULL に戻す（別の新しいジョブが入っていれば更新しない）
 	thumbnailURL := fmt.Sprintf("/games/%s", thumbnailObjectName)
-	_, err = db.Exec(ctx, "UPDATE games SET thumbnail_url = $1, thumbnail_sfsp_job_id = NULL WHERE id = $2 AND thumbnail_sfsp_job_id = $3", thumbnailURL, gameID, event.JobID)
+	tag, err := db.Exec(ctx, "UPDATE games SET thumbnail_url = $1, thumbnail_sfsp_job_id = NULL WHERE id = $2 AND thumbnail_sfsp_job_id = $3", thumbnailURL, gameID, event.JobID)
 	if err != nil {
 		return fmt.Errorf("failed to update thumbnail URL in DB for game %s: %w", gameID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		// 処理中にゲーム（またはアカウント）が削除されていたら、上げたサムネイルを消す
+		// （削除側は行を先に消してからファイルを消すので、その後で上げたものはここで消す）。
+		// 行が残っている（新しいサムネイルのジョブに替わった）ときは、そちらが同じキーに上書きするので消さない。
+		var exists bool
+		if err := db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM games WHERE id = $1)", gameID).Scan(&exists); err == nil && !exists {
+			logger.Infof("[GameID: %s] Game was deleted during thumbnail processing; removing uploaded thumbnail", gameID)
+			if err := gameMinioClient.RemoveObject(ctx, gameBucketName, thumbnailObjectName, minio.RemoveObjectOptions{}); err != nil {
+				logger.Errorf("[GameID: %s] Failed to remove thumbnail of deleted game: %v", gameID, err)
+			}
+			return nil
+		}
 	}
 
 	logger.Infof("[GameID: %s] Thumbnail processing complete.", gameID)
@@ -586,10 +607,27 @@ func updateGameStatus(ctx context.Context, gameID, status, details string) error
 }
 
 // updateGameStatusWithResolution は status に加えてゲーム URL と解像度を保存し、processing_details を NULL にする。
-func updateGameStatusWithResolution(ctx context.Context, gameID, status, gameURL string, nativeWidth, nativeHeight int) error {
-	_, err := db.Exec(ctx, "UPDATE games SET status = $1, game_url = $2, native_width = $3, native_height = $4, processing_details = NULL, updated_at = NOW() WHERE id = $5",
+// 戻り値の bool は行を更新できたか（false なら行が消えている）。
+func updateGameStatusWithResolution(ctx context.Context, gameID, status, gameURL string, nativeWidth, nativeHeight int) (bool, error) {
+	tag, err := db.Exec(ctx, "UPDATE games SET status = $1, game_url = $2, native_width = $3, native_height = $4, processing_details = NULL, updated_at = NOW() WHERE id = $5",
 		status, gameURL, nativeWidth, nativeHeight, gameID)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// removeGamePrefix は Game 用 MinIO の <gameID>/ 以下を消す（失敗はログのみ）。
+func removeGamePrefix(ctx context.Context, gameID string) {
+	for obj := range gameMinioClient.ListObjects(ctx, gameBucketName, minio.ListObjectsOptions{Prefix: gameID + "/", Recursive: true}) {
+		if obj.Err != nil {
+			logger.Errorf("[GameID: %s] Failed to list uploaded files for cleanup: %v", gameID, obj.Err)
+			return
+		}
+		if err := gameMinioClient.RemoveObject(ctx, gameBucketName, obj.Key, minio.RemoveObjectOptions{}); err != nil {
+			logger.Errorf("[GameID: %s] Failed to remove %s: %v", gameID, obj.Key, err)
+		}
+	}
 }
 
 // uploadDirectory は localPath 以下のファイルを remotePathPrefix を付けたキーで Game 用 MinIO に
