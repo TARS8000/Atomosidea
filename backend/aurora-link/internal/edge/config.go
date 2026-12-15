@@ -104,6 +104,13 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	if cfg.MTU, err = strconv.Atoi(get("AURORA_MTU", strconv.Itoa(DefaultMTU))); err != nil {
 		return Config{}, fmt.Errorf("edge: AURORA_MTU: %w", err)
 	}
+	switch v := strings.TrimSpace(getenv("AURORA_ALLOW_LOOPBACK_ENDPOINTS")); v {
+	case "", "0":
+	case "1":
+		cfg.AllowLoopbackEndpoints = true
+	default:
+		return Config{}, errors.New("edge: AURORA_ALLOW_LOOPBACK_ENDPOINTS must be 0 or 1")
+	}
 	return cfg.normalized()
 }
 

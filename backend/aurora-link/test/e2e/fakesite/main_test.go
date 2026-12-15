@@ -219,6 +219,13 @@ func TestEvilSite(t *testing.T) {
 	if !bytes.Contains(seg, []byte("<script>")) {
 		t.Fatal("html segment")
 	}
+	// 壊れた詳細（500）と混んだ nginx（429）
+	if code, _, _ := get(t, srv.URL+"/api/videos/"+slots["e500"].Meta.ID, ""); code != 500 {
+		t.Fatalf("e500 detail: %d", code)
+	}
+	if code, _, _ := get(t, srv.URL+"/api/videos/"+slots["busy"].Meta.ID, ""); code != 429 {
+		t.Fatalf("busy detail: %d", code)
+	}
 	_, hdr, svg := get(t, srv.URL+"/videos/thumbnails/"+slots["svg"].Meta.ID, "")
 	if !bytes.Contains(svg, []byte("<svg")) || hdr.Get("Content-Type") != "image/png" {
 		t.Fatal("svg thumbnail")

@@ -76,11 +76,12 @@ func startNode(t *testing.T, udp, tcp bool) *node {
 		n.tcp = freePort(t, "tcp")
 	}
 	tun, err := Start(Config{
-		PrivateKey: id.WGPriv,
-		LocalIP:    id.TunnelIP,
-		UDPPort:    n.udp,
-		TCPPort:    n.tcp,
-		Logger:     testLogger(t),
+		PrivateKey:             id.WGPriv,
+		LocalIP:                id.TunnelIP,
+		UDPPort:                n.udp,
+		TCPPort:                n.tcp,
+		AllowLoopbackEndpoints: true, // 試験は 127.0.0.1 でつなぐ
+		Logger:                 testLogger(t),
 	})
 	if err != nil {
 		t.Fatalf("start: %v", err)
@@ -698,5 +699,89 @@ func TestClosed(t *testing.T) {
 	}
 	if _, err := a.tun.DialContext(context.Background(), netip.MustParseAddrPort("[fd61:7572:6f72::1]:80")); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("dial: %v", err)
+	}
+}
+
+// 宛先の決まり：既定（AllowLoopbackEndpoints なし）では、ループバック・リンクローカル（クラウドのメタデータ）・
+// それに解決される名前を接続先にしない。プライベートのアドレスは使う。
+func TestEndpointDestinationPolicy(t *testing.T) {
+	id, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	strict, err := Start(Config{PrivateKey: id.WGPriv, LocalIP: id.TunnelIP, UDPPort: freePort(t, "udp"), Logger: testLogger(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = strict.Close() })
+	a := &node{id: id, tun: strict}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{}, 8)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- struct{}{}
+			_ = c.Close()
+		}
+	}()
+	lport := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+
+	refused := []string{
+		"udp://127.0.0.1:4000",
+		"udp://localhost:4000",
+		"udp://169.254.169.254:80",
+		"udp://[fe80::1]:4000",
+		"udp://[::1]:4000",
+		"udp://255.255.255.255:4000",
+		"tcp://127.0.0.1:" + lport,
+		"tcp://169.254.169.254:80",
+	}
+	var peers []PeerConfig
+	for _, ep := range refused {
+		peers = append(peers, startNode(t, false, false).peer(ep, 25))
+	}
+	ok := startNode(t, false, false)
+	host := startNode(t, false, false)
+	peers = append(peers, ok.peer("udp://10.255.255.1:4000", 25), host.peer("tcp://localhost:"+lport, 1))
+	setPeers(t, a, peers...)
+
+	for i, ep := range refused {
+		st, found := statsFor(t, a, peers[i].PublicKey)
+		if !found || st.Endpoint != "" {
+			t.Errorf("%s: endpoint must not be used, got %+v", ep, st)
+		}
+	}
+	if st, _ := statsFor(t, a, ok.id.WGPub); st.Endpoint != "udp://10.255.255.1:4000" {
+		t.Errorf("private address must be allowed: %q", st.Endpoint)
+	}
+	// ホスト名の TCP は持っておき、つなぐときに解決したアドレス（127.0.0.1）で断る
+	if st, _ := statsFor(t, a, host.id.WGPub); st.Endpoint != "tcp://localhost:"+lport {
+		t.Errorf("tcp host name endpoint: %q", st.Endpoint)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for strict.TCPCounters().DialRefused == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("tcp dial to localhost was not refused: %+v", strict.TCPCounters())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	select {
+	case <-accepted:
+		t.Fatal("refused destination was connected to")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// device に直接渡そうとしても（UAPI）断る
+	uapi := fmt.Sprintf("public_key=%s\nupdate_only=true\nendpoint=udp://169.254.169.254:80\n", hex.EncodeToString(ok.id.WGPub[:]))
+	if err := strict.dev.IpcSet(uapi); err == nil {
+		t.Error("uapi endpoint to link-local must be refused")
 	}
 }

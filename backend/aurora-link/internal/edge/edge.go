@@ -38,8 +38,11 @@ type Config struct {
 	HeartbeatInterval time.Duration // AURORA_HEARTBEAT（既定 30s）
 	Tripwires         []string      // AURORA_TRIPWIRES（既定 "internal_auth,core_violation,file"）。nil は既定、空のスライスは全部無効
 	MTU               int           // AURORA_MTU（既定 1280）
-	Version           string
-	Logger            *slog.Logger
+	// AllowLoopbackEndpoints は相手の接続先にループバック（127.0.0.1・::1）を許す（AURORA_ALLOW_LOOPBACK_ENDPOINTS=1、試験だけ）。
+	// 既定ではループバック・未指定・マルチキャスト・リンクローカルの宛先には送らない（tunnel・tcpbind が確かめる）
+	AllowLoopbackEndpoints bool
+	Version                string
+	Logger                 *slog.Logger
 }
 
 // LogValue は鍵を伏せてログに出す（Config をそのままログに渡しても鍵が漏れないように）。
@@ -55,6 +58,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Duration("heartbeat", c.HeartbeatInterval),
 		slog.Any("tripwires", c.Tripwires),
 		slog.Int("mtu", c.MTU),
+		slog.Bool("allow_loopback_endpoints", c.AllowLoopbackEndpoints),
 		slog.String("version", c.Version),
 	)
 }
@@ -133,12 +137,13 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	tun, err := tunnel.Start(tunnel.Config{
-		PrivateKey: id.WGPriv,
-		LocalIP:    id.TunnelIP,
-		UDPPort:    cfg.UDPPort,
-		TCPPort:    cfg.TCPPort,
-		MTU:        cfg.MTU,
-		Logger:     cfg.Logger.With("part", "tunnel"),
+		PrivateKey:             id.WGPriv,
+		LocalIP:                id.TunnelIP,
+		UDPPort:                cfg.UDPPort,
+		TCPPort:                cfg.TCPPort,
+		MTU:                    cfg.MTU,
+		AllowLoopbackEndpoints: cfg.AllowLoopbackEndpoints,
+		Logger:                 cfg.Logger.With("part", "tunnel"),
 	})
 	if err != nil {
 		return fmt.Errorf("edge: tunnel: %w", err)

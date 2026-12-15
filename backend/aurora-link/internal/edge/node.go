@@ -268,6 +268,9 @@ func (n *Node) logStartup() {
 	if n.cfg.UDPPort == 0 && n.cfg.TCPPort == 0 {
 		n.log.Warn("both UDP and TCP ports are 0: other nodes cannot connect to this node (outgoing tcp:// only)")
 	}
+	if n.cfg.AllowLoopbackEndpoints {
+		n.log.Warn("AURORA_ALLOW_LOOPBACK_ENDPOINTS=1: peer endpoints may point at loopback addresses (tests only; do not use in production)")
+	}
 }
 
 // goAsync は ctx に結びついた仕事を別の goroutine で動かす（serve の終わりで待つ）。止め始めたあとは動かさない。

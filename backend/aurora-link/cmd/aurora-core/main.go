@@ -2,12 +2,15 @@
 //
 //	aurora-core [serve]      core を動かす（既定）
 //	aurora-core healthcheck  GET http://127.0.0.1:<port>/api/aurora/healthz（3 秒まで）。正常なら終了コード 0
+//	aurora-core selfcheck    コンテナの守り（uid・capability・seccomp・読み取り専用・シェルなし）を中から確かめて
+//	                         JSON で出す（core はどこにも書けないこと）。守られていれば終了コード 0
 //
 // 設定は環境変数（Docs/AuroraLink.md §4.2）。AURORA_LINK_KEY が短い・空なら起動しない。
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +24,7 @@ import (
 	"time"
 
 	"aurora-link/internal/core"
+	"aurora-link/internal/selfcheck"
 )
 
 // version はビルド時に -ldflags "-X main.version=..." で入れる。
@@ -36,8 +40,10 @@ func main() {
 		os.Exit(serve())
 	case "healthcheck":
 		os.Exit(healthcheck())
+	case "selfcheck":
+		os.Exit(runSelfcheck())
 	default:
-		fmt.Fprintln(os.Stderr, "usage: aurora-core [serve|healthcheck]")
+		fmt.Fprintln(os.Stderr, "usage: aurora-core [serve|healthcheck|selfcheck]")
 		os.Exit(2)
 	}
 }
@@ -64,6 +70,18 @@ func serve() int {
 	defer stop()
 	if err := core.Run(ctx, cfg); err != nil {
 		logger.Error("aurora-core failed", "err", err.Error())
+		return 1
+	}
+	return 0
+}
+
+// runSelfcheck はコンテナの守りを中から確かめる（core が書ける場所は無い）。
+func runSelfcheck() int {
+	r := selfcheck.Run(selfcheck.Options{RequireCACerts: true})
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(r)
+	if !r.OK {
 		return 1
 	}
 	return 0

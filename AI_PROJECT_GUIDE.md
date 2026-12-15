@@ -162,9 +162,12 @@
 | `aurora-edge` | トンネル（UDP 51820・TCP 7443 をホストに公開）・相手の検査と隔離・自分の孤立化・設定の保存（ボリューム `aurora_edge_data`） | `aurora-edge-net`（外向き）、`aurora-internal` |
 | `aurora-core` | 利用者・管理者向け API（Nginx の `/api/aurora/*`）と、相手に見せる公開動画の用意（`frontend` 経由で読むだけ。DB・Redis・MinIO の鍵は持たない） | `aurora-internal`（`internal: true`）、`atmosidea-network` |
 
-- 外に開くのは `aurora-edge` だけで、届く先は `aurora-core` だけ。2つの間は `AURORA_LINK_KEY`（`X-Aurora-Key`）で認証する。
-- どちらも Go の静的バイナリを FROM scratch に入れたイメージ（`backend/aurora-link/Dockerfile` の `edge`・`core` ターゲット）。uid 65532・読み取り専用・capability なし・`no-new-privileges`・専用の seccomp（`backend/aurora-link/seccomp/aurora.json`、許可リスト）。シェルが無いので healthcheck はバイナリの `healthcheck` サブコマンド。
+- 外に開くのは `aurora-edge` だけで、Atomosidea のサービスのうち edge が届くのは `aurora-core` だけ。2つの間は `AURORA_LINK_KEY`（`X-Aurora-Key`）で認証する。
+- どちらも Go の静的バイナリを FROM scratch に入れたイメージ（`backend/aurora-link/Dockerfile` の `edge`・`core` ターゲット）。uid 65532・読み取り専用・capability なし・`no-new-privileges`・`ipc: none`・専用の seccomp（`backend/aurora-link/seccomp/aurora.json`、許可リスト）。シェルが無いので healthcheck はバイナリの `healthcheck` サブコマンド。守りが効いているかは `selfcheck` サブコマンドで中から確かめる。
+- Nginx は `location ^~ /api/aurora/` の中に、配信（HLS・サムネイル）だけを受ける正規表現の location を入れ子にしている（`^~` なので外側の正規表現 location は効かない）。
+- 試験は Docker の `golang:1.27.5` で `go test -race ./...`、通し試験は `backend/aurora-link/test/e2e/run_e2e.py`（A〜D の 4 ノードと攻撃者。プロジェクト名 `aurora-e2e`）。
 - **AIの対応**: seccomp は許可リストなので、新しいシステムコールを使うコード（例: `net.Interfaces()`、AF_UNIX、実行できるメモリの確保、素の `conn.StdNetBind`）は動かない。足すときは `backend/aurora-link/seccomp/README.md` の手順で確かめてから許可する。
+- **AIの対応**: 招待の接続先はループバック・リンクローカルに送らない（`tcpbind.CheckDestination`）。`AURORA_ALLOW_LOOPBACK_ENDPOINTS=1` は試験だけで、本番の compose に足さない。API・状態コード・環境変数を変えるときは、先に `Docs/AuroraLink.md` の「実装の契約」を直す。
 
 ⚠️ **数字を覚える理由:** 「5基のDB」「1基のMinIO（バケットとユーザーで分離）」は、このプロジェクトの構成を示す指標です。AIが「DBを増やす」「新規ストレージ追加」を提案・実装する際は、この数字と各サービスの依存関係を正しく理解しているかが問われます。古い資料にある「4基のDB」「6基のMinIO」は誤りです。
 

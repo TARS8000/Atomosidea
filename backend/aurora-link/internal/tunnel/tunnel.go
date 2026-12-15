@@ -18,6 +18,9 @@
 //     TCP の接続がもう切れているときは、30 秒ごとの見直しで設定の接続先に戻す。Up でも全部戻す
 //     （Down で受け付けた接続は全部切れているので）。
 //   - udp:// のホスト名は SetPeers と 5 分ごとの見直しで IP に解決し直す。
+//   - 宛先は解決したあとのアドレスで確かめる（tcpbind.CheckDestination）。ループバック・未指定・マルチキャスト・
+//     リンクローカル（169.254.0.0/16・fe80::/10）には送らない。UDP は SetPeers と解決し直しのとき、
+//     TCP は tcpbind がつなぐたびに確かめる。AllowLoopbackEndpoints はループバックだけを許す（試験だけ）。
 package tunnel
 
 import (
@@ -51,7 +54,9 @@ type Config struct {
 	UDPPort    int        // 0 なら UDP を使わない
 	TCPPort    int        // 0 なら TCP で待ち受けない（TCP の接続先へつなぎに行くことはできる）
 	MTU        int        // 既定 1280
-	Logger     *slog.Logger
+	// AllowLoopbackEndpoints は接続先にループバック（127.0.0.0/8・::1）を許す（試験だけ。AURORA_ALLOW_LOOPBACK_ENDPOINTS=1）
+	AllowLoopbackEndpoints bool
+	Logger                 *slog.Logger
 }
 
 // PeerConfig は WireGuard に載せる相手。
@@ -154,12 +159,12 @@ func Start(cfg Config) (*Tunnel, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tunnel: netstack: %w", err)
 	}
-	tcpOpts := tcpbind.Options{ListenPort: cfg.TCPPort, Logger: cfg.Logger.With("component", "tcpbind")}
+	tcpOpts := tcpbind.Options{ListenPort: cfg.TCPPort, AllowLoopback: cfg.AllowLoopbackEndpoints, Logger: cfg.Logger.With("component", "tcpbind")}
 	if testTCPOptions != nil {
 		testTCPOptions(&tcpOpts)
 	}
 	tb := tcpbind.New(tcpOpts)
-	cb := &compositeBind{tcp: tb}
+	cb := &compositeBind{tcp: tb, allowLoopback: cfg.AllowLoopbackEndpoints}
 	if cfg.UDPPort > 0 {
 		cb.udp = conn.NewStdNetBind()
 		cb.udpPort = uint16(cfg.UDPPort)
@@ -374,14 +379,25 @@ func (t *Tunnel) resolveEndpoint(ctx context.Context, ep string) (string, error)
 	if err != nil {
 		return "", err
 	}
+	allow := t.cfg.AllowLoopbackEndpoints
 	if scheme == "tcp" {
+		// IP で書いた接続先はここで断る（ホスト名は tcpbind がつなぐたびに解決したアドレスで確かめる）
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if err := tcpbind.CheckDestination(ip, allow); err != nil {
+				return "", err
+			}
+		}
 		return tcpbind.Scheme + net.JoinHostPort(host, strconv.Itoa(int(port))), nil
 	}
 	if t.cfg.UDPPort == 0 {
 		return "", errors.New("udp is disabled on this node")
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		return "udp://" + netip.AddrPortFrom(ip.Unmap(), port).String(), nil
+		ip = ip.Unmap()
+		if err := tcpbind.CheckDestination(ip, allow); err != nil {
+			return "", err
+		}
+		return "udp://" + netip.AddrPortFrom(ip, port).String(), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, resolveTimeout)
 	defer cancel()
@@ -390,9 +406,14 @@ func (t *Tunnel) resolveEndpoint(ctx context.Context, ep string) (string, error)
 		return "", errors.New("name resolution failed")
 	}
 	var pick netip.Addr
+	refused := false
 	for _, a := range addrs {
 		a = a.Unmap()
-		if !a.IsValid() || a.IsUnspecified() || a.IsMulticast() || a.Zone() != "" {
+		if !a.IsValid() || a.Zone() != "" {
+			continue
+		}
+		if tcpbind.CheckDestination(a, allow) != nil {
+			refused = true
 			continue
 		}
 		if a.Is4() {
@@ -404,6 +425,9 @@ func (t *Tunnel) resolveEndpoint(ctx context.Context, ep string) (string, error)
 		}
 	}
 	if !pick.IsValid() {
+		if refused {
+			return "", tcpbind.ErrDestinationNotAllowed
+		}
 		return "", errors.New("no usable address")
 	}
 	return "udp://" + netip.AddrPortFrom(pick, port).String(), nil
@@ -722,6 +746,8 @@ type compositeBind struct {
 	udp     conn.Bind // nil なら UDP を使わない
 	udpPort uint16
 	tcp     *tcpbind.Bind
+	// allowLoopback は UDP の宛先にループバックを許す（試験だけ）
+	allowLoopback bool
 
 	mu   sync.Mutex
 	open bool
@@ -808,6 +834,10 @@ func (b *compositeBind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	ip, err := netip.ParseAddr(host)
 	if err != nil {
 		return nil, errors.New("udp endpoint must be an ip address")
+	}
+	// device に渡る直前でももう一度確かめる（resolveEndpoint を通らない経路を作らない）
+	if err := tcpbind.CheckDestination(ip, b.allowLoopback); err != nil {
+		return nil, err
 	}
 	return b.udp.ParseEndpoint(netip.AddrPortFrom(ip.Unmap(), port).String())
 }

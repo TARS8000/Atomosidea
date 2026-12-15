@@ -365,6 +365,13 @@ func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Pe
 	case http.StatusNotFound:
 		writeError(w, http.StatusNotFound, "not found")
 		return
+	case http.StatusServiceUnavailable:
+		// この鯖の nginx が混んでいる（core が 429・503 を 503 busy にする）。相手には「混んでいる」と伝え、
+		// 相手の edge はこれを点数にしない（負荷を不正に見せない）
+		n.log.Debug("core export busy", "kind", route.Kind.String())
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "busy")
+		return
 	default:
 		n.log.Warn("core export returned unexpected status", "kind", route.Kind.String(), "status", resp.StatusCode)
 		writeError(w, http.StatusBadGateway, "upstream error")

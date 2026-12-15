@@ -107,6 +107,23 @@ func TestProxyToCoreBuildsFreshRequestsAndCleansResponses(t *testing.T) {
 	if len(b.fmon.kinds(a.id.NodeID)) != 0 {
 		t.Fatalf("A scored at B: %v", b.fmon.kinds(a.id.NodeID))
 	}
+
+	// B の nginx が混んでいる（core が 503 busy）→ A には 503 busy。A は B を点数にしない（負荷は不正ではない）
+	before := len(a.fmon.kinds(b.id.NodeID))
+	b.core.set(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"error":"busy"}`)
+	})
+	for _, p := range []string{"/videos", "/videos/abc0123456", "/videos/abc0123456/hls/360p/segment000.ts", "/videos/abc0123456/thumbnail"} {
+		resp, body := a.call("GET", "/internal/v1/fetch/"+b.id.NodeID+p, "", testKey)
+		if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), `"busy"`) {
+			t.Fatalf("core busy %s: A got %d %s", p, resp.StatusCode, body)
+		}
+	}
+	if ks := a.fmon.kinds(b.id.NodeID)[before:]; len(ks) != 0 {
+		t.Fatalf("busy peer was scored: %v", ks)
+	}
 }
 
 func TestPeerRequestValidation(t *testing.T) {

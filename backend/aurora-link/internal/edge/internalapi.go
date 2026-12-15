@@ -657,7 +657,12 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		writeError(w, http.StatusForbidden, "forbidden by peer")
 		return
 	case http.StatusTooManyRequests:
+		// 混み具合は不正ではない（点数にしない）
 		writeError(w, http.StatusTooManyRequests, "rate limited by peer")
+		return
+	case http.StatusServiceUnavailable:
+		// 相手の鯖が混んでいる（相手の nginx の上限・相手の edge の枠）。点数にしない
+		writeError(w, http.StatusServiceUnavailable, "busy")
 		return
 	default:
 		n.score(node, monitor.KindBadStatus, fmt.Sprintf("%s: status %d", route.Kind, resp.StatusCode))

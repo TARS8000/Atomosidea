@@ -86,7 +86,12 @@ x-aurora-hardening: &aurora-hardening
     - seccomp=./backend/aurora-link/seccomp/aurora.json
   # プロセス（スレッド）の数。compose は deploy の limits と同じ値でないと受け付けない
   pids_limit: 64
-  ipc: private
+  # IPC の名前空間を分け、/dev/shm を作らない（private だと /dev/shm に書ける）。/dev/mqueue は読み取り専用の
+  # 空の tmpfs で覆う（メッセージキューもファイルとして作れてしまうので）。書けるのは edge の /data だけ
+  # （`docker exec atmosidea-aurora-edge /aurora-edge selfcheck` で確かめられる）
+  ipc: none
+  tmpfs:
+    - /dev/mqueue:ro,size=4k,mode=0555
   deploy:
     resources:
       limits:

@@ -144,8 +144,7 @@ func (s *Server) fetchJSON(ctx context.Context, node string, route protocol.Rout
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		drain(resp.Body)
-		return &edgeHTTPError{Code: resp.StatusCode}
+		return newEdgeHTTPError(resp)
 	}
 	max := route.MaxBytes()
 	if resp.ContentLength > max {
@@ -370,8 +369,8 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request, isHLS bool)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		drain(resp.Body)
-		code, msg := mapEdgeStatus(resp.StatusCode)
+		he := newEdgeHTTPError(resp)
+		code, msg := mapEdgeStatus(he.Code, he.Busy)
 		writeError(w, code, msg)
 		return
 	}

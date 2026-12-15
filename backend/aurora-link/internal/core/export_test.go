@@ -273,3 +273,37 @@ func TestExportSiteDown(t *testing.T) {
 		}
 	}
 }
+
+// この鯖の nginx が混んでいる（429・503）ときは 503 busy（相手の edge は点数にしない）。ほかの誤りは 502 のまま。
+func TestExportSiteBusy(t *testing.T) {
+	for _, code := range []int{429, 503} {
+		h := newHarness(t, nil, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code) })
+		for _, p := range []string{"/export/v1/videos", "/export/v1/videos/pub0000001",
+			"/export/v1/videos/pub0000001/hls/playlist.m3u8", "/export/v1/videos/pub0000001/thumbnail"} {
+			w := serve(h.exp, "GET", p, "", exportHdr())
+			if w.Code != 503 || !strings.Contains(w.Body.String(), `"busy"`) || w.Header().Get("Retry-After") == "" {
+				t.Fatalf("site %d %s: want 503 busy got %d %s", code, p, w.Code, w.Body.String())
+			}
+		}
+	}
+	// 詳細は通り、HLS だけが混んでいるとき（nginx の limit_req は場所ごと）も 503
+	site := fakeVideoSite(tsBytes(4))
+	h := newHarness(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/stream/") || strings.HasPrefix(r.URL.Path, "/videos/thumbnails/") {
+			w.WriteHeader(429)
+			return
+		}
+		site(w, r)
+	})
+	for _, p := range []string{"/export/v1/videos/pub0000001/hls/playlist.m3u8", "/export/v1/videos/pub0000001/hls/360p/segment000.ts",
+		"/export/v1/videos/pub0000001/thumbnail"} {
+		if w := serve(h.exp, "GET", p, "", exportHdr()); w.Code != 503 {
+			t.Fatalf("stream busy %s: want 503 got %d", p, w.Code)
+		}
+	}
+	// 500 は混み具合ではない
+	h = newHarness(t, nil, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
+	if w := serve(h.exp, "GET", "/export/v1/videos", "", exportHdr()); w.Code != 502 {
+		t.Fatalf("site 500: want 502 got %d", w.Code)
+	}
+}

@@ -52,8 +52,33 @@ func newEdgeClient(raw, key string) (*edgeClient, error) {
 	}, nil
 }
 
-// edgeHTTPError は edge が 200 番台以外を返した。
-type edgeHTTPError struct{ Code int }
+// edgeHTTPError は edge が 200 番台以外を返した。Busy は edge（か相手）が「混んでいる」と答えた 503。
+type edgeHTTPError struct {
+	Code int
+	Busy bool
+}
+
+// newEdgeHTTPError は 200 以外の応答を誤りにする（本文は少しだけ読んで捨てる）。
+func newEdgeHTTPError(resp *http.Response) *edgeHTTPError {
+	return &edgeHTTPError{Code: resp.StatusCode, Busy: edgeSaysBusy(resp)}
+}
+
+// edgeSaysBusy は 503 の本文が {"error":"busy"} か（相手の鯖・この鯖の edge が混んでいるだけ）。
+// 本文は 1 KiB までしか読まない。ほかの応答も読み捨てて接続を使い回せるようにする。
+func edgeSaysBusy(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		drain(resp.Body)
+		return false
+	}
+	data, err := siteclient.ReadCapped(resp.Body, 1<<10)
+	if err != nil {
+		return false
+	}
+	var e struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal(data, &e) == nil && e.Error == "busy"
+}
 
 func (e *edgeHTTPError) Error() string { return fmt.Sprintf("edge returned status %d", e.Code) }
 
@@ -92,8 +117,7 @@ func (e *edgeClient) getJSON(ctx context.Context, path string, q url.Values, max
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		drain(resp.Body)
-		return &edgeHTTPError{Code: resp.StatusCode}
+		return newEdgeHTTPError(resp)
 	}
 	if resp.ContentLength > max {
 		return siteclient.ErrTooLarge
@@ -213,7 +237,11 @@ func (c *statusCache) get(ctx context.Context) (*edgeStatus, error) {
 }
 
 // mapEdgeStatus は edge の取り次ぎの応答のステータスを利用者に返すステータスと短い理由にする。
-func mapEdgeStatus(code int) (int, string) {
+// busy は edge が 503 {"error":"busy"} と答えた（相手の鯖かこの鯖の edge が混んでいる）。
+func mapEdgeStatus(code int, busy bool) (int, string) {
+	if code == http.StatusServiceUnavailable && busy {
+		return http.StatusServiceUnavailable, "busy"
+	}
 	switch code {
 	case http.StatusBadRequest, http.StatusNotFound:
 		return http.StatusNotFound, "not_found"
@@ -232,7 +260,7 @@ func mapEdgeError(err error) (int, string) {
 	var he *edgeHTTPError
 	switch {
 	case errors.As(err, &he):
-		return mapEdgeStatus(he.Code)
+		return mapEdgeStatus(he.Code, he.Busy)
 	case errors.Is(err, context.DeadlineExceeded):
 		return http.StatusGatewayTimeout, "timeout"
 	case errors.Is(err, context.Canceled):

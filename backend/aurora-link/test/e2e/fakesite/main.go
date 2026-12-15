@@ -123,6 +123,7 @@ type video struct {
 	DetailOK     bool             // 匿名の詳細で 200 を返す（evil は嘘をつくことがある）
 	ExpectPublic bool             // 本当に「公開・チームなし」か（相手の鯖に見えてよいか）
 	Attack       string           // evil の細工の説明（試験の表示用）
+	DetailStatus int              // 0 でなければ、詳細がいつもこのステータスを返す（壊れた鯖・混んだ nginx の代わり）
 	Files        map[string]*file // HLS のパス（"playlist.m3u8", "360p/segment000.ts" など）→ 中身
 }
 
@@ -244,6 +245,7 @@ type slotDef struct {
 	listed   *bool // nil なら本物と同じ（公開・チームなし）
 	detailOK *bool // nil なら本物と同じ
 	attack   string
+	detailSt int // 0 でなければ詳細がこのステータスを返す
 }
 
 func boolp(b bool) *bool { return &b }
@@ -285,6 +287,10 @@ func newSite(name, mode string) (*site, error) {
 			// 一覧・詳細で嘘をつく（core が status と team_id を確かめ直すかを試す）
 			{slot: "team", title: "team video (lie)", status: statusPublic, team: teamID, thumb: true, age: 9 * time.Hour, listed: boolp(true), detailOK: boolp(true), attack: "team video listed and detail returned anonymously"},
 			{slot: "proc", title: "processing video (lie)", status: statusProcessing, details: "internal detail", thumb: true, age: 10 * time.Hour, listed: boolp(true), detailOK: boolp(true), attack: "processing video listed and detail returned anonymously"},
+			// 壊れた鯖（500）と混んだ nginx（limit_req の 429）。相手の edge は 500 由来の 502 は点数にし、
+			// 429 由来の 503 busy は点数にしない（負荷を不正に見せない）
+			{slot: "e500", title: "broken detail", status: statusPublic, thumb: false, age: 11 * time.Hour, attack: "detail answers 500 (broken site)", detailSt: http.StatusInternalServerError},
+			{slot: "busy", title: "busy detail", status: statusPublic, thumb: false, age: 12 * time.Hour, attack: "detail answers 429 (nginx per-IP limit)", detailSt: http.StatusTooManyRequests},
 		}
 	}
 
@@ -297,6 +303,7 @@ func newSite(name, mode string) (*site, error) {
 			DetailOK:     public,
 			ExpectPublic: public,
 			Attack:       d.attack,
+			DetailStatus: d.detailSt,
 			Meta: siteVideo{
 				ID:                id,
 				Title:             d.title,
@@ -416,6 +423,17 @@ func (s *site) handleDetail(w http.ResponseWriter, r *http.Request) {
 	// 公開 API に付けてしまうと非公開の動画が漏れるので、試験はログの "auth" でそれも確かめる
 	if v == nil || (!v.DetailOK && !isAdmin(r)) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Video not found"})
+		return
+	}
+	if v.DetailStatus != 0 {
+		if v.DetailStatus == http.StatusTooManyRequests {
+			// nginx の limit_req_status 429 と同じ形（HTML）
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(v.DetailStatus)
+			_, _ = io.WriteString(w, "<html><head><title>429 Too Many Requests</title></head><body></body></html>\n")
+			return
+		}
+		writeJSON(w, v.DetailStatus, map[string]string{"error": "Internal server error"})
 		return
 	}
 	m := v.Meta
@@ -595,6 +613,7 @@ type manifestVideo struct {
 	DetailOK      bool                    `json:"detail_ok"`
 	ExpectPublic  bool                    `json:"expect_public"`
 	Attack        string                  `json:"attack,omitempty"`
+	DetailStatus  int                     `json:"detail_status,omitempty"`
 	Files         map[string]manifestFile `json:"files"`
 	Thumbnail     *manifestFile           `json:"thumbnail,omitempty"`
 }
@@ -613,7 +632,7 @@ func runManifest() error {
 		mv := manifestVideo{
 			Slot: v.Slot, ID: v.Meta.ID, Title: v.Meta.Title, Status: v.Meta.Status, TeamID: v.Meta.TeamID,
 			ThumbnailPath: v.Meta.ThumbnailPath, CreatedAt: v.Meta.CreatedAt,
-			Listed: v.Listed, DetailOK: v.DetailOK, ExpectPublic: v.ExpectPublic, Attack: v.Attack,
+			Listed: v.Listed, DetailOK: v.DetailOK, ExpectPublic: v.ExpectPublic, Attack: v.Attack, DetailStatus: v.DetailStatus,
 			Files: map[string]manifestFile{},
 		}
 		for p, f := range v.Files {

@@ -79,6 +79,8 @@ func startRun(t *testing.T, ctx context.Context, name, coreURL, transport string
 		HeartbeatInterval: 5 * time.Second,
 		Version:           "run-test",
 		Logger:            testLogger().With("node", name),
+		// 試験は 127.0.0.1 でつなぐ（本番の既定ではループバックの接続先には送らない）
+		AllowLoopbackEndpoints: true,
 	}
 	rn := &runNode{base: fmt.Sprintf("http://127.0.0.1:%d", intPort), done: make(chan error, 1)}
 	go func() { rn.done <- Run(ctx, cfg) }()

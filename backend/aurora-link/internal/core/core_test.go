@@ -663,6 +663,10 @@ func TestPeerVideoDetailAndList(t *testing.T) {
 				writeJ(w, 429, `{"error":"slow down"}`)
 			case "videos/abc0000004":
 				writeJ(w, 503, `{"error":"isolated"}`)
+			case "videos/abc0000006":
+				writeJ(w, 503, `{"error":"busy"}`)
+			case "videos/abc0000007/thumbnail":
+				writeJ(w, 503, `{"error":"busy"}`)
 			default:
 				writeJ(w, 404, `{"error":"nf"}`)
 			}
@@ -678,10 +682,22 @@ func TestPeerVideoDetailAndList(t *testing.T) {
 	if _, ok := raw["uploader_id"]; ok {
 		t.Fatal("unknown fields must not pass through")
 	}
-	for id, code := range map[string]int{"abc0000001": 502, "abc0000002": 403, "abc0000003": 429, "abc0000004": 503, "abc0000005": 404} {
+	for id, code := range map[string]int{"abc0000001": 502, "abc0000002": 403, "abc0000003": 429, "abc0000004": 503, "abc0000005": 404, "abc0000006": 503} {
 		w := serve(h.pub, "GET", "/api/aurora/peers/"+nodeA+"/videos/"+id, "", nil)
 		if w.Code != code {
 			t.Fatalf("%s: want %d got %d", id, code, w.Code)
+		}
+	}
+	// 混んでいる（busy）と止まっている（unavailable）を分けて伝える（画面の言い方が違う）
+	for path, want := range map[string]string{
+		"/videos/abc0000004":           `"unavailable"`,
+		"/videos/abc0000006":           `"busy"`,
+		"/videos/abc0000007/thumbnail": `"busy"`,
+		"/videos/abc0000003":           `"rate_limited"`,
+	} {
+		w := serve(h.pub, "GET", "/api/aurora/peers/"+nodeA+path, "", nil)
+		if !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("%s: want %s got %d %s", path, want, w.Code, w.Body.String())
 		}
 	}
 	w = serve(h.pub, "GET", "/api/aurora/peers/"+nodeA+"/videos", "", nil)

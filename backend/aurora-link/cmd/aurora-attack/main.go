@@ -17,6 +17,7 @@
 //	tcp-garbage --addr host:port [--send-bytes N] [--timeout D]
 //	udp-probe   --addr host:port [--count N] [--wait D]
 //	idle                                    何もしないで待つ（compose の attacker の既定）
+//	selfcheck                               コンテナの守りを中から確かめる（書けてよいのは /data だけ）
 package main
 
 import (
@@ -44,6 +45,7 @@ import (
 	"aurora-link/internal/identity"
 	"aurora-link/internal/invite"
 	"aurora-link/internal/protocol"
+	"aurora-link/internal/selfcheck"
 	"aurora-link/internal/tunnel"
 )
 
@@ -90,6 +92,12 @@ func main() {
 		err = cmdUDPProbe(ctx, args)
 	case "idle":
 		<-ctx.Done()
+	case "selfcheck":
+		r := selfcheck.Run(selfcheck.Options{Writable: []string{"/data"}})
+		emit(r)
+		if !r.OK {
+			os.Exit(1)
+		}
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -107,7 +115,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: aurora-attack identity|invite|request|tcp-garbage|udp-probe|idle [flags]")
+	fmt.Fprintln(os.Stderr, "usage: aurora-attack identity|invite|request|tcp-garbage|udp-probe|idle|selfcheck [flags]")
 }
 
 func newLogger() *slog.Logger {

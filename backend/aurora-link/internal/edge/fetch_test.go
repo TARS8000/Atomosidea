@@ -100,6 +100,18 @@ func TestFetchRejectsMaliciousResponses(t *testing.T) {
 		{"peer 429 passes through", base, func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "slow down", 429)
 		}, 429, ""},
+		// 相手の鯖が混んでいる（相手の nginx の上限）のは不正ではない：503 busy のまま返し、点数にしない
+		{"peer 503 passes through as busy", base + "/hls/360p/segment000.ts", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(503)
+			fmt.Fprint(w, `{"error":"busy"}`)
+		}, 503, ""},
+		{"peer 503 on json passes through", base, func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "overloaded", 503)
+		}, 503, ""},
+		{"peer 502 is still scored", base, func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "bad gateway", 502)
+		}, 502, monitor.KindBadStatus},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -111,6 +123,9 @@ func TestFetchRejectsMaliciousResponses(t *testing.T) {
 			}
 			if resp.StatusCode >= 400 && !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
 				t.Fatalf("error not json: %q", resp.Header.Get("Content-Type"))
+			}
+			if c.status == 503 && !strings.Contains(string(body), `"busy"`) {
+				t.Fatalf("503 must say busy: %s", body)
 			}
 			ks := b.fmon.kinds(mid)[before:]
 			if c.kind == "" {

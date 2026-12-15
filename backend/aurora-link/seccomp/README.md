@@ -64,6 +64,14 @@ seccomp の**許可リスト**です。書いていないシステムコール�
 `device.Up` が `operation not permitted` で失敗する（`PROBE_WG_BARE=1 probe selftest` で確かめられる）。
 `net.Interfaces()` も `AF_NETLINK` を使うので使えない。
 
+## 動いているコンテナで効いているかを見る
+
+`docker exec <edge> /aurora-edge selfcheck`（core は `/aurora-core selfcheck`、試験の攻撃者は `/aurora-attack selfcheck`）は、
+このリストだけが断る呼び出し（`AF_UNIX`・`AF_NETLINK`・`AF_PACKET` のソケット、`PROT_EXEC` の `mmap`）を試し、
+どれも `operation not permitted` になることを確かめる（Docker の既定の seccomp ならこれらは通る）。
+あわせて uid・capability・`NoNewPrivs`・`Seccomp: 2`（自分と PID 1）・書ける場所・シェルの有無も見る。
+通し試験（`test/e2e/run_e2e.py` の 10）が全部のコンテナで呼ぶ。
+
 ## 直すとき（Go・依存・runc を上げたとき）
 
 Go や wireguard-go・gVisor を上げたら、次で確かめてからリストを直す（Git Bash。`MSYS_NO_PATHCONV=1` を付ける）。

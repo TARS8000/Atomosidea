@@ -16,7 +16,9 @@ const exportPrefix = "/export/v1/"
 // ExportHandler は :8081 の handler（edge からだけ。X-Aurora-Key と X-Aurora-Peer が要る。GET だけ）。
 //
 // 返すステータス：200、400（X-Aurora-Peer・?q= の形が違う）、401（鍵が違う）、404（無い・公開でない・
-// 外に出せない中身）、405（GET 以外）、502（この鯖の API に届かない・おかしな応答）。
+// 外に出せない中身）、405（GET 以外）、502（この鯖の API に届かない・おかしな応答）、
+// 503（この鯖の nginx が混んでいる：429・503。core の匿名の依頼は全部 1 つの IP から来るので、
+// nginx の IP ごとの上限に当たりやすい。混み具合は相手の不正ではないので、相手の edge は点数にしない）。
 func (s *Server) ExportHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -60,12 +62,24 @@ func (s *Server) ExportHandler() http.Handler {
 }
 
 // writeSiteError はこの鯖の API の誤りを edge への応答にする。
+// nginx の回数・同時の数の上限（429）と 503 は「混んでいる」（503 busy）にし、ほかは 502。
 func writeSiteError(w http.ResponseWriter, err error) {
 	if errors.Is(err, siteclient.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found")
 		return
 	}
+	if siteBusy(err) {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "busy")
+		return
+	}
 	writeError(w, http.StatusBadGateway, "site_unavailable")
+}
+
+// siteBusy はこの鯖の nginx が混んでいるという応答（429・503）か。
+func siteBusy(err error) bool {
+	var se *siteclient.StatusError
+	return errors.As(err, &se) && (se.Code == http.StatusTooManyRequests || se.Code == http.StatusServiceUnavailable)
 }
 
 func (s *Server) exportList(w http.ResponseWriter, r *http.Request) {

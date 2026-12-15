@@ -1,16 +1,19 @@
 # Aurora-Link の通し試験（Docs/AuroraLink.md §4.12）。run_e2e.py が使う。プロジェクト名は aurora-e2e。
 #
 #   ノード A・B：ふつうの鯖（site-a・site-b は偽の Atomosidea）
-#   ノード C  ：悪い鯖（site-c は細工した中身を返す偽の Atomosidea）
+#   ノード C  ：悪い鯖（site-c は細工した中身を返す偽の Atomosidea。edge-c・core-c は本物）
+#   ノード D  ：A・B・C とつながるだけの鯖（C とは心拍だけ。A・B の心拍の「隔離した相手」の知らせで C を隔離するかを試す）
 #
 # ネットワーク：
-#   wan       edge-a/b/c（と attacker）だけ。インターネットの代わり（internal なので外へは出ない）
+#   wan       edge-a/b/c/d（と attacker）だけ。インターネットの代わり（internal なので外へは出ない）
 #   x-int     edge-x と core-x（本番の aurora-internal と同じ）
 #   x-site    core-x と site-x（本番の atmosidea-network の代わり）
 #   x-ctl     core-x の 8080 を 127.0.0.1 に出すためだけ（internal のネットワークだけのコンテナは
 #             ポートを公開できない。Docker Desktop 29 で確かめた）
 #
 # 接続先：A は udp://edge-a:51820、B は tcp://edge-b:7443、C は両方を招待に載せる（UDP と TCP の両方を通す）。
+# D は udp://edge-d:51820。接続先はすべて Docker のプライベートのアドレスに解決される（ループバック・リンクローカルは
+# edge が断るが、AURORA_ALLOW_LOOPBACK_ENDPOINTS は付けない＝本番と同じ決まりで通ることを確かめる）。
 # 鍵（AURORA_LINK_KEY）は試験だけの決まった値。本番では使わないこと。
 #
 # 制限は本番（docker-compose.yml の aurora-edge・aurora-core）と同じ。seccomp のパスはこのファイルからの相対。
@@ -27,7 +30,11 @@ x-hardening: &hardening
   pids_limit: 64
   mem_limit: 256m
   cpus: 1
-  ipc: private
+  # IPC の名前空間を分け、/dev/shm を作らない（private だと /dev/shm に書ける）。/dev/mqueue は読み取り専用の
+  # 空の tmpfs で覆う（メッセージキューもファイルとして作れてしまうので）。書けるのは /data だけ
+  ipc: none
+  tmpfs:
+    - /dev/mqueue:ro,size=4k,mode=0555
   restart: "no"
   logging:
     driver: json-file
@@ -199,6 +206,45 @@ services:
       site-c: { condition: service_healthy }
     healthcheck: { <<: *health, test: ["CMD", "/aurora-core", "healthcheck"] }
 
+  site-d:
+    <<: *hardening
+    image: aurora-e2e-fakesite
+    build: *build-fakesite
+    environment: { FAKESITE_NAME: site-d, FAKESITE_MODE: normal, FAKESITE_LISTEN: ":8080" }
+    networks: [d-site]
+    healthcheck: { <<: *health, test: ["CMD", "/fakesite", "healthcheck"] }
+
+  # ---- ノード D（知らせだけで C を隔離する鯖） ----
+  edge-d:
+    <<: *hardening
+    image: aurora-e2e-edge
+    build: *build-edge
+    environment:
+      <<: *edge-env
+      AURORA_LINK_KEY: 9d3c5e7f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d
+      AURORA_NODE_NAME: Node D
+      AURORA_PUBLIC_ENDPOINTS: udp://edge-d:51820
+      AURORA_CORE_EXPORT_URL: http://core-d:8081
+    volumes: [edge-d-data:/data]
+    networks: [wan, d-int]
+    healthcheck: { <<: *health, test: ["CMD", "/aurora-edge", "healthcheck"] }
+
+  core-d:
+    <<: *hardening
+    image: aurora-e2e-core
+    build: *build-core
+    environment:
+      <<: *core-env
+      AURORA_LINK_KEY: 9d3c5e7f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d
+      AURORA_EDGE_URL: http://edge-d:8080
+      AURORA_SITE_URL: http://site-d:8080
+    networks: [d-int, d-site, d-ctl]
+    ports: ["127.0.0.1:18184:8080"]
+    depends_on:
+      edge-d: { condition: service_started }
+      site-d: { condition: service_healthy }
+    healthcheck: { <<: *health, test: ["CMD", "/aurora-core", "healthcheck"] }
+
   # ---- 攻撃者（鍵を持つ・持たない両方の試験に使う。既定は idle で待つ） ----
   # 相手の edge と同じ wan にいる（インターネットの代わり）。試験は docker compose run/exec で
   # サブコマンド（identity / invite / request / tcp-garbage / udp-probe）を呼ぶ。
@@ -216,16 +262,22 @@ volumes:
   edge-a-data:
   edge-b-data:
   edge-c-data:
+  edge-d-data:
   attacker-data:
 
+# アドレスは決めておく（Docker の既定のアドレスの範囲は、ほかのプロジェクトのネットワークで使い切ることがある）。
+# 10.231.0.0/16 はこの試験だけ。どれも RFC 1918 のプライベートのアドレス（edge の接続先の決まりで通る）
 networks:
-  wan: { internal: true }
-  a-int: { internal: true }
-  b-int: { internal: true }
-  c-int: { internal: true }
-  a-site: { internal: true }
-  b-site: { internal: true }
-  c-site: { internal: true }
-  a-ctl: {}
-  b-ctl: {}
-  c-ctl: {}
+  wan: { internal: true, ipam: { config: [{ subnet: 10.231.0.0/24 }] } }
+  a-int: { internal: true, ipam: { config: [{ subnet: 10.231.1.0/24 }] } }
+  b-int: { internal: true, ipam: { config: [{ subnet: 10.231.2.0/24 }] } }
+  c-int: { internal: true, ipam: { config: [{ subnet: 10.231.3.0/24 }] } }
+  d-int: { internal: true, ipam: { config: [{ subnet: 10.231.4.0/24 }] } }
+  a-site: { internal: true, ipam: { config: [{ subnet: 10.231.11.0/24 }] } }
+  b-site: { internal: true, ipam: { config: [{ subnet: 10.231.12.0/24 }] } }
+  c-site: { internal: true, ipam: { config: [{ subnet: 10.231.13.0/24 }] } }
+  d-site: { internal: true, ipam: { config: [{ subnet: 10.231.14.0/24 }] } }
+  a-ctl: { ipam: { config: [{ subnet: 10.231.21.0/24 }] } }
+  b-ctl: { ipam: { config: [{ subnet: 10.231.22.0/24 }] } }
+  c-ctl: { ipam: { config: [{ subnet: 10.231.23.0/24 }] } }
+  d-ctl: { ipam: { config: [{ subnet: 10.231.24.0/24 }] } }

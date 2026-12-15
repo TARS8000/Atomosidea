@@ -9,6 +9,8 @@
 //
 // つなぎに行く側：Send の宛先が "tcp://host:port" で、その宛先への接続がなければ DialTimeout でつなぐ。
 // 切れていたら次の Send でつなぎ直す（WireGuard の keepalive・再送に任せる）。
+// つなぐ先は名前を解決したあとのアドレスで確かめる（CheckDestination）。ループバック・未指定・マルチキャスト・
+// リンクローカル（169.254.0.0/16 のクラウドのメタデータ、fe80::/10）にはつながない（AllowLoopback は試験だけ）。
 //
 // 補足：
 //   - 待ち受けで受け付けた接続は 1 本ずつ別の Endpoint になる。その Endpoint への Send はその接続にだけ書く。
@@ -32,6 +34,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
@@ -45,6 +48,7 @@ type Options struct {
 	AuthTimeout   time.Duration // 既定 10 秒
 	IdleTimeout   time.Duration // 既定 180 秒
 	DialTimeout   time.Duration // 既定 10 秒
+	AllowLoopback bool          // ループバック（127.0.0.0/8・::1）へもつなぐ（試験だけ。AURORA_ALLOW_LOOPBACK_ENDPOINTS）
 	Logger        *slog.Logger
 }
 
@@ -81,7 +85,30 @@ const (
 var (
 	errBadFrame    = errors.New("tcpbind: bad packet size")
 	errDialBackoff = errors.New("tcpbind: dial failed recently")
+
+	// ErrDestinationNotAllowed は送ってはいけない宛先（ループバック・リンクローカルなど）。
+	ErrDestinationNotAllowed = errors.New("destination address not allowed")
 )
+
+// CheckDestination は外側の通信（WireGuard の UDP・TCP）の宛先にしてよいアドレスかを確かめる。
+// 招待の接続先は相手が決めるので、名前を解決したあとのアドレスで、コンテナの中（ループバック）・
+// クラウドのメタデータ（169.254.169.254 などのリンクローカル）・未指定・マルチキャスト・ブロードキャストを断る。
+// プライベートのアドレス（RFC 1918・ULA）は通す（Docker のネットワークや Tailscale の経路で使う）。
+// allowLoopback はループバックだけを許す（試験だけ）。
+func CheckDestination(ip netip.Addr, allowLoopback bool) error {
+	ip = ip.Unmap()
+	switch {
+	case !ip.IsValid(), ip.IsUnspecified(), ip.IsMulticast(), ip.IsLinkLocalUnicast(),
+		ip.IsLinkLocalMulticast(), ip.IsInterfaceLocalMulticast():
+		return ErrDestinationNotAllowed
+	case ip.Is4() && (ip.As4()[0] == 0 || ip == netip.AddrFrom4([4]byte{255, 255, 255, 255})):
+		// 0.0.0.0/8（この網）と制限ブロードキャスト
+		return ErrDestinationNotAllowed
+	case ip.IsLoopback() && !allowLoopback:
+		return ErrDestinationNotAllowed
+	}
+	return nil
+}
 
 // Counters は守りが働いた回数と今の接続数（状態の表示・試験用）。
 type Counters struct {
@@ -91,6 +118,7 @@ type Counters struct {
 	IdleTimeouts uint64 // IdleTimeout で切った接続
 	BadFrames    uint64 // 長さの誤りで切った接続
 	DialFailures uint64 // つなげなかった回数
+	DialRefused  uint64 // 宛先が CheckDestination で断られた回数（DialFailures にも数える）
 	Inbound      int    // 今の受け付けた接続
 	Outbound     int    // 今のつなぎに行った接続（つなぎかけを含む）
 }
@@ -110,6 +138,7 @@ type Bind struct {
 	idleTimeouts atomic.Uint64
 	badFrames    atomic.Uint64
 	dialFailures atomic.Uint64
+	dialRefused  atomic.Uint64
 }
 
 var _ conn.Bind = (*Bind)(nil)
@@ -292,6 +321,7 @@ func (b *Bind) Counters() Counters {
 		IdleTimeouts: b.idleTimeouts.Load(),
 		BadFrames:    b.badFrames.Load(),
 		DialFailures: b.dialFailures.Load(),
+		DialRefused:  b.dialRefused.Load(),
 	}
 	b.mu.Lock()
 	s := b.sess
@@ -784,13 +814,29 @@ func (c *tcpConn) runOutbound() {
 	s := c.s
 	defer s.wg.Done()
 	ctx, cancel := context.WithTimeout(s.ctx, s.b.opts.DialTimeout)
-	d := net.Dialer{}
+	allowLoopback := s.b.opts.AllowLoopback
+	d := net.Dialer{
+		// 名前を解決したあとの、実際につなぐアドレスで確かめる（解決し直しで行き先を替えられないように）。
+		// 複数のアドレスがあれば、断ったものを飛ばして次を試す
+		ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {
+			ap, err := netip.ParseAddrPort(address)
+			if err != nil {
+				return ErrDestinationNotAllowed
+			}
+			return CheckDestination(ap.Addr(), allowLoopback)
+		},
+	}
 	nc, err := d.DialContext(ctx, "tcp", c.key)
 	cancel()
 	if err != nil {
 		if !c.isClosed() {
 			s.dialFailed(c)
-			s.b.log.Debug("tcp dial failed", "endpoint", Scheme+c.key, "err", err)
+			if errors.Is(err, ErrDestinationNotAllowed) {
+				s.b.dialRefused.Add(1)
+				s.b.log.Warn("tcp endpoint refused: destination address not allowed", "endpoint", Scheme+c.key)
+			} else {
+				s.b.log.Debug("tcp dial failed", "endpoint", Scheme+c.key, "err", err)
+			}
 		}
 		c.close()
 		return

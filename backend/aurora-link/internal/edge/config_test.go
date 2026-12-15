@@ -25,8 +25,24 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	}
 	if cfg.DataDir != "/data" || cfg.NodeName != "Atomosidea" || cfg.UDPPort != 51820 || cfg.TCPPort != 7443 ||
 		cfg.InternalListen != ":8080" || cfg.CoreExportURL != "http://aurora-core:8081" || cfg.HeartbeatInterval != 30*time.Second ||
-		cfg.MTU != 1280 || strings.Join(cfg.Tripwires, ",") != "internal_auth,core_violation,file" || len(cfg.PublicEndpoints) != 0 {
+		cfg.MTU != 1280 || strings.Join(cfg.Tripwires, ",") != "internal_auth,core_violation,file" || len(cfg.PublicEndpoints) != 0 ||
+		cfg.AllowLoopbackEndpoints {
 		t.Fatalf("defaults %+v", cfg)
+	}
+}
+
+// AURORA_ALLOW_LOOPBACK_ENDPOINTS は 1 のときだけ有効（試験だけ）。ほかの値は起動しない。
+func TestConfigFromEnvAllowLoopback(t *testing.T) {
+	for v, want := range map[string]bool{"": false, "0": false, "1": true, " 1 ": true} {
+		cfg, err := ConfigFromEnv(envFrom(map[string]string{"AURORA_LINK_KEY": testKey, "AURORA_ALLOW_LOOPBACK_ENDPOINTS": v}))
+		if err != nil || cfg.AllowLoopbackEndpoints != want {
+			t.Fatalf("%q: allow=%v err=%v", v, cfg.AllowLoopbackEndpoints, err)
+		}
+	}
+	for _, v := range []string{"true", "yes", "2"} {
+		if _, err := ConfigFromEnv(envFrom(map[string]string{"AURORA_LINK_KEY": testKey, "AURORA_ALLOW_LOOPBACK_ENDPOINTS": v})); err == nil {
+			t.Fatalf("%q accepted", v)
+		}
 	}
 }
 
@@ -187,11 +203,46 @@ func TestCLIRequestFilesAndStatusSummary(t *testing.T) {
 	if strings.Contains(out, "\x1b") {
 		t.Fatal("control characters not removed")
 	}
+	// JSON の形（docker exec <edge> /aurora-edge status --json）：試験・道具は isolation.release_code を読む
+	js, err := ReadCLIStatus(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jb, _ := json.Marshal(js)
+	var parsed struct {
+		NodeID    string `json:"node_id"`
+		Isolation struct {
+			Isolated    bool   `json:"isolated"`
+			ReleaseCode string `json:"release_code"`
+		} `json:"isolation"`
+		Peers []struct {
+			Name        string `json:"name"`
+			Quarantined bool   `json:"quarantined"`
+		} `json:"peers"`
+	}
+	if err := json.Unmarshal(jb, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.NodeID != id.NodeID || !parsed.Isolation.Isolated || parsed.Isolation.ReleaseCode != code ||
+		len(parsed.Peers) != 1 || !parsed.Peers[0].Quarantined || strings.Contains(parsed.Peers[0].Name, "\x1b") {
+		t.Fatalf("json status %s", jb)
+	}
+	for _, k := range []string{"ed25519_seed", "wg_private"} {
+		if s, _ := raw[k].(string); strings.Contains(string(jb), s) {
+			t.Fatalf("json status leaks %s", k)
+		}
+	}
+	if strings.Contains(string(jb), "release_code_hash") || strings.Contains(string(jb), hashReleaseCode(code)) {
+		t.Fatal("json status leaks the release code hash")
+	}
 	// コードが合わなければ出さない
 	_ = os.WriteFile(filepath.Join(dir, ReleaseCodeFile), []byte("AAAAA-AAAAA\n"), 0o600)
 	out, _ = StatusSummary(dir)
 	if strings.Contains(out, "AAAAA-AAAAA") {
 		t.Fatal("mismatched code printed")
+	}
+	if js, _ := ReadCLIStatus(dir); js.Isolation.ReleaseCode != "" {
+		t.Fatal("mismatched code in json status")
 	}
 	if _, err := StatusSummary(t.TempDir()); err == nil {
 		t.Fatal("missing state accepted")

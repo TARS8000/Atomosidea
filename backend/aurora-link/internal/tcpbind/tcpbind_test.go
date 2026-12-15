@@ -453,7 +453,7 @@ func TestMaxConns(t *testing.T) {
 func TestOutboundDialReuseAndReverse(t *testing.T) {
 	srv, sfn, port := openBind(t, Options{ListenPort: -1, AuthTimeout: 5 * time.Second})
 	sr := startReceiver(t, srv, sfn, replyAuth)
-	cli, cfn, cport := openBind(t, Options{}) // 待ち受けない
+	cli, cfn, cport := openBind(t, Options{AllowLoopback: true}) // 待ち受けない
 	if cport != 0 || cli.Port() != 0 {
 		t.Fatal("client must not listen")
 	}
@@ -526,7 +526,7 @@ func TestDialFailureBackoff(t *testing.T) {
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close() // 誰も待ち受けていないポート
-	cli, _, _ := openBind(t, Options{DialTimeout: time.Second})
+	cli, _, _ := openBind(t, Options{DialTimeout: time.Second, AllowLoopback: true})
 	ep, _ := ParseEndpoint("tcp://127.0.0.1:" + strconv.Itoa(port))
 	if err := cli.Send([][]byte{msg(1, 148, 0)}, ep); err != nil {
 		t.Fatalf("first send must not block or fail: %v", err)
@@ -659,7 +659,7 @@ func TestNoGoroutineLeakOnClose(t *testing.T) {
 	}()
 
 	before := runtime.NumGoroutine()
-	b := New(Options{ListenPort: -1, AuthTimeout: 10 * time.Second})
+	b := New(Options{ListenPort: -1, AuthTimeout: 10 * time.Second, AllowLoopback: true})
 	fns, port, err := b.Open(0)
 	if err != nil {
 		t.Fatal(err)
@@ -695,5 +695,106 @@ func TestLimitKey(t *testing.T) {
 		if got := limitKey(netip.MustParseAddr(in)).String(); got != want {
 			t.Errorf("%s: got %s want %s", in, got, want)
 		}
+	}
+}
+
+// ---- 宛先の決まり ----
+
+func TestCheckDestination(t *testing.T) {
+	cases := []struct {
+		ip            string
+		strict, loose bool // 許すか（AllowLoopback なし / あり）
+	}{
+		{"127.0.0.1", false, true},
+		{"127.255.0.9", false, true},
+		{"::1", false, true},
+		{"::ffff:127.0.0.1", false, true},
+		{"0.0.0.0", false, false},
+		{"0.1.2.3", false, false},
+		{"::", false, false},
+		{"169.254.169.254", false, false},
+		{"::ffff:169.254.169.254", false, false},
+		{"fe80::1", false, false},
+		{"224.0.0.1", false, false},
+		{"239.1.2.3", false, false},
+		{"255.255.255.255", false, false},
+		{"ff02::1", false, false},
+		{"ff05::2", false, false},
+		{"10.0.0.1", true, true},
+		{"172.16.2.109", true, true},
+		{"192.168.1.10", true, true},
+		{"100.124.167.100", true, true},
+		{"fd61:7572:6f72::1", true, true},
+		{"203.0.113.5", true, true},
+		{"2001:db8::1", true, true},
+	}
+	for _, c := range cases {
+		ip := netip.MustParseAddr(c.ip)
+		if got := CheckDestination(ip, false) == nil; got != c.strict {
+			t.Errorf("%s strict: allowed=%v want %v", c.ip, got, c.strict)
+		}
+		if got := CheckDestination(ip, true) == nil; got != c.loose {
+			t.Errorf("%s allow-loopback: allowed=%v want %v", c.ip, got, c.loose)
+		}
+	}
+	if CheckDestination(netip.Addr{}, true) == nil {
+		t.Error("invalid address must be refused")
+	}
+}
+
+// 既定では、名前を解決したあとのアドレスがループバックならつながない（localhost も IP も）。
+func TestDialRefusesForbiddenDestination(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{}, 8)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- struct{}{}
+			_ = c.Close()
+		}
+	}()
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+
+	cli, _, _ := openBind(t, Options{DialTimeout: time.Second})
+	for i, target := range []string{"tcp://127.0.0.1:" + port, "tcp://localhost:" + port} {
+		ep, err := ParseEndpoint(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cli.Send([][]byte{msg(1, 148, 0)}, ep); err != nil {
+			t.Fatalf("%s: first send must not fail: %v", target, err)
+		}
+		want := uint64(i + 1)
+		waitFor(t, 3*time.Second, "refused dial", func() bool { return cli.Counters().DialRefused == want })
+	}
+	if c := cli.Counters(); c.DialFailures != 2 || c.Outbound != 0 {
+		t.Fatalf("counters %+v", c)
+	}
+	select {
+	case <-accepted:
+		t.Fatal("a refused destination must not be connected to")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// AllowLoopback（試験だけ）ならつながる
+	loose, _, _ := openBind(t, Options{DialTimeout: time.Second, AllowLoopback: true})
+	ep, _ := ParseEndpoint("tcp://127.0.0.1:" + port)
+	if err := loose.Send([][]byte{msg(1, 148, 0)}, ep); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("AllowLoopback must allow 127.0.0.1")
+	}
+	if c := loose.Counters(); c.DialRefused != 0 {
+		t.Fatalf("loose counters %+v", c)
 	}
 }

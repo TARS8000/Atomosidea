@@ -49,17 +49,110 @@ func HealthcheckURL(listen string) (string, error) {
 	return "http://" + net.JoinHostPort(h, port) + internalPrefix + "healthz", nil
 }
 
-// StatusSummary は dataDir の state.json と release-code.txt から人が読む要約を作る（秘密鍵は出さない）。
-func StatusSummary(dataDir string) (string, error) {
+// CLIStatus は `aurora-edge status --json` の中身（state.json と release-code.txt から。秘密鍵は入れない）。
+// 解除コードはログと同じく、コンテナに docker exec できる人（ホストの管理者）にだけ見える。
+type CLIStatus struct {
+	NodeID        string          `json:"node_id,omitempty"`
+	NodeIDDisplay string          `json:"node_id_display,omitempty"`
+	TunnelIP      string          `json:"tunnel_ip,omitempty"`
+	Name          string          `json:"name"`
+	Settings      store.Settings  `json:"settings"`
+	Isolation     CLIIsolation    `json:"isolation"`
+	Peers         []CLIStatusPeer `json:"peers"`
+}
+
+// CLIIsolation は自分の孤立。ReleaseCode は release-code.txt が保存したハッシュと合うときだけ入る。
+type CLIIsolation struct {
+	Isolated    bool   `json:"isolated"`
+	Reason      string `json:"reason"`
+	Source      string `json:"source"`
+	Since       int64  `json:"since"`
+	ReleaseCode string `json:"release_code,omitempty"`
+}
+
+// CLIStatusPeer は相手 1 件（保存した状態だけ。オンラインかどうかは内部 API の status で見る）。
+type CLIStatusPeer struct {
+	NodeID           string   `json:"node_id"`
+	NodeIDDisplay    string   `json:"node_id_display"`
+	Name             string   `json:"name"`
+	Endpoints        []string `json:"endpoints"`
+	Enabled          bool     `json:"enabled"`
+	AllowView        bool     `json:"allow_view"`
+	AllowShare       bool     `json:"allow_share"`
+	Quarantined      bool     `json:"quarantined"`
+	QuarantineReason string   `json:"quarantine_reason"`
+	QuarantinedAt    int64    `json:"quarantined_at"`
+}
+
+// ReadCLIStatus は dataDir の state.json・identity.json・release-code.txt を読む（書き込まない）。
+func ReadCLIStatus(dataDir string) (CLIStatus, error) {
 	raw, err := readSmallFile(filepath.Join(dataDir, store.FileName), 4<<20)
 	if err != nil {
-		return "", fmt.Errorf("edge: read state: %w", err)
+		return CLIStatus{}, fmt.Errorf("edge: read state: %w", err)
 	}
 	var st store.State
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return "", errors.New("edge: state.json is not valid JSON")
+		return CLIStatus{}, errors.New("edge: state.json is not valid JSON")
 	}
 	clean := func(s string, n int) string { return protocol.SanitizeText(s, n, false) }
+	out := CLIStatus{
+		Name:     clean(st.Settings.NodeName, protocol.MaxNameRunes),
+		Settings: st.Settings,
+		Isolation: CLIIsolation{
+			Isolated: st.Isolation.Isolated,
+			Reason:   clean(st.Isolation.Reason, protocol.MaxReasonRunes),
+			Source:   clean(st.Isolation.Source, 64),
+			Since:    st.Isolation.Since,
+		},
+		Peers: []CLIStatusPeer{},
+	}
+	out.Settings.NodeName = out.Name
+	out.Settings.AlertPolicy = clean(st.Settings.AlertPolicy, 8)
+	// identity.json があるときだけ読む（無ければ作らない）
+	if _, err := os.Lstat(filepath.Join(dataDir, identity.FileName)); err == nil {
+		if id, _, err := identity.LoadOrCreate(dataDir); err == nil {
+			out.NodeID = id.NodeID
+			out.NodeIDDisplay = identity.FormatNodeID(id.NodeID)
+			out.TunnelIP = id.TunnelIP.String()
+		}
+	}
+	if st.Isolation.Isolated {
+		if code, err := readReleaseCode(dataDir); err == nil && hashReleaseCode(code) == st.Isolation.ReleaseCodeHash {
+			out.Isolation.ReleaseCode = code
+		}
+	}
+	for _, p := range st.Peers {
+		id := clean(p.NodeID, 32)
+		disp := id
+		if protocol.NodeIDRe.MatchString(id) {
+			disp = identity.FormatNodeID(id)
+		}
+		eps := make([]string, 0, len(p.Endpoints))
+		for _, ep := range p.Endpoints {
+			eps = append(eps, clean(ep, 300))
+		}
+		out.Peers = append(out.Peers, CLIStatusPeer{
+			NodeID:           id,
+			NodeIDDisplay:    disp,
+			Name:             clean(p.Name, protocol.MaxNameRunes),
+			Endpoints:        eps,
+			Enabled:          p.Enabled,
+			AllowView:        p.AllowView,
+			AllowShare:       p.AllowShare,
+			Quarantined:      p.Quarantined,
+			QuarantineReason: clean(p.QuarantineReason, protocol.MaxReasonRunes),
+			QuarantinedAt:    p.QuarantinedAt,
+		})
+	}
+	return out, nil
+}
+
+// StatusSummary は dataDir の state.json と release-code.txt から人が読む要約を作る（秘密鍵は出さない）。
+func StatusSummary(dataDir string) (string, error) {
+	st, err := ReadCLIStatus(dataDir)
+	if err != nil {
+		return "", err
+	}
 	onOff := func(b bool) string {
 		if b {
 			return "ON"
@@ -74,27 +167,23 @@ func StatusSummary(dataDir string) (string, error) {
 	}
 	var b strings.Builder
 	fmt.Fprintln(&b, "Aurora-Link edge")
-	if _, err := os.Lstat(filepath.Join(dataDir, identity.FileName)); err == nil {
-		if id, _, err := identity.LoadOrCreate(dataDir); err == nil {
-			fmt.Fprintf(&b, "  ノード ID       : %s\n", identity.FormatNodeID(id.NodeID))
-			fmt.Fprintf(&b, "  トンネルのアドレス: %s\n", id.TunnelIP)
-		}
+	if st.NodeID != "" {
+		fmt.Fprintf(&b, "  ノード ID       : %s\n", st.NodeIDDisplay)
+		fmt.Fprintf(&b, "  トンネルのアドレス: %s\n", st.TunnelIP)
 	}
-	fmt.Fprintf(&b, "  名前            : %s\n", clean(st.Settings.NodeName, protocol.MaxNameRunes))
+	fmt.Fprintf(&b, "  名前            : %s\n", st.Name)
 	fmt.Fprintf(&b, "  全体            : %s\n", onOff(st.Settings.Enabled))
 	fmt.Fprintf(&b, "  共有            : %s\n", onOff(st.Settings.ShareEnabled))
 	fmt.Fprintf(&b, "  知らせの方針    : %s（しきい値 %d）、隔離の点数 %.0f\n",
-		clean(st.Settings.AlertPolicy, 8), st.Settings.AlertThreshold, st.Settings.QuarantineThreshold)
+		st.Settings.AlertPolicy, st.Settings.AlertThreshold, st.Settings.QuarantineThreshold)
 	if st.Isolation.Isolated {
 		fmt.Fprintln(&b, "  孤立            : はい（すべてのトンネルを切っています）")
-		fmt.Fprintf(&b, "    理由          : %s\n", clean(st.Isolation.Reason, protocol.MaxReasonRunes))
-		fmt.Fprintf(&b, "    きっかけ      : %s\n", clean(st.Isolation.Source, 64))
+		fmt.Fprintf(&b, "    理由          : %s\n", st.Isolation.Reason)
+		fmt.Fprintf(&b, "    きっかけ      : %s\n", st.Isolation.Source)
 		fmt.Fprintf(&b, "    いつから      : %s\n", ts(st.Isolation.Since))
-		code, err := readReleaseCode(dataDir)
-		switch {
-		case err == nil && hashReleaseCode(code) == st.Isolation.ReleaseCodeHash:
-			fmt.Fprintf(&b, "    解除コード    : %s\n", code)
-		default:
+		if st.Isolation.ReleaseCode != "" {
+			fmt.Fprintf(&b, "    解除コード    : %s\n", st.Isolation.ReleaseCode)
+		} else {
 			fmt.Fprintln(&b, "    解除コード    : （見つからないか合いません。`aurora-edge release` で解除できます）")
 		}
 	} else {
@@ -107,20 +196,12 @@ func StatusSummary(dataDir string) (string, error) {
 			state = "無効"
 		}
 		if p.Quarantined {
-			state = "隔離中（" + clean(p.QuarantineReason, protocol.MaxReasonRunes) + "、" + ts(p.QuarantinedAt) + "）"
-		}
-		id := clean(p.NodeID, 32)
-		if protocol.NodeIDRe.MatchString(id) {
-			id = identity.FormatNodeID(id)
+			state = "隔離中（" + p.QuarantineReason + "、" + ts(p.QuarantinedAt) + "）"
 		}
 		fmt.Fprintf(&b, "    - %s [%s] %s  見る:%s 見せる:%s\n",
-			clean(p.Name, protocol.MaxNameRunes), id, state, onOff(p.AllowView), onOff(p.AllowShare))
+			p.Name, p.NodeIDDisplay, state, onOff(p.AllowView), onOff(p.AllowShare))
 		if len(p.Endpoints) > 0 {
-			eps := make([]string, 0, len(p.Endpoints))
-			for _, ep := range p.Endpoints {
-				eps = append(eps, clean(ep, 300))
-			}
-			fmt.Fprintf(&b, "      接続先: %s\n", strings.Join(eps, ", "))
+			fmt.Fprintf(&b, "      接続先: %s\n", strings.Join(p.Endpoints, ", "))
 		}
 	}
 	return b.String(), nil

@@ -5,8 +5,11 @@
 //	serve（既定）          edge を動かす（環境変数は Docs/AuroraLink.md §4.2）
 //	isolate [--reason R]   孤立の要求（$AURORA_DATA_DIR/isolate.request）を書いて終わる。edge が 2 秒以内に孤立する
 //	release                孤立の解除の要求（$AURORA_DATA_DIR/release.request）を書いて終わる
-//	status                 state.json と release-code.txt から要約を出す（秘密鍵は出さない）
+//	status [--json]        state.json と release-code.txt から要約を出す（秘密鍵は出さない）。--json は
+//	                       機械が読む形（孤立中なら isolation.release_code に解除コード）
 //	healthcheck            内部 API の healthz を 3 秒まで待つ（0 = 正常、1 = 異常）
+//	selfcheck              コンテナの守り（uid・capability・seccomp・読み取り専用・シェルなし）を中から確かめて
+//	                       JSON で出す（docker exec <edge> /aurora-edge selfcheck。0 = 守られている）
 //	version                版を出す
 //
 // 版はビルドのときに -ldflags "-X main.version=..." で入れる。
@@ -29,6 +32,7 @@ import (
 	"time"
 
 	"aurora-link/internal/edge"
+	"aurora-link/internal/selfcheck"
 )
 
 var version = "dev"
@@ -63,6 +67,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return status(args, stdout, stderr)
 	case "healthcheck":
 		return healthcheck(args, stderr)
+	case "selfcheck":
+		return runSelfcheck(args, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "unknown command %q\n", cmd)
 	usage(stderr)
@@ -70,7 +76,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, `usage: aurora-edge [serve | isolate [--reason R] | release | status | healthcheck | version]`)
+	fmt.Fprintln(w, `usage: aurora-edge [serve | isolate [--reason R] | release | status [--json] | healthcheck | selfcheck | version]`)
 }
 
 func dataDir() string {
@@ -158,10 +164,30 @@ func release(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// status は state.json と release-code.txt の要約を出す。
+// status は state.json と release-code.txt の要約を出す（--json なら JSON）。
 func status(args []string, stdout, stderr io.Writer) int {
-	if !noArgs("status", args, stderr) {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	asJSON := fs.Bool("json", false, "JSON で出す（isolation.release_code に解除コード）")
+	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if !noArgs("status", fs.Args(), stderr) {
+		return 2
+	}
+	if *asJSON {
+		st, err := edge.ReadCLIStatus(dataDir())
+		if err != nil {
+			fmt.Fprintln(stderr, "status:", err)
+			return 1
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(st); err != nil {
+			fmt.Fprintln(stderr, "status:", err)
+			return 1
+		}
+		return 0
 	}
 	s, err := edge.StatusSummary(dataDir())
 	if err != nil {
@@ -169,6 +195,21 @@ func status(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprint(stdout, s)
+	return 0
+}
+
+// runSelfcheck はコンテナの守りを中から確かめる（書けてよいのは AURORA_DATA_DIR だけ）。
+func runSelfcheck(args []string, stdout, stderr io.Writer) int {
+	if !noArgs("selfcheck", args, stderr) {
+		return 2
+	}
+	r := selfcheck.Run(selfcheck.Options{Writable: []string{dataDir()}})
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(r)
+	if !r.OK {
+		return 1
+	}
 	return 0
 }
 

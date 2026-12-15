@@ -23,6 +23,12 @@ COPY internal ./internal
 # この所有者と権限がボリュームに写る（root のままだと uid 65532 の edge が鍵を書けない）
 RUN mkdir -p /rootfs/data && chmod 0700 /rootfs/data
 
+# CA 証明書の束（core が Discord の Webhook に HTTPS で送るため。FROM scratch には無い）。
+# alpine の ca-certificates パッケージの束を写す（golang の alpine イメージに入っている。入っていること・
+# 中身があることをここで確かめ、無ければビルドを止める）
+FROM golang:1.27.5-alpine3.24 AS certs
+RUN apk info -e ca-certificates >/dev/null && test "$(grep -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt)" -ge 50
+
 FROM deps AS build-edge
 ARG VERSION=dev
 RUN case "${VERSION}" in "" | *[!A-Za-z0-9._+-]*) echo "VERSION must match [A-Za-z0-9._+-]+" >&2; exit 1 ;; esac \
@@ -68,8 +74,9 @@ ENTRYPOINT ["/aurora-edge"]
 CMD ["serve"]
 
 # core：書き込む場所はない。CA 証明書は Discord の Webhook（HTTPS）のためだけ
+# （`aurora-core selfcheck` が読めることを確かめる）
 FROM scratch AS core
-COPY --from=deps /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build-core /out/aurora-core /aurora-core
 USER 65532:65532
 EXPOSE 8080 8081
