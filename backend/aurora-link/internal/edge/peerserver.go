@@ -1,0 +1,412 @@
+package edge
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"aurora-link/internal/identity"
+	"aurora-link/internal/monitor"
+	"aurora-link/internal/protocol"
+	"aurora-link/internal/store"
+)
+
+// 相手向けのサーバーの制限（Docs/AuroraLink.md §4.4）。
+const (
+	peerReadHeaderTimeout = 5 * time.Second
+	peerReadTimeout       = 15 * time.Second
+	peerWriteTimeout      = 120 * time.Second
+	peerIdleTimeout       = 60 * time.Second
+	peerMaxHeaderBytes    = 8 << 10
+)
+
+// 上流（相手・core）への依頼の時間の上限（種類ごと）。
+func upstreamTimeout(k protocol.Kind) time.Duration {
+	switch k {
+	case protocol.KindSegment:
+		return 110 * time.Second
+	case protocol.KindThumbnail:
+		return 30 * time.Second
+	}
+	return 15 * time.Second
+}
+
+func (n *Node) newPeerServer() *http.Server {
+	return &http.Server{
+		Handler:                      http.HandlerFunc(n.servePeer),
+		ReadHeaderTimeout:            peerReadHeaderTimeout,
+		ReadTimeout:                  peerReadTimeout,
+		WriteTimeout:                 peerWriteTimeout,
+		IdleTimeout:                  peerIdleTimeout,
+		MaxHeaderBytes:               peerMaxHeaderBytes,
+		TLSNextProto:                 map[string]func(*http.Server, *tls.Conn, http.Handler){}, // HTTP/2 を使わない
+		DisableGeneralOptionsHandler: true,
+		ErrorLog:                     slog.NewLogLogger(n.log.With("part", "peer-http").Handler(), slog.LevelDebug),
+		BaseContext:                  func(net.Listener) context.Context { return n.ctx },
+	}
+}
+
+// serverTLSConfig はトンネルの中の待ち受けの TLS。相手ごとの設定は configForClient で決める。
+func (n *Node) serverTLSConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion:             tls.VersionTLS13,
+		MaxVersion:             tls.VersionTLS13,
+		Certificates:           []tls.Certificate{n.cert},
+		NextProtos:             []string{"http/1.1"},
+		ClientAuth:             tls.RequireAnyClientCert,
+		SessionTicketsDisabled: true,
+		GetConfigForClient:     n.configForClient,
+		VerifyPeerCertificate: func([][]byte, [][]*x509.Certificate) error {
+			return errors.New("edge: no peer bound") // configForClient が必ず置き換える
+		},
+	}
+}
+
+// configForClient は接続元のトンネルのアドレスから相手を引き、その相手の鍵だけを受け入れる設定を返す。
+// 登録されていない・無効・隔離中・自分が孤立中なら誤りを返して切る。
+func (n *Node) configForClient(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+	ip, ok := netAddrToTunnelIP(hello.Conn.RemoteAddr())
+	if !ok {
+		return nil, errors.New("edge: not a tunnel address")
+	}
+	snap := n.st.Snapshot()
+	if !snap.Settings.Enabled || n.isIsolated(snap) {
+		return nil, errors.New("edge: not serving")
+	}
+	p, ok := n.peerByTunnelIP(snap, ip)
+	if !ok || !n.peerActive(p) {
+		return nil, errors.New("edge: unknown peer")
+	}
+	want, err := identity.DecodeEdPub(p.EdPub)
+	if err != nil {
+		return nil, errors.New("edge: bad stored key")
+	}
+	nodeID := p.NodeID
+	return &tls.Config{
+		MinVersion:             tls.VersionTLS13,
+		MaxVersion:             tls.VersionTLS13,
+		Certificates:           []tls.Certificate{n.cert},
+		NextProtos:             []string{"http/1.1"},
+		ClientAuth:             tls.RequireAnyClientCert,
+		SessionTicketsDisabled: true,
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			return n.verifyPinned(nodeID, want, raw)
+		},
+	}, nil
+}
+
+// verifyPinned は相手の証明書の Ed25519 公開鍵が登録した鍵と同じかを確かめる（ピン留め）。
+// 違えば KindIdentityMismatch（即隔離の重み）を記録する。
+func (n *Node) verifyPinned(nodeID string, want ed25519.PublicKey, raw [][]byte) error {
+	if len(raw) == 0 {
+		return errors.New("edge: no peer certificate")
+	}
+	cert, err := x509.ParseCertificate(raw[0])
+	if err != nil {
+		n.score(nodeID, monitor.KindIdentityMismatch, "unparsable certificate")
+		return errors.New("edge: bad peer certificate")
+	}
+	got, err := identity.EdPubFromCert(cert)
+	if err != nil {
+		n.score(nodeID, monitor.KindIdentityMismatch, "certificate is not ed25519")
+		return errors.New("edge: peer key is not ed25519")
+	}
+	if !keyEqual(got, want) {
+		n.score(nodeID, monitor.KindIdentityMismatch, "tls key differs from registered key")
+		return errors.New("edge: peer key mismatch")
+	}
+	return nil
+}
+
+func keyEqual(a, b []byte) bool {
+	return len(a) == len(b) && subtle.ConstantTimeCompare(a, b) == 1
+}
+
+// requestPath は依頼のパスを生のまま（クエリの前まで）返す。
+func requestPath(r *http.Request) string {
+	p := r.RequestURI
+	if i := strings.IndexByte(p, '?'); i >= 0 {
+		p = p[:i]
+	}
+	return p
+}
+
+// hasBadPathChars はパスに ".."・"%"・"\"・"//" が含まれるか。
+func hasBadPathChars(p string) bool {
+	return strings.Contains(p, "..") || strings.ContainsAny(p, "%\\") || strings.Contains(p, "//")
+}
+
+// servePeer は相手からの依頼（トンネルの中の mTLS）。
+// 順番：相手の確認（トンネルのアドレス・鍵）→ パスの検査（ParsePeerPath）→ メソッド → 回数 → 同時の数 → 中身。
+func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
+	peer, ok := n.peerFromRequest(r)
+	if !ok {
+		w.Header().Set("Connection", "close")
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	id := peer.NodeID
+
+	// パスは何よりも先に確かめる（生のパス・エスケープ・正規の形）
+	raw := requestPath(r)
+	if !strings.HasPrefix(raw, "/") {
+		n.score(id, monitor.KindUnknownPath, "request-uri: "+raw)
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if hasBadPathChars(raw) || hasBadPathChars(r.URL.RawPath) || hasBadPathChars(r.URL.EscapedPath()) || strings.Contains(r.URL.Path, "..") {
+		n.score(id, monitor.KindTraversal, raw)
+		writeError(w, http.StatusBadRequest, "bad path")
+		return
+	}
+	rest, ok := strings.CutPrefix(r.URL.Path, protocol.PathPrefix)
+	if !ok || r.URL.Path != raw {
+		n.score(id, monitor.KindUnknownPath, raw)
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	route, ok := protocol.ParsePeerPath(rest)
+	if !ok {
+		n.score(id, monitor.KindUnknownPath, raw)
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if r.Method != route.Method() {
+		n.score(id, monitor.KindBadMethod, r.Method+" "+route.Kind.String())
+		w.Header().Set("Allow", route.Method())
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !n.rl.Allow(id) {
+		n.score(id, monitor.KindRateLimited, route.Kind.String())
+		writeError(w, http.StatusTooManyRequests, "rate limited")
+		return
+	}
+	release, ok := n.acquirePeerSlot(id)
+	if !ok {
+		n.score(id, monitor.KindRateLimited, "too many concurrent requests")
+		writeError(w, http.StatusTooManyRequests, "too many concurrent requests")
+		return
+	}
+	defer release()
+
+	if route.Kind != protocol.KindSignals && (r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
+		n.score(id, monitor.KindOversizeReq, "body on GET")
+		w.Header().Set("Connection", "close")
+		writeError(w, http.StatusBadRequest, "unexpected body")
+		return
+	}
+	snap := n.st.Snapshot()
+	if !snap.Settings.Enabled || n.isIsolated(snap) {
+		writeError(w, http.StatusServiceUnavailable, "unavailable")
+		return
+	}
+
+	switch route.Kind {
+	case protocol.KindHello:
+		n.serveHello(w, peer, snap)
+	case protocol.KindSignals:
+		n.serveSignals(w, r, peer)
+	default:
+		if !snap.Settings.ShareEnabled || !peer.AllowShare {
+			writeError(w, http.StatusForbidden, "not shared")
+			return
+		}
+		q := ""
+		if route.Kind == protocol.KindVideoList {
+			vals, err := url.ParseQuery(r.URL.RawQuery)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "bad query")
+				return
+			}
+			var ok bool
+			if q, ok = protocol.CleanQuery(vals.Get("q")); !ok {
+				n.score(id, monitor.KindOversizeReq, "query too long")
+				writeError(w, http.StatusBadRequest, "query too long")
+				return
+			}
+		}
+		n.proxyToCore(w, r, peer, route, q)
+	}
+}
+
+// peerFromRequest は依頼の接続元（トンネルのアドレス）から相手を引き、mTLS の鍵と合うかを確かめる。
+func (n *Node) peerFromRequest(r *http.Request) (store.Peer, bool) {
+	ip, ok := remoteStringToTunnelIP(r.RemoteAddr)
+	if !ok || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		return store.Peer{}, false
+	}
+	snap := n.st.Snapshot()
+	p, ok := n.peerByTunnelIP(snap, ip)
+	if !ok {
+		return store.Peer{}, false
+	}
+	want, err := identity.DecodeEdPub(p.EdPub)
+	if err != nil {
+		return store.Peer{}, false
+	}
+	got, err := identity.EdPubFromCert(r.TLS.PeerCertificates[0])
+	if err != nil || !keyEqual(got, want) {
+		n.score(p.NodeID, monitor.KindIdentityMismatch, "request tls key differs from registered key")
+		return store.Peer{}, false
+	}
+	if !n.peerActive(p) {
+		return store.Peer{}, false
+	}
+	return p, true
+}
+
+func (n *Node) serveHello(w http.ResponseWriter, peer store.Peer, snap store.State) {
+	status := protocol.StatusOK
+	if n.isIsolated(snap) {
+		status = protocol.StatusIsolating
+	}
+	writeJSON(w, http.StatusOK, protocol.Hello{
+		Protocol: protocol.ProtocolVersion,
+		NodeID:   n.id.NodeID,
+		Name:     snap.Settings.NodeName,
+		Version:  n.cfg.Version,
+		Sharing:  snap.Settings.ShareEnabled && peer.AllowShare,
+		Status:   status,
+		Time:     n.now().Unix(),
+	})
+}
+
+// serveSignals は心拍・孤立の知らせ（16 KiB まで、送り手は mTLS の相手と同じであること）。
+func (n *Node) serveSignals(w http.ResponseWriter, r *http.Request, peer store.Peer) {
+	id := peer.NodeID
+	if r.ContentLength > protocol.MaxSignalBytes {
+		n.score(id, monitor.KindOversizeReq, fmt.Sprintf("signal content-length %d", r.ContentLength))
+		w.Header().Set("Connection", "close")
+		writeError(w, http.StatusRequestEntityTooLarge, "too large")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, protocol.MaxSignalBytes))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			n.score(id, monitor.KindOversizeReq, "signal body too large")
+			writeError(w, http.StatusRequestEntityTooLarge, "too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "read failed")
+		return
+	}
+	var sig protocol.Signal
+	if err := json.Unmarshal(body, &sig); err != nil {
+		n.score(id, monitor.KindBadSignal, "bad json")
+		writeError(w, http.StatusBadRequest, "bad signal")
+		return
+	}
+	if err := sig.Clean(); err != nil {
+		n.score(id, monitor.KindBadSignal, err.Error())
+		writeError(w, http.StatusBadRequest, "bad signal")
+		return
+	}
+	if sig.NodeID != id {
+		n.score(id, monitor.KindBadSignal, "signal node_id differs from tls peer")
+		writeError(w, http.StatusBadRequest, "bad signal")
+		return
+	}
+	n.handleSignal(peer, sig)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// proxyToCore は相手の依頼を core の export API に取り次ぐ（新しい依頼を組み立てる。相手のヘッダーは渡さない）。
+// core の応答も相手からの応答と同じように検査し、大きさの上限で切る。
+func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Peer, route protocol.Route, q string) {
+	buffered := route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist
+	if buffered {
+		rel, ok := n.acquireBuf(r.Context())
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "busy")
+			return
+		}
+		defer rel()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), upstreamTimeout(route.Kind))
+	defer cancel()
+	u := *n.coreURL
+	u.Path = "/export/v1/" + route.Rest()
+	if route.Kind == protocol.KindVideoList && q != "" {
+		u.RawQuery = "q=" + url.QueryEscape(q)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	req.Header = http.Header{}
+	req.Header.Set(protocol.HeaderInternalKey, n.cfg.InternalKey)
+	req.Header.Set(protocol.HeaderPeer, peer.NodeID)
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := n.coreHTTP.Do(req)
+	if err != nil {
+		n.log.Warn("core export request failed", "kind", route.Kind.String(), "err", err)
+		writeError(w, http.StatusBadGateway, "upstream unavailable")
+		return
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	default:
+		n.log.Warn("core export returned unexpected status", "kind", route.Kind.String(), "status", resp.StatusCode)
+		writeError(w, http.StatusBadGateway, "upstream error")
+		return
+	}
+	report := func(kind monitor.Kind, detail string) {
+		// core の誤りは相手の点数にしない（記録だけ）
+		n.mon.Log("", monitor.KindInfo, "core export: "+string(kind)+": "+detail)
+		n.log.Warn("core export response rejected", "kind", route.Kind.String(), "problem", string(kind), "detail", detail)
+	}
+	if _, ok := n.relay(w, resp, route, expect{videoID: route.VideoID}, report); !ok {
+		writeError(w, http.StatusBadGateway, "upstream error")
+	}
+}
+
+// score は相手の出来事を点数にし、しきい値を超えたら隔離する。
+func (n *Node) score(nodeID string, kind monitor.Kind, detail string) {
+	detail = protocol.SanitizeText(detail, 200, false)
+	s, tripped := n.mon.Record(nodeID, kind, detail)
+	if tripped {
+		// 鍵の食い違う相手には知らせない（ピン留めで届かない）
+		n.quarantine(nodeID, fmt.Sprintf("点数 %.0f（%s）", s, kind), kind != monitor.KindIdentityMismatch)
+	}
+}
+
+// writeJSON は JSON の応答（no-store・nosniff）。
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		status = http.StatusInternalServerError
+		b = []byte(`{"error":"internal error"}`)
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Content-Length", fmt.Sprint(len(b)))
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+// writeError は {"error":"..."} の応答。
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

@@ -1,3 +1,113 @@
+// Command aurora-core は Aurora-Link の core（この鯖の中だけにいるコンテナ）。
+//
+//	aurora-core [serve]      core を動かす（既定）
+//	aurora-core healthcheck  GET http://127.0.0.1:<port>/api/aurora/healthz（3 秒まで）。正常なら終了コード 0
+//
+// 設定は環境変数（Docs/AuroraLink.md §4.2）。AURORA_LINK_KEY が短い・空なら起動しない。
 package main
 
-func main() { panic("TODO") }
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"aurora-link/internal/core"
+)
+
+// version はビルド時に -ldflags "-X main.version=..." で入れる。
+var version = "dev"
+
+func main() {
+	cmd := "serve"
+	if len(os.Args) > 1 {
+		cmd = os.Args[1]
+	}
+	switch cmd {
+	case "serve":
+		os.Exit(serve())
+	case "healthcheck":
+		os.Exit(healthcheck())
+	default:
+		fmt.Fprintln(os.Stderr, "usage: aurora-core [serve|healthcheck]")
+		os.Exit(2)
+	}
+}
+
+func serve() int {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+	cfg := core.Config{
+		Listen:         os.Getenv("AURORA_CORE_LISTEN"),
+		ExportListen:   os.Getenv("AURORA_EXPORT_LISTEN"),
+		EdgeURL:        os.Getenv("AURORA_EDGE_URL"),
+		InternalKey:    os.Getenv("AURORA_LINK_KEY"),
+		SiteURL:        os.Getenv("AURORA_SITE_URL"),
+		SiteHost:       os.Getenv("AURORA_SITE_HOST"),
+		DiscordWebhook: os.Getenv("ALERT_DISCORD_WEBHOOK_URL"),
+		Version:        version,
+		Logger:         logger,
+	}
+	if len(cfg.InternalKey) < core.MinKeyLength {
+		logger.Error("AURORA_LINK_KEY is missing or too short", "min_length", core.MinKeyLength)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := core.Run(ctx, cfg); err != nil {
+		logger.Error("aurora-core failed", "err", err.Error())
+		return 1
+	}
+	return 0
+}
+
+// healthcheck は自分の :8080 の healthz を見る（FROM scratch なので curl の代わり）。
+func healthcheck() int {
+	listen := os.Getenv("AURORA_CORE_LISTEN")
+	if listen == "" {
+		listen = core.DefaultListen
+	}
+	port, err := listenPort(listen)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "healthcheck:", err)
+		return 1
+	}
+	client := &http.Client{
+		Timeout:       3 * time.Second,
+		Transport:     &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Get("http://127.0.0.1:" + strconv.Itoa(port) + "/api/aurora/healthz")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "healthcheck: unreachable")
+		return 1
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<10))
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintln(os.Stderr, "healthcheck: status", resp.StatusCode)
+		return 1
+	}
+	return 0
+}
+
+// listenPort は ":8080" や "0.0.0.0:8080" からポート番号を取り出す。
+func listenPort(listen string) (int, error) {
+	_, p, err := net.SplitHostPort(listen)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil || n <= 0 || n > 65535 {
+		return 0, errors.New("bad port in AURORA_CORE_LISTEN")
+	}
+	return n, nil
+}

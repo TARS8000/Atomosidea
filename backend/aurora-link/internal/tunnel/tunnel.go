@@ -10,14 +10,38 @@
 //     セキュリティグループが TCP だけ、など）向け。認証できない接続は AuthTimeout で切る。
 //
 // 接続先の書き方は "udp://host:port" / "tcp://host:port"。
+//
+// 補足：
+//   - SetPeers は差分で当てる（変わらない相手のセッションと、相手からつないできた TCP の接続先を保つ）。
+//     結果として device に載る相手は渡した一覧とちょうど同じになる。
+//   - 接続先を持つ相手で、今の接続先が設定と違い、ハンドシェイクが 180 秒より古いか、相手から受け付けた
+//     TCP の接続がもう切れているときは、30 秒ごとの見直しで設定の接続先に戻す。Up でも全部戻す
+//     （Down で受け付けた接続は全部切れているので）。
+//   - udp:// のホスト名は SetPeers と 5 分ごとの見直しで IP に解決し直す。
 package tunnel
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun"
+	"golang.zx2c4.com/wireguard/tun/netstack"
+
+	"aurora-link/internal/identity"
+	"aurora-link/internal/tcpbind"
 )
 
 // Config はトンネルの設定。
@@ -47,39 +71,804 @@ type PeerStats struct {
 	TxBytes       uint64
 }
 
+const (
+	// MaxPeers は SetPeers に渡せる相手の数の上限。
+	MaxPeers = 1024
+
+	defaultMTU     = 1280
+	minMTU         = 1280 // IPv6 の最小
+	maxMTU         = 9000
+	maxKeepalive   = 3600
+	resolveTimeout = 5 * time.Second
+	resolveWorkers = 8
+	logEvery       = 30 * time.Second // device の同じ種類の誤りは 30 秒に 1 回だけログに出す
+	maxLogMsg      = 512
+)
+
+// 見直しの間隔（試験で短くする）。
+var (
+	maintainEvery = 30 * time.Second
+	resolveEvery  = 5 * time.Minute
+	staleAfter    = 180 * time.Second
+)
+
+// testTCPOptions は試験で tcpbind の設定（AuthTimeout など）を変えるためのもの。
+var testTCPOptions func(*tcpbind.Options)
+
 // Tunnel は動いているトンネル。
 type Tunnel struct {
-	// 実装が決める
+	cfg  Config
+	log  *slog.Logger
+	pub  [32]byte
+	dev  *device.Device
+	tnet *netstack.Net
+	tcp  *tcpbind.Bind
+
+	mu    sync.Mutex // peers と device の相手の設定
+	peers map[[32]byte]*peerState
+	dirty bool // device の相手の設定が分からなくなった（次の SetPeers で丸ごと入れ替える）
+
+	upMu sync.Mutex
+	up   bool
+
+	closed    atomic.Bool
+	closeOnce sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+}
+
+type peerState struct {
+	cfg        PeerConfig
+	resolved   string    // device に渡した接続先（"udp://ip:port" / "tcp://host:port" / ""）
+	resolvedAt time.Time // 最後に名前解決を試した時刻（IP の接続先では使わない）
 }
 
 // Start はトンネルを作って上げる（相手はまだいない）。
-func Start(cfg Config) (*Tunnel, error) { panic("TODO") }
+func Start(cfg Config) (*Tunnel, error) {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	if !cfg.LocalIP.IsValid() || cfg.LocalIP.Zone() != "" || cfg.LocalIP.IsUnspecified() {
+		return nil, errors.New("tunnel: bad local ip")
+	}
+	cfg.LocalIP = cfg.LocalIP.Unmap()
+	if cfg.UDPPort < 0 || cfg.UDPPort > 65535 || cfg.TCPPort < 0 || cfg.TCPPort > 65535 {
+		return nil, errors.New("tunnel: bad port")
+	}
+	if cfg.MTU == 0 {
+		cfg.MTU = defaultMTU
+	}
+	if cfg.MTU < minMTU || cfg.MTU > maxMTU {
+		return nil, fmt.Errorf("tunnel: mtu must be %d..%d", minMTU, maxMTU)
+	}
+	if cfg.PrivateKey == ([32]byte{}) {
+		return nil, errors.New("tunnel: empty private key")
+	}
+	pub, err := identity.WGPublicKey(cfg.PrivateKey)
+	if err != nil {
+		return nil, err
+	}
+
+	tunDev, tnet, err := netstack.CreateNetTUN([]netip.Addr{cfg.LocalIP}, nil, cfg.MTU)
+	if err != nil {
+		return nil, fmt.Errorf("tunnel: netstack: %w", err)
+	}
+	tcpOpts := tcpbind.Options{ListenPort: cfg.TCPPort, Logger: cfg.Logger.With("component", "tcpbind")}
+	if testTCPOptions != nil {
+		testTCPOptions(&tcpOpts)
+	}
+	tb := tcpbind.New(tcpOpts)
+	cb := &compositeBind{tcp: tb}
+	if cfg.UDPPort > 0 {
+		cb.udp = conn.NewStdNetBind()
+		cb.udpPort = uint16(cfg.UDPPort)
+	}
+	// netstack は作ったときに「上がった」を知らせ、device が勝手に Up する。上げ下げはこちらで決めたいので黙らせる。
+	qt := &quietTUN{Device: tunDev, events: make(chan tun.Event)}
+	dev := device.NewDevice(qt, cb, newDeviceLogger(cfg.Logger))
+
+	var uapi strings.Builder
+	uapi.WriteString("private_key=")
+	uapi.WriteString(hex.EncodeToString(cfg.PrivateKey[:]))
+	uapi.WriteByte('\n')
+	if p := listenPort(cfg); p > 0 {
+		fmt.Fprintf(&uapi, "listen_port=%d\n", p)
+	}
+	if err := dev.IpcSet(uapi.String()); err != nil {
+		dev.Close()
+		return nil, errors.New("tunnel: failed to configure device")
+	}
+	if err := dev.Up(); err != nil {
+		dev.Close()
+		return nil, fmt.Errorf("tunnel: up: %w", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t := &Tunnel{
+		cfg:    cfg,
+		log:    cfg.Logger,
+		pub:    pub,
+		dev:    dev,
+		tnet:   tnet,
+		tcp:    tb,
+		peers:  make(map[[32]byte]*peerState),
+		up:     true,
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	t.wg.Add(1)
+	go t.maintain()
+	return t, nil
+}
+
+func listenPort(cfg Config) int {
+	if cfg.UDPPort > 0 {
+		return cfg.UDPPort
+	}
+	return cfg.TCPPort
+}
 
 // SetPeers は相手を丸ごと入れ替える（replace_peers）。ホスト名の接続先はここで名前解決する
 // （UDP は IP にしてから渡す。TCP はホスト名のまま持っておき、つなぐたびに解決してよい）。
 // 解決できない接続先はその相手の Endpoint を空にして続ける（エラーにしない、ログに出す）。
-func (t *Tunnel) SetPeers(peers []PeerConfig) error { panic("TODO") }
+//
+// 形の誤った相手（鍵が空・自分の鍵・重複・トンネルのアドレスの誤りや重複・接続先の書き方の誤り）は
+// 載せずに飛ばし、ほかの相手は当てたうえでエラーを返す。
+func (t *Tunnel) SetPeers(peers []PeerConfig) error {
+	if t.closed.Load() {
+		return net.ErrClosed
+	}
+	if len(peers) > MaxPeers {
+		return fmt.Errorf("tunnel: too many peers (%d > %d)", len(peers), MaxPeers)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	var errs []error
+	desired := make(map[[32]byte]*peerState, len(peers))
+	order := make([][32]byte, 0, len(peers))
+	usedIP := map[netip.Addr]bool{t.cfg.LocalIP: true}
+	for i, p := range peers {
+		if err := t.checkPeer(p, desired, usedIP); err != nil {
+			errs = append(errs, fmt.Errorf("tunnel: peer %d: %w", i, err))
+			continue
+		}
+		p.TunnelIP = p.TunnelIP.Unmap()
+		desired[p.PublicKey] = &peerState{cfg: p}
+		usedIP[p.TunnelIP] = true
+		order = append(order, p.PublicKey)
+	}
+
+	// 接続先を決める（前と同じで新しい解決結果があれば使い回す）
+	var toResolve []*peerState
+	now := time.Now()
+	for _, k := range order {
+		ps := desired[k]
+		if ps.cfg.Endpoint == "" {
+			continue
+		}
+		if old := t.peers[k]; old != nil && old.cfg.Endpoint == ps.cfg.Endpoint && old.resolved != "" &&
+			now.Sub(old.resolvedAt) < resolveEvery {
+			ps.resolved, ps.resolvedAt = old.resolved, old.resolvedAt
+			continue
+		}
+		toResolve = append(toResolve, ps)
+	}
+	t.resolveAll(toResolve)
+
+	// device に当てる
+	var b strings.Builder
+	full := t.dirty
+	if full {
+		b.WriteString("replace_peers=true\n")
+	} else {
+		for k := range t.peers {
+			if _, ok := desired[k]; !ok {
+				fmt.Fprintf(&b, "public_key=%s\nremove=true\n", hex.EncodeToString(k[:]))
+			}
+		}
+	}
+	for _, k := range order {
+		ps := desired[k]
+		old := t.peers[k]
+		if full || old == nil {
+			fmt.Fprintf(&b, "public_key=%s\n", hex.EncodeToString(k[:]))
+			fmt.Fprintf(&b, "replace_allowed_ips=true\nallowed_ip=%s\n", hostPrefix(ps.cfg.TunnelIP))
+			fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", ps.cfg.Keepalive)
+			if ps.resolved != "" {
+				fmt.Fprintf(&b, "endpoint=%s\n", ps.resolved)
+			}
+			continue
+		}
+		var lines strings.Builder
+		if old.cfg.TunnelIP != ps.cfg.TunnelIP {
+			fmt.Fprintf(&lines, "replace_allowed_ips=true\nallowed_ip=%s\n", hostPrefix(ps.cfg.TunnelIP))
+		}
+		if old.cfg.Keepalive != ps.cfg.Keepalive {
+			fmt.Fprintf(&lines, "persistent_keepalive_interval=%d\n", ps.cfg.Keepalive)
+		}
+		if ps.resolved != "" && ps.resolved != old.resolved {
+			fmt.Fprintf(&lines, "endpoint=%s\n", ps.resolved)
+		} else if ps.resolved == "" && old.resolved != "" {
+			// 接続先は UAPI では消せないので、前の接続先のまま（相手からつないでくれば移る）
+			ps.resolved = old.resolved
+		}
+		if lines.Len() > 0 {
+			fmt.Fprintf(&b, "public_key=%s\nupdate_only=true\n", hex.EncodeToString(k[:]))
+			b.WriteString(lines.String())
+		}
+	}
+	if b.Len() > 0 {
+		if err := t.dev.IpcSet(b.String()); err != nil {
+			t.dirty = true
+			t.peers = desired
+			errs = append(errs, fmt.Errorf("tunnel: configure peers: %w", err))
+			return errors.Join(errs...)
+		}
+	}
+	t.dirty = false
+	t.peers = desired
+	return errors.Join(errs...)
+}
+
+func (t *Tunnel) checkPeer(p PeerConfig, desired map[[32]byte]*peerState, usedIP map[netip.Addr]bool) error {
+	if p.PublicKey == ([32]byte{}) {
+		return errors.New("empty public key")
+	}
+	if p.PublicKey == t.pub {
+		return errors.New("own public key")
+	}
+	if _, dup := desired[p.PublicKey]; dup {
+		return errors.New("duplicate public key")
+	}
+	if !p.TunnelIP.IsValid() || p.TunnelIP.Zone() != "" || p.TunnelIP.IsUnspecified() || p.TunnelIP.IsMulticast() {
+		return errors.New("bad tunnel ip")
+	}
+	if usedIP[p.TunnelIP.Unmap()] {
+		return errors.New("tunnel ip collides with self or another peer")
+	}
+	if p.Keepalive < 0 || p.Keepalive > maxKeepalive {
+		return errors.New("bad keepalive")
+	}
+	if p.Endpoint != "" {
+		if _, _, _, err := ParseEndpoint(p.Endpoint); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hostPrefix(ip netip.Addr) string {
+	return netip.PrefixFrom(ip, ip.BitLen()).String()
+}
+
+// resolveAll は接続先を並行に解決する（各 resolveTimeout まで）。解決できなければ空にしてログに出す。
+func (t *Tunnel) resolveAll(list []*peerState) {
+	if len(list) == 0 {
+		return
+	}
+	sem := make(chan struct{}, resolveWorkers)
+	var wg sync.WaitGroup
+	for _, ps := range list {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			r, err := t.resolveEndpoint(t.ctx, ps.cfg.Endpoint)
+			ps.resolvedAt = time.Now()
+			if err != nil {
+				t.log.Warn("tunnel endpoint not usable", "endpoint", ps.cfg.Endpoint, "err", err)
+				return
+			}
+			ps.resolved = r
+		}()
+	}
+	wg.Wait()
+}
+
+// resolveEndpoint は設定の接続先を device に渡す形にする（udp:// は IP に解決する）。
+func (t *Tunnel) resolveEndpoint(ctx context.Context, ep string) (string, error) {
+	scheme, host, port, err := ParseEndpoint(ep)
+	if err != nil {
+		return "", err
+	}
+	if scheme == "tcp" {
+		return tcpbind.Scheme + net.JoinHostPort(host, strconv.Itoa(int(port))), nil
+	}
+	if t.cfg.UDPPort == 0 {
+		return "", errors.New("udp is disabled on this node")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return "udp://" + netip.AddrPortFrom(ip.Unmap(), port).String(), nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return "", errors.New("name resolution failed")
+	}
+	var pick netip.Addr
+	for _, a := range addrs {
+		a = a.Unmap()
+		if !a.IsValid() || a.IsUnspecified() || a.IsMulticast() || a.Zone() != "" {
+			continue
+		}
+		if a.Is4() {
+			pick = a // IPv4 を先に使う（コンテナでは IPv6 の外向きがないことが多い）
+			break
+		}
+		if !pick.IsValid() {
+			pick = a
+		}
+	}
+	if !pick.IsValid() {
+		return "", errors.New("no usable address")
+	}
+	return "udp://" + netip.AddrPortFrom(pick, port).String(), nil
+}
+
+// maintain は 30 秒ごとに接続先を見直す。
+func (t *Tunnel) maintain() {
+	defer t.wg.Done()
+	tick := time.NewTicker(maintainEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-t.ctx.Done():
+			return
+		case <-tick.C:
+			t.refresh()
+		}
+	}
+}
+
+// refresh は udp:// のホスト名を 5 分ごとに解決し直し、ハンドシェイクが古い相手を設定の接続先に戻す。
+func (t *Tunnel) refresh() {
+	if !t.IsUp() || t.closed.Load() {
+		return
+	}
+	stats, err := t.Stats()
+	if err != nil {
+		return
+	}
+	current := make(map[[32]byte]PeerStats, len(stats))
+	for _, s := range stats {
+		current[s.PublicKey] = s
+	}
+
+	type job struct {
+		key [32]byte
+		ps  *peerState
+		cfg PeerConfig
+		old string
+		res string
+		at  time.Time
+	}
+	now := time.Now()
+	t.mu.Lock()
+	var jobs []*job
+	for k, ps := range t.peers {
+		if ps.cfg.Endpoint == "" {
+			continue
+		}
+		jobs = append(jobs, &job{key: k, ps: ps, cfg: ps.cfg, old: ps.resolved, res: ps.resolved, at: ps.resolvedAt})
+	}
+	t.mu.Unlock()
+
+	for _, j := range jobs {
+		scheme, host, _, err := ParseEndpoint(j.cfg.Endpoint)
+		if err != nil || scheme != "udp" {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			continue
+		}
+		if j.old != "" && now.Sub(j.at) < resolveEvery {
+			continue
+		}
+		j.at = time.Now()
+		if r, err := t.resolveEndpoint(t.ctx, j.cfg.Endpoint); err == nil {
+			j.res = r
+		} else {
+			t.log.Warn("tunnel endpoint not usable", "endpoint", j.cfg.Endpoint, "err", err)
+		}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.dirty {
+		return
+	}
+	var b strings.Builder
+	for _, j := range jobs {
+		if t.peers[j.key] != j.ps {
+			continue // この間に SetPeers で変わった
+		}
+		j.ps.resolvedAt = j.at
+		if j.res == "" {
+			continue
+		}
+		st, ok := current[j.key]
+		stale := !ok || st.LastHandshake.IsZero() || now.Sub(st.LastHandshake) > staleAfter
+		if !stale && st.Endpoint != j.res && strings.HasPrefix(st.Endpoint, tcpbind.Scheme) {
+			stale = !t.tcp.HasInbound(st.Endpoint) // 相手から受け付けた接続が切れたまま
+		}
+		if j.res != j.old || (stale && st.Endpoint != j.res) {
+			j.ps.resolved = j.res
+			fmt.Fprintf(&b, "public_key=%s\nupdate_only=true\nendpoint=%s\n", hex.EncodeToString(j.key[:]), j.res)
+		}
+	}
+	if b.Len() > 0 {
+		if err := t.dev.IpcSet(b.String()); err != nil {
+			t.dirty = true
+			t.log.Warn("tunnel endpoint refresh failed", "err", err)
+		}
+	}
+}
 
 // Down は外側のポート（UDP・TCP）を閉じ、つながっている TCP の接続も切る。相手の設定は残る。
-func (t *Tunnel) Down() error { panic("TODO") }
+func (t *Tunnel) Down() error {
+	if t.closed.Load() {
+		return net.ErrClosed
+	}
+	t.upMu.Lock()
+	defer t.upMu.Unlock()
+	if !t.up {
+		return nil
+	}
+	err := t.dev.Down()
+	t.up = false
+	return err
+}
 
 // Up は Down で閉じたポートを開け直す。
-func (t *Tunnel) Up() error { panic("TODO") }
+func (t *Tunnel) Up() error {
+	if t.closed.Load() {
+		return net.ErrClosed
+	}
+	t.upMu.Lock()
+	defer t.upMu.Unlock()
+	if t.up {
+		return nil
+	}
+	// Down で受け付けた TCP の接続は全部切れている。上げる前に設定の接続先へ戻しておくと、
+	// keepalive のある相手へはすぐにハンドシェイクを始められる。
+	t.restoreEndpoints()
+	if err := t.dev.Up(); err != nil {
+		return fmt.Errorf("tunnel: up: %w", err)
+	}
+	t.up = true
+	return nil
+}
+
+// restoreEndpoints は接続先を持つ相手全員の接続先を設定のものに戻す。
+func (t *Tunnel) restoreEndpoints() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.dirty {
+		return // 次の SetPeers で丸ごと入れ替わる
+	}
+	var b strings.Builder
+	for k, ps := range t.peers {
+		if ps.resolved != "" {
+			fmt.Fprintf(&b, "public_key=%s\nupdate_only=true\nendpoint=%s\n", hex.EncodeToString(k[:]), ps.resolved)
+		}
+	}
+	if b.Len() == 0 {
+		return
+	}
+	if err := t.dev.IpcSet(b.String()); err != nil {
+		t.dirty = true
+		t.log.Warn("tunnel endpoint restore failed", "err", err)
+	}
+}
 
 // IsUp は外側のポートが開いているか。
-func (t *Tunnel) IsUp() bool { panic("TODO") }
+func (t *Tunnel) IsUp() bool {
+	if t.closed.Load() {
+		return false
+	}
+	t.upMu.Lock()
+	defer t.upMu.Unlock()
+	return t.up
+}
+
+// Ports は設定した外側の待ち受けのポート（0 は使わない）。
+func (t *Tunnel) Ports() (udp, tcp int) { return t.cfg.UDPPort, t.cfg.TCPPort }
+
+// LocalIP はトンネルの中の自分のアドレス。
+func (t *Tunnel) LocalIP() netip.Addr { return t.cfg.LocalIP }
+
+// TCPCounters は TCP の守りが働いた回数と今の接続数。
+func (t *Tunnel) TCPCounters() tcpbind.Counters { return t.tcp.Counters() }
 
 // Listen はトンネルの中の自分のアドレスで TCP を待ち受ける。
-func (t *Tunnel) Listen(port int) (net.Listener, error) { panic("TODO") }
+func (t *Tunnel) Listen(port int) (net.Listener, error) {
+	if t.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	if port <= 0 || port > 65535 {
+		return nil, errors.New("tunnel: bad port")
+	}
+	ln, err := t.tnet.ListenTCPAddrPort(netip.AddrPortFrom(t.cfg.LocalIP, uint16(port)))
+	if err != nil {
+		return nil, err
+	}
+	return ln, nil
+}
 
 // DialContext はトンネルの中の相手のアドレスへ TCP でつなぐ。
-func (t *Tunnel) DialContext(ctx context.Context, addr netip.AddrPort) (net.Conn, error) { panic("TODO") }
+func (t *Tunnel) DialContext(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+	if t.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	if !addr.IsValid() || addr.Port() == 0 || addr.Addr().Zone() != "" {
+		return nil, errors.New("tunnel: bad address")
+	}
+	addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+	if addr.Addr().Is4() != t.cfg.LocalIP.Is4() {
+		return nil, errors.New("tunnel: address family mismatch")
+	}
+	c, err := t.tnet.DialContextTCPAddrPort(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
 
-// Stats は相手ごとの状態を返す（wireguard-go の IpcGet から読む）。
-func (t *Tunnel) Stats() ([]PeerStats, error) { panic("TODO") }
+// Stats は相手ごとの状態を返す（wireguard-go の IpcGet から読む）。公開鍵の順に並べる。
+func (t *Tunnel) Stats() ([]PeerStats, error) {
+	if t.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	s, err := t.dev.IpcGet()
+	if err != nil {
+		return nil, err
+	}
+	return parseStats(s), nil
+}
+
+func parseStats(s string) []PeerStats {
+	var out []PeerStats
+	var cur *PeerStats
+	var sec, nsec int64
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		if sec != 0 || nsec != 0 {
+			cur.LastHandshake = time.Unix(sec, nsec)
+		}
+		out = append(out, *cur)
+		cur = nil
+		sec, nsec = 0, 0
+	}
+	for line := range strings.SplitSeq(s, "\n") {
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if key == "public_key" {
+			flush()
+			cur = &PeerStats{}
+			if b, err := hex.DecodeString(val); err == nil && len(b) == 32 {
+				copy(cur.PublicKey[:], b)
+			}
+			continue
+		}
+		if cur == nil {
+			continue // 自分の設定（private_key など）は読まない
+		}
+		switch key {
+		case "endpoint":
+			cur.Endpoint = endpointString(val)
+		case "last_handshake_time_sec":
+			sec, _ = strconv.ParseInt(val, 10, 64)
+		case "last_handshake_time_nsec":
+			nsec, _ = strconv.ParseInt(val, 10, 64)
+		case "rx_bytes":
+			cur.RxBytes, _ = strconv.ParseUint(val, 10, 64)
+		case "tx_bytes":
+			cur.TxBytes, _ = strconv.ParseUint(val, 10, 64)
+		}
+	}
+	flush()
+	slices.SortFunc(out, func(a, b PeerStats) int { return strings.Compare(string(a.PublicKey[:]), string(b.PublicKey[:])) })
+	return out
+}
+
+// endpointString は device の接続先の表し方に頭を付ける（UDP の Endpoint は "ip:port" だけを返す）。
+func endpointString(s string) string {
+	if s == "" || strings.HasPrefix(s, tcpbind.Scheme) {
+		return s
+	}
+	return "udp://" + s
+}
 
 // Close はトンネルを止める。
-func (t *Tunnel) Close() error { panic("TODO") }
+func (t *Tunnel) Close() error {
+	t.closeOnce.Do(func() {
+		t.closed.Store(true)
+		t.cancel()
+		t.wg.Wait()
+		t.dev.Close()
+	})
+	return nil
+}
 
 // ParseEndpoint は "udp://host:port" / "tcp://host:port" を (scheme, host, port) に分ける。
-func ParseEndpoint(ep string) (scheme, host string, port uint16, err error) { panic("TODO") }
+// scheme は "udp" / "tcp"。host は IP（ゾーンなし、IPv6 は角括弧なし）か小文字のホスト名。port は 1〜65535。
+func ParseEndpoint(ep string) (scheme, host string, port uint16, err error) {
+	switch {
+	case strings.HasPrefix(ep, "udp://"):
+		scheme = "udp"
+	case strings.HasPrefix(ep, tcpbind.Scheme):
+		scheme = "tcp"
+	default:
+		return "", "", 0, errors.New("endpoint: must start with udp:// or tcp://")
+	}
+	host, port, err = tcpbind.SplitHostPort(ep[len("udp://"):])
+	if err != nil {
+		return "", "", 0, err
+	}
+	return scheme, host, port, nil
+}
+
+// ---- 複合 Bind（UDP ＋ TCP） ----
+
+type compositeBind struct {
+	udp     conn.Bind // nil なら UDP を使わない
+	udpPort uint16
+	tcp     *tcpbind.Bind
+
+	mu   sync.Mutex
+	open bool
+}
+
+var _ conn.Bind = (*compositeBind)(nil)
+
+// Open は UDP（あれば）と TCP を開く。待ち受けのポートは設定で決まるので引数は使わない。
+func (b *compositeBind) Open(uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.open {
+		return nil, 0, conn.ErrBindAlreadyOpen
+	}
+	var fns []conn.ReceiveFunc
+	var port uint16
+	if b.udp != nil {
+		f, p, err := b.udp.Open(b.udpPort)
+		if err != nil {
+			return nil, 0, fmt.Errorf("udp: %w", err)
+		}
+		fns = append(fns, f...)
+		port = p
+	}
+	f, p, err := b.tcp.Open(0)
+	if err != nil {
+		if b.udp != nil {
+			_ = b.udp.Close()
+		}
+		return nil, 0, fmt.Errorf("tcp: %w", err)
+	}
+	fns = append(fns, f...)
+	if port == 0 {
+		port = p
+	}
+	b.open = true
+	return fns, port, nil
+}
+
+func (b *compositeBind) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.open = false
+	var errU error
+	if b.udp != nil {
+		errU = b.udp.Close()
+	}
+	errT := b.tcp.Close()
+	return errors.Join(errU, errT)
+}
+
+func (b *compositeBind) SetMark(mark uint32) error {
+	if b.udp != nil {
+		return b.udp.SetMark(mark)
+	}
+	return nil
+}
+
+func (b *compositeBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	if te, ok := ep.(*tcpbind.Endpoint); ok {
+		return b.tcp.Send(bufs, te)
+	}
+	if b.udp == nil {
+		return conn.ErrWrongEndpointType
+	}
+	return b.udp.Send(bufs, ep)
+}
+
+func (b *compositeBind) ParseEndpoint(s string) (conn.Endpoint, error) {
+	scheme, host, port, err := ParseEndpoint(s)
+	if err != nil {
+		return nil, err
+	}
+	if scheme == "tcp" {
+		ep, err := tcpbind.ParseEndpoint(s)
+		if err != nil {
+			return nil, err
+		}
+		return ep, nil
+	}
+	if b.udp == nil {
+		return nil, errors.New("udp is disabled")
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return nil, errors.New("udp endpoint must be an ip address")
+	}
+	return b.udp.ParseEndpoint(netip.AddrPortFrom(ip.Unmap(), port).String())
+}
+
+func (b *compositeBind) BatchSize() int {
+	n := b.tcp.BatchSize()
+	if b.udp != nil {
+		n = max(n, b.udp.BatchSize())
+	}
+	return n
+}
+
+// ---- netstack の TUN（上げ下げの知らせを止める） ----
+
+type quietTUN struct {
+	tun.Device
+	events chan tun.Event
+	once   sync.Once
+}
+
+func (q *quietTUN) Events() <-chan tun.Event { return q.events }
+
+func (q *quietTUN) Close() error {
+	err := q.Device.Close()
+	q.once.Do(func() { close(q.events) })
+	return err
+}
+
+// ---- device のログ（誤りだけ、同じ種類は間引く） ----
+
+type deviceLog struct {
+	l          *slog.Logger
+	mu         sync.Mutex
+	last       map[string]time.Time
+	suppressed map[string]int
+}
+
+func newDeviceLogger(l *slog.Logger) *device.Logger {
+	d := &deviceLog{l: l.With("component", "wireguard"), last: map[string]time.Time{}, suppressed: map[string]int{}}
+	return &device.Logger{Verbosef: device.DiscardLogf, Errorf: d.errorf}
+}
+
+func (d *deviceLog) errorf(format string, args ...any) {
+	now := time.Now()
+	d.mu.Lock()
+	if t, ok := d.last[format]; ok && now.Sub(t) < logEvery {
+		d.suppressed[format]++
+		d.mu.Unlock()
+		return
+	}
+	if len(d.last) >= 256 {
+		clear(d.last)
+		clear(d.suppressed)
+	}
+	d.last[format] = now
+	n := d.suppressed[format]
+	delete(d.suppressed, format)
+	d.mu.Unlock()
+	msg := fmt.Sprintf(format, args...)
+	if len(msg) > maxLogMsg {
+		msg = msg[:maxLogMsg]
+	}
+	d.l.Error("wireguard error", "detail", msg, "suppressed", n)
+}

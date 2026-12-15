@@ -1,0 +1,182 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+
+	"aurora-link/internal/protocol"
+	"aurora-link/internal/siteclient"
+)
+
+const exportPrefix = "/export/v1/"
+
+// ExportHandler は :8081 の handler（edge からだけ。X-Aurora-Key と X-Aurora-Peer が要る。GET だけ）。
+//
+// 返すステータス：200、400（X-Aurora-Peer・?q= の形が違う）、401（鍵が違う）、404（無い・公開でない・
+// 外に出せない中身）、405（GET 以外）、502（この鯖の API に届かない・おかしな応答）。
+func (s *Server) ExportHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if !s.checkKey(r) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		peers := r.Header.Values(headerPeer)
+		if len(peers) != 1 || !protocol.NodeIDRe.MatchString(peers[0]) {
+			writeError(w, http.StatusBadRequest, "bad_peer")
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		if !cleanRequestPath(r) || !strings.HasPrefix(r.URL.Path, exportPrefix) {
+			notFound(w, r)
+			return
+		}
+		route, ok := protocol.ParsePeerPath(r.URL.Path[len(exportPrefix):])
+		if !ok {
+			notFound(w, r)
+			return
+		}
+		switch route.Kind {
+		case protocol.KindVideoList:
+			s.exportList(w, r)
+		case protocol.KindVideoDetail:
+			s.exportDetail(w, r, route)
+		case protocol.KindThumbnail:
+			s.exportThumbnail(w, r, route)
+		case protocol.KindPlaylist, protocol.KindSegment:
+			s.exportHLS(w, r, route)
+		default:
+			// hello は edge が自分で答える。signals は core には来ない
+			notFound(w, r)
+		}
+	})
+}
+
+// writeSiteError はこの鯖の API の誤りを edge への応答にする。
+func writeSiteError(w http.ResponseWriter, err error) {
+	if errors.Is(err, siteclient.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	writeError(w, http.StatusBadGateway, "site_unavailable")
+}
+
+func (s *Server) exportList(w http.ResponseWriter, r *http.Request) {
+	q, ok := queryParam(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "query_too_long")
+		return
+	}
+	vs, err := s.site.ListPublic(r.Context(), q)
+	if err != nil {
+		writeSiteError(w, err)
+		return
+	}
+	list := protocol.VideoList{Videos: vs}
+	if err := list.Clean(); err != nil {
+		writeError(w, http.StatusBadGateway, "site_unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) exportDetail(w http.ResponseWriter, r *http.Request, route protocol.Route) {
+	sv, err := s.publicVideo(r.Context(), route.VideoID, false)
+	if err != nil {
+		writeSiteError(w, err)
+		return
+	}
+	v, err := sv.ToProtocol()
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) exportThumbnail(w http.ResponseWriter, r *http.Request, route protocol.Route) {
+	sv, err := s.publicVideo(r.Context(), route.VideoID, true)
+	if err != nil {
+		writeSiteError(w, err)
+		return
+	}
+	if !siteclient.ValidThumbnailPath(sv.ThumbnailPath) {
+		notFound(w, r)
+		return
+	}
+	body, _, err := s.site.OpenThumbnail(r.Context(), sv.ThumbnailPath)
+	if err != nil {
+		writeSiteError(w, err)
+		return
+	}
+	defer body.Close()
+	data, err := siteclient.ReadCapped(body, protocol.MaxThumbnailBytes)
+	if err != nil {
+		writeSiteError(w, err)
+		return
+	}
+	ct, ok := sniffImage(data)
+	if !ok {
+		// 画像でないもの（SVG・HTML など）は外に出さない
+		notFound(w, r)
+		return
+	}
+	setMediaHeaders(w.Header(), ct, int64(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) exportHLS(w http.ResponseWriter, r *http.Request, route protocol.Route) {
+	// HLS は ID を知っていれば nginx から読めてしまうので、必ず先に公開を確かめる
+	if _, err := s.publicVideo(r.Context(), route.VideoID, true); err != nil {
+		writeSiteError(w, err)
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	body, size, err := s.site.OpenHLS(ctx, route.VideoID, route.HLSPath)
+	if err != nil {
+		writeSiteError(w, err)
+		return
+	}
+	defer body.Close()
+
+	if route.Kind == protocol.KindPlaylist {
+		data, err := siteclient.ReadCapped(body, protocol.MaxPlaylistBytes)
+		if err != nil {
+			writeSiteError(w, err)
+			return
+		}
+		pl, err := validatePlaylist(data, route.HLSPath)
+		if err != nil {
+			notFound(w, r)
+			return
+		}
+		setMediaHeaders(w.Header(), route.ContentType(), int64(len(pl)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(pl)
+		return
+	}
+
+	prefix := make([]byte, tsPrefixLen)
+	n, err := io.ReadFull(body, prefix)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		writeSiteError(w, err)
+		return
+	}
+	prefix = prefix[:n]
+	if checkTSPrefix(prefix) != nil {
+		notFound(w, r)
+		return
+	}
+	setMediaHeaders(w.Header(), route.ContentType(), size)
+	w.WriteHeader(http.StatusOK)
+	streamBody(w, prefix, body, protocol.MaxSegmentBytes, size)
+}

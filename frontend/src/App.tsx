@@ -18,6 +18,9 @@ import EditStaticSitePage from './pages/EditStaticSitePage';
 import TeamListPage from './pages/TeamListPage';
 import TeamDetailPage from './pages/TeamDetailPage'; // 新しく追加したページをインポートする
 import SecuritySettingsPage from './pages/SecuritySettingsPage';
+import AuroraPage from './pages/AuroraPage';
+import AuroraVideoPage from './pages/AuroraVideoPage';
+import AuroraAdminPage from './pages/AuroraAdminPage';
 import { Container, CssBaseline, ThemeProvider } from '@mui/material';
 import theme from './theme';
 
@@ -56,6 +59,10 @@ function App() {
               <Route path="/settings/security" element={<SecuritySettingsPage />} />
               <Route path="/teams" element={<TeamListPage />} />
               <Route path="/teams/:token" element={<TeamDetailPage />} />
+              {/* Aurora-Link（つながっている他の鯖の動画と、管理者の設定） */}
+              <Route path="/aurora" element={<AuroraPage />} />
+              <Route path="/aurora/:node/videos/:id" element={<AuroraVideoPage />} />
+              <Route path="/admin/aurora" element={<AuroraAdminPage />} />
             </Routes>
           </Container>
         </AuthProvider>

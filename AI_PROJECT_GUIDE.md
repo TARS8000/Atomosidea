@@ -116,7 +116,7 @@
 
 ## 5. サービス一覧（誰が何を担当するか）
 
-`docker-compose.yml` には25サービスが定義されています（DB・Redis・MinIO・初期化用・イメージのビルド専用を含む）。**役割別にグループ化して覚えると分かりやすい**です。
+`docker-compose.yml` には28サービスが定義されています（DB・Redis・MinIO・初期化用・イメージのビルド専用を含む）。このほかに、Aurora-Link を使うとき（`.env` で `COMPOSE_PROFILES=aurora`）だけ動く `aurora-edge`・`aurora-core` の2つがあります（5.5）。**役割別にグループ化して覚えると分かりやすい**です。
 
 ### 5.1. ユーザー向け（直接アクセスされるもの）
 | サービス | 役割 | 入口パス |
@@ -153,6 +153,18 @@
 | **Redis** | ジョブキュー＋完了イベント＋JWTブロックリスト＋OAuthの一時コード（`requirepass` あり） |
 | **初期化用** | `secret-check`（`.env` の秘密値が空・見本のままなら起動を止める）, `minio-init`（バケット・ユーザー・ポリシー作成）, `db-role-init`（DBロールのパスワード設定） |
 | **monitoring-service** | 運用ダッシュボード（任意。別composeで起動、Basic認証あり） |
+
+### 5.5. Aurora-Link（任意・鯖同士をつなぐ）
+ほかの Atomosidea の鯖と WireGuard のトンネルでつなぎ、相手の公開動画を見せ合う機能です。既定では動きません（`profiles: ["aurora"]`）。設計と「実装の契約」は [`Docs/AuroraLink.md`](Docs/AuroraLink.md)。
+
+| サービス | 役割 | ネットワーク |
+|---|---|---|
+| `aurora-edge` | トンネル（UDP 51820・TCP 7443 をホストに公開）・相手の検査と隔離・自分の孤立化・設定の保存（ボリューム `aurora_edge_data`） | `aurora-edge-net`（外向き）、`aurora-internal` |
+| `aurora-core` | 利用者・管理者向け API（Nginx の `/api/aurora/*`）と、相手に見せる公開動画の用意（`frontend` 経由で読むだけ。DB・Redis・MinIO の鍵は持たない） | `aurora-internal`（`internal: true`）、`atmosidea-network` |
+
+- 外に開くのは `aurora-edge` だけで、届く先は `aurora-core` だけ。2つの間は `AURORA_LINK_KEY`（`X-Aurora-Key`）で認証する。
+- どちらも Go の静的バイナリを FROM scratch に入れたイメージ（`backend/aurora-link/Dockerfile` の `edge`・`core` ターゲット）。uid 65532・読み取り専用・capability なし・`no-new-privileges`・専用の seccomp（`backend/aurora-link/seccomp/aurora.json`、許可リスト）。シェルが無いので healthcheck はバイナリの `healthcheck` サブコマンド。
+- **AIの対応**: seccomp は許可リストなので、新しいシステムコールを使うコード（例: `net.Interfaces()`、AF_UNIX、実行できるメモリの確保、素の `conn.StdNetBind`）は動かない。足すときは `backend/aurora-link/seccomp/README.md` の手順で確かめてから許可する。
 
 ⚠️ **数字を覚える理由:** 「5基のDB」「1基のMinIO（バケットとユーザーで分離）」は、このプロジェクトの構成を示す指標です。AIが「DBを増やす」「新規ストレージ追加」を提案・実装する際は、この数字と各サービスの依存関係を正しく理解しているかが問われます。古い資料にある「4基のDB」「6基のMinIO」は誤りです。
 

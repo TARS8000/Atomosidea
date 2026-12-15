@@ -46,6 +46,7 @@
 | **認証** | Google OAuth2、ユーザー名＋パスワード（一般ユーザーは `LOCAL_REGISTRATION_ENABLED=true` のときだけ。メールアドレスは使いません）、管理者コードによる管理者アカウント。二段階認証（認証アプリ）とログイン中の端末の管理。詳細は [`Docs/Auth.md`](Docs/Auth.md) |
 | **マルウェアスキャン** | すべてのアップロードを ClamAV と YARA で検査（隔離されたサンドボックスで実行） |
 | **監視ダッシュボード（開発者用）** | コンテナの状態・リソース・ログ・MinIO の中身をブラウザで確認（HTTP Basic 認証あり） |
+| **Aurora-Link（任意）** | ほかの Atomosidea の鯖と専用の暗号化トンネル（WireGuard）でつなぎ、相手の公開動画を見られる。詳細は [`Docs/AuroraLink.md`](Docs/AuroraLink.md) |
 
 ---
 
@@ -152,6 +153,16 @@ docker compose --env-file ../.env -f docker-compose.monitoring.yml up -d --build
 
 <http://localhost:8090> で開き、`.env` の `MONITOR_USERNAME` / `MONITOR_PASSWORD` でログインします（HTTP Basic 認証。`--env-file ../.env` を付けないと資格情報が渡らず 503 になります。Windows では `monitoring-service\scripts\start.bat` が自動で付けます）。Docker ソケットを読み、MinIO の操作（アップロード・削除）ができる強い権限を持つため、Basic 認証に加えて**ホストのループバック（127.0.0.1）にのみ公開**しています。
 
+### 6. （任意）Aurora-Link でほかの鯖とつなぐ
+
+Aurora-Link は、Atomosidea をセルフホストしている鯖同士を専用の暗号化トンネルでつなぎ、相手の鯖の公開動画を `/aurora` で見られるようにする機能です。既定では動きません。
+
+1. `.env` の `# COMPOSE_PROFILES=aurora` の `#` を外し、`AURORA_LINK_KEY`（`setup.bat` か上のコマンドでランダムに入る）と、`AURORA_NODE_NAME`・`AURORA_PUBLIC_ENDPOINTS`（相手がつなぎに来る先）を書く
+2. `docker compose up -d --build`（`aurora-edge`・`aurora-core` が増える）。ルーター・クラウドのファイアウォールで UDP 51820（だめなら TCP 7443）を開ける
+3. 管理者でログインし、ヘッダーのメニューの「Aurora-Link の設定」（`/admin/aurora`）で招待コードを作って相手と交換する（表示されたノード ID を相手と確かめる）
+
+外に開くのは `aurora-edge` だけで、Atomosidea のほかのサービスには届きません。どちらのコンテナも FROM scratch・uid 65532・読み取り専用・capability なし・専用の seccomp（[`backend/aurora-link/seccomp/README.md`](backend/aurora-link/seccomp/README.md)）で動きます。仕組み・緊急時の孤立化と解除・環境変数は [`Docs/AuroraLink.md`](Docs/AuroraLink.md) を見てください。
+
 ---
 
 ## アーキテクチャ
@@ -219,12 +230,14 @@ graph LR
 
 | ネットワーク | 主な参加者 | 役割 |
 |---|---|---|
-| `atmosidea-network` | frontend、各 API / ワーカー、Redis、MinIO、minio-init | アプリ全体の通信。**外向き通信ができる唯一のネットワーク**（Google OAuth など） |
+| `atmosidea-network` | frontend、各 API / ワーカー、Redis、MinIO、minio-init | アプリ全体の通信。**外向き通信ができる唯一のネットワーク**（Google OAuth など。Aurora-Link の `aurora-edge-net` は別） |
 | `backend-db-network`（`internal: true`） | auth-db、app-db、profile-db、team-db、db-role-init と、それを使うサービス（sfsp-worker は app-db の読み取り用） | アプリ用 DB 接続 |
 | `sfsp-isolated-net`（`internal: true`） | sfsp-api、sfsp-worker、Redis、MinIO、minio-init、各アップロード API / ワーカー、profile-service | SFSP 関連の通信 |
 | `sfsp-db-network`（`internal: true`） | sfsp-db、sfsp-api、sfsp-worker のみ | sfsp-db 専用 |
 | `sfsp-docker-guard-net`（`internal: true`） | sfsp-docker-guard、sfsp-worker のみ | sfsp-worker から Docker API の検査プロキシ（sfsp-docker-guard）への接続専用 |
 | `sfsp-docker-net`（`internal: true`） | sfsp-docker-proxy、sfsp-docker-guard のみ | スキャナー起動用の Docker API プロキシ専用（sfsp-worker は直接つながない） |
+| `aurora-edge-net` | aurora-edge のみ（Aurora-Link を使うときだけ） | ほかの鯖とのトンネル。ほかの Atomosidea のサービスはつながない |
+| `aurora-internal`（`internal: true`） | aurora-edge、aurora-core のみ（同上） | edge と core の間だけの通信 |
 
 `internal: true` のネットワークは外部に出られません。ネットワーク定義を変えた後は `docker compose down` → `up -d` で作り直してください（そのままだと「network needs to be recreated」で失敗します）。
 ### 技術スタック
@@ -265,6 +278,8 @@ graph LR
 | `db-role-init` | — | 起動のたびに 1 回だけ動き、`.env` の値で DB ロールのパスワードを設定 | `backend/db-init/sync-role-passwords.sh` |
 | `redis` | 6379 | ジョブキュー、JWT ブロックリスト、OAuth ワンタイムコード、ログイン・登録の回数（パスワード必須） | — |
 | `minio` / `minio-init` | 9000 | オブジェクトストレージ／バケット・ユーザー・ポリシーの初期化 | `backend/minio-init/` |
+| `aurora-edge`（任意） | 51820/udp・7443/tcp（ホストに公開）、8080（内部） | Aurora-Link のトンネル・相手の検査と隔離・自分の孤立化。外に開く唯一のコンテナで、`aurora-core` にしか届かない（`COMPOSE_PROFILES=aurora` のときだけ） | `backend/aurora-link/` |
+| `aurora-core`（任意） | 8080・8081 | Aurora-Link の利用者・管理者向け API（nginx の `/api/aurora/`）と、相手に見せる公開動画の用意。DB などの鍵は持たない | `backend/aurora-link/` |
 
 監視ダッシュボード（`mon-nginx` / `mon-backend` / `mon-frontend`）は別の compose ファイル（`monitoring-service/docker-compose.monitoring.yml`）で起動します（`mon-nginx` はホストの `127.0.0.1:8090` に公開）。
 
@@ -601,7 +616,7 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 | ログイン | パスワードは bcrypt。同じアカウントへの失敗が続くとロック。登録は IP ごと・サイト全体で回数を制限（Redis に届かなければ登録・ログインとも断る）。認証アプリの二段階認証（鍵は `MFA_ENCRYPTION_KEY` で暗号化）。ログインはユーザー名（半角の英字・数字・`_` だけにして、見た目の似た文字でのなりすましを防ぐ。`admin` などは予約名）。メールアドレスは集めない（[`Docs/Auth.md`](Docs/Auth.md)） |
 | Google ログイン | state を Cookie と定数時間で照合。JWT は URL に載せず、60 秒・1 回限りのコードを `POST /api/auth/oauth/exchange` で交換 |
 | ストレージの権限 | MinIO はサービスごとのユーザーで、各自のバケットのみ操作可能 |
-| ネットワーク分離 | `atmosidea-network` 以外は `internal: true`。sfsp-db は専用ネットワーク。DB・Redis・MinIO はホストに公開しない |
+| ネットワーク分離 | `atmosidea-network` と Aurora-Link の `aurora-edge-net`（aurora-edge だけ）以外は `internal: true`。sfsp-db は専用ネットワーク。DB・Redis・MinIO はホストに公開しない |
 | Redis | `requirepass`（`REDIS_PASSWORD`）で保護 |
 | サービス間通信の認証 | sfsp-api は `X-SFSP-API-Key`、内部 API（`/internal/...`）は `X-Internal-Key` が必須。Nginx は `/internal` を 404 にする |
 | Docker ソケットの扱い | sfsp-worker は Docker ソケットを直接マウントせず、`sfsp-docker-guard`（リクエスト本文まで検査）→ `sfsp-docker-proxy` 経由でサンドボックスに必要な API だけを使う。監視ダッシュボードの `mon-backend` も読み取り専用の `mon-docker-proxy`（GET/HEAD だけ）経由 |
@@ -678,6 +693,7 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 | [`SECURITY_EXPLANATION.md`](SECURITY_EXPLANATION.md) | セキュリティ設計の説明 |
 | [`Docs/api_list.md`](Docs/api_list.md) | API の補足資料 |
 | [`Docs/Auth.md`](Docs/Auth.md) | ログイン・セッション・二段階認証・仮パスワードの仕組みと運用 |
+| [`Docs/AuroraLink.md`](Docs/AuroraLink.md) | Aurora-Link（鯖同士をつなぐ暗号化トンネル）の設計・使い方・実装の約束 |
 | [`Docs/Nginx.md`](Docs/Nginx.md) | Nginx 設定の補足資料 |
 | [`Docs/MinIO_DB.md`](Docs/MinIO_DB.md) | MinIO と DB の補足資料 |
 | [`monitoring-service/README.md`](monitoring-service/README.md) | 監視ダッシュボード |

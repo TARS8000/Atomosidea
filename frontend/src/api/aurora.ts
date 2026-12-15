@@ -1,0 +1,660 @@
+import axios from 'axios';
+
+// Aurora-Link（つながっている他の鯖の動画）の API。形は Docs/AuroraLink.md の 4.7・4.8。
+// axios interceptor（AuthContext）が Authorization ヘッダーを付けるので、ここでは相対パスだけを使う。
+//
+// 相手の鯖から来た文字列（名前・題・説明・理由など）は、画面では文字としてだけ表示する（HTML にしない・リンクにしない）。
+// 念のため、ここでも制御文字・書字方向の上書き文字を消し、長さを切ってから画面に渡す。
+// URL は、形を確かめたノード ID・動画 ID からこのサイトの /api/aurora/... だけを組み立てる。
+
+// --- 形の確認 ---
+
+export const NODE_ID_RE = /^[a-z2-7]{32}$/;
+export const VIDEO_ID_RE = /^[a-z0-9]{10}$/;
+// 動画 ID の下の HLS のファイル（backend の protocol.HLSPathRe と同じ）
+export const HLS_PATH_RE = /^(playlist\.m3u8|[0-9]{3,4}p\/(playlist\.m3u8|segment[0-9]{3,6}\.ts))$/;
+
+export const isNodeId = (v: unknown): v is string => typeof v === 'string' && NODE_ID_RE.test(v);
+export const isVideoId = (v: unknown): v is string => typeof v === 'string' && VIDEO_ID_RE.test(v);
+
+// 上限（backend の protocol と同じ値）
+export const MAX_NAME_LEN = 64;
+export const MAX_TITLE_LEN = 200;
+export const MAX_DESC_LEN = 5000;
+export const MAX_QUERY_LEN = 100;
+export const MAX_REASON_LEN = 200;
+export const MAX_INVITE_LEN = 4096;
+export const INVITE_PREFIX = 'aurora1.';
+
+// 画面に出す文言（API が使えないとき）
+export const NOT_IN_USE_TEXT = 'Aurora-Link はこの鯖では使われていません。';
+
+// 消す文字：制御文字（改行・タブは別に扱う）、ゼロ幅スペース、書字方向の制御文字、BOM
+// eslint-disable-next-line no-control-regex
+const STRIP_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u200B\u200E\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g;
+
+/** 相手から来た文字列を表示用に整える（文字列でなければ空）。maxLen は文字数（コードポイント）。 */
+export const cleanText = (v: unknown, maxLen: number, keepNewlines = false): string => {
+  if (typeof v !== 'string') return '';
+  let s = v.replace(/\r/g, '').replace(STRIP_RE, '');
+  if (!keepNewlines) s = s.replace(/[\n\t]/g, ' ');
+  const chars = Array.from(s);
+  if (chars.length > maxLen) s = chars.slice(0, maxLen).join('');
+  return s.trim();
+};
+
+/** ノード ID を 4 文字ずつ "-" で区切る（identity.FormatNodeID と同じ）。 */
+export const formatNodeId = (id: string): string => (id.match(/.{1,4}/g) ?? []).join('-');
+
+/** ノード ID を 4 文字ずつの組に分ける（読み上げて確かめる画面用）。 */
+export const nodeIdGroups = (id: string): string[] => id.match(/.{1,4}/g) ?? [];
+
+const num = (v: unknown, def = 0): number => (typeof v === 'number' && Number.isFinite(v) ? v : def);
+const bool = (v: unknown): boolean => v === true;
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const obj = (v: unknown): Record<string, unknown> => (isObject(v) ? v : {});
+const list = (v: unknown, max: number): unknown[] => (Array.isArray(v) ? v.slice(0, max) : []);
+const strings = (v: unknown, max: number, maxLen: number): string[] =>
+  list(v, max).map((s) => cleanText(s, maxLen)).filter((s) => s !== '');
+
+// --- 誤りの扱い ---
+
+/** 応答が JSON のオブジェクトでなかった（nginx に /api/aurora/ の行き先が無く index.html が返った、など）。 */
+export class AuroraUnavailableError extends Error {
+  constructor() {
+    super('aurora unavailable');
+    this.name = 'AuroraUnavailableError';
+  }
+}
+
+const ensureObject = (data: unknown): Record<string, unknown> => {
+  if (!isObject(data)) throw new AuroraUnavailableError();
+  return data;
+};
+
+/** サーバーが返した {"error": "..."} の中身（無ければ空）。 */
+export const serverErrorCode = (err: unknown): string => {
+  if (!axios.isAxiosError(err)) return '';
+  const data = err.response?.data;
+  return isObject(data) ? cleanText(data.error, 200) : '';
+};
+
+/**
+ * aurora-core がこの鯖にいない（使われていない）とみなせる誤りか。
+ * nginx は aurora-core の名前を引けないと 502 を返す（本文は nginx の HTML で、{"error"} が無い）。
+ */
+export const isCoreMissing = (err: unknown): boolean => {
+  if (err instanceof AuroraUnavailableError) return true;
+  if (!axios.isAxiosError(err) || !err.response) return false;
+  const s = err.response.status;
+  return (s === 502 || s === 503 || s === 504) && serverErrorCode(err) === '';
+};
+
+export const errorStatus = (err: unknown): number => (axios.isAxiosError(err) ? err.response?.status ?? 0 : 0);
+
+// edge・core の英語の短い理由を日本語にする（上から順に調べる。知らないものは元の文をそのまま添える）
+const ERROR_TEXTS: [RegExp, string][] = [
+  [/not isolated/i, 'この鯖は孤立していません。'],
+  [/^isolated$/i, 'この鯖は孤立中なので、相手とやり取りできません。'],
+  [/^disabled$/i, 'Aurora-Link は止まっています。'],
+  [/^unavailable$/i, 'いまは使えません（Aurora-Link が止まっているか、この鯖が孤立中です）。'],
+  [/wrong codes|try again later|locked/i, '間違いが続いたので、しばらく受け付けません。10 分ほど待ってからお試しください。'],
+  [/wrong code/i, '解除コードが違います。'],
+  [/too many peers/i, '相手の数が上限に達しています。使っていない相手を削除してください。'],
+  [/already/i, 'この相手はもう登録されています。'],
+  [/own invite/i, 'この鯖自身の招待コードは追加できません。'],
+  [/collides/i, 'トンネルのアドレスがほかの鯖とぶつかりました。相手に招待コードを作り直してもらってください。'],
+  [/expired/i, '招待コードの期限が切れています。相手に作り直してもらってください。'],
+  [/invite/i, '招待コードが正しくありません（署名が合わない・期限切れ・途中で書き換わった、など）。相手に作り直してもらってください。'],
+  [/auth_unavailable/i, 'ログインを確かめられませんでした。少し待ってからお試しください。'],
+  [/edge_unavailable/i, 'aurora-edge に届きません。コンテナが動いているか確かめてください。'],
+  [/edge_error|failed/i, 'aurora-edge で処理に失敗しました。edge のログを確かめてください。'],
+  [/^unauthorized$/i, 'ログインし直してください。'],
+  [/forbidden/i, 'この操作は管理者だけができます。'],
+  [/peer unreachable/i, '相手の鯖に届きませんでした。'],
+  [/bad_response|bad_gateway|too_large/i, '相手の鯖の応答が正しくありませんでした。'],
+  [/^timeout$/i, '時間内に応答がありませんでした。'],
+  [/rate_limited|^busy$/i, 'いま混み合っています。少し待ってからお試しください。'],
+  [/query.too.long/i, '検索語が長すぎます。'],
+  [/body_too_large/i, '送る内容が大きすぎます。'],
+  [/name must not be empty/i, '名前を入れてください。'],
+  [/unknown peer|peer not found|not[ _]found/i, '見つかりません。'],
+];
+
+const STATUS_TEXTS: Record<number, string> = {
+  400: '入力が正しくありません。',
+  401: 'ログインし直してください。',
+  403: 'この操作は管理者だけができます。',
+  404: '見つかりません。',
+  409: 'ほかの変更とぶつかりました。読み込み直してからお試しください。',
+  413: '送る内容が大きすぎます。',
+  429: 'アクセスが集中しています。少し待ってからお試しください。',
+  502: '相手の鯖に届かないか、相手の応答が正しくありませんでした。',
+  503: 'いまは使えません（この鯖が孤立中など）。',
+  504: '時間内に応答がありませんでした。',
+};
+
+/**
+ * 誤りを画面に出す文にする。overrides で、その操作に合う文をステータスごとに指定できる
+ * （例：解除コードの 403 は「解除コードが違います」）。
+ */
+export const auroraErrorText = (
+  err: unknown,
+  fallback = '処理に失敗しました。',
+  overrides: Record<number, string> = {},
+): string => {
+  if (isCoreMissing(err)) return NOT_IN_USE_TEXT;
+  if (!axios.isAxiosError(err)) return fallback;
+  if (!err.response) {
+    return err.code === 'ECONNABORTED' ? '時間内に応答がありませんでした。' : 'サーバーに届きませんでした。通信を確かめてください。';
+  }
+  const status = err.response.status;
+  if (overrides[status]) return overrides[status];
+  const code = serverErrorCode(err);
+  if (code) {
+    // 日本語の文（nginx の 429 など）はそのまま出す
+    if (/[^\x20-\x7e]/.test(code)) return code;
+    const hit = ERROR_TEXTS.find(([re]) => re.test(code));
+    if (hit) return hit[1];
+    return `${STATUS_TEXTS[status] ?? fallback}（${code}）`;
+  }
+  return STATUS_TEXTS[status] ?? fallback;
+};
+
+// --- 利用者向け（ログインは要らない） ---
+
+/**
+ * GET /api/aurora/status。installed=false は「この鯖では使われていない（aurora-core がいない）」、
+ * installed=true で available=false は「aurora-core はいるが aurora-edge に届かない」。
+ */
+export interface AuroraPublicStatus {
+  installed: boolean;
+  available: boolean;
+  enabled: boolean;
+  isolated: boolean;
+  name: string;
+  peers_online: number;
+}
+
+/** GET /api/aurora/peers の 1 件。 */
+export interface AuroraPeerSummary {
+  node_id: string;
+  name: string;
+  online: boolean;
+}
+
+/** 相手の鯖の動画（protocol.Video ＋ どの鯖のものか）。 */
+export interface AuroraVideo {
+  id: string;
+  node_id: string;
+  node_name: string;
+  title: string;
+  description: string;
+  created_at: string;
+  has_thumbnail: boolean;
+}
+
+/** 一覧で読み込めなかった鯖。 */
+export interface AuroraPeerError {
+  node_id: string;
+  error: string;
+}
+
+export interface AuroraVideoList {
+  videos: AuroraVideo[];
+  errors: AuroraPeerError[];
+}
+
+const UNAVAILABLE: AuroraPublicStatus = { installed: false, available: false, enabled: false, isolated: false, name: '', peers_online: 0 };
+
+const toVideo = (v: unknown, fallbackNode?: string): AuroraVideo | null => {
+  const o = obj(v);
+  if (!isVideoId(o.id)) return null;
+  const node = isNodeId(o.node_id) ? o.node_id : fallbackNode;
+  if (!isNodeId(node)) return null;
+  return {
+    id: o.id,
+    node_id: node,
+    node_name: cleanText(o.node_name, MAX_NAME_LEN),
+    title: cleanText(o.title, MAX_TITLE_LEN) || '(無題)',
+    description: cleanText(o.description, MAX_DESC_LEN, true),
+    created_at: cleanText(o.created_at, 64),
+    has_thumbnail: bool(o.has_thumbnail),
+  };
+};
+
+const toVideoList = (data: unknown, fallbackNode?: string): AuroraVideoList => {
+  const o = ensureObject(data);
+  const seen = new Set<string>();
+  const videos: AuroraVideo[] = [];
+  for (const item of list(o.videos, 2000)) {
+    const v = toVideo(item, fallbackNode);
+    if (!v || seen.has(`${v.node_id}/${v.id}`)) continue;
+    seen.add(`${v.node_id}/${v.id}`);
+    videos.push(v);
+  }
+  const errors = list(o.errors, 100)
+    .map((e) => obj(e))
+    .filter((e) => isNodeId(e.node_id))
+    .map((e) => ({ node_id: e.node_id as string, error: cleanText(e.error, 200) }));
+  return { videos, errors };
+};
+
+// 検索語を整える（空なら送らない）
+const queryParams = (q: string): Record<string, string> | undefined => {
+  const s = cleanText(q, MAX_QUERY_LEN);
+  return s ? { q: s } : undefined;
+};
+
+const needNode = (node: string): string => {
+  if (!isNodeId(node)) throw new Error('bad node id');
+  return node;
+};
+
+/** 相手の動画の API の基点（ID の形が違えば null）。 */
+export const auroraVideoPath = (node: string, id: string): string | null =>
+  isNodeId(node) && isVideoId(id) ? `/api/aurora/peers/${node}/videos/${id}` : null;
+
+/** サムネイルの URL（ID の形が違えば null）。 */
+export const auroraThumbnailUrl = (node: string, id: string): string | null => {
+  const base = auroraVideoPath(node, id);
+  return base ? `${base}/thumbnail` : null;
+};
+
+/** 再生リストの URL（ID の形が違えば null）。 */
+export const auroraPlaylistUrl = (node: string, id: string): string | null => {
+  const base = auroraVideoPath(node, id);
+  return base ? `${base}/hls/playlist.m3u8` : null;
+};
+
+/**
+ * hls.js が読もうとしている URL が、この動画の HLS の決まった形か。
+ * 再生リストに書かれた URL は edge が確かめているが、念のためブラウザでもこの形以外は読まない。
+ */
+export const isAllowedHlsUrl = (url: string, node: string, id: string): boolean => {
+  const base = auroraVideoPath(node, id);
+  if (!base) return false;
+  try {
+    const u = new URL(url, window.location.origin);
+    if (u.origin !== window.location.origin || u.search || u.hash) return false;
+    const prefix = `${base}/hls/`;
+    return u.pathname.startsWith(prefix) && HLS_PATH_RE.test(u.pathname.slice(prefix.length));
+  } catch {
+    return false;
+  }
+};
+
+export const auroraApi = {
+  /** 状態。aurora-core がいない・応答の形が違うときは available=false を返す（投げない）。 */
+  status: async (): Promise<AuroraPublicStatus> => {
+    try {
+      const res = await axios.get('/api/aurora/status', { timeout: 10000 });
+      if (!isObject(res.data)) return UNAVAILABLE;
+      const d = res.data;
+      return {
+        installed: true,
+        available: d.available !== false,
+        enabled: bool(d.enabled),
+        isolated: bool(d.isolated),
+        name: cleanText(d.name, MAX_NAME_LEN),
+        peers_online: Math.max(0, Math.floor(num(d.peers_online))),
+      };
+    } catch (err) {
+      if (isCoreMissing(err)) return UNAVAILABLE;
+      throw err;
+    }
+  },
+
+  /** 見られる鯖の一覧。 */
+  peers: async (): Promise<AuroraPeerSummary[]> => {
+    const res = await axios.get('/api/aurora/peers', { timeout: 10000 });
+    const o = ensureObject(res.data);
+    const seen = new Set<string>();
+    const out: AuroraPeerSummary[] = [];
+    for (const item of list(o.peers, 500)) {
+      const p = obj(item);
+      if (!isNodeId(p.node_id) || seen.has(p.node_id)) continue;
+      seen.add(p.node_id);
+      out.push({ node_id: p.node_id, name: cleanText(p.name, MAX_NAME_LEN), online: bool(p.online) });
+    }
+    return out;
+  },
+
+  /** つながっている鯖すべての動画（新しい順）。 */
+  videos: async (q: string, signal?: AbortSignal): Promise<AuroraVideoList> => {
+    const res = await axios.get('/api/aurora/videos', { params: queryParams(q), signal, timeout: 30000 });
+    return toVideoList(res.data);
+  },
+
+  /** 1 つの鯖の動画。 */
+  peerVideos: async (node: string, q: string, signal?: AbortSignal): Promise<AuroraVideoList> => {
+    const res = await axios.get(`/api/aurora/peers/${needNode(node)}/videos`, { params: queryParams(q), signal, timeout: 20000 });
+    return toVideoList(res.data, node);
+  },
+
+  /** 動画 1 件。 */
+  video: async (node: string, id: string, signal?: AbortSignal): Promise<AuroraVideo> => {
+    const base = auroraVideoPath(node, id);
+    if (!base) throw new Error('bad id');
+    const res = await axios.get(base, { signal, timeout: 20000 });
+    const v = toVideo(ensureObject(res.data), node);
+    // 別の動画・別の鯖の動画が返ってきたら使わない
+    if (!v || v.id !== id || v.node_id !== node) throw new AuroraUnavailableError();
+    return v;
+  },
+};
+
+// --- 管理者向け ---
+
+export type AlertPolicy = 'off' | 'warn' | 'auto';
+
+/** store.Settings。 */
+export interface AuroraSettings {
+  enabled: boolean;
+  share_enabled: boolean;
+  node_name: string;
+  alert_policy: AlertPolicy;
+  alert_threshold: number;
+  quarantine_threshold: number;
+}
+
+export interface AuroraIsolation {
+  isolated: boolean;
+  reason: string;
+  source: string;
+  since: number;
+}
+
+/** 「by の鯖が（この鯖・その相手を）隔離した」という知らせ。 */
+export interface AuroraReport {
+  by: string;
+  reason: string;
+  at: number;
+}
+
+/** PeerStatus（4.7）。 */
+export interface AuroraPeerStatus {
+  node_id: string;
+  name: string;
+  endpoints: string[];
+  enabled: boolean;
+  allow_view: boolean;
+  allow_share: boolean;
+  quarantined: boolean;
+  quarantine_reason: string;
+  quarantined_at: number;
+  online: boolean;
+  endpoint: string;
+  last_handshake: number;
+  last_heartbeat: number;
+  remote_status: string;
+  remote_version: string;
+  rx_bytes: number;
+  tx_bytes: number;
+  score: number;
+  reports: AuroraReport[];
+  added_at: number;
+}
+
+/** Status（4.7）。 */
+export interface AuroraStatus {
+  node_id: string;
+  name: string;
+  version: string;
+  tunnel_ip: string;
+  endpoints: string[];
+  listening: { udp: number; tcp: number; up: boolean };
+  settings: AuroraSettings;
+  isolation: AuroraIsolation;
+  reported_us: AuroraReport[];
+  peers: AuroraPeerStatus[];
+}
+
+/** monitor.Event。 */
+export interface AuroraEvent {
+  time: number;
+  node_id: string;
+  kind: string;
+  detail: string;
+  score: number;
+}
+
+/** POST /api/aurora/admin/invite の応答。 */
+export interface AuroraInvite {
+  code: string;
+  node_id: string;
+  name: string;
+  endpoints: string[];
+  expires_at: number;
+}
+
+export interface AuroraPeerPatch {
+  name?: string;
+  enabled?: boolean;
+  allow_view?: boolean;
+  allow_share?: boolean;
+}
+
+const toReport = (v: unknown): AuroraReport | null => {
+  const o = obj(v);
+  if (!isNodeId(o.by)) return null;
+  return { by: o.by, reason: cleanText(o.reason, MAX_REASON_LEN), at: num(o.at) };
+};
+
+const toReports = (v: unknown): AuroraReport[] =>
+  list(v, 100).map(toReport).filter((r): r is AuroraReport => r !== null);
+
+const toSettings = (v: unknown): AuroraSettings => {
+  const o = obj(v);
+  const p = o.alert_policy;
+  return {
+    enabled: bool(o.enabled),
+    share_enabled: bool(o.share_enabled),
+    node_name: cleanText(o.node_name, MAX_NAME_LEN),
+    alert_policy: p === 'off' || p === 'warn' || p === 'auto' ? p : 'auto',
+    alert_threshold: num(o.alert_threshold, 2),
+    quarantine_threshold: num(o.quarantine_threshold, 100),
+  };
+};
+
+const toPeerStatus = (v: unknown): AuroraPeerStatus | null => {
+  const o = obj(v);
+  if (!isNodeId(o.node_id)) return null;
+  return {
+    node_id: o.node_id,
+    name: cleanText(o.name, MAX_NAME_LEN),
+    endpoints: strings(o.endpoints, 8, 300),
+    enabled: bool(o.enabled),
+    allow_view: bool(o.allow_view),
+    allow_share: bool(o.allow_share),
+    quarantined: bool(o.quarantined),
+    quarantine_reason: cleanText(o.quarantine_reason, MAX_REASON_LEN),
+    quarantined_at: num(o.quarantined_at),
+    online: bool(o.online),
+    endpoint: cleanText(o.endpoint, 300),
+    last_handshake: num(o.last_handshake),
+    last_heartbeat: num(o.last_heartbeat),
+    remote_status: cleanText(o.remote_status, 32),
+    remote_version: cleanText(o.remote_version, 64),
+    rx_bytes: num(o.rx_bytes),
+    tx_bytes: num(o.tx_bytes),
+    score: num(o.score),
+    reports: toReports(o.reports),
+    added_at: num(o.added_at),
+  };
+};
+
+const needPeerStatus = (data: unknown): AuroraPeerStatus => {
+  const p = toPeerStatus(ensureObject(data));
+  if (!p) throw new AuroraUnavailableError();
+  return p;
+};
+
+const toStatus = (data: unknown): AuroraStatus => {
+  const o = ensureObject(data);
+  if (!isNodeId(o.node_id)) throw new AuroraUnavailableError();
+  const l = obj(o.listening);
+  const iso = obj(o.isolation);
+  return {
+    node_id: o.node_id,
+    name: cleanText(o.name, MAX_NAME_LEN),
+    version: cleanText(o.version, 64),
+    tunnel_ip: cleanText(o.tunnel_ip, 64),
+    endpoints: strings(o.endpoints, 8, 300),
+    listening: { udp: num(l.udp), tcp: num(l.tcp), up: bool(l.up) },
+    settings: toSettings(o.settings),
+    isolation: {
+      isolated: bool(iso.isolated),
+      reason: cleanText(iso.reason, MAX_REASON_LEN),
+      source: cleanText(iso.source, 64),
+      since: num(iso.since),
+    },
+    reported_us: toReports(o.reported_us),
+    peers: list(o.peers, 500).map(toPeerStatus).filter((p): p is AuroraPeerStatus => p !== null),
+  };
+};
+
+const toEvents = (data: unknown): AuroraEvent[] =>
+  list(ensureObject(data).events, 500).map((e) => {
+    const o = obj(e);
+    return {
+      time: num(o.time),
+      node_id: isNodeId(o.node_id) ? o.node_id : '',
+      kind: cleanText(o.kind, 40),
+      detail: cleanText(o.detail, 300),
+      score: num(o.score),
+    };
+  });
+
+const ADMIN_TIMEOUT = 15000;
+
+export const auroraAdminApi = {
+  status: async (): Promise<AuroraStatus> =>
+    toStatus((await axios.get('/api/aurora/admin/status', { timeout: ADMIN_TIMEOUT })).data),
+
+  events: async (limit = 100): Promise<AuroraEvent[]> =>
+    toEvents((await axios.get('/api/aurora/admin/events', { params: { limit }, timeout: ADMIN_TIMEOUT })).data),
+
+  createInvite: async (ttlHours: number): Promise<AuroraInvite> => {
+    const o = ensureObject((await axios.post('/api/aurora/admin/invite', { ttl_hours: ttlHours }, { timeout: ADMIN_TIMEOUT })).data);
+    const code = typeof o.code === 'string' ? o.code.trim() : '';
+    if (!code.startsWith(INVITE_PREFIX) || code.length > MAX_INVITE_LEN) throw new AuroraUnavailableError();
+    return {
+      code,
+      node_id: isNodeId(o.node_id) ? o.node_id : '',
+      name: cleanText(o.name, MAX_NAME_LEN),
+      endpoints: strings(o.endpoints, 8, 300),
+      expires_at: num(o.expires_at),
+    };
+  },
+
+  addPeer: async (invite: string, allowView: boolean, allowShare: boolean): Promise<AuroraPeerStatus> =>
+    needPeerStatus(
+      (await axios.post('/api/aurora/admin/peers', { invite, allow_view: allowView, allow_share: allowShare }, { timeout: ADMIN_TIMEOUT })).data,
+    ),
+
+  updatePeer: async (node: string, patch: AuroraPeerPatch): Promise<AuroraPeerStatus> =>
+    needPeerStatus((await axios.patch(`/api/aurora/admin/peers/${needNode(node)}`, patch, { timeout: ADMIN_TIMEOUT })).data),
+
+  deletePeer: async (node: string): Promise<void> => {
+    await axios.delete(`/api/aurora/admin/peers/${needNode(node)}`, { timeout: ADMIN_TIMEOUT });
+  },
+
+  releasePeer: async (node: string): Promise<AuroraPeerStatus> =>
+    needPeerStatus((await axios.post(`/api/aurora/admin/peers/${needNode(node)}/release`, {}, { timeout: ADMIN_TIMEOUT })).data),
+
+  updateSettings: async (settings: Partial<AuroraSettings>): Promise<AuroraStatus> =>
+    toStatus((await axios.put('/api/aurora/admin/settings', settings, { timeout: ADMIN_TIMEOUT })).data),
+
+  isolate: async (reason: string): Promise<AuroraStatus> =>
+    toStatus((await axios.post('/api/aurora/admin/isolate', { reason }, { timeout: 30000 })).data),
+
+  releaseIsolation: async (code: string): Promise<AuroraStatus> =>
+    toStatus((await axios.post('/api/aurora/admin/release-isolation', { code }, { timeout: 30000 })).data),
+};
+
+// --- 招待コードの下見（表示だけ。署名・期限・鍵の一致はサーバーが確かめる） ---
+
+export interface InvitePreview {
+  name: string;
+  node_id: string;
+  endpoints: string[];
+  issued_at: number;
+  expires_at: number;
+}
+
+const B64URL_RE = /^[A-Za-z0-9_-]+$/;
+
+const decodeBase64Url = (s: string): string => {
+  const b64 = s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(b64);
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+};
+
+/** 貼られた招待コードを整える（途中の改行・空白は取り除く。base64url と接頭辞には空白が無い）。 */
+export const normalizeInviteCode = (raw: string): string => raw.replace(/\s+/g, '');
+
+/**
+ * 招待コード（"aurora1." + base64url(JSON) + "." + base64url(署名)）の真ん中を読んで、名前・ノード ID・接続先を返す。
+ * 形が違えば null。ここでは署名を確かめない（表示のためだけ）。
+ */
+export const previewInvite = (raw: string): InvitePreview | null => {
+  const code = normalizeInviteCode(raw);
+  if (code.length > MAX_INVITE_LEN || !code.startsWith(INVITE_PREFIX)) return null;
+  const parts = code.split('.');
+  if (parts.length !== 3 || !B64URL_RE.test(parts[1]) || !B64URL_RE.test(parts[2])) return null;
+  let data: unknown;
+  try {
+    data = JSON.parse(decodeBase64Url(parts[1]));
+  } catch {
+    return null;
+  }
+  if (!isObject(data) || data.v !== 1 || !isNodeId(data.node_id)) return null;
+  if (typeof data.ed !== 'string' || typeof data.wg !== 'string') return null;
+  if (data.ep !== undefined && data.ep !== null && !Array.isArray(data.ep)) return null;
+  const endpoints = list(data.ep, 8).filter((e): e is string => typeof e === 'string');
+  if (endpoints.length > 4 || endpoints.some((e) => e.length > 300 || !/^(udp|tcp):\/\/\S+$/.test(e))) return null;
+  return {
+    name: cleanText(data.name, MAX_NAME_LEN),
+    node_id: data.node_id,
+    endpoints: endpoints.map((e) => cleanText(e, 300)),
+    issued_at: num(data.iat),
+    expires_at: num(data.exp),
+  };
+};
+
+// --- 表示の手伝い ---
+
+/** Unix 秒を日時の文字列にする（0 なら「まだ」）。 */
+export const formatUnixTime = (sec: number): string => (sec > 0 ? new Date(sec * 1000).toLocaleString('ja-JP') : 'まだ');
+
+/** Unix 秒を「3 分前」のような文字列にする。 */
+export const formatAgo = (sec: number, nowMs = Date.now()): string => {
+  if (sec <= 0) return 'まだ';
+  const d = Math.floor(nowMs / 1000 - sec);
+  if (d < 0) return formatUnixTime(sec);
+  if (d < 60) return `${d} 秒前`;
+  if (d < 3600) return `${Math.floor(d / 60)} 分前`;
+  if (d < 86400) return `${Math.floor(d / 3600)} 時間前`;
+  return formatUnixTime(sec);
+};
+
+/** バイト数を読みやすくする。 */
+export const formatBytes = (n: number): string => {
+  if (!(n > 0)) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v >= 10 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+};
+
+/** RFC3339 の日時を日付の文字列にする（読めなければ空）。 */
+export const formatDate = (s: string): string => {
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? '' : new Date(t).toLocaleDateString('ja-JP');
+};

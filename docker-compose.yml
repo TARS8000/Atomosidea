@@ -69,6 +69,41 @@ x-postgres-healthcheck: &postgres-healthcheck
   retries: 30
   start_period: 30s
 
+# Aurora-Link の 2 つのコンテナ（aurora-edge・aurora-core）に共通の守り（Docs/AuroraLink.md §4.11）。
+# profiles: ["aurora"] なので、.env に COMPOSE_PROFILES=aurora と書いたとき（か --profile aurora）だけ動く。
+# イメージは FROM scratch の静的バイナリだけ（シェルなし）。uid 65532・読み取り専用・capability なし。
+# seccomp は使うシステムコールだけの許可リスト（backend/aurora-link/seccomp/README.md）。
+# no-new-privileges と組みで使う（外すと runc が seccomp を先に掛けて、起動の途中で止まる）
+x-aurora-hardening: &aurora-hardening
+  profiles: ["aurora"]
+  restart: always
+  read_only: true
+  user: "65532:65532"
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+    - seccomp=./backend/aurora-link/seccomp/aurora.json
+  # プロセス（スレッド）の数。compose は deploy の limits と同じ値でないと受け付けない
+  pids_limit: 64
+  ipc: private
+  deploy:
+    resources:
+      limits:
+        cpus: "1.0"
+        memory: 256m
+        pids: 64
+  ulimits:
+    nofile:
+      soft: 4096
+      hard: 4096
+  # 相手の鯖から来る依頼でログが増え続けてもディスクを埋めない
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 services:
   # ==========================================
   # 秘密値の確認（起動のたびに実行して終了する）
@@ -122,6 +157,7 @@ services:
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
       MONITOR_PASSWORD: ${MONITOR_PASSWORD:-}
       MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
+      AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
     volumes:
       - ./backend/secret-check/check-secrets.sh:/secret-check/check-secrets.sh:ro
 
@@ -1108,10 +1144,89 @@ services:
     network_mode: none
     command: ["echo", "YARA client image built"]
 
+  # ==========================================
+  # Aurora-Link（任意。COMPOSE_PROFILES=aurora のときだけ。Docs/AuroraLink.md）
+  # ほかの Atomosidea の鯖と専用の暗号化トンネル（WireGuard をユーザー空間で動かす）でつなぎ、
+  # 相手の公開動画を見られるようにする。外に開くのは aurora-edge だけ。
+  # aurora-edge は Atomosidea のどのサービスにも届かない（aurora-internal には aurora-core しかいない）。
+  # aurora-core は DB・MinIO・Redis・JWT の鍵を持たず、nginx（frontend）の公開 API を匿名で読むだけ。
+  # 2 つが持つ秘密は AURORA_LINK_KEY（内部 API の鍵）と、edge の /data のノードの鍵だけ
+  # ==========================================
+  aurora-edge:
+    <<: *aurora-hardening
+    build:
+      context: ./backend/aurora-link
+      target: edge
+    container_name: atmosidea-aurora-edge
+    environment:
+      # 内部 API の鍵（32 文字以上。setup.bat がランダムに作る）。空・短いと edge・core は起動しない
+      AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
+      # 最初の状態のノード名（あとで画面の「Aurora-Link の設定」から変えられる）
+      AURORA_NODE_NAME: ${AURORA_NODE_NAME:-Atomosidea}
+      # 招待コードに載せる接続先（相手がつなぎに来る先。カンマ区切り、udp://host:port か tcp://host:port。NAT の内側なら空）
+      AURORA_PUBLIC_ENDPOINTS: ${AURORA_PUBLIC_ENDPOINTS:-}
+      # コンテナの中の待ち受け（0 でその方式を使わない。ほかの番号にはしない。ホスト側の番号は AURORA_*_PUBLISH で変える）
+      AURORA_UDP_PORT: ${AURORA_UDP_PORT:-51820}
+      AURORA_TCP_PORT: ${AURORA_TCP_PORT:-7443}
+      AURORA_HEARTBEAT: ${AURORA_HEARTBEAT:-30s}
+      # 自分を孤立させるきっかけ（internal_auth,core_violation,file。none で全部無効）
+      AURORA_TRIPWIRES: ${AURORA_TRIPWIRES:-internal_auth,core_violation,file}
+      AURORA_MTU: ${AURORA_MTU:-1280}
+      AURORA_DATA_DIR: /data
+      AURORA_INTERNAL_LISTEN: ":8080"
+      AURORA_CORE_EXPORT_URL: http://aurora-core:8081
+    ports:
+      # WireGuard（UDP）と、UDP を開けられないとき用の TCP。どちらも鍵を知らない相手には何も返さない
+      - "${AURORA_UDP_PUBLISH:-51820}:51820/udp"
+      - "${AURORA_TCP_PUBLISH:-7443}:7443/tcp"
+    volumes:
+      # ノードの鍵（identity.json）・設定と状態（state.json）。消すと別のノードになる（相手に招待し直してもらう）
+      - aurora_edge_data:/data
+    healthcheck:
+      test: ["CMD", "/aurora-edge", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - aurora-edge-net # 外の鯖とのトンネル（ポートを公開する）
+      - aurora-internal # aurora-core だけ
+
+  aurora-core:
+    <<: *aurora-hardening
+    build:
+      context: ./backend/aurora-link
+      target: core
+    container_name: atmosidea-aurora-core
+    depends_on:
+      aurora-edge:
+        condition: service_started
+    environment:
+      AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
+      # :8080 は nginx の /api/aurora/ から、:8081 は edge からだけ（export API）
+      AURORA_CORE_LISTEN: ":8080"
+      AURORA_EXPORT_LISTEN: ":8081"
+      AURORA_EDGE_URL: http://aurora-edge:8080
+      # この鯖の nginx（公開 API を匿名で読む。管理者の確認は利用者のトークンで /api/auth/me）
+      AURORA_SITE_URL: http://frontend:80
+      AURORA_SITE_HOST: ${AURORA_SITE_HOST:-localhost}
+      # 隔離・孤立化を Discord に知らせる（空なら送らない。監視ダッシュボードと同じ変数）
+      ALERT_DISCORD_WEBHOOK_URL: ${ALERT_DISCORD_WEBHOOK_URL:-}
+    healthcheck:
+      test: ["CMD", "/aurora-core", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - aurora-internal # aurora-edge
+      - atmosidea-network # frontend（nginx）と、Discord の Webhook
+
 # ==========================================
 # Networks & Volumes
 # ==========================================
-# atmosidea-network だけが外部に出られる（Google OAuth を使う auth-service、ポートを公開する frontend など）。
+# atmosidea-network だけが外部に出られる（Google OAuth を使う auth-service、ポートを公開する frontend など。
+# Aurora-Link を使うときは aurora-edge だけの aurora-edge-net も）。
 # それ以外は internal: true（外向き通信なし・ポート公開不可）。DNS によるコンテナ間の名前解決は使える。
 # internal の値を変えたネットワークは作り直しが必要（docker compose down → up）。
 networks:
@@ -1143,6 +1258,16 @@ networks:
     driver: bridge
     name: sfsp-docker-guard-net
     internal: true
+  # Aurora-Link（COMPOSE_PROFILES=aurora のときだけ作られる）。aurora-edge だけが入り、外の鯖とのトンネルに使う。
+  # atmosidea-network のほかに外へ出られるのはここだけ（ポートを公開するので internal にできない）
+  aurora-edge-net:
+    driver: bridge
+    name: aurora-edge-net
+  # Aurora-Link：aurora-edge と aurora-core だけ
+  aurora-internal:
+    driver: bridge
+    name: aurora-internal
+    internal: true
 
 volumes:
   sfsp_temp_scan:
@@ -1152,3 +1277,5 @@ volumes:
   profile_db_data:
   team_db_data:
   sfsp_db_data:
+  # Aurora-Link の edge の /data（ノードの鍵と状態）
+  aurora_edge_data:
