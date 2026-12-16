@@ -119,10 +119,7 @@ func (e *edgeClient) getJSON(ctx context.Context, path string, q url.Values, max
 	if resp.StatusCode != http.StatusOK {
 		return newEdgeHTTPError(resp)
 	}
-	if resp.ContentLength > max {
-		return siteclient.ErrTooLarge
-	}
-	data, err := siteclient.ReadCapped(resp.Body, max)
+	data, err := siteclient.ReadCappedLen(resp.Body, max, resp.ContentLength)
 	if err != nil {
 		return err
 	}
@@ -263,10 +260,14 @@ func mapEdgeError(err error) (int, string) {
 		return mapEdgeStatus(he.Code, he.Busy)
 	case errors.Is(err, context.DeadlineExceeded):
 		return http.StatusGatewayTimeout, "timeout"
+	case errors.Is(err, errBusy):
+		return http.StatusServiceUnavailable, "busy"
 	case errors.Is(err, context.Canceled):
 		return http.StatusServiceUnavailable, "canceled"
 	case errors.Is(err, siteclient.ErrTooLarge):
 		return http.StatusBadGateway, "too_large"
+	case errors.Is(err, errBadJSON):
+		return http.StatusBadGateway, "bad_response"
 	}
 	return http.StatusBadGateway, "edge_unavailable"
 }

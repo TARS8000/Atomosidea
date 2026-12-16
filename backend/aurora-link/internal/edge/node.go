@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"aurora-link/internal/identity"
+	"aurora-link/internal/monitor"
 	"aurora-link/internal/store"
 	"aurora-link/internal/tunnel"
 )
@@ -58,6 +59,8 @@ type nodeOptions struct {
 	Checker   checker
 	Invite    inviteCodec
 	Now       func() time.Time
+	// SignalLimiter は相手ごとの心拍・孤立の知らせの回数制限（nil なら signalRate・signalBurst の実物）
+	SignalLimiter limiter
 }
 
 // Node は動いている edge。
@@ -94,9 +97,20 @@ type Node struct {
 	relMu         sync.Mutex
 	forceIsolated atomic.Bool // 状態を保存できなくても孤立を続けるための印（閉じる側に倒す）
 
-	// 同時の数
-	bufSem      chan struct{} // 本文を溜める取り次ぎ（JSON・再生リスト）
-	internalSem chan struct{} // 内部 API の同時の依頼
+	// 同時の数・回数（limits.go）
+	inBuf      *slotPool     // 相手から受けた依頼の、本文を溜める取り次ぎ（JSON・再生リスト）
+	outBuf     *slotPool     // 相手へ送る依頼の、本文を溜める取り次ぎ
+	fetchPool  *slotPool     // 内部 API の取り次ぎ（相手ごと・全体）
+	ctrlSem    chan struct{} // 内部 API の管理の依頼
+	outInfl    *slotPool     // 相手ごとの送っている依頼（全体の枠は fetchPool が持つ）
+	outRL      limiter       // 相手ごとの送る回数
+	sigRL      limiter       // 相手ごとの知らせの回数
+	mediaPool  *slotPool     // 相手から受けた動画の依頼（相手ごと）
+	outMedia   *slotPool     // 相手へ送る動画の依頼（相手ごと）
+	clients4in *clientGuard  // 内部 API の接続元
+	connRL     limiter       // トンネルの中の接続の作り方（相手のアドレスごと）
+	conns      sync.Map      // net.Conn → *connTrack（読めない依頼を数える）
+	quarMu     sync.Mutex    // 隔離と解除を順に（解除の直後に古い点数で隔離し直さない）
 
 	mu          sync.Mutex
 	rt          map[string]*peerRuntime
@@ -104,8 +118,14 @@ type Node struct {
 	sems        map[string]chan struct{}
 	memQuar     map[string]string // 保存に失敗した隔離（ノード ID → 理由）
 	reportedUs  map[string]reportedUs
-	seenReports map[string]map[string]bool // 知らせてきた鯖 → 対象
-	isoHashMem  string                     // 保存できなかったときの解除コードの SHA-256
+	usLogged    map[string]time.Time            // 知らせてきた鯖 → reported_us を最後に記録した時刻（知らせが消えても残す）
+	seenReports map[string]map[string]time.Time // 知らせてきた鯖 → 対象 → peer_report を記録した時刻
+	votes       map[string]map[string]bool      // 知らせてきた鯖 → 今数えている対象（心拍から消えたら取り下げる）
+	relGen      map[string]uint64               // 相手ごとの解除の回数（隔離の判断のあとに解除されたかを見る）
+	cooldown    map[string]time.Time            // 相手が 429 と Retry-After を返した：この時刻まで送らない
+	downAt      map[string]time.Time            // 相手に届かなかった時刻
+	pacers      map[string]*bytePacer
+	isoHashMem  string // 保存できなかったときの解除コードの SHA-256
 	relFails    int
 	relLocked   time.Time
 	tipCache    map[string]netip.Addr
@@ -126,6 +146,7 @@ type reportedUs struct {
 	Reason string
 	At     int64
 	Seen   time.Time
+	Logged time.Time // 最後に出来事として記録した時刻（Node.usLogged と同じ。知らせが消えても usLogged に残る）
 }
 
 type appliedState struct {
@@ -174,15 +195,33 @@ func newNode(ctx context.Context, o nodeOptions) (*Node, error) {
 		ctx:         nctx,
 		cancel:      cancel,
 		kickCh:      make(chan struct{}, 1),
-		bufSem:      make(chan struct{}, maxBufferedRelays),
-		internalSem: make(chan struct{}, maxInternalInflight),
+		inBuf:       newSlotPool(maxBufferedRelays, maxBufferedPerPeer),
+		outBuf:      newSlotPool(maxBufferedRelays, maxBufferedPerPeer),
+		fetchPool:   newSlotPool(maxInternalInflight, maxFetchPerPeer),
+		ctrlSem:     make(chan struct{}, maxControlInflight),
+		outInfl:     newSlotPool(maxInternalInflight, outInflight),
+		outRL:       monitor.NewRateLimiter(outRate, outBurst),
+		sigRL:       o.SignalLimiter,
+		mediaPool:   newSlotPool(maxInternalInflight, peerMediaConcurrency),
+		outMedia:    newSlotPool(maxInternalInflight, outMediaInflight),
+		clients4in:  newClientGuard(o.Config.InternalClients),
+		connRL:      monitor.NewRateLimiter(connRate, connBurst),
 		rt:          map[string]*peerRuntime{},
 		clients:     map[string]*peerClient{},
 		sems:        map[string]chan struct{}{},
 		memQuar:     map[string]string{},
 		reportedUs:  map[string]reportedUs{},
-		seenReports: map[string]map[string]bool{},
+		usLogged:    map[string]time.Time{},
+		seenReports: map[string]map[string]time.Time{},
+		votes:       map[string]map[string]bool{},
+		relGen:      map[string]uint64{},
+		cooldown:    map[string]time.Time{},
+		downAt:      map[string]time.Time{},
+		pacers:      map[string]*bytePacer{},
 		tipCache:    map[string]netip.Addr{},
+	}
+	if n.sigRL == nil {
+		n.sigRL = monitor.NewRateLimiter(signalRate, signalBurst)
 	}
 	if n.trips == nil {
 		n.trips = map[string]tripwire{}
@@ -211,7 +250,7 @@ func (n *Node) serve(peerLn, intLn net.Listener) error {
 	intSrv := n.newInternalServer()
 	errCh := make(chan error, 2)
 	go func() {
-		errCh <- serveErr("peer", peerSrv.Serve(tls.NewListener(newConnLimiter(peerLn), n.serverTLSConfig())))
+		errCh <- serveErr("peer", peerSrv.Serve(tls.NewListener(n.peerListener(peerLn), n.serverTLSConfig())))
 	}()
 	go func() { errCh <- serveErr("internal", intSrv.Serve(intLn)) }()
 	n.startLoops()
@@ -270,6 +309,9 @@ func (n *Node) logStartup() {
 	}
 	if n.cfg.AllowLoopbackEndpoints {
 		n.log.Warn("AURORA_ALLOW_LOOPBACK_ENDPOINTS=1: peer endpoints may point at loopback addresses (tests only; do not use in production)")
+	}
+	if len(n.cfg.InternalClients) == 0 {
+		n.log.Warn("AURORA_INTERNAL_CLIENTS is empty: any host that reaches the internal API can count toward the internal_auth tripwire (set it to aurora-core)")
 	}
 }
 
@@ -491,8 +533,22 @@ func (n *Node) forgetPeer(nodeID string) {
 	delete(n.sems, nodeID)
 	delete(n.memQuar, nodeID)
 	delete(n.reportedUs, nodeID)
+	delete(n.usLogged, nodeID)
 	delete(n.seenReports, nodeID)
+	delete(n.votes, nodeID)
+	delete(n.relGen, nodeID)
+	delete(n.cooldown, nodeID)
+	delete(n.downAt, nodeID)
+	delete(n.pacers, nodeID)
 	n.mu.Unlock()
+	for _, p := range []*slotPool{n.inBuf, n.outBuf, n.fetchPool, n.outInfl, n.mediaPool, n.outMedia} {
+		p.forget(nodeID)
+	}
+	for _, l := range []limiter{n.outRL, n.sigRL} {
+		if f, ok := l.(interface{ Forget(string) }); ok {
+			f.Forget(nodeID)
+		}
+	}
 	// 実物の monitor にある後片付け（無ければ Reset で足りる）
 	if f, ok := n.mon.(interface{ Forget(string) }); ok {
 		f.Forget(nodeID)
@@ -635,6 +691,12 @@ func (n *Node) maintain() {
 			delete(n.reportedUs, by)
 		}
 	}
+	// 間隔が過ぎた記録の時刻はもう効かない（登録した相手の数までしか増えないが、ここでも片付ける）
+	for by, t := range n.usLogged {
+		if now.Sub(t) >= reportedUsLogGap {
+			delete(n.usLogged, by)
+		}
+	}
 	n.mu.Unlock()
 	if !snap.Settings.Enabled || n.isIsolated(snap) {
 		return
@@ -687,6 +749,18 @@ func newConnLimiter(ln net.Listener) net.Listener {
 	return &connLimiter{Listener: ln, perIP: map[netip.Addr]int{}}
 }
 
+// peerListener は相手向けの待ち受け：接続の数と、相手のアドレスごとの接続の作り方の回数を抑える
+// （TLS のハンドシェイクを次々に作らせて CPU を使わせない）。回数を超えた接続は TLS の前に閉じ、
+// 相手の点数にする（rate_limited。1 分に 1 回しか数えないので、これだけでは隔離されない）。
+func (n *Node) peerListener(ln net.Listener) net.Listener {
+	return &connLimiter{Listener: ln, perIP: map[netip.Addr]int{}, rate: n.connRL, onRate: func(ip netip.Addr) {
+		snap := n.st.Snapshot()
+		if p, ok := n.peerByTunnelIP(snap, ip); ok {
+			n.score(p.NodeID, monitor.KindRateLimited, "too many new connections")
+		}
+	}}
+}
+
 const (
 	maxPeerConnsPerIP = 32
 	maxPeerConnsTotal = 512
@@ -694,9 +768,11 @@ const (
 
 type connLimiter struct {
 	net.Listener
-	mu    sync.Mutex
-	perIP map[netip.Addr]int
-	total int
+	mu     sync.Mutex
+	perIP  map[netip.Addr]int
+	total  int
+	rate   limiter             // nil なら回数は見ない
+	onRate func(ip netip.Addr) // 回数を超えたとき
 }
 
 func (l *connLimiter) Accept() (net.Conn, error) {
@@ -708,6 +784,13 @@ func (l *connLimiter) Accept() (net.Conn, error) {
 		ip, ok := netAddrToTunnelIP(c.RemoteAddr())
 		if !ok {
 			c.Close()
+			continue
+		}
+		if l.rate != nil && !l.rate.Allow(ip.String()) {
+			c.Close()
+			if l.onRate != nil {
+				l.onRate(ip)
+			}
 			continue
 		}
 		l.mu.Lock()

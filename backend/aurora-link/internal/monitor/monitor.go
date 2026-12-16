@@ -10,6 +10,7 @@ package monitor
 
 import (
 	"container/list"
+	"fmt"
 	"math"
 	"sort"
 	"sync"
@@ -28,6 +29,7 @@ const (
 	KindTraversal        Kind = "traversal"         // "..", "%2e", "\\" などを含むパス
 	KindRateLimited      Kind = "rate_limited"      // 回数の上限を超えた
 	KindOversizeReq      Kind = "oversize_request"  // 本文・ヘッダーが大きすぎる
+	KindMalformedReq     Kind = "malformed_request" // HTTP として読めない依頼（net/http が 400・431・501 で断ったもの）
 	KindBadSignal        Kind = "bad_signal"        // signals の形が違う・送り手が違う
 	KindIdentityMismatch Kind = "identity_mismatch" // トンネルの相手と mTLS の鍵が食い違う
 	// 相手からの応答の異常
@@ -60,7 +62,31 @@ var Weights = map[Kind]float64{
 	KindInvalidResponse:  25,
 	KindOversizeResp:     25,
 	KindBadStatus:        5,
+	KindMalformedReq:     5,
 }
+
+// Spacing は「この間隔より短く続いた同じ種類の出来事は数えない（点数にも記録にもしない）」という種類ごとの間隔。
+// 正しい相手でも起こりうる弱い兆候（相手の鯖の不調・混雑）は、これだけでしきい値に届かないようにする
+// （1 分に 1 回 5 点なら、半減期 10 分で多くても約 75 点）。起動後に書き換えないこと。
+var Spacing = map[Kind]time.Duration{
+	KindBadStatus:    time.Minute,
+	KindRateLimited:  time.Minute,
+	KindMalformedReq: time.Second,
+}
+
+// critical は、相手の出来事に押し出されないよう別の記録に残す種類（数は相手の数で抑えられる）。
+var critical = map[Kind]bool{
+	KindQuarantine:       true,
+	KindRelease:          true,
+	KindIsolation:        true,
+	KindIsolationRelease: true,
+	KindTripwire:         true,
+	KindPeerIsolating:    true,
+	KindIdentityMismatch: true,
+}
+
+// IsCritical は kind が別の記録に残す種類か。
+func IsCritical(k Kind) bool { return critical[k] }
 
 // 既定値と上限。
 const (
@@ -68,6 +94,11 @@ const (
 	DefaultThreshold = 100.0
 	DefaultMaxEvents = 500
 	MaxMaxEvents     = 100000 // Options.MaxEvents の上限
+	// DefaultCriticalEvents は隔離・孤立化などの記録の数（ほかの出来事とは別に覚える）。
+	DefaultCriticalEvents = 200
+	// DefaultEventBudget は 1 つの相手（と自分）について 1 分に記録する出来事の数（隔離などは数えない）。
+	// 超えた分は数だけ覚え、次に記録するときに「N 件を省いた」を残す。
+	DefaultEventBudget = 30
 
 	MaxTrackedPeers       = 4096           // 点数を覚える相手の数
 	ReportTTL             = 24 * time.Hour // 知らせを覚えておく長さ
@@ -86,6 +117,7 @@ const (
 
 // Event は記録した出来事。
 type Event struct {
+	Seq    uint64  `json:"seq"`               // 記録した順の番号（1 から。再起動で数え直す）
 	Time   int64   `json:"time"`              // Unix 秒
 	NodeID string  `json:"node_id,omitempty"` // 自分の出来事なら空
 	Kind   Kind    `json:"kind"`
@@ -105,12 +137,51 @@ type Options struct {
 	HalfLife  time.Duration // 既定 10 分
 	Threshold float64       // 既定 100
 	MaxEvents int           // 既定 500（古いものから捨てる）
-	Now       func() time.Time
+	// EventBudget は相手ごとに 1 分に記録する出来事の数（既定 DefaultEventBudget、負なら制限なし）
+	EventBudget int
+	Now         func() time.Time
 }
 
 type peerScore struct {
 	score float64
-	at    time.Time // score を計算した時刻
+	at    time.Time          // score を計算した時刻
+	last  map[Kind]time.Time // Spacing のある種類を最後に数えた時刻
+}
+
+// eventRing は出来事のリングバッファ。
+type eventRing struct {
+	events []Event
+	head   int // 次に書く位置
+	count  int // 入っている数
+	max    int
+}
+
+func (r *eventRing) add(e Event) {
+	if len(r.events) < r.max {
+		r.events = append(r.events, e)
+		r.head = len(r.events) % r.max
+		r.count = len(r.events)
+		return
+	}
+	r.events[r.head] = e
+	r.head = (r.head + 1) % r.max
+	r.count = r.max
+}
+
+// at は新しいほうから i 番目（0 がいちばん新しい）。
+func (r *eventRing) at(i int) Event {
+	idx := r.head - 1 - i
+	for idx < 0 {
+		idx += len(r.events)
+	}
+	return r.events[idx]
+}
+
+// budget は出来事の記録の数の上限（トークンバケット、1 分に n 回）。
+type budget struct {
+	tokens     float64
+	last       time.Time
+	suppressed int
 }
 
 type reportEntry struct {
@@ -128,10 +199,13 @@ type Monitor struct {
 	scores  map[string]*peerScore
 	reports map[string]map[string]reportEntry // 対象 → 知らせ手 → 中身
 
-	events    []Event // リングバッファ
-	head      int     // 次に書く位置
-	count     int     // 入っている数
+	events    []Event // ふつうの出来事のリングバッファ（ring.events と同じ。試験が見る）
+	ring      eventRing
+	crit      eventRing // 隔離・孤立化など
+	seq       uint64
 	maxEvents int
+	budgetN   int
+	budgets   map[string]*budget
 }
 
 // New は Monitor を作る。
@@ -143,6 +217,11 @@ func New(opts Options) *Monitor {
 		maxEvents: opts.MaxEvents,
 		scores:    make(map[string]*peerScore),
 		reports:   make(map[string]map[string]reportEntry),
+		budgetN:   opts.EventBudget,
+		budgets:   make(map[string]*budget),
+	}
+	if m.budgetN == 0 {
+		m.budgetN = DefaultEventBudget
 	}
 	if m.halfLife <= 0 {
 		m.halfLife = DefaultHalfLife
@@ -159,6 +238,8 @@ func New(opts Options) *Monitor {
 	if m.maxEvents > MaxMaxEvents {
 		m.maxEvents = MaxMaxEvents
 	}
+	m.ring.max = m.maxEvents
+	m.crit.max = DefaultCriticalEvents
 	return m
 }
 
@@ -240,6 +321,17 @@ func (m *Monitor) Record(nodeID string, kind Kind, detail string) (score float64
 		ps = &peerScore{at: now}
 		m.scores[nodeID] = ps
 	}
+	if gap := Spacing[kind]; gap > 0 {
+		if last, ok := ps.last[kind]; ok && now.Sub(last) < gap && !now.Before(last) {
+			// 間隔の中の同じ種類は数えない
+			cur := m.decay(ps.score, ps.at, now)
+			return cur, cur >= m.threshold
+		}
+		if ps.last == nil {
+			ps.last = make(map[Kind]time.Time)
+		}
+		ps.last[kind] = now
+	}
 	s := m.decay(ps.score, ps.at, now) + weightOf(kind)
 	if s > maxScore {
 		s = maxScore
@@ -275,16 +367,61 @@ func (m *Monitor) makeRoomLocked(now time.Time) {
 	}
 }
 
+// appendEventLocked は出来事を記録する。隔離などは別の記録に、ほかは相手ごとの数の上限の中で記録する。
 func (m *Monitor) appendEventLocked(e Event) {
-	if len(m.events) < m.maxEvents {
-		m.events = append(m.events, e)
-		m.head = len(m.events) % m.maxEvents
-		m.count = len(m.events)
+	if critical[e.Kind] {
+		m.seq++
+		e.Seq = m.seq
+		m.crit.add(e)
 		return
 	}
-	m.events[m.head] = e
-	m.head = (m.head + 1) % m.maxEvents
-	m.count = m.maxEvents
+	if m.budgetN > 0 {
+		b := m.budgetLocked(e.NodeID, e.Time)
+		if b.tokens < 1 {
+			b.suppressed++
+			return
+		}
+		b.tokens--
+		if b.suppressed > 0 {
+			m.seq++
+			m.ring.add(Event{Seq: m.seq, Time: e.Time, NodeID: e.NodeID, Kind: KindInfo,
+				Detail: fmt.Sprintf("%d events suppressed (too many)", b.suppressed), Score: e.Score})
+			b.suppressed = 0
+		}
+	}
+	m.seq++
+	e.Seq = m.seq
+	m.ring.add(e)
+	m.events = m.ring.events
+}
+
+// budgetLocked は nodeID の記録の数の上限（1 分に budgetN 回まで戻る）。
+func (m *Monitor) budgetLocked(nodeID string, unix int64) *budget {
+	now := time.Unix(unix, 0)
+	b := m.budgets[nodeID]
+	if b == nil {
+		if len(m.budgets) >= MaxTrackedPeers {
+			for k, old := range m.budgets {
+				if old.suppressed == 0 {
+					delete(m.budgets, k)
+				}
+				if len(m.budgets) < MaxTrackedPeers {
+					break
+				}
+			}
+			if len(m.budgets) >= MaxTrackedPeers {
+				clear(m.budgets)
+			}
+		}
+		b = &budget{tokens: float64(m.budgetN), last: now}
+		m.budgets[nodeID] = b
+		return b
+	}
+	if dt := now.Sub(b.last); dt > 0 {
+		b.tokens = math.Min(float64(m.budgetN), b.tokens+dt.Minutes()*float64(m.budgetN))
+		b.last = now
+	}
+	return b
 }
 
 // Log は点数を変えずに出来事だけ記録する（nodeID は空でもよい）。
@@ -342,23 +479,69 @@ func (m *Monitor) Forget(nodeID string) {
 	}
 }
 
+// ForgetReporter は reporter が送ってきた知らせ（票）をすべて消す（reporter を隔離・無効にしたとき）。
+// reporter 自身の点数と、reporter についての知らせは残す。
+func (m *Monitor) ForgetReporter(reporter string) {
+	reporter = cleanID(reporter)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for target, byReporter := range m.reports {
+		delete(byReporter, reporter)
+		if len(byReporter) == 0 {
+			delete(m.reports, target)
+		}
+	}
+}
+
+// RetractReport は reporter の target についての知らせを消す（reporter の心拍から target が消えたとき）。
+func (m *Monitor) RetractReport(reporter, target string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if byReporter := m.reports[target]; byReporter != nil {
+		delete(byReporter, reporter)
+		if len(byReporter) == 0 {
+			delete(m.reports, target)
+		}
+	}
+}
+
 // Events は新しい順に最大 limit 件の出来事を返す（limit が 0 以下なら全部）。
+// ふつうの出来事と隔離などの記録を、記録した順（Seq）に合わせて返す。
 func (m *Monitor) Events(limit int) []Event {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	n := m.count
+	n := m.ring.count + m.crit.count
 	if limit > 0 && limit < n {
 		n = limit
 	}
 	out := make([]Event, 0, n)
-	// いちばん新しいのは head の 1 つ前
-	idx := m.head
-	for i := 0; i < n; i++ {
-		idx--
-		if idx < 0 {
-			idx = len(m.events) - 1
+	i, j := 0, 0
+	for len(out) < n {
+		switch {
+		case i < m.ring.count && (j >= m.crit.count || m.ring.at(i).Seq > m.crit.at(j).Seq):
+			out = append(out, m.ring.at(i))
+			i++
+		default:
+			out = append(out, m.crit.at(j))
+			j++
 		}
-		out = append(out, m.events[idx])
+	}
+	return out
+}
+
+// EventsSince は Seq が since より大きい出来事を古い順に最大 limit 件返す（limit が 0 以下なら全部）。
+// 読んだ最後の Seq を次の since にすれば、間に多くの出来事があっても隔離などを読み落とさない
+// （ふつうの出来事はリングから押し出されたものは返せない）。
+func (m *Monitor) EventsSince(since uint64, limit int) []Event {
+	all := m.Events(0)
+	out := make([]Event, 0, len(all))
+	for k := len(all) - 1; k >= 0; k-- {
+		if all[k].Seq > since {
+			out = append(out, all[k])
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
 	}
 	return out
 }

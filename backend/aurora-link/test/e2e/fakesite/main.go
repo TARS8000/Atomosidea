@@ -6,7 +6,8 @@
 //	GET /api/videos/{id}                   詳細（匿名と同じ扱い：公開・チームなし以外は 404）
 //	GET /api/videos/{id}/stream/{path...}  HLS（本物の nginx → MinIO と同じく、公開でない動画のものも返す）
 //	GET /videos/thumbnails/{name}          サムネイル
-//	GET /api/auth/me                       "Bearer admin-token" → 管理者、"Bearer user-token" → 一般、ほかは 401
+//	GET /api/auth/me                       "Bearer admin-token"・"Bearer second-admin-token" → 管理者、
+//	                                       "Bearer user-token" → 一般、ほかは 401
 //	GET /healthz                           ヘルスチェック
 //
 // 中身は起動時に環境変数から決まった形で作る（同じ名前なら毎回同じ ID・同じバイト列）。
@@ -61,6 +62,9 @@ const (
 	adminToken          = "Bearer admin-token"
 	userToken           = "Bearer user-token"
 	suspendedAdminToken = "Bearer suspended-admin-token"
+	// secondAdminToken は e2e 13c だけが使う管理者のトークン（core がまだ確かめたことのないトークンで、
+	// ほかの送信元の洪水の最中でも管理者が入れるかを見る）。公開 API の扱いは一般の利用者と同じ
+	secondAdminToken = "Bearer second-admin-token"
 
 	teamID = "0f8fad5b-d9cb-469f-a165-70867728950e"
 )
@@ -477,6 +481,8 @@ func handleMe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, me("00000000-0000-4000-8000-00000000b002", "user", false, "active"))
 	case suspendedAdminToken:
 		writeJSON(w, http.StatusOK, me("00000000-0000-4000-8000-00000000c003", "suspended", true, "suspended"))
+	case secondAdminToken:
+		writeJSON(w, http.StatusOK, me("00000000-0000-4000-8000-00000000d004", "admin2", true, "active"))
 	default:
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Authorization header required"})
 	}

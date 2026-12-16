@@ -71,24 +71,3 @@ func TestRunReportsUnhardenedEnvironment(t *testing.T) {
 		t.Fatal("root must be reported")
 	}
 }
-
-func TestCountCACerts(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "bundle.crt")
-	const nl = "\n"
-	if n, err := countCACerts(p); n != 0 || err == nil {
-		t.Fatalf("missing bundle: %d %v", n, err)
-	}
-	if err := os.WriteFile(p, []byte("-----BEGIN CERTIFICATE-----"+nl+"not base64"+nl+"-----END CERTIFICATE-----"+nl), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if n, _ := countCACerts(p); n != 0 {
-		t.Fatalf("garbage counted as %d certificates", n)
-	}
-	// golang のイメージ（試験の環境）には本物の束がある
-	if _, err := os.Stat(CABundle); err == nil {
-		if n, err := countCACerts(CABundle); n < 10 || err != nil {
-			t.Fatalf("system bundle: %d %v", n, err)
-		}
-	}
-}

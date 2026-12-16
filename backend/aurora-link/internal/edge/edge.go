@@ -41,8 +41,15 @@ type Config struct {
 	// AllowLoopbackEndpoints は相手の接続先にループバック（127.0.0.1・::1）を許す（AURORA_ALLOW_LOOPBACK_ENDPOINTS=1、試験だけ）。
 	// 既定ではループバック・未指定・マルチキャスト・リンクローカルの宛先には送らない（tunnel・tcpbind が確かめる）
 	AllowLoopbackEndpoints bool
-	Version                string
-	Logger                 *slog.Logger
+	// InternalClients は内部 API を使ってよい接続元（AURORA_INTERNAL_CLIENTS、カンマ区切りの IP・CIDR・ホスト名。
+	// 空ならどこからでも）。ほかの接続元の依頼は鍵を見ずに 403 で断り、トリップワイヤーにも数えない
+	// （aurora-edge-net の側から鍵なしの依頼を 5 回送るだけで孤立させられないように）。compose は aurora-core
+	InternalClients []string
+	// PeerMaxBytesPerSec は 1 つの相手に送る動画（TS・サムネイル）の 1 秒あたりのバイト数の上限
+	// （AURORA_PEER_MAX_BYTES_PER_SEC、既定 8 MiB/s、0 で制限なし。内部では負の値が「なし」）
+	PeerMaxBytesPerSec int64
+	Version            string
+	Logger             *slog.Logger
 }
 
 // LogValue は鍵を伏せてログに出す（Config をそのままログに渡しても鍵が漏れないように）。
@@ -59,6 +66,8 @@ func (c Config) LogValue() slog.Value {
 		slog.Any("tripwires", c.Tripwires),
 		slog.Int("mtu", c.MTU),
 		slog.Bool("allow_loopback_endpoints", c.AllowLoopbackEndpoints),
+		slog.Any("internal_clients", c.InternalClients),
+		slog.Int64("peer_max_bytes_per_sec", c.PeerMaxBytesPerSec),
 		slog.String("version", c.Version),
 	)
 }
@@ -92,6 +101,11 @@ const (
 
 	// MaxPeers は登録できる相手の数の上限。
 	MaxPeers = 64
+
+	// DefaultPeerMaxBytesPerSec は AURORA_PEER_MAX_BYTES_PER_SEC の既定（1 つの相手へ 8 MiB/s）。
+	DefaultPeerMaxBytesPerSec = 8 << 20
+	minPeerBytesPerSec        = 64 << 10
+	maxInternalClients        = 16
 )
 
 // DefaultTripwires は AURORA_TRIPWIRES の既定。

@@ -238,6 +238,7 @@ graph LR
 | `sfsp-docker-net`（`internal: true`） | sfsp-docker-proxy、sfsp-docker-guard のみ | スキャナー起動用の Docker API プロキシ専用（sfsp-worker は直接つながない） |
 | `aurora-edge-net` | aurora-edge のみ（Aurora-Link を使うときだけ） | ほかの鯖とのトンネル。ほかの Atomosidea のサービスはつながない |
 | `aurora-internal`（`internal: true`） | aurora-edge、aurora-core のみ（同上） | edge と core の間だけの通信 |
+| `aurora-site`（`internal: true`） | frontend、aurora-core のみ（同上） | core が nginx の公開 API を読み、nginx が `/api/aurora/` を core に送る。core はこれと `aurora-internal` だけなので外へは出られない |
 
 `internal: true` のネットワークは外部に出られません。ネットワーク定義を変えた後は `docker compose down` → `up -d` で作り直してください（そのままだと「network needs to be recreated」で失敗します）。
 ### 技術スタック

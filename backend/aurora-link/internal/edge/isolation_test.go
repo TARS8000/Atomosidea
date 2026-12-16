@@ -60,7 +60,8 @@ func TestSelfIsolationFlow(t *testing.T) {
 	}
 	// 相手は知らせを受けて B を隔離した
 	pa := a.peer(b.id.NodeID)
-	if !pa.Quarantined || pa.QuarantineReason != reasonPeerIsolatingPrefix+"virus scanner" {
+	// 相手には入口の種類だけを知らせる（管理者の書いた理由はこの鯖の記録だけ）
+	if !pa.Quarantined || pa.QuarantineReason != reasonPeerIsolatingPrefix+"孤立化（admin）" {
 		t.Fatalf("A did not quarantine B: %+v", pa)
 	}
 	// トンネルは閉じ、相手は外れた
@@ -196,7 +197,7 @@ func TestIsolationFailsClosedWhenStateCannotBeSaved(t *testing.T) {
 		t.Fatal("not isolated in memory")
 	}
 	// 隔離も保存できなくてもメモリで続ける
-	b.n.quarantine(a.id.NodeID, "x", true)
+	b.n.quarantine(a.id.NodeID, "x", kindAdmin, true)
 	if b.n.peerActive(b.peer(a.id.NodeID)) {
 		t.Fatal("memory quarantine not applied")
 	}

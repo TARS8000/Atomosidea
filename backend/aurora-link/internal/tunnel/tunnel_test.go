@@ -14,6 +14,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -201,6 +203,25 @@ func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
 	}
 }
 
+// waitResolved は裏の名前解決（ep）が 1 度終わるまで待つ。
+func waitResolved(t *testing.T, tun *Tunnel, ep string) {
+	t.Helper()
+	waitFor(t, 10*time.Second, "resolve "+ep, func() bool {
+		tun.mu.Lock()
+		defer tun.mu.Unlock()
+		ns := tun.names[ep]
+		return ns != nil && !ns.busy && !ns.at.IsZero()
+	})
+}
+
+// setLookup は名前解決を差し替える。
+func setLookup(t *testing.T, f func(ctx context.Context, network, host string) ([]netip.Addr, error)) {
+	t.Helper()
+	old := lookupNetIP
+	lookupNetIP = f
+	t.Cleanup(func() { lookupNetIP = old })
+}
+
 func setTCPOptions(t *testing.T, f func(*tcpbind.Options)) {
 	t.Helper()
 	testTCPOptions = f
@@ -330,7 +351,11 @@ func TestTCPUnauthenticatedConnectionsClosed(t *testing.T) {
 			t.Fatalf("%s: closed after %v", name, took)
 		}
 	}
-	waitFor(t, 2*time.Second, "auth timeouts", func() bool { return a.tun.TCPCounters().AuthTimeouts >= 2 })
+	// 黙っている接続は AuthTimeout で、形の誤ったフレーム（巨大なごみ）を送った接続はその場で切られる
+	waitFor(t, 2*time.Second, "auth timeout and bad frame", func() bool {
+		c := a.tun.TCPCounters()
+		return c.AuthTimeouts >= 1 && c.BadFrames >= 1
+	})
 }
 
 // (4) 登録していない鍵のトンネルからは届かない（UDP・TCP とも）。
@@ -438,17 +463,21 @@ func TestTCPMaxConnsPerIP(t *testing.T) {
 		conns = append(conns, c)
 	}
 	waitFor(t, 2*time.Second, "2 inbound", func() bool { return a.tun.TCPCounters().Inbound == 2 })
+	// 断る側は SetLinger(0) で RST を返すので、遅い環境（-race）では dial そのものが ECONNRESET になることがある
+	// （connect の結果を確かめる前に RST が届く）。それも「すぐ閉じられた」として扱う。
 	c3, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(a.tcp), time.Second)
-	if err != nil {
+	if err != nil && !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatal(err)
 	}
-	defer c3.Close()
-	_ = c3.SetReadDeadline(time.Now().Add(2 * time.Second))
-	start := time.Now()
-	n, err := io.Copy(io.Discard, c3)
-	var ne net.Error
-	if (errors.As(err, &ne) && ne.Timeout()) || n != 0 || time.Since(start) > time.Second {
-		t.Fatalf("third connection must be closed at once: n=%d err=%v", n, err)
+	if err == nil {
+		defer c3.Close()
+		_ = c3.SetReadDeadline(time.Now().Add(2 * time.Second))
+		start := time.Now()
+		n, err := io.Copy(io.Discard, c3)
+		var ne net.Error
+		if (errors.As(err, &ne) && ne.Timeout()) || n != 0 || time.Since(start) > time.Second {
+			t.Fatalf("third connection must be closed at once: n=%d err=%v", n, err)
+		}
 	}
 	if c := a.tun.TCPCounters(); c.Rejected != 1 || c.Inbound != 2 {
 		t.Fatalf("counters %+v", c)
@@ -526,15 +555,17 @@ func TestSetPeersEndpoints(t *testing.T) {
 	c := startNode(t, false, false)
 	d := startNode(t, false, false)
 
-	// ホスト名の UDP は IP に解決して渡す（IPv4 を先に使う）
+	// ホスト名の UDP は裏で IP に解決して渡す（IPv4 を先に使う）
 	setPeers(t, a,
 		b.peer("udp://localhost:4000", 25),
 		c.peer("udp://no-such-host.invalid:4000", 25), // 解決できなければ接続先なしで続ける
 		d.peer("tcp://Edge-D:7443", 25),               // TCP はホスト名のまま
 	)
-	if st, _ := statsFor(t, a, b.id.WGPub); st.Endpoint != "udp://127.0.0.1:4000" {
-		t.Fatalf("localhost endpoint %q", st.Endpoint)
-	}
+	waitFor(t, 10*time.Second, "localhost resolved", func() bool {
+		st, _ := statsFor(t, a, b.id.WGPub)
+		return st.Endpoint == "udp://127.0.0.1:4000"
+	})
+	waitResolved(t, a.tun, "udp://no-such-host.invalid:4000")
 	if st, ok := statsFor(t, a, c.id.WGPub); !ok || st.Endpoint != "" {
 		t.Fatalf("unresolvable endpoint %+v", st)
 	}
@@ -752,6 +783,7 @@ func TestEndpointDestinationPolicy(t *testing.T) {
 	host := startNode(t, false, false)
 	peers = append(peers, ok.peer("udp://10.255.255.1:4000", 25), host.peer("tcp://localhost:"+lport, 1))
 	setPeers(t, a, peers...)
+	waitResolved(t, strict, "udp://localhost:4000")
 
 	for i, ep := range refused {
 		st, found := statsFor(t, a, peers[i].PublicKey)
@@ -784,4 +816,184 @@ func TestEndpointDestinationPolicy(t *testing.T) {
 	if err := strict.dev.IpcSet(uapi); err == nil {
 		t.Error("uapi endpoint to link-local must be refused")
 	}
+}
+
+// SetPeers は名前解決を待たない：返らない DNS の名前を 64 件載せても、SetPeers（と、edge がそのあとに呼ぶ
+// 孤立化の SetPeers(nil)・Down）はすぐ返る。外した相手の解決の結果はあとから当たらない。
+func TestSetPeersDoesNotWaitForDNS(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+	setLookup(t, func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		select {
+		case <-release:
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	a := startNode(t, true, false)
+	var peers []PeerConfig
+	for i := 0; i < 64; i++ {
+		peers = append(peers, startNode(t, false, false).peer(fmt.Sprintf("udp://slow-%d.example:4000", i), 25))
+	}
+	start := time.Now()
+	setPeers(t, a, peers...)
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("SetPeers waited %v for name resolution", took)
+	}
+	list, _ := a.tun.Stats()
+	if len(list) != 64 {
+		t.Fatalf("all peers must be applied (without endpoint), got %d", len(list))
+	}
+	// 同じ一覧をもう一度：解決中の名前を重ねて問い合わせない
+	setPeers(t, a, peers...)
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	if calls > resolveWorkers {
+		mu.Unlock()
+		t.Fatalf("%d lookups in flight, want at most %d", calls, resolveWorkers)
+	}
+	mu.Unlock()
+
+	// 孤立化と同じ：相手を全部外してポートを閉じる。名前解決が終わっていなくてもすぐ済む
+	start = time.Now()
+	if err := a.tun.SetPeers(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.tun.Down(); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("SetPeers(nil)+Down took %v", took)
+	}
+	close(release)
+	time.Sleep(300 * time.Millisecond)
+	if list, _ := a.tun.Stats(); len(list) != 0 {
+		t.Fatalf("late resolution must not bring peers back: %d", len(list))
+	}
+	a.tun.mu.Lock()
+	n := len(a.tun.names)
+	a.tun.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("names of removed peers kept: %d", n)
+	}
+}
+
+// Close は返らない名前解決を待たない。
+func TestCloseDoesNotWaitForDNS(t *testing.T) {
+	setLookup(t, func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	a := startNode(t, true, false)
+	b := startNode(t, false, false)
+	setPeers(t, a, b.peer("udp://hang.example:4000", 25))
+	start := time.Now()
+	_ = a.tun.Close()
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("Close took %v", took)
+	}
+}
+
+// 名前で書いた UDP の接続先は、裏で解決できたらすぐハンドシェイクを始める（keepalive の再送を待たない）。
+func TestHostnameEndpointHandshakesPromptly(t *testing.T) {
+	setLookup(t, func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		if host != "peer-a.example" {
+			return nil, errors.New("unknown")
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	})
+	a := startNode(t, true, false)
+	b := startNode(t, true, false)
+	setPeers(t, a, b.peer("", 0))
+	setPeers(t, b, a.peer("udp://peer-a.example:"+strconv.Itoa(a.udp), 25))
+	waitFor(t, 3*time.Second, "handshake after resolution", func() bool {
+		st, ok := statsFor(t, b, a.id.WGPub)
+		return ok && !st.LastHandshake.IsZero()
+	})
+	if st, _ := statsFor(t, b, a.id.WGPub); st.Endpoint != a.udpEP() {
+		t.Fatalf("endpoint %q", st.Endpoint)
+	}
+}
+
+// 解決できなかった名前は resolveRetry ごとにやり直し、解決できたら当てる。
+func TestFailedNameRetried(t *testing.T) {
+	old := resolveRetry
+	resolveRetry = 100 * time.Millisecond
+	t.Cleanup(func() { resolveRetry = old })
+	var mu sync.Mutex
+	ok := false
+	setLookup(t, func(context.Context, string, string) ([]netip.Addr, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !ok {
+			return nil, errors.New("not yet")
+		}
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	})
+	a := startNode(t, true, false)
+	b := startNode(t, false, false)
+	ep := "udp://later.example:4000"
+	setPeers(t, a, b.peer(ep, 25))
+	waitResolved(t, a.tun, ep)
+	if st, _ := statsFor(t, a, b.id.WGPub); st.Endpoint != "" {
+		t.Fatalf("endpoint %q", st.Endpoint)
+	}
+	mu.Lock()
+	ok = true
+	mu.Unlock()
+	time.Sleep(150 * time.Millisecond)
+	a.tun.refresh()
+	waitFor(t, 3*time.Second, "retried", func() bool {
+		st, _ := statsFor(t, a, b.id.WGPub)
+		return st.Endpoint == "udp://127.0.0.1:4000"
+	})
+}
+
+// 相手を外す（隔離・削除）と、その相手が使っていた TCP の接続はすぐ切れる。相手がつなぎ直しても
+// 認証できないので、AuthTimeout で切られ、トンネルの中には届かない。
+func TestRemovedPeerTCPConnectionClosed(t *testing.T) {
+	setTCPOptions(t, func(o *tcpbind.Options) { o.AuthTimeout = time.Second })
+	a := startNode(t, false, true)
+	b := startNode(t, false, false)
+	c := startNode(t, false, false)
+	setPeers(t, a, b.peer("", 0), c.peer("", 0))
+	setPeers(t, b, a.peer(a.tcpEP(), 25))
+	setPeers(t, c, a.peer(a.tcpEP(), 25))
+	serve(t, a)
+	mustGet(t, b, a, 20*time.Second)
+	mustGet(t, c, a, 20*time.Second)
+	stB, _ := statsFor(t, a, b.id.WGPub)
+	stC, _ := statsFor(t, a, c.id.WGPub)
+	if !a.tun.tcp.HasInbound(stB.Endpoint) || !a.tun.tcp.HasInbound(stC.Endpoint) {
+		t.Fatalf("a should use inbound connections: %q %q", stB.Endpoint, stC.Endpoint)
+	}
+
+	// b を外す（edge の隔離・削除と同じ）
+	setPeers(t, a, c.peer("", 0))
+	if a.tun.tcp.HasInbound(stB.Endpoint) {
+		t.Fatal("removed peer's tcp connection must be closed at once")
+	}
+	if !a.tun.tcp.HasInbound(stC.Endpoint) {
+		t.Fatal("remaining peer's tcp connection must be kept")
+	}
+	if got := a.tun.TCPCounters().Disconnected; got != 1 {
+		t.Fatalf("disconnected %d", got)
+	}
+	mustNotGet(t, b, a, 3*time.Second)
+	mustGet(t, c, a, 5*time.Second)
+	// b がつなぎ直した接続は認証されないので、残らない
+	waitFor(t, 5*time.Second, "b's reconnects cut", func() bool {
+		cnt := a.tun.TCPCounters()
+		return cnt.Pending == 0 && cnt.Inbound == 1
+	})
 }

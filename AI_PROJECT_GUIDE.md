@@ -160,7 +160,7 @@
 | サービス | 役割 | ネットワーク |
 |---|---|---|
 | `aurora-edge` | トンネル（UDP 51820・TCP 7443 をホストに公開）・相手の検査と隔離・自分の孤立化・設定の保存（ボリューム `aurora_edge_data`） | `aurora-edge-net`（外向き）、`aurora-internal` |
-| `aurora-core` | 利用者・管理者向け API（Nginx の `/api/aurora/*`）と、相手に見せる公開動画の用意（`frontend` 経由で読むだけ。DB・Redis・MinIO の鍵は持たない） | `aurora-internal`（`internal: true`）、`atmosidea-network` |
+| `aurora-core` | 利用者・管理者向け API（Nginx の `/api/aurora/*`）と、相手に見せる公開動画の用意（`frontend` 経由で読むだけ。DB・Redis・MinIO の鍵は持たない） | `aurora-internal`・`aurora-site`（frontend だけ）。どちらも `internal: true` で、core は外へ出られない |
 
 - 外に開くのは `aurora-edge` だけで、Atomosidea のサービスのうち edge が届くのは `aurora-core` だけ。2つの間は `AURORA_LINK_KEY`（`X-Aurora-Key`）で認証する。
 - どちらも Go の静的バイナリを FROM scratch に入れたイメージ（`backend/aurora-link/Dockerfile` の `edge`・`core` ターゲット）。uid 65532・読み取り専用・capability なし・`no-new-privileges`・`ipc: none`・専用の seccomp（`backend/aurora-link/seccomp/aurora.json`、許可リスト）。シェルが無いので healthcheck はバイナリの `healthcheck` サブコマンド。守りが効いているかは `selfcheck` サブコマンドで中から確かめる。

@@ -26,18 +26,24 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"aurora-link/internal/edge"
+	"aurora-link/internal/sandbox"
 	"aurora-link/internal/selfcheck"
 )
 
 var version = "dev"
 
 func main() {
+	// selfcheck が自分を子として動かしたとき（互換 ABI・Landlock の試し）
+	if code, ok := selfcheck.ChildMain(os.Args[1:]); ok {
+		os.Exit(code)
+	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -107,6 +113,10 @@ func serve(args []string, stderr io.Writer) int {
 	}
 	cfg.Version = version
 	cfg.Logger = log
+	if err := enforceSandbox(cfg.DataDir, log); err != nil {
+		log.Error("refusing to start: landlock sandbox could not be applied (set AURORA_LANDLOCK=best-effort on kernels without landlock)", "err", err)
+		return 1
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := edge.Run(ctx, cfg); err != nil {
@@ -114,6 +124,24 @@ func serve(args []string, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// enforceSandbox は Landlock を掛ける：書けるのは dataDir の下だけ、何も実行できない
+// （/data に書いた ELF も、/proc/self/mem での自分のコードの書き換えも断られる）。
+func enforceSandbox(dataDir string, log *slog.Logger) error {
+	mode, err := sandbox.ParseMode(os.Getenv("AURORA_LANDLOCK"))
+	if err != nil {
+		return err
+	}
+	dir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return err
+	}
+	// 決まりはあるディレクトリにしか付けられないので、先に作る（edge.Run も同じものを作る）
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("data dir: %w", err)
+	}
+	return sandbox.Enforce(mode, sandbox.Options{Writable: []string{dir}}, log)
 }
 
 // isolate は孤立の要求ファイルを書く（edge が 2 秒ごとに見る）。

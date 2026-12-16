@@ -357,7 +357,7 @@ func (c *Client) getJSON(ctx context.Context, p string, q url.Values, authorizat
 	if resp.ContentLength > max {
 		return ErrTooLarge
 	}
-	data, err := ReadCapped(resp.Body, max)
+	data, err := ReadCappedLen(resp.Body, max, resp.ContentLength)
 	if err != nil {
 		return err
 	}
@@ -415,6 +415,27 @@ func ReadCapped(r io.Reader, max int64) ([]byte, error) {
 		return nil, ErrTooLarge
 	}
 	return buf.Bytes(), nil
+}
+
+// ReadCappedLen は ReadCapped と同じだが、長さ（Content-Length。分からなければ -1）が分かっていれば
+// その大きさの領域を 1 回だけ取る（倍々に伸ばして、古い領域をごみとして残さない）。
+func ReadCappedLen(r io.Reader, max, length int64) ([]byte, error) {
+	if length > max {
+		return nil, ErrTooLarge
+	}
+	if length < 0 {
+		return ReadCapped(r, max)
+	}
+	buf := make([]byte, length)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	// 言った長さより多く来たら誤り（http の Body は Content-Length で切るので、普通は起きない）
+	var one [1]byte
+	if n, _ := io.ReadFull(r, one[:]); n > 0 {
+		return nil, ErrTooLarge
+	}
+	return buf, nil
 }
 
 // CapReader は N バイトまで読み、その先にまだ中身があれば ErrTooLarge を返す（黙って切らない）。

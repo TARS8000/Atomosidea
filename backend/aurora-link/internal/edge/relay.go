@@ -1,7 +1,6 @@
 package edge
 
 import (
-	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -11,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"aurora-link/internal/hls"
 	"aurora-link/internal/monitor"
 	"aurora-link/internal/protocol"
 )
@@ -23,9 +23,9 @@ const (
 	imagePrefixLen = 512
 	copyChunk      = 32 << 10
 
-	// 本文を溜める取り次ぎ（JSON・再生リスト）の同時の数（メモリの上限のため）
-	maxBufferedRelays = 16
-	bufWait           = 5 * time.Second
+	// core の一覧を読む上限（説明 5000 文字がすべて 6 バイトに逃がされても 100 件が収まる大きさ）。
+	// 相手には MaxJSONBytes に収めて（後ろの項目を落として）渡す
+	coreListMaxBytes = 4 << 20
 
 	userAgent = "aurora-link"
 )
@@ -34,24 +34,14 @@ const (
 type expect struct {
 	nodeID  string
 	videoID string
+	// maxBytes は読む本文の上限（0 なら route.MaxBytes()）。core の一覧は大きめに読んで、相手には収めて渡す
+	maxBytes int64
+	// pace は動画（TS・サムネイル）を書く前に呼ぶ帯域の上限（nil なら制限なし。false なら打ち切る）
+	pace func(n int) bool
 }
 
 // reportFunc は中身の誤りを知らせる（相手なら点数、core なら記録だけ）。
 type reportFunc func(kind monitor.Kind, detail string)
-
-// acquireBuf は本文を溜める枠を取る（bufWait まで待つ）。
-func (n *Node) acquireBuf(ctx context.Context) (release func(), ok bool) {
-	t := time.NewTimer(bufWait)
-	defer t.Stop()
-	select {
-	case n.bufSem <- struct{}{}:
-		return func() { <-n.bufSem }, true
-	case <-ctx.Done():
-		return nil, false
-	case <-t.C:
-		return nil, false
-	}
-}
 
 func cacheControlFor(k protocol.Kind) string {
 	switch k {
@@ -77,6 +67,9 @@ func writeBody(w http.ResponseWriter, contentType string, k protocol.Kind, body 
 // 流し始めたあとの誤りは report してから接続を切る（panic(http.ErrAbortHandler)。途中で切れた応答は完全に見えない）。
 func (n *Node) relay(w http.ResponseWriter, resp *http.Response, route protocol.Route, exp expect, report reportFunc) (hello *protocol.Hello, ok bool) {
 	max := route.MaxBytes()
+	if exp.maxBytes > 0 {
+		max = exp.maxBytes
+	}
 	if max <= 0 {
 		return nil, false
 	}
@@ -110,9 +103,9 @@ func (n *Node) relay(w http.ResponseWriter, resp *http.Response, route protocol.
 		writeBody(w, route.ContentType(), route.Kind, out)
 		return nil, true
 	case protocol.KindSegment:
-		return nil, n.streamSegment(w, resp, route, report)
+		return nil, n.streamSegment(w, resp, route, report, exp.pace)
 	case protocol.KindThumbnail:
-		return nil, n.streamThumbnail(w, resp, route, report)
+		return nil, n.streamThumbnail(w, resp, route, report, exp.pace)
 	}
 	return nil, false
 }
@@ -147,14 +140,16 @@ func cleanJSON(route protocol.Route, body []byte, exp expect) ([]byte, *protocol
 		out, err := json.Marshal(h)
 		return out, &h, err
 	case protocol.KindVideoList:
-		var l protocol.VideoList
-		if err := json.Unmarshal(body, &l); err != nil {
-			return nil, nil, errors.New("video list: bad json")
+		// 要素を 1 つずつ読む（{"videos":[0,0,...]} で検査の前に大量のメモリを使わせない）
+		l, err := protocol.DecodeVideoList(body)
+		if err != nil {
+			return nil, nil, fmt.Errorf("video list: %w", err)
 		}
 		if err := l.Clean(); err != nil {
 			return nil, nil, fmt.Errorf("video list: %w", err)
 		}
-		out, err := json.Marshal(l)
+		// 作り直した JSON が上限を超えるなら（"&" などは 6 バイトになる）後ろの項目を落とす
+		out, _, err := protocol.MarshalVideoList(l, protocol.MaxJSONBytes)
 		return out, nil, err
 	case protocol.KindVideoDetail:
 		var v protocol.Video
@@ -195,7 +190,7 @@ func readPrefix(body io.Reader, size int, contentLength int64) (prefix []byte, c
 }
 
 // streamSegment は TS のセグメントを、先頭を確かめてから流す。流しながら 188 バイトごとの同期バイトと大きさも確かめる。
-func (n *Node) streamSegment(w http.ResponseWriter, resp *http.Response, route protocol.Route, report reportFunc) bool {
+func (n *Node) streamSegment(w http.ResponseWriter, resp *http.Response, route protocol.Route, report reportFunc, pace func(int) bool) bool {
 	max := route.MaxBytes()
 	cl := resp.ContentLength
 	if cl == 0 || (cl > 0 && cl%tsPacket != 0) {
@@ -222,6 +217,9 @@ func (n *Node) streamSegment(w http.ResponseWriter, resp *http.Response, route p
 		h.Set("Content-Length", strconv.FormatInt(cl, 10))
 	}
 	w.WriteHeader(http.StatusOK)
+	if pace != nil && !pace(len(prefix)) {
+		abort()
+	}
 	if _, err := w.Write(prefix); err != nil || complete {
 		return true
 	}
@@ -236,6 +234,9 @@ func (n *Node) streamSegment(w http.ResponseWriter, resp *http.Response, route p
 			}
 			if syncMismatch(buf[:m], total) {
 				report(monitor.KindInvalidResponse, "segment: lost MPEG-TS sync")
+				abort()
+			}
+			if pace != nil && !pace(m) {
 				abort()
 			}
 			if _, werr := w.Write(buf[:m]); werr != nil {
@@ -269,7 +270,7 @@ func syncMismatch(b []byte, off int64) bool {
 }
 
 // streamThumbnail は画像の先頭で種類を決め（JPEG・PNG・WebP・GIF だけ）、大きさの上限まで流す。
-func (n *Node) streamThumbnail(w http.ResponseWriter, resp *http.Response, route protocol.Route, report reportFunc) bool {
+func (n *Node) streamThumbnail(w http.ResponseWriter, resp *http.Response, route protocol.Route, report reportFunc, pace func(int) bool) bool {
 	max := route.MaxBytes()
 	cl := resp.ContentLength
 	prefix, complete, ok := readPrefix(resp.Body, imagePrefixLen, cl)
@@ -281,6 +282,9 @@ func (n *Node) streamThumbnail(w http.ResponseWriter, resp *http.Response, route
 		report(monitor.KindInvalidResponse, "thumbnail: not an allowed image")
 		return false
 	}
+	// 本文の残りにも HTML・SVG の印が無いか（画像と HTML の両方として読めるものを渡さない）
+	var markup hls.MarkupScanner
+	markup.Scan(prefix)
 	h := w.Header()
 	h.Set("Content-Type", ct)
 	h.Set("Cache-Control", cacheControlFor(route.Kind))
@@ -289,6 +293,9 @@ func (n *Node) streamThumbnail(w http.ResponseWriter, resp *http.Response, route
 		h.Set("Content-Length", strconv.FormatInt(cl, 10))
 	}
 	w.WriteHeader(http.StatusOK)
+	if pace != nil && !pace(len(prefix)) {
+		abort()
+	}
 	if _, err := w.Write(prefix); err != nil || complete {
 		return true
 	}
@@ -299,6 +306,13 @@ func (n *Node) streamThumbnail(w http.ResponseWriter, resp *http.Response, route
 		if m > 0 {
 			if total+int64(m) > max {
 				report(monitor.KindOversizeResp, fmt.Sprintf("thumbnail: body > %d", max))
+				abort()
+			}
+			if markup.Scan(buf[:m]) {
+				report(monitor.KindInvalidResponse, "thumbnail: markup in image")
+				abort()
+			}
+			if pace != nil && !pace(m) {
 				abort()
 			}
 			if _, werr := w.Write(buf[:m]); werr != nil {

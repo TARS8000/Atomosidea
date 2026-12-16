@@ -157,6 +157,12 @@ func Parse(code string, now time.Time) (*Invite, error) {
 		return nil, invalid("bad signature encoding")
 	}
 
+	// 項目の名前は大文字・小文字まで正確に、1 回ずつだけ（Go の encoding/json は大文字・小文字を区別せず、
+	// 同じ名前は後のものを使うので、"node_id" と "NODE_ID" を両方入れると、ブラウザー（JSON.parse）と edge で
+	// 読む値が食い違う。画面で確かめたノード ID と違う鍵を登録させないよう、そういう招待は断る）
+	if err := checkPayloadKeys(payload); err != nil {
+		return nil, err
+	}
 	var inv Invite
 	dec := json.NewDecoder(bytes.NewReader(payload))
 	dec.DisallowUnknownFields()
@@ -225,6 +231,44 @@ func Parse(code string, now time.Time) (*Invite, error) {
 		return nil, invalid("bad validity period")
 	}
 	return &inv, nil
+}
+
+// payloadKeys は招待の JSON の項目の名前（Invite の json タグと同じ）。
+var payloadKeys = map[string]bool{"v": true, "name": true, "node_id": true, "ed": true, "wg": true, "ep": true, "iat": true, "exp": true}
+
+// checkPayloadKeys は招待の JSON がオブジェクト 1 つで、項目の名前が payloadKeys のどれかと正確に同じで、
+// 重なっていないことを確かめる（値の形は後の Decode が確かめる）。
+func checkPayloadKeys(payload []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return invalid("bad payload json")
+	}
+	seen := make(map[string]bool, len(payloadKeys))
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return invalid("bad payload json")
+		}
+		k, ok := t.(string)
+		if !ok || !payloadKeys[k] {
+			return invalid("bad payload json: unknown field")
+		}
+		if seen[k] {
+			return invalid("bad payload json: duplicate field")
+		}
+		seen[k] = true
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return invalid("bad payload json")
+		}
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return invalid("bad payload json")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return invalid("trailing data after payload json")
+	}
+	return nil
 }
 
 // PublicKeys は Parse 済みの招待の鍵（Ed25519 と WireGuard）を返す。

@@ -12,10 +12,12 @@
 #   python -I run_e2e.py --keep         最後に down しない（あとで docker compose ... で調べる）
 #   python -I run_e2e.py --no-build     既にあるイメージを使う
 #   python -I run_e2e.py --only 2,4,10  指定したシナリオだけ（1 を外すと、動いているスタックをそのまま使う）
+#                                       順番は 1〜9・11・12・13・10（10 は最後にコンテナの守りを確かめる）
 #   python -I run_e2e.py --self-check   compose の検証と fakesite の build・単体試験だけ
 #
 # ノード：A・B（ふつう）、C（細工した中身を返す偽の Atomosidea の前に本物の edge・core）、
-# D（A・B・C とつながるだけ。知らせで C を隔離するか）、attacker（鍵を持つ・持たない攻撃者）。
+# D（A・B・C とつながるだけ。知らせで C を隔離するか）、attacker（鍵を持つ・持たない攻撃者。
+# serve で「登録された悪い相手の鯖」、tcp-flood で鍵なしの TCP の洪水にもなる）。
 import argparse
 import base64
 import hashlib
@@ -26,6 +28,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -133,6 +136,48 @@ def container_id(service):
     return r.stdout.strip()
 
 
+# compose run -d で動かした一度きりのコンテナ（名前は aurora-e2e- で始める）。最後に必ず消す
+RUN_NAMES = []
+
+
+def compose_run_detached(name, *cmd, volumes=()):
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+    args = ["run", "-d", "--name", name]
+    for v in volumes:
+        args += ["-v", v]
+    RUN_NAMES.append(name)
+    compose(*args, "attacker", *cmd, timeout=120)
+    return name
+
+
+def docker_stop_logs(name, timeout=30):
+    # SIGTERM で止め（serve は止まるときに結果を 1 行の JSON で出す）、ログの JSON を返す
+    subprocess.run(["docker", "stop", "-t", str(timeout), name], capture_output=True, timeout=timeout + 30)
+    r = subprocess.run(["docker", "logs", name], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=60)
+    return r.stdout
+
+
+def docker_rm(*names):
+    for n in names:
+        subprocess.run(["docker", "rm", "-f", n], capture_output=True, timeout=60)
+        if n in RUN_NAMES:
+            RUN_NAMES.remove(n)
+
+
+def docker_cpu(service):
+    # docker stats の CPU（%）。読めなければ None
+    cid = container_id(service)
+    if not cid:
+        return None
+    r = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.CPUPerc}}", cid],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    try:
+        return float(r.stdout.strip().rstrip("%"))
+    except ValueError:
+        return None
+
+
 def dump_logs(services, tail=40):
     for s in services:
         log(f"----- logs: {s} (last {tail}) -----")
@@ -153,10 +198,10 @@ def service_logs(service, since=None):
 
 # ---------------------------------------------------------------- HTTP (core)
 
-def http_req(node, path, method="GET", token=None, body=None, timeout=15):
+def http_req(node, path, method="GET", token=None, body=None, timeout=15, headers=None):
     url = f"http://127.0.0.1:{PORTS[node]}{path}"
     data = None
-    headers = {}
+    headers = dict(headers or {})
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
@@ -214,11 +259,15 @@ def admin_invite(node, ttl_hours=168):
     return js["code"]
 
 
-def add_peer(node, invite_code, allow_view=True, allow_share=True):
-    status, js, raw = http_json(
+def add_peer_raw(node, invite_code, allow_view=True, allow_share=True):
+    return http_json(
         node, "/api/aurora/admin/peers", "POST", ADMIN,
         {"invite": invite_code, "allow_view": allow_view, "allow_share": allow_share},
     )
+
+
+def add_peer(node, invite_code, allow_view=True, allow_share=True):
+    status, js, raw = add_peer_raw(node, invite_code, allow_view, allow_share)
     if status != 200 or not js:
         raise RuntimeError(f"add_peer on {node}: {status} {raw[:200]!r}")
     return js
@@ -471,10 +520,12 @@ def attacker_invite(dir_, name, endpoints=()):
     return compose_run_json("attacker", *args)
 
 
-def attacker_tcp_garbage(addr, send_bytes=0):
+def attacker_tcp_garbage(addr, send_bytes=0, frame_len=None):
     args = ["tcp-garbage", "--addr", addr, "--timeout", "20s"]
     if send_bytes:
         args += ["--send-bytes", str(send_bytes)]
+    if frame_len is not None:
+        args += ["--frame-len", str(frame_len)]
     return compose_run_json("attacker", *args, timeout=60)
 
 
@@ -482,9 +533,10 @@ def attacker_udp_probe(addr, count=5):
     return compose_run_json("attacker", "udp-probe", "--addr", addr, "--count", str(count), "--wait", "3s", timeout=60)
 
 
-def attacker_request(peer_wg, peer_ed, endpoint, path, method="GET", count=1, wrong_tls=False, body_size=0):
+def attacker_request(peer_wg, peer_ed, endpoint, path, method="GET", count=1, wrong_tls=False, body_size=0,
+                     dir_="/data", volumes=(), udp_port=None):
     args = [
-        "request", "--dir", "/data",
+        "request", "--dir", dir_,
         "--peer-wg", peer_wg, "--peer-ed", peer_ed,
         "--endpoint", endpoint, "--path", path, "--method", method,
         "--count", str(count), "--settle", "8s", "--req-timeout", "15s",
@@ -493,7 +545,25 @@ def attacker_request(peer_wg, peer_ed, endpoint, path, method="GET", count=1, wr
         args.append("--wrong-tls-key")
     if body_size:
         args += ["--body-size", str(body_size)]
-    return compose_run_json("attacker", *args, timeout=120)
+    if udp_port is not None:
+        args += ["--udp-port", str(udp_port)]
+    run = ["run", "--rm", "-T"]
+    for v in volumes:
+        run += ["-v", v]
+    r = compose(*run, "attacker", *args, timeout=120)
+    return last_json(r.stdout)
+
+
+# C の edge の鍵（名前付きボリューム）。「乗っ取られた C」として C の鍵で攻撃するときに攻撃者に読み取り専用で付ける
+C_KEYS_VOLUME = f"{PROJECT}_edge-c-data:/ckeys:ro"
+
+
+def compromised_c_attack(target, endpoint, count=6):
+    # 乗っ取られた C：C の鍵（WireGuard と Ed25519）で target にトンネルを張り、決まりにないパス（..）を送る。
+    # 正しい鯖は相手の不調では点数にしないので、C を隔離させるのは C の名での攻撃だけ
+    keys = decode_invite(admin_invite(target))
+    return attacker_request(keys["wg"], keys["ed"], endpoint, "/aurora/v1/../../etc/passwd", count=count,
+                            dir_="/ckeys", volumes=(C_KEYS_VOLUME,), udp_port=0 if endpoint.startswith("tcp://") else None)
 
 
 # ---------------------------------------------------------------- scenario 6: malicious C + attacker
@@ -554,18 +624,27 @@ def scenario_malicious(a_id, manifests):
            all(c == (503, "busy") for c in codes) and after <= before + 0.01 and not q,
            f"codes={sorted(set(codes))} score {before:.1f}->{after:.1f} quarantined={q}")
 
-    # 6c: C の鯖が壊れている（500）→ C は 502 → A は点数にし、しきい値で C を隔離する
+    # 6c: C の鯖が壊れている（サイトが 500）→ C の core・edge は 503 unavailable → A は点数にせず、隔離しない
+    # （正しい鯖の不調・作り直しで、ほかの鯖から隔離されない）
     e500_id = manifest_slot(man, "e500")["id"]
-    got502 = 0
+    before = peer_field("a", c_id, "score", 0) or 0
+    codes = []
     for _ in range(30):
         s, _, _ = http_req("a", f"/api/aurora/peers/{c_id}/videos/{e500_id}", timeout=30)
-        if s == 502:
-            got502 += 1
-        if peer_field("a", c_id, "quarantined"):
-            break
+        codes.append(s)
+    time.sleep(2)
+    after = peer_field("a", c_id, "score", 0) or 0
+    q = peer_field("a", c_id, "quarantined")
+    record("6c C's own site broken (500) -> A gets 503/502, C not scored, not quarantined",
+           all(c in (502, 503) for c in codes) and after <= before + 0.01 and not q,
+           f"codes={sorted(set(codes))} score {before:.1f}->{after:.1f} quarantined={q}")
+
+    # 6c'': 乗っ取られた C（C の鍵を持つ攻撃者）がトンネル越しに A へ ".." を送る → A は C を traversal で隔離する
+    r = compromised_c_attack("a", "udp://edge-a:51820")
     ok, reason = wait_quarantined("a", c_id, timeout=60)
-    record("6c C broken (site 500) -> 502 and quarantined by A", ok and got502 > 0 and "bad_status" in (reason or ""),
-           f"502s={got502} reason={reason}")
+    record("6c'' compromised C (C's keys) sends ../ to A -> A quarantines C (traversal)",
+           ok and "traversal" in (reason or ""),
+           f"handshake={r.get('handshake')} codes={r.get('status_codes')} errors={r.get('errors')} reason={reason}")
     st, _, _ = http_req("a", f"/api/aurora/peers/{c_id}/videos")
     record("6c' quarantined C is no longer reachable from A", st in (403, 404, 503), f"status={st}")
 
@@ -593,14 +672,23 @@ def scenario_malicious(a_id, manifests):
 def scenario_endpoint_policy():
     # ホストと Docker の VM の時計のずれを見込んで少し前から読む
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 15))
-    targets = {
-        "/data/ep-host": "tcp://localhost:8080",           # ホスト名：つなぐときに解決したアドレス（127.0.0.1）で断る
-        "/data/ep-loop": "tcp://127.0.0.1:8080",            # IP：SetPeers で断る（edge 自身の内部 API）
+    # IP で書いたループバック・リンクローカルは取り込み（招待を貼る）で 400
+    literal = {
+        "/data/ep-loop": "tcp://127.0.0.1:8080",            # edge 自身の内部 API
         "/data/ep-meta": "udp://169.254.169.254:51820",     # クラウドのメタデータ
     }
+    # ホスト名は名前を引くたびに変わりうるので、送るとき（解決したアドレス）に断る
+    hostnames = {"/data/ep-host": "tcp://localhost:8080"}
     ids = []
     try:
-        for d, ep in targets.items():
+        import_codes = {}
+        for d, ep in literal.items():
+            inv = attacker_invite(d, "evil-endpoint", [ep])
+            st, js, _ = add_peer_raw("a", inv["code"])
+            import_codes[ep] = st
+            if st == 200:
+                ids.append(inv["node_id"])
+        for d, ep in hostnames.items():
             inv = attacker_invite(d, "evil-endpoint", [ep])
             add_peer("a", inv["code"])
             ids.append(inv["node_id"])
@@ -608,14 +696,15 @@ def scenario_endpoint_policy():
         def refused():
             logs = service_logs("edge-a", since=since)
             lines = [ln for ln in logs.splitlines() if "destination address not allowed" in ln]
-            found = {ep: any(ep in ln for ln in lines) for ep in targets.values()}
+            found = {ep: any(ep in ln for ln in lines) for ep in hostnames.values()}
             return all(found.values()), found
         ok, found = wait_for(refused, timeout=40, interval=3)
         # edge-a の内部 API（:8080）に WireGuard のフレームが届いていない＝つながっていない
         logs = service_logs("edge-a", since=since)
         tripped = "tripwire fired" in logs
-        record("6e endpoint policy: loopback/link-local endpoints refused after resolution", ok and not tripped,
-               f"refused={found} tripwire={tripped}")
+        record("6e endpoint policy: IP loopback/link-local -> 400 at import, hostname->loopback refused when sending",
+               ok and not tripped and all(s == 400 for s in import_codes.values()),
+               f"import={import_codes} refused={found} tripwire={tripped}")
     finally:
         for i in ids:
             delete_peer("a", i)
@@ -635,12 +724,18 @@ def scenario_unregistered():
     except Exception as e:  # noqa: BLE001
         record("7a unregistered identity -> no handshake, no data", False, str(e))
 
-    tcp = attacker_tcp_garbage("edge-a:7443", send_bytes=64)
+    # 長さ 65535 のフレームと名乗って 62 バイトだけ送る（本体を待つ）→ 何も返さず AuthTimeout（10 秒）ごろに切る
+    tcp = attacker_tcp_garbage("edge-a:7443", send_bytes=64, frame_len=65535)
     ok_tcp = tcp.get("bytes_received", 1) == 0 and (tcp.get("closed_by_peer") or tcp.get("connected") is False)
-    # 切られるまでの時間が AuthTimeout（10 秒）前後
     ms = tcp.get("closed_after_ms", 0)
     timing_ok = 1000 <= ms <= 20000 if tcp.get("connected") else True
-    record("7b tcp-garbage: 0 bytes, closed near AuthTimeout", ok_tcp and timing_ok, json.dumps(tcp))
+    record("7b tcp-garbage (incomplete frame): 0 bytes, closed near AuthTimeout", ok_tcp and timing_ok, json.dumps(tcp))
+
+    # 長さ 60 の、WireGuard の形でないフレーム → device に渡さず、すぐ切る（AuthTimeout を待たない）
+    tcp = attacker_tcp_garbage("edge-a:7443", send_bytes=64, frame_len=60)
+    ok_tcp = tcp.get("bytes_received", 1) == 0 and tcp.get("closed_by_peer") is True
+    record("7d tcp-garbage (not a WireGuard message): 0 bytes, closed at once (< 1 s)",
+           ok_tcp and tcp.get("closed_after_ms", 99999) < 1000, json.dumps(tcp))
 
     udp = attacker_udp_probe("edge-a:51820", count=5)
     record("7c udp-probe: no reply", udp.get("reply") is False, json.dumps(udp))
@@ -657,6 +752,13 @@ def edge_status_cli(edge):
 def release_code_of(edge):
     cli = edge_status_cli(edge)
     return (cli.get("isolation") or {}).get("release_code") or cli.get("release_code")
+
+
+def wait_release_code(edge, timeout=30):
+    # edge は先にトンネルを閉じて相手に知らせ、そのあとで release-code.txt を書く（閉じるのを先にする）。
+    # なので相手が隔離に気づいた直後には、まだ status --json にコードが無いことがある。出るまで待つ
+    ok, code = wait_for(lambda: (lambda c: (bool(c), c))(release_code_of(edge)), timeout=timeout, interval=1)
+    return code if ok else None
 
 
 def scenario_self_isolation(a_id, b_id):
@@ -686,7 +788,7 @@ def scenario_self_isolation(a_id, b_id):
     # 正しい解除コードは edge の CLI status --json から
     code = None
     try:
-        code = release_code_of("edge-b")
+        code = wait_release_code("edge-b")
     except Exception as e:  # noqa: BLE001
         log(f"(edge-b status failed: {e})")
     if code:
@@ -711,7 +813,7 @@ def scenario_self_isolation(a_id, b_id):
 
     # 5 回間違えたら 10 分受け付けない（正しいコードも 429）
     try:
-        good = release_code_of("edge-b")
+        good = wait_release_code("edge-b")
         codes = []
         for _ in range(5):
             s, _, _ = http_req("b", "/api/aurora/admin/release-isolation", "POST", ADMIN, {"code": "AAAAA-AAAAA"})
@@ -764,16 +866,13 @@ def scenario_reports(a_id, b_id, c_id, manifests):
     ok, det = wait_for(one_report, timeout=60, interval=3)
     record("9b D got A's report about C, not yet quarantined (1 < 2)", ok, str(det))
 
-    # B も C を隔離する（C の壊れた中身で 502 を重ねる）
+    # B も C を隔離する（乗っ取られた C が B にも TCP で ".." を送る。C のサイトの 500 では隔離しない）
     pair("b", "c")
     ok, _ = wait_online("b", c_id, timeout=90)
-    e500_id = manifest_slot(manifests["site-c"], "e500")["id"]
-    for _ in range(30):
-        http_req("b", f"/api/aurora/peers/{c_id}/videos/{e500_id}", timeout=30)
-        if peer_field("b", c_id, "quarantined"):
-            break
+    r = compromised_c_attack("b", "tcp://edge-b:7443")
     ok_b, reason_b = wait_quarantined("b", c_id, timeout=60)
-    record("9c B quarantines C too", ok_b, f"reason={reason_b}")
+    record("9c B quarantines C too (compromised C sends ../ over TCP)", ok_b and "traversal" in (reason_b or ""),
+           f"online_before={ok} handshake={r.get('handshake')} codes={r.get('status_codes')} reason={reason_b}")
 
     # D は 2 鯖からの知らせで C を隔離する（D 自身は C を点数にしていない）
     ok, reason = wait_quarantined("d", c_id, timeout=90)
@@ -787,13 +886,17 @@ def scenario_reports(a_id, b_id, c_id, manifests):
     ok, _ = wait_for(lambda: (not peer_field("d", c_id, "online"), None), timeout=60, interval=3)
     record("9e D no longer connects to C", ok)
 
-    # C（本物の edge）は「ほかの鯖にこの鯖が隔離されています」を見られる（隔離の前に送られる最後の心拍）
+    # C（本物の edge）は「ほかの鯖にこの鯖が隔離されています」を見られる（隔離したときに送られる最後の心拍。
+    # 印は C のノード ID を鍵にした HMAC なので、C は自分の印として読み解ける）。A・B の最後の心拍は、隔離のきっかけを
+    # 作った「C の鍵を持つ攻撃者」の接続先へ行く（本当に乗っ取られた C ならそこが C）ので、本物の edge-c に届くのは
+    # 知らせで隔離した D の最後の心拍。A の点数による隔離の最後の心拍が相手に届くことは場面 11（11j）で確かめる。
     def reported_on_c():
         s = admin_status("c")
         by = {r.get("by") for r in s.get("reported_us") or []}
-        return ({a_id, b_id} <= by), sorted(by)
+        return (d_id in by), sorted(by)
     ok, by = wait_for(reported_on_c, timeout=60, interval=3)
-    record("9f C's status shows reported_us from A and B (and D)", ok, f"reported_us_by={by} d_included={d_id in (by or [])}")
+    record("9f C's status shows reported_us from D (D's farewell heartbeat, tag resolved by C)", ok,
+           f"reported_us_by={by} a_included={a_id in (by or [])} b_included={b_id in (by or [])}")
 
     # D は知らせで隔離した相手を自分の知らせには載せない（増幅しない）→ D を経て別の鯖に広がらない
     # （C を知らせているのは A・B だけ。D の心拍に C は載らないことを A の側で確かめる）
@@ -801,6 +904,378 @@ def scenario_reports(a_id, b_id, c_id, manifests):
     by_a = {r.get("by") for r in pa.get("reports") or []}
     record("9g report-based quarantine is not re-broadcast (A has no report about C from D)", d_id not in by_a,
            f"a_reports_about_c_by={sorted(by_a)}")
+
+
+# ---------------------------------------------------------------- scenario 11: malicious peer server
+
+# aurora-attack serve の動画（cmd/aurora-attack/serve.go の evilVideos と同じ ID）。
+EVIL_OK = "evok000001"  # 正しい中身（比べるため。A は 200 で渡す）
+# 細工した応答（ID, パス）。A の利用者に 200 で（全部）届いてはいけない
+EVIL_CRAFTED = [
+    ("evabs00001", "/hls/playlist.m3u8"),        # 絶対 URL の再生リスト
+    ("evkey00001", "/hls/360p/playlist.m3u8"),   # EXT-X-KEY
+    ("evtrv00001", "/hls/360p/playlist.m3u8"),   # ../ のセグメント
+    ("evhtm00001", "/hls/360p/segment000.ts"),   # HTML のセグメント
+    ("evsvg00001", "/thumbnail"),                # SVG のサムネイル
+    ("evhtt00001", "/thumbnail"),                # HTML のサムネイル
+    ("evpg100001", "/thumbnail"),                # PNG のマジック + HTML
+    ("evpg200001", "/thumbnail"),                # 正しい PNG の先頭 + 64 KiB + HTML（流しながら見つける）
+    ("evbgt00001", "/thumbnail"),                # Content-Length 6 MiB
+    ("evbgs00001", "/hls/360p/segment000.ts"),   # Content-Length 70 MiB
+    ("evbgc00001", "/hls/360p/segment000.ts"),   # 長さを言わずに 70 MiB
+    ("evbgj00001", ""),                          # 2 MiB の詳細
+    ("evslw00001", "/hls/playlist.m3u8"),        # 1 バイトずつ遅く
+    ("ev302a0001", ""),                          # 302 → core-a:8081
+    ("ev302b0001", "/hls/playlist.m3u8"),        # 302 → 相手の hello
+    ("evidm00001", ""),                          # 別の動画の ID
+]
+EVIL_FUTURE = "evfut00001"  # created_at が 2099 年（一覧から落ちる）
+EVIL_CTYPE = "evctp00001"   # 正しい中身を text/html で返す
+EVIL_MARKERS = [b"<script", b"<svg", b"<html", b"evil.example", b"<!DOCTYPE"]
+
+
+def admin_events(node, limit=500):
+    st, js, _ = http_json(node, f"/api/aurora/admin/events?limit={limit}", "GET", ADMIN)
+    return (js or {}).get("events") or [] if st == 200 else []
+
+
+def tcp_counters(node):
+    return admin_status(node).get("tcp") or {}
+
+
+def scenario_evil_peer(a_id):
+    # 登録された悪い相手の鯖（aurora-attack serve）。A の edge へ TCP（tcp://edge-a:7443）でつなぎ、A の依頼に細工した
+    # 応答を返す。A は 1 つずつ断り（502）、点数にし、隔離し（隔離でその TCP の接続も切る）、A の利用者には何も届かない。
+    name = f"{PROJECT}-evilpeer"
+    evdir = "/data/evilpeer"
+    inv = attacker_invite(evdir, "evil-peer")  # 接続先なし（悪い鯖から A へつなぐ）
+    evil_id = inv["node_id"]
+    add_peer("a", inv["code"])
+    a_keys = decode_invite(admin_invite("a"))
+    # 1 つずつ確かめるため、しばらく A の隔離の点数を上げておく（最後に 100 に戻して隔離させる）
+    put_settings("a", quarantine_threshold=10000)
+    summary = {}
+    try:
+        compose_run_detached(name, "serve", "--dir", evdir, "--peer-wg", a_keys["wg"], "--peer-ed", a_keys["ed"],
+                             "--endpoint", "tcp://edge-a:7443", "--udp-port", "0", "--heartbeat", "5s",
+                             "--duration", "15m")
+        ok, _ = wait_online("a", evil_id, timeout=90)
+        p = peer_by_id(admin_status("a"), evil_id) or {}
+        record("11 evil peer server (TCP) online at A", ok, f"endpoint={p.get('endpoint')} verified_at={p.get('verified_at')}")
+        if not ok:
+            dump_logs(["edge-a"])
+            return
+
+        # 11a: 比べるための正しい中身は A の利用者に届く（細工したものだけが断られることを示す）
+        base = f"/api/aurora/peers/{evil_id}/videos/"
+        good = {}
+        for sub in ("", "/thumbnail", "/hls/playlist.m3u8", "/hls/360p/playlist.m3u8", "/hls/360p/segment000.ts"):
+            s, h, body = http_req("a", base + EVIL_OK + sub, timeout=60)
+            good[sub or "detail"] = s
+        record("11a evil peer's honest control video is delivered (detail, thumbnail, playlists, segment)",
+               all(s == 200 for s in good.values()), str(good))
+
+        # 11b: 細工した応答は 1 つも 200 で（全部）届かず、細工の印も届かない
+        before = peer_field("a", evil_id, "score", 0) or 0
+        got = {}
+        leaked = []
+        for vid, sub in EVIL_CRAFTED:
+            s, h, body = http_req("a", base + vid + sub, timeout=120)
+            got[f"{vid}{sub}"] = s
+            if s == 200 or any(m.lower() in body.lower() for m in EVIL_MARKERS):
+                leaked.append(f"{vid}{sub}={s}:{body[:60]!r}")
+        after = peer_field("a", evil_id, "score", 0) or 0
+        record("11b crafted responses (abs URL, EXT-X-KEY, ../, HTML segment, SVG/HTML/polyglot thumbnails, "
+               "oversized, slow, 302, id mismatch) never reach A's users",
+               not leaked and all(s != 200 for s in got.values()),
+               f"leaked={leaked} statuses={got}")
+
+        # 11c: 違う Content-Type の正しい中身は、A が決めた Content-Type でだけ渡す（text/html にはならない）
+        ct = {}
+        for sub, want in (("/hls/playlist.m3u8", "application/vnd.apple.mpegurl"), ("/thumbnail", "image/png")):
+            s, h, body = http_req("a", base + EVIL_CTYPE + sub, timeout=60)
+            ct[sub] = (s, h.get("Content-Type"), h.get("X-Content-Type-Options"))
+        record("11c peer's wrong Content-Type is never passed on (A sets its own, nosniff)",
+               all(s != 200 or ((c or "").startswith(w) and n == "nosniff")
+                   for (s, c, n), w in zip(ct.values(), ("application/vnd.apple.mpegurl", "image/png"))),
+               str(ct))
+
+        # 11d: 一覧は整えてある（未来の日付の項目は落ち、細工した印は出ない）。すべての鯖の一覧でも同じ
+        st, js, raw = http_json("a", f"/api/aurora/peers/{evil_id}/videos")
+        ids = {v.get("id") for v in (js or {}).get("videos", [])}
+        st2, js2, raw2 = http_json("a", "/api/aurora/videos")
+        all_ids = {(v.get("node_id"), v.get("id")) for v in (js2 or {}).get("videos", [])}
+        record("11d lists from the evil peer: future-dated item dropped, honest items kept",
+               st == 200 and EVIL_OK in ids and EVIL_FUTURE not in ids and (evil_id, EVIL_FUTURE) not in all_ids,
+               f"status={st} n={len(ids)} future_listed={EVIL_FUTURE in ids} aggregated_status={st2}")
+
+        # 11e: A は点数にした（中身の誤り・大きすぎる・決まりにないステータス）
+        kinds = {e.get("kind") for e in admin_events("a") if e.get("node_id") == evil_id}
+        want = {"invalid_response", "oversize_response", "bad_status"}
+        record("11e A scored the evil peer (invalid_response, oversize_response, bad_status)",
+               want <= kinds and after > before, f"kinds={sorted(kinds)} score {before:.1f}->{after:.1f}")
+
+        # 11f: しきい値を 100 に戻すと、次の細工で隔離する。隔離で悪い鯖の TCP の接続を切り、つなぎ直しは認証されない
+        tcp_before = tcp_counters("a")
+        put_settings("a", quarantine_threshold=100)
+        http_req("a", base + "evabs00001/hls/playlist.m3u8", timeout=60)
+        ok, reason = wait_quarantined("a", evil_id, timeout=60)
+        record("11f evil peer quarantined by A (score)",
+               ok and ("invalid_response" in (reason or "") or "oversize_response" in (reason or "")),
+               f"reason={reason}")
+        s, _, body = http_req("a", base + EVIL_OK, timeout=30)
+        record("11g quarantined evil peer is no longer reachable from A", s in (403, 404, 503), f"status={s}")
+
+        def cut():
+            t = tcp_counters("a")
+            ok = (t.get("disconnected", 0) > tcp_before.get("disconnected", 0)
+                  and t.get("auth_timeouts", 0) > tcp_before.get("auth_timeouts", 0))
+            return ok, {k: (tcp_before.get(k), t.get(k)) for k in ("disconnected", "auth_timeouts", "inbound", "pending")}
+        ok, det = wait_for(cut, timeout=60, interval=3)
+        p = peer_by_id(admin_status("a"), evil_id) or {}
+        record("11h quarantine severs the evil peer's TCP connection at once; its reconnects never authenticate",
+               ok and not p.get("online"), f"tcp(before,after)={det} online={p.get('online')}")
+    finally:
+        put_settings("a", quarantine_threshold=100)
+        try:
+            out = docker_stop_logs(name)
+            summary = last_json(out)
+        except Exception as e:  # noqa: BLE001
+            summary = {"error": str(e)}
+        docker_rm(name)
+    hits = summary.get("hits") or {}
+    crafted_hits = sum(v for k, v in hits.items() if any(vid in k for vid, _ in EVIL_CRAFTED))
+    record("11i A never followed the evil peer's redirects, and the crafted responses really came from the peer",
+           summary.get("redirect_followed") == 0 and crafted_hits >= len(EVIL_CRAFTED),
+           f"redirect_followed={summary.get('redirect_followed')} crafted_hits={crafted_hits} "
+           f"heartbeats_ok={summary.get('heartbeats_ok')}")
+    # 隔離した相手には、その相手の印だけを載せた最後の心拍を送る（相手の管理者が「隔離された」を見られる）
+    record("11j A's farewell heartbeat with the evil peer's report tag reached it",
+           (hits.get("farewell") or 0) >= 1, f"farewell={hits.get('farewell')}")
+    return evil_id
+
+
+# ---------------------------------------------------------------- scenario 13: fairness under hostile peers
+
+FAIR_TOTAL = 200  # core の aggregateMaxVideos
+AGG_SLOTS = 4  # core の aggregateSlots（同時に動く集めた一覧）
+
+
+def scenario_fairness(a_id, b_id, manifests):
+    # 13a・13b: 登録された悪い相手の鯖 2 つ（aurora-attack serve --list-flood 100）が、一覧に created_at を
+    # 今の時刻にした動画を 100 件ずつ返す。全部をまとめて新しい順に切ると 200 件が悪い鯖だけで埋まり、
+    # B の（古い）動画が押し出される。core は相手ごとに順番に取るので、B の公開動画はすべて残る。
+    # 13c: 1 つの送信元（X-Real-IP）からの使えないトークンの洪水で、ほかの送信元の管理者が締め出されない。
+    want_b = {v["id"] for v in manifests["site-b"]["videos"] if v["expect_public"]}
+    ok, _ = wait_online("a", b_id, timeout=90)
+    if not ok or not want_b:
+        record("13 B is online at A before the fairness check", False, f"online={ok} b_public={sorted(want_b)}")
+        return
+    a_keys = decode_invite(admin_invite("a"))
+    flooders = []  # (name, node_id)
+    summaries = {}
+    q = f"collapse{int(time.time()) % 100000}"
+    try:
+        for i in (1, 2):
+            inv = attacker_invite(f"/data/flood{i}", f"flood-peer-{i}")
+            add_peer("a", inv["code"])
+            name = f"{PROJECT}-flood{i}"
+            compose_run_detached(name, "serve", "--dir", f"/data/flood{i}", "--name", f"flood-peer-{i}",
+                                 "--peer-wg", a_keys["wg"], "--peer-ed", a_keys["ed"],
+                                 "--endpoint", "tcp://edge-a:7443", "--udp-port", "0", "--heartbeat", "5s",
+                                 "--duration", "10m", "--list-flood", "100", "--list-delay", "1500ms")
+            flooders.append((name, inv["node_id"]))
+        online = [wait_online("a", fid, timeout=90)[0] for _, fid in flooders]
+        if not all(online):
+            record("13 flood peers online at A", False, f"online={online}")
+            dump_logs(["edge-a"])
+            return
+
+        # 13a: すべての鯖の一覧
+        st = admin_status("a")
+        targets = [p for p in st.get("peers") or []
+                   if p.get("online") and p.get("enabled") and p.get("allow_view") and not p.get("quarantined")]
+        status, js, _ = http_json("a", "/api/aurora/videos", timeout=60)
+        vids = (js or {}).get("videos") or []
+        errs = (js or {}).get("errors") or []
+        per = {}
+        for v in vids:
+            per[v.get("node_id")] = per.get(v.get("node_id"), 0) + 1
+        got_b = {v.get("id") for v in vids if v.get("node_id") == b_id}
+        floor_share = FAIR_TOTAL // max(1, len(targets))
+        flood_counts = {fid: per.get(fid, 0) for _, fid in flooders}
+        record("13a peers stamping created_at=now cannot push B out of the all-servers list (fair share per peer)",
+               status == 200 and want_b <= got_b and len(vids) == FAIR_TOTAL
+               and all(c >= min(100, floor_share) for c in flood_counts.values())
+               and not any(e.get("node_id") in flood_counts for e in errs),
+               f"status={status} n={len(vids)} targets={len(targets)} b={len(got_b)}/{len(want_b)} "
+               f"flood={list(flood_counts.values())} floor={floor_share} errors={errs}")
+
+        # 13b: 同じ一覧（同じ ?q=）を 4 人（core が同時に動かす集めた一覧の上限 aggregateSlots）が同時に開いても、
+        # 相手ごとに問い合わせはほぼ 1 回。?q= の付いた一覧は覚えない（core の listBudget）ので、まとまるのは問い合わせ中に
+        # 重なった依頼だけ。悪い鯖は一覧を 1.5 秒待ってから返す（--list-delay）ので、4 本がそろって出れば必ずその中に重なる
+        res = []
+        lock = threading.Lock()
+        start = threading.Barrier(AGG_SLOTS)
+
+        def one():
+            try:
+                start.wait(30)
+            except threading.BrokenBarrierError:
+                pass
+            s, _, _ = http_req("a", f"/api/aurora/videos?q={q}", timeout=60)
+            with lock:
+                res.append(s)
+        threads = [threading.Thread(target=one) for _ in range(AGG_SLOTS)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(90)
+        summaries["13b_statuses"] = sorted(res)
+
+        # 13d: ?q= を替えた集めた一覧を 20 本同時に開く（匿名の利用者がメモリを使い切らせようとする形）。core が同時に
+        # 動かすのは 4 本までで、ほかは 3 秒待って 503 busy（悪い鯖は 1.5 秒待つので、4 本ずつでは 3 秒のうちに
+        # 全部は回らない）。core は落ちず、そのあとの依頼はふつうに通る
+        res_d = []
+        start_d = threading.Barrier(20)
+
+        def one_d(i):
+            try:
+                start_d.wait(30)
+            except threading.BrokenBarrierError:
+                pass
+            s, h, b = http_req("a", f"/api/aurora/videos?q=cap{i}x{int(time.time())}", timeout=60)
+            with lock:
+                res_d.append((s, b"busy" in (b or b""), bool((h or {}).get("Retry-After"))))
+        threads = [threading.Thread(target=one_d, args=(i,)) for i in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(90)
+        after, after_js, _ = http_json("a", "/api/aurora/videos", timeout=60)
+        oks = sum(1 for s, _, _ in res_d if s == 200)
+        busy = sum(1 for s, b, ra in res_d if s == 503 and b and ra)
+        record("13d many concurrent random-q all-servers lists: core runs at most 4, the rest get 503 busy, and it still answers afterwards",
+               len(res_d) == 20 and oks + busy == 20 and busy >= 8 and oks >= AGG_SLOTS and after == 200
+               and isinstance((after_js or {}).get("videos"), list),
+               f"ok={oks} busy={busy} statuses={sorted(s for s, _, _ in res_d)} after={after}")
+    finally:
+        for name, fid in flooders:
+            try:
+                summaries[fid] = last_json(docker_stop_logs(name))
+            except Exception as e:  # noqa: BLE001
+                summaries[fid] = {"error": str(e)}
+            docker_rm(name)
+            delete_peer("a", fid)
+    if "13b_statuses" in summaries:
+        key = f"GET /aurora/v1/videos?q={q}"
+        fetches = {fid: (summaries.get(fid, {}).get("hits") or {}).get(key, 0) for _, fid in flooders}
+        statuses = summaries["13b_statuses"]
+        record("13b 4 identical concurrent all-servers lists collapse into at most 2 fetches per peer",
+               statuses == [200] * AGG_SLOTS and all(1 <= n <= 2 for n in fetches.values()),
+               f"statuses={statuses} fetches_per_peer={list(fetches.values())}")
+
+    # 13c: 一人の送信元から使えないトークンを流し続けても、別の送信元の（core がまだ確かめていない）管理者は入れる
+    flood_ip, admin_ip = "198.51.100.7", "198.51.100.8"
+    codes = {}
+    for i in range(80):
+        s, _, _ = http_req("d", "/api/aurora/admin/status", token=f"Bearer junk-{i}-{time.time_ns()}",
+                           headers={"X-Real-IP": flood_ip})
+        codes[s] = codes.get(s, 0) + 1
+    s_admin, _, body = http_req("d", "/api/aurora/admin/status", token="Bearer second-admin-token",
+                                headers={"X-Real-IP": admin_ip})
+    # 洪水の送信元はそのまま断られ続ける（1 秒 2 回ずつ戻るので、すぐ続けた 5 回のうち多くても 2 回しか通らない）
+    again = []
+    for i in range(5):
+        s, _, b = http_req("d", "/api/aurora/admin/status", token=f"Bearer junk-x{i}-{time.time_ns()}",
+                           headers={"X-Real-IP": flood_ip})
+        again.append((s, b"rate_limited" in b))
+    limited = sum(1 for s, rl in again if s == 429 and rl)
+    record("13c junk-token flood from one client is limited per client; another client's fresh admin token still gets in",
+           codes.get(429, 0) > 0 and s_admin == 200 and limited >= 3,
+           f"flood={codes} admin={s_admin}:{body[:60]!r} flood_again={[s for s, _ in again]}")
+
+
+# ---------------------------------------------------------------- scenario 12: TCP transport attacks
+
+def probe_peer_on(node):
+    # 鍵を持つ・TCP だけの正しい相手（attacker の別の鍵 /data/tcpprobe）を node に登録する
+    inv = attacker_invite("/data/tcpprobe", "tcp-probe")
+    add_peer(node, inv["code"])
+    return inv["node_id"]
+
+
+def tcp_probe_request(keys, count=3):
+    # UDP を使わず TCP だけで node（edge-b）につなぎ、hello を送る
+    return attacker_request(keys["wg"], keys["ed"], "tcp://edge-b:7443", "/aurora/v1/hello", count=count,
+                            dir_="/data/tcpprobe", udp_port=0)
+
+
+def scenario_tcp_attacks():
+    # B は TCP だけを載せた鯖（tcp://edge-b:7443）。鍵を持たない攻撃者が TCP の待ち受けを叩いても、
+    # B の edge は軽いまま、登録した TCP だけの相手はつながる。
+    probe_id = probe_peer_on("b")
+    b_keys = decode_invite(admin_invite("b"))
+    names = []
+    try:
+        # 12a: 小さなフレームの洪水（すぐ切られる）と、形だけ正しい type 4 のフレームの洪水（少し渡すと読むのを止め、
+        # AuthTimeout で切る）。その間も B の CPU は低く、TCP だけの相手は hello が通る
+        t0 = tcp_counters("b")
+        floods = []
+        for frame, extra in (("tiny", []), ("valid4", ["--once"])):
+            cmd = ["docker", "compose", "-p", PROJECT, "-f", COMPOSE_FILE, "run", "--rm", "-T", "attacker",
+                   "tcp-flood", "--addr", "edge-b:7443", "--conns", "8", "--frame", frame, "--duration", "25s", *extra]
+            floods.append((frame, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                                   encoding="utf-8", errors="replace")))
+        time.sleep(5)
+        cpu = [docker_cpu("edge-b") for _ in range(3)]
+        probe = tcp_probe_request(b_keys, count=5)
+        res = {}
+        for frame, pr in floods:
+            out, _ = pr.communicate(timeout=120)
+            try:
+                res[frame] = last_json(out)
+            except Exception as e:  # noqa: BLE001
+                res[frame] = {"error": str(e)}
+        t1 = tcp_counters("b")
+        tiny, v4 = res.get("tiny", {}), res.get("valid4", {})
+        cpu_ok = all(c is not None for c in cpu) and sorted(cpu)[1] < 50
+        ok = (tiny.get("closed_by_peer", 0) >= 8 and 0 <= tiny.get("closed_ms_median", 99999) < 1000
+              and tiny.get("bytes_received", 1) == 0
+              and v4.get("closed_by_peer") == 8 and 8000 <= v4.get("closed_ms_min", 0) and v4.get("closed_ms_max", 99999) <= 20000
+              and v4.get("bytes_received", 1) == 0
+              and t1.get("bad_frames", 0) - t0.get("bad_frames", 0) >= 8
+              and t1.get("pre_auth_held", 0) - t0.get("pre_auth_held", 0) >= 8
+              and t1.get("rate_limited", 0) > t0.get("rate_limited", 0))
+        record("12a tiny-frame flood closed at once, type-4 flood held then cut at AuthTimeout; nothing sent back",
+               ok, f"tiny={tiny} valid4={v4} "
+               f"bad_frames+={t1.get('bad_frames', 0) - t0.get('bad_frames', 0)} "
+               f"pre_auth_held+={t1.get('pre_auth_held', 0) - t0.get('pre_auth_held', 0)} "
+               f"rate_limited+={t1.get('rate_limited', 0) - t0.get('rate_limited', 0)}")
+        record("12b during the flood B's edge stays light and a TCP-only peer still gets through",
+               cpu_ok and probe.get("handshake") is True and probe.get("status_codes") == {"200": 5},
+               f"edge-b cpu%={cpu} probe={probe.get('status_codes')} errors={probe.get('errors')} "
+               f"elapsed_ms={probe.get('elapsed_ms')}")
+
+        # 12c: 9 つの送信元（送信元ごとの上限は 8）から 72 本の黙った接続で未認証の枠（64）を埋め続ける。
+        # 一番古い未認証の接続から追い出すので、TCP だけの相手は新しくつないでも認証まで行ける
+        t0 = tcp_counters("b")
+        for i in range(9):
+            names.append(compose_run_detached(f"{PROJECT}-hold-{i}", "tcp-flood", "--addr", "edge-b:7443", "--conns", "8",
+                                              "--frame", "none", "--duration", "90s", "--reconnect-delay", "500ms"))
+        time.sleep(8)
+        mid = tcp_counters("b")
+        probe = tcp_probe_request(b_keys, count=3)
+        t1 = tcp_counters("b")
+        record("12c >64 silent unauthenticated connections from 9 sources: oldest evicted, TCP-only peer still connects",
+               probe.get("handshake") is True and probe.get("status_codes") == {"200": 3}
+               and t1.get("evicted", 0) > t0.get("evicted", 0) and mid.get("pending", 0) >= 48,
+               f"pending={mid.get('pending')} inbound={mid.get('inbound')} evicted+={t1.get('evicted', 0) - t0.get('evicted', 0)} "
+               f"rejected+={t1.get('rejected', 0) - t0.get('rejected', 0)} probe={probe.get('status_codes')} "
+               f"errors={probe.get('errors')}")
+    finally:
+        docker_rm(*names)
+        delete_peer("b", probe_id)
 
 
 # ---------------------------------------------------------------- scenario 10: hardening
@@ -881,7 +1356,6 @@ def scenario_hardening():
     checks["attacker"] = ("/aurora-attack", "selfcheck")
     sc_detail = []
     sc_ok = True
-    cores_ca = {}
     for svc, cmd in checks.items():
         try:
             rep = compose_exec_json(svc, *cmd, timeout=60, check=False)
@@ -892,29 +1366,128 @@ def scenario_hardening():
         writable = sorted(k for k, v in (rep.get("writable") or {}).items() if v == "writable")
         denied = rep.get("denied") or {}
         want_writable = [] if svc.startswith("core") else ["/data"]
+        # 互換 ABI（int 0x80）の呼び出しは seccomp が殺す（x86 の subArchitectures を外した）
+        compat = rep.get("compat_abi") or {}
+        compat_ok = bool(compat) and all(str(v).startswith("killed") for v in compat.values())
+        # edge・core は Landlock を掛ける（/proc/self/mem・execve を断る）
+        landlock = ((rep.get("sandbox") or {}).get("results") or {}).get("landlock")
+        landlock_ok = landlock == "applied" or svc == "attacker"
         this = (rep.get("ok") is True and writable == want_writable
                 and all(v == "operation not permitted" for v in denied.values()) and len(denied) >= 4
-                and (rep.get("pid1") or {}).get("seccomp") == "2")
-        if svc.startswith("core"):
-            cores_ca[svc] = rep.get("ca_certificates", 0)
+                and (rep.get("pid1") or {}).get("seccomp") == "2" and compat_ok and landlock_ok)
         sc_ok = sc_ok and this
-        sc_detail.append(f"{svc}:" + ("ok" if this else f"FAIL problems={rep.get('problems')} writable={writable} denied={denied}"))
-    record("10c selfcheck in every edge/core/attacker: hardened, writes only to /data (core: nowhere)", sc_ok,
-           " | ".join(sc_detail))
+        sc_detail.append(f"{svc}:" + ("ok" if this else f"FAIL problems={rep.get('problems')} writable={writable} "
+                                      f"denied={denied} compat={compat} landlock={landlock}"))
+    record("10c selfcheck in every edge/core/attacker: hardened, writes only to /data (core: nowhere), "
+           "compat ABI killed, Landlock applied", sc_ok, " | ".join(sc_detail))
 
-    # 10d: core のイメージに CA 証明書の束がある（Discord の Webhook に HTTPS で送るため）
-    ca_ok = bool(cores_ca) and all(n >= 50 for n in cores_ca.values())
+    # 10d: core は外へ出ない：イメージに CA 証明書の束が無い（HTTPS で外に送るものは無い）
     try:
         with tempfile.TemporaryDirectory() as td:
             dst = os.path.join(td, "ca.crt")
             r = subprocess.run(["docker", "cp", f"{container_id('core-a')}:/etc/ssl/certs/ca-certificates.crt", dst],
                                capture_output=True, text=True, timeout=60)
-            with open(dst, encoding="utf-8", errors="replace") as f:
-                pem = f.read().count("BEGIN CERTIFICATE")
+            ca_absent = r.returncode != 0 and not os.path.exists(dst)
+            ca_detail = (r.stderr or r.stdout or "").strip()[:200]
     except Exception as e:  # noqa: BLE001
-        pem = f"error {e}"
-    record("10d core image has CA certificates (parsable by Go)", ca_ok and isinstance(pem, int) and pem >= 50,
-           f"selfcheck={cores_ca} pem_blocks={pem}")
+        ca_absent, ca_detail = False, f"error {e}"
+    record("10d core image has no CA bundle (core has no egress)", ca_absent, ca_detail)
+
+    scenario_core_no_egress()
+
+
+# 本番の compose（リポジトリの直下）。10e で aurora-core のネットワークを確かめる
+PROD_COMPOSE_FILE = os.path.normpath(os.path.join(HERE, "..", "..", "..", "..", "docker-compose.yml"))
+# 本番の compose が必ず求める値（${X:?}）。10e は config を描くだけなので、ダミーで足りる
+PROD_REQUIRED_DUMMY = ("AUTH_SERVICE_DB_PASSWORD", "INTERNAL_API_KEY", "POSTGRES_PASSWORD", "POSTGRES_USER",
+                       "REDIS_PASSWORD", "SFSP_API_KEY", "SFSP_WORKER_DB_PASSWORD", "TEAM_SERVICE_DB_PASSWORD")
+# 外の宛先（IP そのものと、外の名前）。対照（ctl のネットワークがあるとき）は届き、外したあとは届かないこと
+EGRESS_TARGETS = ("1.1.1.1:443", "example.com:80")
+
+
+def netns_probe(cid, addr, name):
+    # core-d のネットワーク名前空間に、攻撃者のイメージ（tcp-garbage）を一度きり入れて外へつなげてみる。
+    # core のイメージにはシェルも道具も無いので、同じ名前空間（経路・resolv.conf・Docker の DNS）を借りる。
+    # 試すコンテナも守りは同じにする（読み取り専用・uid 65532・capability なし・同じ seccomp）
+    RUN_NAMES.append(name)
+    try:
+        r = subprocess.run(
+            ["docker", "run", "--rm", "--name", name, "--network", f"container:{cid}",
+             "--read-only", "--user", "65532:65532", "--cap-drop", "ALL",
+             "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={SECCOMP_FILE}",
+             "--pids-limit", "64", "--memory", "256m",
+             "aurora-e2e-attack", "tcp-garbage", "--addr", addr, "--timeout", "4s"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+        )
+        try:
+            return last_json(r.stdout)
+        except RuntimeError:
+            return {"probe_error": f"rc={r.returncode} {(r.stderr or r.stdout).strip()[:200]}"}
+    except subprocess.TimeoutExpired:
+        return {"probe_error": "timeout"}
+    finally:
+        docker_rm(name)
+
+
+def scenario_core_no_egress():
+    # 10e: 本番の compose では aurora-core は internal のネットワーク（aurora-internal・aurora-site）にだけいて、
+    # ポートを公開せず、network_mode も替えない（＝外への経路が無い）
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env_file = os.path.join(td, "dummy.env")
+            with open(env_file, "w", encoding="utf-8") as f:
+                f.write("".join(f"{k}=dummy\n" for k in PROD_REQUIRED_DUMMY))
+            r = subprocess.run(
+                ["docker", "compose", "--env-file", env_file, "-f", PROD_COMPOSE_FILE, "--profile", "aurora",
+                 "config", "--format", "json"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            )
+        cfg = json.loads(r.stdout)
+        core = cfg["services"]["aurora-core"]
+        nets = sorted((core.get("networks") or {}).keys())
+        internal = {n: (cfg.get("networks") or {}).get(n, {}).get("internal") is True for n in nets}
+        static_ok = (bool(nets) and all(internal.values()) and not core.get("ports")
+                     and not core.get("network_mode") and not core.get("extra_hosts"))
+        static_detail = f"networks={internal} ports={core.get('ports')} network_mode={core.get('network_mode')}"
+    except Exception as e:  # noqa: BLE001
+        static_ok, static_detail = False, f"error {e}"
+    record("10e prod compose: aurora-core only on internal networks, no ports, no network_mode",
+           static_ok, static_detail)
+
+    # 10f: 実際の名前空間で確かめる。e2e の core-x は 127.0.0.1 にポートを出すためだけに internal でない x-ctl にも
+    # いる（本番には無い）。対照として ctl があるうちは外へ届くことを見てから、core-d から d-ctl を外し、
+    # 本番と同じ internal のネットワーク（d-int・d-site）だけになった core-d の名前空間から、外の IP にも
+    # 外の名前にも届かない（経路が無い・Docker の DNS が外の名前を引かない）ことを確かめる。
+    # 試験の最後なので外したままでよい（--keep で残したとき、core-d の 18184 は使えなくなる）
+    cid = container_id("core-d")
+    if not cid:
+        record("10f core-d (production networks only) cannot reach outside", False, "no core-d container")
+        return
+    control = {a: netns_probe(cid, a, f"aurora-e2e-egress-ctl-{i}") for i, a in enumerate(EGRESS_TARGETS)}
+    if not all(p.get("connected") is True for p in control.values()):
+        skip("10f core-d (production networks only) cannot reach outside",
+             f"control could not reach outside even with the test-only ctl network (no internet?): {control}")
+        return
+    info = inspect("core-d")
+    ctl = [n for n in (info["NetworkSettings"]["Networks"] or {}) if n.endswith("_d-ctl")]
+    for n in ctl:
+        subprocess.run(["docker", "network", "disconnect", n, cid], capture_output=True, timeout=60)
+    info = inspect("core-d")
+    left = sorted((info["NetworkSettings"]["Networks"] or {}).keys())
+    left_internal = {}
+    for n in left:
+        r = subprocess.run(["docker", "network", "inspect", "-f", "{{.Internal}}", n],
+                           capture_output=True, text=True, timeout=60)
+        left_internal[n] = r.stdout.strip() == "true"
+    probe = {a: netns_probe(cid, a, f"aurora-e2e-egress-{i}") for i, a in enumerate(EGRESS_TARGETS)}
+    ip_p, name_p = probe[EGRESS_TARGETS[0]], probe[EGRESS_TARGETS[1]]
+    ok = (bool(ctl) and bool(left) and all(left_internal.values())
+          and all(p.get("connected") is False for p in probe.values())
+          and "unreachable" in (ip_p.get("error") or "")
+          and "lookup" in (name_p.get("error") or ""))
+    record("10f core-d on production networks only: outside IP unreachable, outside name does not resolve "
+           "(control with the test-only ctl network reached both)", ok,
+           f"networks={left_internal} ip={ip_p.get('error')} name={name_p.get('error')}")
 
 
 # ---------------------------------------------------------------- manifests
@@ -957,7 +1530,7 @@ def self_check():
 
 # ---------------------------------------------------------------- main
 
-SCENARIOS = "1,2,3,4,5,6,7,8,9,10"
+SCENARIOS = "1,2,3,4,5,6,7,8,9,11,12,13,10"
 
 
 def main():
@@ -1011,12 +1584,19 @@ def main():
             scenario_self_isolation(a_id, b_id)
         if "9" in want:
             scenario_reports(a_id, b_id, c_id, manifests)
+        if "11" in want:
+            scenario_evil_peer(a_id or node_id_of("a"))
+        if "12" in want:
+            scenario_tcp_attacks()
+        if "13" in want:
+            scenario_fairness(a_id or node_id_of("a"), b_id or node_id_of("b"), manifests)
         if "10" in want:
             scenario_hardening()
     except Exception as e:  # noqa: BLE001
         record("runner", False, f"unexpected error: {e}")
         dump_logs(["edge-a", "core-a", "edge-b", "core-b", "edge-c", "edge-d"])
     finally:
+        docker_rm(*list(RUN_NAMES))
         if teardown:
             log("tearing down ...")
             compose("down", "-v", check=False, timeout=180)

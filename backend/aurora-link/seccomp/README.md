@@ -15,7 +15,9 @@ seccomp の**許可リスト**です。書いていないシステムコール�
 | Go の実行時 | `futex` `nanosleep` `clock_nanosleep` `clock_gettime` `restart_syscall` `sched_yield` `sched_getaffinity` `getpid` `gettid` `tgkill` `get[e]uid` `get[e]gid` `rt_sigaction` `rt_sigprocmask` `rt_sigreturn` `sigaltstack` `munmap` `madvise` `getrandom` `uname` `epoll_create1` `epoll_ctl` `epoll_pwait` `eventfd2` `pipe2` `exit` `exit_group` `execve` | — |
 | スレッド | `clone` | 名前空間のフラグ（`0x7E020000`）は不可（Docker の既定と同じ） |
 | メモリ | `mmap` `mprotect` | `PROT_EXEC` は不可（実行できるメモリを作らせない） |
-| 実行時の細部 | `arch_prctl` `prctl` `prlimit64` | `ARCH_SET_FS` だけ／`PR_SET_VMA`・`PR_SET_VMA_ANON_NAME` だけ／自分（pid 0）だけ |
+| 実行時の細部 | `arch_prctl` `prctl` `prlimit64` | `ARCH_SET_FS` だけ／`PR_SET_VMA`・`PR_SET_VMA_ANON_NAME` と `PR_SET_NO_NEW_PRIVS`（1）だけ／自分（pid 0）だけ |
+| 自分を閉じ込める | `landlock_create_ruleset` `landlock_add_rule` `landlock_restrict_self` | — （`internal/sandbox`。起動の直後に実行・書き込みを絞る。絞るだけで広げることはできない） |
+| 子を待つ | `wait4` | — （`selfcheck` が互換 ABI・Landlock の試しの子を待つ。子を作る `clone`・`execve` は前から許している） |
 | ファイル | `openat` `openat2` `close` `read` `write` `pread64` `pwrite64` `lseek` `fstat` `fstatfs` `newfstatat` `statx` `fcntl` `fsync` `fdatasync` `ftruncate` `fchmod` `fchmodat` `renameat` `renameat2` `unlinkat` `mkdirat` `getdents64` `readlinkat` `getcwd` | — （書けるのは `/data` だけ。ルートは読み取り専用） |
 | ネットワーク | `bind` `listen` `accept4` `connect` `getsockname` `getpeername` `setsockopt` `getsockopt` `sendto` `recvfrom` `sendmsg` `recvmsg` `sendmmsg` `recvmmsg` `writev` `shutdown` | — |
 | ソケット | `socket` | `AF_INET`・`AF_INET6` で、プロトコルが 0・TCP・UDP のときだけ |
@@ -36,8 +38,18 @@ seccomp の**許可リスト**です。書いていないシステムコール�
 `socket(AF_UNIX / AF_NETLINK / AF_PACKET / AF_ALG / AF_VSOCK)`。runc はリストより新しい番号のシステムコールには
 `ENOSYS` を返す（これも拒否）。
 
-アーキテクチャは Docker の既定と同じ `x86_64`（＋`x86`・`x32`）と `aarch64`（＋`arm`）。
+アーキテクチャは `x86_64` と `aarch64` だけ（**サブアーキテクチャなし**。Docker の既定は `x86`・`x32`・`arm` も入れるが、入れない）。
+64 ビットのプロセスも `int $0x80` で 32 ビットの互換 ABI を呼べる。互換 ABI を許すと、libseccomp は `socket` の決まりを
+`socketcall(SYS_SOCKET)` に書き換え（`args[0]` の AF_INET だけ、が消え、`args[2]` の決まりは意味のないレジスターに掛かる）、
+`mmap` は構造体へのポインターを取る `old_mmap` になる（`PROT_EXEC` の決まりが効かない）。実際に `int $0x80` で `AF_UNIX`・
+`AF_NETLINK`・`AF_ALG`・`AF_VSOCK` のソケットと、実行できるメモリが作れた。サブアーキテクチャを入れなければ、互換 ABI の
+システムコールは seccomp の「知らないアーキテクチャ」の扱いでスレッドごと殺される（`selfcheck` の `compat_abi` が確かめる）。
 試したのは x86_64 だけ。aarch64 は同じ名前で通る想定（`arch_prctl` は aarch64 に無いので無視される）。
+
+`PROT_EXEC` を断るだけでは「入れたコードを動かさせない」ことにはならない：`/proc/self/mem` を書き込みで開けば自分のコードを
+書き換えられ、edge の `/data`（noexec にできない）に書いた ELF は `execve`（runc と docker exec のために許している）で動かせる。
+この 2 つは seccomp では絞れない（`openat` のパスは見えない）ので、edge・core は起動の直後に Landlock で自分を閉じ込める
+（実行はどこでも不可、書き込みは edge の `/data` の下だけ。`internal/sandbox`、`AURORA_LANDLOCK`）。
 
 ## 作り方（どう決めたか）
 
@@ -69,6 +81,8 @@ seccomp の**許可リスト**です。書いていないシステムコール�
 `docker exec <edge> /aurora-edge selfcheck`（core は `/aurora-core selfcheck`、試験の攻撃者は `/aurora-attack selfcheck`）は、
 このリストだけが断る呼び出し（`AF_UNIX`・`AF_NETLINK`・`AF_PACKET` のソケット、`PROT_EXEC` の `mmap`）を試し、
 どれも `operation not permitted` になることを確かめる（Docker の既定の seccomp ならこれらは通る）。
+`int $0x80` の socketcall(AF_UNIX)・old_mmap(PROT_EXEC) は子のプロセスで試し（`compat_abi`。殺されれば `killed`）、
+Landlock も子に掛けて確かめる（`sandbox`）。
 あわせて uid・capability・`NoNewPrivs`・`Seccomp: 2`（自分と PID 1）・書ける場所・シェルの有無も見る。
 通し試験（`test/e2e/run_e2e.py` の 10）が全部のコンテナで呼ぶ。
 

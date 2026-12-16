@@ -3,6 +3,8 @@ package core
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -305,5 +307,21 @@ func TestExportSiteBusy(t *testing.T) {
 	h = newHarness(t, nil, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
 	if w := serve(h.exp, "GET", "/export/v1/videos", "", exportHdr()); w.Code != 502 {
 		t.Fatalf("site 500: want 502 got %d", w.Code)
+	}
+}
+
+// 上限より大きい中身は相手に 404（502 だと相手が何度も取りに来る）。
+func TestWriteSiteErrorTooLargeIsNotFound(t *testing.T) {
+	for err, want := range map[error]int{
+		siteclient.ErrTooLarge:                          http.StatusNotFound,
+		fmt.Errorf("thumb: %w", siteclient.ErrTooLarge): http.StatusNotFound,
+		siteclient.ErrNotFound:                          http.StatusNotFound,
+		errors.New("boom"):                              http.StatusBadGateway,
+	} {
+		w := httptest.NewRecorder()
+		writeSiteError(w, err)
+		if w.Code != want {
+			t.Errorf("%v: %d want %d", err, w.Code, want)
+		}
 	}
 }

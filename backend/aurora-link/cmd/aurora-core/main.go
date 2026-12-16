@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"aurora-link/internal/core"
+	"aurora-link/internal/sandbox"
 	"aurora-link/internal/selfcheck"
 )
 
@@ -31,6 +32,10 @@ import (
 var version = "dev"
 
 func main() {
+	// selfcheck が自分を子として動かしたとき（互換 ABI・Landlock の試し）
+	if code, ok := selfcheck.ChildMain(os.Args[1:]); ok {
+		os.Exit(code)
+	}
 	cmd := "serve"
 	if len(os.Args) > 1 {
 		cmd = os.Args[1]
@@ -52,18 +57,27 @@ func serve() int {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 	cfg := core.Config{
-		Listen:         os.Getenv("AURORA_CORE_LISTEN"),
-		ExportListen:   os.Getenv("AURORA_EXPORT_LISTEN"),
-		EdgeURL:        os.Getenv("AURORA_EDGE_URL"),
-		InternalKey:    os.Getenv("AURORA_LINK_KEY"),
-		SiteURL:        os.Getenv("AURORA_SITE_URL"),
-		SiteHost:       os.Getenv("AURORA_SITE_HOST"),
-		DiscordWebhook: os.Getenv("ALERT_DISCORD_WEBHOOK_URL"),
-		Version:        version,
-		Logger:         logger,
+		Listen:       os.Getenv("AURORA_CORE_LISTEN"),
+		ExportListen: os.Getenv("AURORA_EXPORT_LISTEN"),
+		EdgeURL:      os.Getenv("AURORA_EDGE_URL"),
+		InternalKey:  os.Getenv("AURORA_LINK_KEY"),
+		SiteURL:      os.Getenv("AURORA_SITE_URL"),
+		SiteHost:     os.Getenv("AURORA_SITE_HOST"),
+		Version:      version,
+		Logger:       logger,
 	}
 	if len(cfg.InternalKey) < core.MinKeyLength {
 		logger.Error("AURORA_LINK_KEY is missing or too short", "min_length", core.MinKeyLength)
+		return 1
+	}
+	// Landlock：core はどこにも書けず、何も実行できない（/proc/self/mem も書き込みで開けない）
+	mode, err := sandbox.ParseMode(os.Getenv("AURORA_LANDLOCK"))
+	if err != nil {
+		logger.Error("refusing to start: bad configuration", "err", err.Error())
+		return 1
+	}
+	if err := sandbox.Enforce(mode, sandbox.Options{}, logger); err != nil {
+		logger.Error("refusing to start: landlock sandbox could not be applied (set AURORA_LANDLOCK=best-effort on kernels without landlock)", "err", err.Error())
 		return 1
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -77,7 +91,7 @@ func serve() int {
 
 // runSelfcheck はコンテナの守りを中から確かめる（core が書ける場所は無い）。
 func runSelfcheck() int {
-	r := selfcheck.Run(selfcheck.Options{RequireCACerts: true})
+	r := selfcheck.Run(selfcheck.Options{})
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(r)

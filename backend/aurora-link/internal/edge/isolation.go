@@ -106,7 +106,7 @@ func (n *Node) selfIsolate(reason, source string) {
 
 	// トンネルが開いているうちに知らせる
 	if before.Settings.Enabled && n.tun.IsUp() {
-		n.broadcastIsolating(before, reason)
+		n.broadcastIsolating(before, source)
 	}
 	if err := n.applyLocked(true); err != nil {
 		n.log.Error("tunnel down failed during isolation; retrying", "err", err)
@@ -171,16 +171,17 @@ func (n *Node) releaseWithCode(code string) error {
 	n.relMu.Lock()
 	defer n.relMu.Unlock()
 	now := n.now()
+	// 孤立していなければ、締め出し中でも 409（429 にしない）
+	snap := n.st.Snapshot()
+	if !n.isIsolated(snap) {
+		return errNotIsolated
+	}
 	n.mu.Lock()
 	locked := now.Before(n.relLocked)
 	memHash := n.isoHashMem
 	n.mu.Unlock()
 	if locked {
 		return errLocked
-	}
-	snap := n.st.Snapshot()
-	if !n.isIsolated(snap) {
-		return errNotIsolated
 	}
 	want := snap.Isolation.ReleaseCodeHash
 	if want == "" {

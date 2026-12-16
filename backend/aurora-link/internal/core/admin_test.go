@@ -44,6 +44,8 @@ func adminEdge(w http.ResponseWriter, r *http.Request) {
 		writeJ(w, 200, `{"events":[]}`)
 	case r.URL.Path == "/internal/v1/invite":
 		writeJ(w, 200, `{"code":"AURORA1-xxx"}`)
+	case r.URL.Path == "/internal/v1/invites/inspect" && r.Method == "POST":
+		writeJ(w, 200, `{"node_id":"`+nodeA+`","already_registered":false}`)
 	case r.URL.Path == "/internal/v1/peers" && r.Method == "POST":
 		b, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(b), "expired") {
@@ -108,12 +110,30 @@ func TestAdminAuth(t *testing.T) {
 	if n := len(h.edge.list()); n != 0 {
 		t.Fatalf("edge must not be called without an admin: %d", n)
 	}
-	// 管理者でないものは覚えない
+	// 断ったトークン（401・403）は 30 秒覚え、/api/auth/me を呼び直さない（同じ答えを返す）
 	before := h.site.count("/api/auth/me")
-	serve(h.pub, "GET", path, "", bearer("usertoken"))
-	if h.site.count("/api/auth/me") != before+1 {
-		t.Fatal("negative results must not be cached")
+	for _, c := range []struct {
+		tok  string
+		code int
+	}{{"usertoken", 403}, {"nope", 401}, {"inactive", 403}} {
+		if w := serve(h.pub, "GET", path, "", bearer(c.tok)); w.Code != c.code {
+			t.Fatalf("cached %s: want %d got %d", c.tok, c.code, w.Code)
+		}
 	}
+	if h.site.count("/api/auth/me") != before {
+		t.Fatal("negative results must be cached")
+	}
+	// 確かめられなかったもの（503）は覚えない
+	serve(h.pub, "GET", path, "", bearer("broken"))
+	if h.site.count("/api/auth/me") != before+1 {
+		t.Fatal("auth_unavailable must not be cached")
+	}
+	h.clock.Advance(deniedCacheTTL)
+	serve(h.pub, "GET", path, "", bearer("usertoken"))
+	if h.site.count("/api/auth/me") != before+2 {
+		t.Fatal("negative cache must expire")
+	}
+	h.clock.Advance(time.Minute) // 回数の上限を戻す
 
 	// 管理者：通り、30 秒覚える
 	before = h.site.count("/api/auth/me")
@@ -195,6 +215,7 @@ func TestAdminForwarding(t *testing.T) {
 		{"DELETE", "/api/aurora/admin/peers/" + nodeA, "", 204, "DELETE", "/internal/v1/peers/" + nodeA, "", "", ""},
 		{"POST", "/api/aurora/admin/peers/" + nodeA + "/release", "", 200, "POST", "/internal/v1/peers/" + nodeA + "/release", "", "", nodeA},
 		{"POST", "/api/aurora/admin/invite", "", 200, "POST", "/internal/v1/invite", "", "{}", "AURORA1"},
+		{"POST", "/api/aurora/admin/invite/inspect", `{"invite":"x"}`, 200, "POST", "/internal/v1/invites/inspect", "", `{"invite":"x"}`, nodeA},
 		{"POST", "/api/aurora/admin/peers", `{"invite":"expired","allow_view":true}`, 400, "POST", "/internal/v1/peers", "", `{"invite":"expired","allow_view":true}`, "invite expired"},
 		{"PUT", "/api/aurora/admin/settings", `{"enabled":true}`, 200, "PUT", "/internal/v1/settings", "", `{"enabled":true}`, "ok"},
 		{"POST", "/api/aurora/admin/isolate", `{"reason":"test"}`, 200, "POST", "/internal/v1/isolate", "", `{"reason":"test"}`, "ok"},

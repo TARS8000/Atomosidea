@@ -508,6 +508,8 @@ services:
         condition: service_healthy
     networks:
       - atmosidea-network
+      # Aurora-Link：aurora-core とだけ（/api/aurora/ の転送先。core が公開 API を読む先）
+      - aurora-site
 
   auth-service:
     build:
@@ -1154,7 +1156,8 @@ services:
   # ほかの Atomosidea の鯖と専用の暗号化トンネル（WireGuard をユーザー空間で動かす）でつなぎ、
   # 相手の公開動画を見られるようにする。外に開くのは aurora-edge だけ。
   # aurora-edge は Atomosidea のどのサービスにも届かない（aurora-internal には aurora-core しかいない）。
-  # aurora-core は DB・MinIO・Redis・JWT の鍵を持たず、nginx（frontend）の公開 API を匿名で読むだけ。
+  # aurora-core は DB・MinIO・Redis・JWT の鍵を持たず、nginx（frontend）の公開 API を匿名で読むだけ
+  # （aurora-site には frontend しかいない。Redis・MinIO・各サービスのいる atmosidea-network には入らない）。
   # 2 つが持つ秘密は AURORA_LINK_KEY（内部 API の鍵）と、edge の /data のノードの鍵だけ
   # ==========================================
   aurora-edge:
@@ -1179,11 +1182,23 @@ services:
       AURORA_MTU: ${AURORA_MTU:-1280}
       AURORA_DATA_DIR: /data
       AURORA_INTERNAL_LISTEN: ":8080"
+      # 内部 API（:8080）に依頼してよい接続元（ホスト名・IP・CIDR、カンマ区切り）。ほかからの依頼は 403 で、
+      # 鍵の誤りとして数えない（ほかのコンテナが internal_auth の仕掛けで孤立させられないように）。healthz は誰でも
+      AURORA_INTERNAL_CLIENTS: ${AURORA_INTERNAL_CLIENTS:-aurora-core}
+      # 相手 1 つに送るメディアの速さの上限（バイト/秒。0 で上限なし）。既定 8 MiB/s
+      AURORA_PEER_MAX_BYTES_PER_SEC: ${AURORA_PEER_MAX_BYTES_PER_SEC:-8388608}
       AURORA_CORE_EXPORT_URL: http://aurora-core:8081
+      # Go のヒープの目安（コンテナの上限 256m より下で GC を急がせ、OOM で落ちにくくする）
+      GOMEMLIMIT: 200MiB
+      # 起動の直後に自分を Landlock で閉じ込める（何も実行できない・書けるのは /data だけ）。
+      # Landlock の無い古いカーネルでは起動しないので、そのときだけ best-effort にする
+      AURORA_LANDLOCK: ${AURORA_LANDLOCK:-required}
     ports:
-      # WireGuard（UDP）と、UDP を開けられないとき用の TCP。どちらも鍵を知らない相手には何も返さない
-      - "${AURORA_UDP_PUBLISH:-51820}:51820/udp"
-      - "${AURORA_TCP_PUBLISH:-7443}:7443/tcp"
+      # WireGuard（UDP）と、UDP を開けられないとき用の TCP。どちらも鍵を知らない相手には何も返さない。
+      # IPv4 のアドレスにだけ公開する（aurora-edge-net は IPv4 だけなので、[::] にも公開すると Docker の
+      # userland-proxy が IPv6 の相手を全員ゲートウェイの IP に見せ、送信元ごとの上限を 1 人に埋められる）
+      - "${AURORA_PUBLISH_ADDR:-0.0.0.0}:${AURORA_UDP_PUBLISH:-51820}:51820/udp"
+      - "${AURORA_PUBLISH_ADDR:-0.0.0.0}:${AURORA_TCP_PUBLISH:-7443}:7443/tcp"
     volumes:
       # ノードの鍵（identity.json）・設定と状態（state.json）。消すと別のノードになる（相手に招待し直してもらう）
       - aurora_edge_data:/data
@@ -1215,17 +1230,20 @@ services:
       # この鯖の nginx（公開 API を匿名で読む。管理者の確認は利用者のトークンで /api/auth/me）
       AURORA_SITE_URL: http://frontend:80
       AURORA_SITE_HOST: ${AURORA_SITE_HOST:-localhost}
-      # 隔離・孤立化を Discord に知らせる（空なら送らない。監視ダッシュボードと同じ変数）
-      ALERT_DISCORD_WEBHOOK_URL: ${ALERT_DISCORD_WEBHOOK_URL:-}
+      GOMEMLIMIT: 200MiB
+      # 起動の直後に自分を Landlock で閉じ込める（どこにも書けない・何も実行できない）
+      AURORA_LANDLOCK: ${AURORA_LANDLOCK:-required}
     healthcheck:
       test: ["CMD", "/aurora-core", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 20s
+    # atmosidea-network には入れない（Redis・MinIO・各サービスに直接届かないように）。
+    # どちらも internal なので、core は外へは出られない（外の鯖とのやり取りは edge を通すだけ）
     networks:
       - aurora-internal # aurora-edge
-      - atmosidea-network # frontend（nginx）と、Discord の Webhook
+      - aurora-site # frontend（nginx）だけ
 
 # ==========================================
 # Networks & Volumes
@@ -1272,6 +1290,11 @@ networks:
   aurora-internal:
     driver: bridge
     name: aurora-internal
+    internal: true
+  # Aurora-Link：frontend（nginx）と aurora-core だけ。core はここから公開 API を読み、nginx は /api/aurora/ を送る
+  aurora-site:
+    driver: bridge
+    name: aurora-site
     internal: true
 
 volumes:

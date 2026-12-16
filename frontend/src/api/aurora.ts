@@ -1,7 +1,9 @@
-import axios from 'axios';
+import axios, { AxiosHeaders } from 'axios';
 
 // Aurora-Link（つながっている他の鯖の動画）の API。形は Docs/AuroraLink.md の 4.7・4.8。
-// axios interceptor（AuthContext）が Authorization ヘッダーを付けるので、ここでは相対パスだけを使う。
+// 管理者向け（/api/aurora/admin/...）だけは、共有の axios（AuthContext の interceptor が Authorization ヘッダーを付ける）を使う。
+// 利用者向け（一覧・動画・サムネイル・HLS）は、ログインの情報（Authorization ヘッダー・Cookie）を送らない別の口（publicHttp）を使う
+// （相手の鯖のデータを取り次ぐ口に、この鯖のトークンを流さない）。
 //
 // 相手の鯖から来た文字列（名前・題・説明・理由など）は、画面では文字としてだけ表示する（HTML にしない・リンクにしない）。
 // 念のため、ここでも制御文字・書字方向の上書き文字を消し、長さを切ってから画面に渡す。
@@ -17,6 +19,43 @@ export const HLS_PATH_RE = /^(playlist\.m3u8|[0-9]{3,4}p\/(playlist\.m3u8|segmen
 export const isNodeId = (v: unknown): v is string => typeof v === 'string' && NODE_ID_RE.test(v);
 export const isVideoId = (v: unknown): v is string => typeof v === 'string' && VIDEO_ID_RE.test(v);
 
+// --- ログインの情報を送らない口（利用者向け） ---
+
+// 利用者向けの API のパス（/api/aurora/ の下で、admin でないもの）
+const isPublicAuroraPath = (url: string): boolean => {
+  try {
+    const u = new URL(url, window.location.origin);
+    return (
+      u.origin === window.location.origin &&
+      u.pathname.startsWith('/api/aurora/') &&
+      !u.pathname.startsWith('/api/aurora/admin') &&
+      !u.pathname.includes('..')
+    );
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * 利用者向けの /api/aurora/... を読む axios。共有の axios とは別のもので、AuthContext の interceptor は掛からない。
+ * fetch で credentials: 'omit'（withCredentials: false）にするので、同じオリジンでも Cookie を送らない。
+ * 念のため、送る直前に Authorization ヘッダーを消し、/api/aurora/admin などほかのパスには送らない。
+ */
+const publicHttp = axios.create({
+  adapter: 'fetch',
+  withCredentials: false,
+});
+publicHttp.interceptors.request.use((config) => {
+  const url = axios.getUri(config);
+  if (!isPublicAuroraPath(url)) throw new Error('aurora: refused path');
+  const headers = AxiosHeaders.from(config.headers);
+  headers.delete('Authorization');
+  headers.delete('Cookie');
+  config.headers = headers;
+  config.withCredentials = false;
+  return config;
+});
+
 // 上限（backend の protocol と同じ値）
 export const MAX_NAME_LEN = 64;
 export const MAX_TITLE_LEN = 200;
@@ -29,14 +68,16 @@ export const INVITE_PREFIX = 'aurora1.';
 // 画面に出す文言（API が使えないとき）
 export const NOT_IN_USE_TEXT = 'Aurora-Link はこの鯖では使われていません。';
 
-// 消す文字：制御文字（改行・タブは別に扱う）、ゼロ幅スペース、書字方向の制御文字、BOM
+// 消す文字：制御文字（改行・タブは別に扱う）、ゼロ幅スペース、書字方向の制御文字、BOM、
+// 見えない文字（ソフトハイフン・ワードジョイナーなど・行間注記・タグ文字。見えない文字で名前を別の鯖に似せる・文を隠す、を防ぐ）
 // eslint-disable-next-line no-control-regex
-const STRIP_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u200B\u200E\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g;
+const STRIP_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\u061C\uFEFF\uFFF9-\uFFFB\u{E0000}-\u{E007F}]/gu;
 
 /** 相手から来た文字列を表示用に整える（文字列でなければ空）。maxLen は文字数（コードポイント）。 */
 export const cleanText = (v: unknown, maxLen: number, keepNewlines = false): string => {
   if (typeof v !== 'string') return '';
-  let s = v.replace(/\r/g, '').replace(STRIP_RE, '');
+  // 行区切り・段落区切り（U+2028・U+2029）は改行として扱う
+  let s = v.replace(/\r/g, '').replace(/[\u2028\u2029]/g, '\n').replace(STRIP_RE, '');
   if (!keepNewlines) s = s.replace(/[\n\t]/g, ' ');
   const chars = Array.from(s);
   if (chars.length > maxLen) s = chars.slice(0, maxLen).join('');
@@ -45,6 +86,35 @@ export const cleanText = (v: unknown, maxLen: number, keepNewlines = false): str
 
 /** ノード ID を 4 文字ずつ "-" で区切る（identity.FormatNodeID と同じ）。 */
 export const formatNodeId = (id: string): string => (id.match(/.{1,4}/g) ?? []).join('-');
+
+/** ノード ID の頭 8 文字（"abcd-efgh"）。名前が無い・ぶつかるときの目印。 */
+export const shortNodeId = (id: string): string => formatNodeId(id).slice(0, 9);
+
+/**
+ * 相手の鯖の表示名を決める（node_id → 表示名）。名前は相手が招待コードに書いたものなので、
+ * ほかの鯖と同じ名前（大文字小文字・全角半角の違いだけのものを含む）や reserved（「この鯖」など）と同じ名前のときは、
+ * ノード ID の頭を添えて、別の鯖になりすませないようにする。
+ */
+export const peerDisplayNames = (
+  peers: { node_id: string; name: string }[],
+  reserved: string[] = [],
+): Map<string, string> => {
+  const key = (s: string) => s.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+  const count = new Map<string, number>();
+  for (const r of reserved) count.set(key(r), 2);
+  for (const p of peers) {
+    const k = key(p.name);
+    if (k) count.set(k, (count.get(k) ?? 0) + 1);
+  }
+  const out = new Map<string, string>();
+  for (const p of peers) {
+    const k = key(p.name);
+    if (!k) out.set(p.node_id, shortNodeId(p.node_id));
+    else if ((count.get(k) ?? 0) > 1) out.set(p.node_id, `${p.name}（${shortNodeId(p.node_id)}）`);
+    else out.set(p.node_id, p.name);
+  }
+  return out;
+};
 
 /** ノード ID を 4 文字ずつの組に分ける（読み上げて確かめる画面用）。 */
 export const nodeIdGroups = (id: string): string[] => id.match(/.{1,4}/g) ?? [];
@@ -92,34 +162,101 @@ export const isCoreMissing = (err: unknown): boolean => {
 
 export const errorStatus = (err: unknown): number => (axios.isAxiosError(err) ? err.response?.status ?? 0 : 0);
 
-// edge・core の英語の短い理由を日本語にする（上から順に調べる。知らないものは元の文をそのまま添える）
-const ERROR_TEXTS: [RegExp, string][] = [
-  [/not isolated/i, 'この鯖は孤立していません。'],
+// edge・core の英語の短い理由を日本語にする（上から順に調べる）。
+// 理由の中には相手が決めた文字（招待コードの名前など）が入ることがあるので、決まった言い回しは先頭から（^）合わせ、
+// 名前の中の言葉で別の文に化けないようにする。知らないものは、ステータスごとの文に元の理由を添える。
+type ErrorText = string | ((code: string) => string);
+
+const INVITE_REMAKE = '相手に招待コードを作り直してもらってください。';
+
+const ERROR_TEXTS: [RegExp, ErrorText][] = [
+  // --- 招待コードの取り込み・下見（相手の名前が入りうるものを先に） ---
+  [
+    /^tunnel address collides with peer .*has never connected/i,
+    (code) => {
+      const id = /\(([a-z2-7]{4}(?:-[a-z2-7]{4}){7})\)/.exec(code)?.[1];
+      return (
+        `トンネルのアドレスが、まだ一度もつながっていない登録済みの相手${id ? `（ノード ID ${id}）` : ''}とぶつかりました。` +
+        'その相手がなりすまし（他人の鍵を載せた招待コード）なら、相手の表で削除してから、この招待コードを追加し直してください。'
+      );
+    },
+  ],
+  [/^tunnel address collides/i, `トンネルのアドレスがほかの鯖（またはこの鯖）とぶつかりました。${INVITE_REMAKE}`],
+  [
+    /^invite endpoint .* is not allowed/i,
+    `招待コードの接続先に、使えないアドレス（ループバック・未指定・マルチキャスト・リンクローカル）が入っています。相手に、外から届くアドレスで招待コードを作り直してもらってください。`,
+  ],
+  [/^invalid invite endpoint$/i, `招待コードの接続先の形が正しくありません。${INVITE_REMAKE}`],
+  [
+    /^node id differs from the confirmed one$/i,
+    '招待コードのノード ID が、確かめたものと違います。招待コードがすり替えられたおそれがあります。貼り直して、ノード ID を確かめ直してください。',
+  ],
+  [/^this is our own invite$|own invite/i, 'この鯖自身の招待コードは追加できません。'],
+  [/^peer already registered$/i, 'この相手はもう登録されています。'],
+  [/^too many peers$/i, '相手の数が上限に達しています。使っていない相手を削除してください。'],
+  [/^invite expired$|^expired$/i, `招待コードの期限が切れています。${INVITE_REMAKE}`],
+  [
+    /^invalid invite$/i,
+    `招待コードが正しくありません（署名が合わない・期限切れ・鍵が弱い・同じ項目が重なっている・途中で書き換わった、など）。${INVITE_REMAKE}`,
+  ],
+  [/weak/i, `招待コードの鍵が弱い（使ってはいけない値の）鍵です。${INVITE_REMAKE}`],
+  [
+    /duplicate|case.?variant|casefold/i,
+    '送った内容に、同じ名前の項目が重なっています（大文字・小文字の違いだけのものを含む）。ページを読み込み直してからお試しください。',
+  ],
+  [/^ttl_hours must be/i, '有効期限は 1〜720 時間にしてください。'],
+  [/^invite failed$/i, '招待コードを作れませんでした。aurora-edge のログを確かめてください。'],
+
+  // --- 孤立 ---
+  [/^not isolated$/i, 'この鯖は孤立していません。'],
   [/^isolated$/i, 'この鯖は孤立中なので、相手とやり取りできません。'],
   [/^disabled$/i, 'Aurora-Link は止まっています。'],
   [/^unavailable$/i, 'いまは使えません（Aurora-Link が止まっているか、この鯖が孤立中です）。'],
-  [/wrong codes|try again later|locked/i, '間違いが続いたので、しばらく受け付けません。10 分ほど待ってからお試しください。'],
-  [/wrong code/i, '解除コードが違います。'],
-  [/too many peers/i, '相手の数が上限に達しています。使っていない相手を削除してください。'],
-  [/already/i, 'この相手はもう登録されています。'],
-  [/own invite/i, 'この鯖自身の招待コードは追加できません。'],
-  [/collides/i, 'トンネルのアドレスがほかの鯖とぶつかりました。相手に招待コードを作り直してもらってください。'],
-  [/expired/i, '招待コードの期限が切れています。相手に作り直してもらってください。'],
-  [/invite/i, '招待コードが正しくありません（署名が合わない・期限切れ・途中で書き換わった、など）。相手に作り直してもらってください。'],
-  [/auth_unavailable/i, 'ログインを確かめられませんでした。少し待ってからお試しください。'],
-  [/edge_unavailable/i, 'aurora-edge に届きません。コンテナが動いているか確かめてください。'],
-  [/edge_error|failed/i, 'aurora-edge で処理に失敗しました。edge のログを確かめてください。'],
+  [/^too many wrong codes|try again later|locked/i, '間違いが続いたので、しばらく受け付けません。10 分ほど待ってからお試しください。'],
+  [/^wrong code$/i, '解除コードが違います。'],
+
+  // --- 設定・相手の変更 ---
+  [/^(node_)?name must not be empty$/i, '名前を入れてください。'],
+  [/^alert_policy must be/i, '知らせの方針の値が正しくありません。'],
+  [/^alert_threshold must be/i, '知らせのしきい値は 1〜10 にしてください。'],
+  [/^quarantine_threshold must be/i, '隔離する点数は 10〜10000 にしてください。'],
+  [/^(invalid change|invalid settings|invalid peer|bad node id|bad path|bad limit|bad since|bad query)$/i, '入力が正しくありません。'],
+
+  // --- 送った本文の形（core・edge） ---
+  [/^(bad_body|body_must_be_json_object|bad json|trailing data|empty body)$/i, '送った内容の形が正しくありません。ページを読み込み直してからお試しください。'],
+  [/^(body_too_large|body too large or unreadable)$/i, '送る内容が大きすぎます。'],
+
+  // --- 回数・混み具合 ---
+  [/^rate_limited$/i, '短いあいだに頼みすぎたので、少しのあいだ受け付けません。少し待ってからお試しください。'],
+  [/^rate limited by peer$/i, '相手の鯖が混み合っています。少し待ってからお試しください。'],
+  [/^busy$/i, 'いま混み合っています。少し待ってからお試しください。'],
+
+  // --- core と edge ---
+  [/^auth_unavailable$/i, 'ログインを確かめられませんでした。少し待ってからお試しください。'],
+  [/^edge_unavailable$/i, 'aurora-edge に届きません。コンテナが動いているか確かめてください。'],
+  [/^edge_error$|failed$/i, 'aurora-edge で処理に失敗しました。edge のログを確かめてください。'],
   [/^unauthorized$/i, 'ログインし直してください。'],
-  [/forbidden/i, 'この操作は管理者だけができます。'],
-  [/peer unreachable/i, '相手の鯖に届きませんでした。'],
-  [/bad_response|bad_gateway|too_large/i, '相手の鯖の応答が正しくありませんでした。'],
+  [/^(forbidden by peer|not shared|peer not available)$/i, '相手の鯖が見せていません。'],
+  [/^forbidden$/i, 'この操作は管理者だけができます。'],
+  [/^peer unreachable$/i, '相手の鯖に届きませんでした。'],
+  [/^(bad_response|bad_gateway|too_large|bad response from peer|peer error)$/i, '相手の鯖の応答が正しくありませんでした。'],
   [/^timeout$/i, '時間内に応答がありませんでした。'],
-  [/rate_limited|^busy$/i, 'いま混み合っています。少し待ってからお試しください。'],
-  [/query.too.long/i, '検索語が長すぎます。'],
-  [/body_too_large/i, '送る内容が大きすぎます。'],
-  [/name must not be empty/i, '名前を入れてください。'],
-  [/unknown peer|peer not found|not[ _]found/i, '見つかりません。'],
+  [/^canceled$/i, '処理が取り消されました。もう一度お試しください。'],
+  [/^query too long$/i, '検索語が長すぎます。'],
+  [/^(unknown peer|peer not found|not_found|not found)$/i, '見つかりません。'],
 ];
+
+/**
+ * サーバーの短い理由（英語）を日本語にする。知らないものは null。
+ * 理由には相手が決めた文字が入りうるので、そのまま文として出さない（呼ぶ側で、決まった文に添えるだけにする）。
+ */
+export const auroraCodeText = (code: string): string | null => {
+  const c = cleanText(code, 300);
+  if (!c) return null;
+  const hit = ERROR_TEXTS.find(([re]) => re.test(c));
+  if (!hit) return null;
+  return typeof hit[1] === 'function' ? hit[1](c) : hit[1];
+};
 
 const STATUS_TEXTS: Record<number, string> = {
   400: '入力が正しくありません。',
@@ -146,17 +283,20 @@ export const auroraErrorText = (
   if (isCoreMissing(err)) return NOT_IN_USE_TEXT;
   if (!axios.isAxiosError(err)) return fallback;
   if (!err.response) {
-    return err.code === 'ECONNABORTED' ? '時間内に応答がありませんでした。' : 'サーバーに届きませんでした。通信を確かめてください。';
+    return err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT'
+      ? '時間内に応答がありませんでした。'
+      : 'サーバーに届きませんでした。通信を確かめてください。';
   }
   const status = err.response.status;
   if (overrides[status]) return overrides[status];
   const code = serverErrorCode(err);
   if (code) {
-    // 日本語の文（nginx の 429 など）はそのまま出す
+    const known = auroraCodeText(code);
+    if (known) return known;
+    // 日本語の文（nginx の 429 など。英語の決まった言い回しに当たらなかったもの）はそのまま出す
     if (/[^\x20-\x7e]/.test(code)) return code;
-    const hit = ERROR_TEXTS.find(([re]) => re.test(code));
-    if (hit) return hit[1];
-    return `${STATUS_TEXTS[status] ?? fallback}（${code}）`;
+    // 知らない理由は、ステータスごとの文に短く添える
+    return `${STATUS_TEXTS[status] ?? fallback}（${Array.from(code).slice(0, 120).join('')}）`;
   }
   return STATUS_TEXTS[status] ?? fallback;
 };
@@ -284,11 +424,37 @@ export const isAllowedHlsUrl = (url: string, node: string, id: string): boolean 
   }
 };
 
+/**
+ * hls.js の FetchLoader の fetchSetup。この動画の HLS の決まった形の URL だけを、
+ * ログインの情報（Authorization ヘッダー・Cookie）を付けずに、同じオリジンにだけ読みに行く。
+ * 形の違う URL は読まずに誤りにする（Promise を断ると hls.js は読み込みの誤りとして扱う）。
+ */
+export const auroraHlsFetchSetup =
+  (node: string, id: string) =>
+  (context: { url: string }, initParams: RequestInit): Request | Promise<Request> => {
+    if (!isAllowedHlsUrl(context.url, node, id)) return Promise.reject(new Error('blocked url'));
+    const headers = new Headers(initParams.headers);
+    headers.delete('Authorization');
+    return new Request(new URL(context.url, window.location.origin).toString(), {
+      ...initParams,
+      headers,
+      mode: 'same-origin',
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+    });
+  };
+
+// サムネイルとして受け取る画像（core の allowedImageType と同じ。SVG などは受け取らない）
+const THUMBNAIL_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+// core は 5 MiB を超えるサムネイルを返さない
+const MAX_THUMBNAIL_BYTES = 5 * 1024 * 1024;
+
 export const auroraApi = {
   /** 状態。aurora-core がいない・応答の形が違うときは available=false を返す（投げない）。 */
   status: async (): Promise<AuroraPublicStatus> => {
     try {
-      const res = await axios.get('/api/aurora/status', { timeout: 10000 });
+      const res = await publicHttp.get('/api/aurora/status', { timeout: 10000 });
       if (!isObject(res.data)) return UNAVAILABLE;
       const d = res.data;
       return {
@@ -307,7 +473,7 @@ export const auroraApi = {
 
   /** 見られる鯖の一覧。 */
   peers: async (): Promise<AuroraPeerSummary[]> => {
-    const res = await axios.get('/api/aurora/peers', { timeout: 10000 });
+    const res = await publicHttp.get('/api/aurora/peers', { timeout: 10000 });
     const o = ensureObject(res.data);
     const seen = new Set<string>();
     const out: AuroraPeerSummary[] = [];
@@ -322,13 +488,13 @@ export const auroraApi = {
 
   /** つながっている鯖すべての動画（新しい順）。 */
   videos: async (q: string, signal?: AbortSignal): Promise<AuroraVideoList> => {
-    const res = await axios.get('/api/aurora/videos', { params: queryParams(q), signal, timeout: 30000 });
+    const res = await publicHttp.get('/api/aurora/videos', { params: queryParams(q), signal, timeout: 30000 });
     return toVideoList(res.data);
   },
 
   /** 1 つの鯖の動画。 */
   peerVideos: async (node: string, q: string, signal?: AbortSignal): Promise<AuroraVideoList> => {
-    const res = await axios.get(`/api/aurora/peers/${needNode(node)}/videos`, { params: queryParams(q), signal, timeout: 20000 });
+    const res = await publicHttp.get(`/api/aurora/peers/${needNode(node)}/videos`, { params: queryParams(q), signal, timeout: 20000 });
     return toVideoList(res.data, node);
   },
 
@@ -336,15 +502,37 @@ export const auroraApi = {
   video: async (node: string, id: string, signal?: AbortSignal): Promise<AuroraVideo> => {
     const base = auroraVideoPath(node, id);
     if (!base) throw new Error('bad id');
-    const res = await axios.get(base, { signal, timeout: 20000 });
+    const res = await publicHttp.get(base, { signal, timeout: 20000 });
     const v = toVideo(ensureObject(res.data), node);
     // 別の動画・別の鯖の動画が返ってきたら使わない
     if (!v || v.id !== id || v.node_id !== node) throw new AuroraUnavailableError();
     return v;
   },
+
+  /**
+   * サムネイルの画像（Blob）。<img src> で読むと Cookie が付くので、ログインの情報を送らない口で読む。
+   * 決まった画像の種類でなければ投げる。画面は URL.createObjectURL で表示し、要らなくなったら revoke する。
+   */
+  thumbnail: async (node: string, id: string, signal?: AbortSignal): Promise<Blob> => {
+    const url = auroraThumbnailUrl(node, id);
+    if (!url) throw new Error('bad id');
+    const res = await publicHttp.get<Blob>(url, {
+      signal,
+      timeout: 20000,
+      responseType: 'blob',
+      maxContentLength: MAX_THUMBNAIL_BYTES,
+    });
+    const blob = res.data;
+    const ct = String(res.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    if (!(blob instanceof Blob) || !THUMBNAIL_TYPES.includes(ct) || blob.size === 0 || blob.size > MAX_THUMBNAIL_BYTES) {
+      throw new AuroraUnavailableError();
+    }
+    // Blob の種類は、サーバーが付けた（確かめた）種類にそろえる
+    return blob.type === ct ? blob : new Blob([blob], { type: ct });
+  },
 };
 
-// --- 管理者向け ---
+// --- 管理者向け（共有の axios。AuthContext の interceptor が Authorization ヘッダーを付ける） ---
 
 export type AlertPolicy = 'off' | 'warn' | 'auto';
 
@@ -426,6 +614,18 @@ export interface AuroraInvite {
   name: string;
   endpoints: string[];
   expires_at: number;
+}
+
+/** POST /api/aurora/admin/invite/inspect の応答（サーバーが読んだ招待コードの中身。登録はしない）。 */
+export interface AuroraInviteInspection {
+  node_id: string;
+  name: string;
+  endpoints: string[];
+  issued_at: number;
+  expires_at: number;
+  already_registered: boolean;
+  /** トンネルのアドレスがぶつかる相手がいるときの理由（英語。auroraCodeText で日本語にする）。無ければ空。 */
+  conflict: string;
 }
 
 export interface AuroraPeerPatch {
@@ -548,9 +748,34 @@ export const auroraAdminApi = {
     };
   },
 
-  addPeer: async (invite: string, allowView: boolean, allowShare: boolean): Promise<AuroraPeerStatus> =>
+  /**
+   * 招待コードを、取り込むときと同じ検査で読んでもらう（登録はしない）。画面はここで返ったノード ID を相手と確かめさせる
+   * （ブラウザーで JSON を読み直すと、同じ名前の項目が重なった招待などで、サーバーと別の値を読まされることがある）。
+   */
+  inspectInvite: async (invite: string): Promise<AuroraInviteInspection> => {
+    const o = ensureObject((await axios.post('/api/aurora/admin/invite/inspect', { invite }, { timeout: ADMIN_TIMEOUT })).data);
+    if (!isNodeId(o.node_id)) throw new AuroraUnavailableError();
+    return {
+      node_id: o.node_id,
+      name: cleanText(o.name, MAX_NAME_LEN),
+      endpoints: strings(o.endpoints, 8, 300),
+      issued_at: num(o.issued_at),
+      expires_at: num(o.expires_at),
+      already_registered: bool(o.already_registered),
+      conflict: cleanText(o.conflict, 400),
+    };
+  },
+
+  /** 相手を追加する。expectedNodeId は inspectInvite で確かめたノード ID（違えばサーバーが断る）。 */
+  addPeer: async (invite: string, allowView: boolean, allowShare: boolean, expectedNodeId: string): Promise<AuroraPeerStatus> =>
     needPeerStatus(
-      (await axios.post('/api/aurora/admin/peers', { invite, allow_view: allowView, allow_share: allowShare }, { timeout: ADMIN_TIMEOUT })).data,
+      (
+        await axios.post(
+          '/api/aurora/admin/peers',
+          { invite, allow_view: allowView, allow_share: allowShare, expected_node_id: needNode(expectedNodeId) },
+          { timeout: ADMIN_TIMEOUT },
+        )
+      ).data,
     ),
 
   updatePeer: async (node: string, patch: AuroraPeerPatch): Promise<AuroraPeerStatus> =>

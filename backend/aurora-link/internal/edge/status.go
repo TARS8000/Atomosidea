@@ -7,6 +7,7 @@ import (
 
 	"aurora-link/internal/identity"
 	"aurora-link/internal/store"
+	"aurora-link/internal/tcpbind"
 	"aurora-link/internal/tunnel"
 )
 
@@ -23,6 +24,42 @@ type Status struct {
 	Isolation     IsolationStatus `json:"isolation"`
 	ReportedUs    []ReportedUs    `json:"reported_us"`
 	Peers         []PeerStatus    `json:"peers"`
+	// TCP は TCP の待ち受けの守りが働いた回数と今の接続数（トンネルが数えられないときは無い）
+	TCP *TCPStatus `json:"tcp,omitempty"`
+}
+
+// TCPStatus は tcpbind.Counters（管理者が攻撃を見るため。相手には出さない）。
+type TCPStatus struct {
+	Accepted     uint64 `json:"accepted"`
+	Rejected     uint64 `json:"rejected"`
+	AuthTimeouts uint64 `json:"auth_timeouts"`
+	IdleTimeouts uint64 `json:"idle_timeouts"`
+	BadFrames    uint64 `json:"bad_frames"`
+	DialFailures uint64 `json:"dial_failures"`
+	DialRefused  uint64 `json:"dial_refused"`
+	Evicted      uint64 `json:"evicted"`
+	PreAuthHeld  uint64 `json:"pre_auth_held"`
+	Throttled    uint64 `json:"throttled"`
+	SendIdle     uint64 `json:"send_idle"`
+	Disconnected uint64 `json:"disconnected"`
+	RateLimited  uint64 `json:"rate_limited"`
+	Inbound      int    `json:"inbound"`
+	Pending      int    `json:"pending"`
+	Outbound     int    `json:"outbound"`
+}
+
+// tcpCounters はトンネルが TCP の数を出せるとき（本物の *tunnel.Tunnel）だけ使う。
+type tcpCounters interface {
+	TCPCounters() tcpbind.Counters
+}
+
+func tcpStatus(c tcpbind.Counters) *TCPStatus {
+	return &TCPStatus{
+		Accepted: c.Accepted, Rejected: c.Rejected, AuthTimeouts: c.AuthTimeouts, IdleTimeouts: c.IdleTimeouts,
+		BadFrames: c.BadFrames, DialFailures: c.DialFailures, DialRefused: c.DialRefused, Evicted: c.Evicted,
+		PreAuthHeld: c.PreAuthHeld, Throttled: c.Throttled, SendIdle: c.SendIdle, Disconnected: c.Disconnected, RateLimited: c.RateLimited,
+		Inbound: c.Inbound, Pending: c.Pending, Outbound: c.Outbound,
+	}
 }
 
 // Listening は外側のポート。
@@ -70,6 +107,8 @@ type PeerStatus struct {
 	Score            float64      `json:"score"`
 	Reports          []PeerReport `json:"reports"`
 	AddedAt          int64        `json:"added_at"`
+	// VerifiedAt は鍵のピン留めの mTLS が初めて通った時刻（0 ならまだ一度もつながっていない）
+	VerifiedAt int64 `json:"verified_at"`
 }
 
 // PeerReport はほかの鯖からの「この相手を隔離した」という知らせ。
@@ -124,6 +163,9 @@ func (n *Node) status() Status {
 	for _, p := range snap.Peers {
 		st.Peers = append(st.Peers, n.peerStatus(p, stats, now))
 	}
+	if tc, ok := n.tun.(tcpCounters); ok {
+		st.TCP = tcpStatus(tc.TCPCounters())
+	}
 	return st
 }
 
@@ -140,6 +182,7 @@ func (n *Node) peerStatus(p store.Peer, stats map[[32]byte]tunnel.PeerStats, now
 		Quarantined:      p.Quarantined,
 		QuarantineReason: p.QuarantineReason,
 		QuarantinedAt:    p.QuarantinedAt,
+		VerifiedAt:       p.VerifiedAt,
 		Score:            finite(n.mon.Score(p.NodeID)),
 		Reports:          []PeerReport{},
 		AddedAt:          p.AddedAt,

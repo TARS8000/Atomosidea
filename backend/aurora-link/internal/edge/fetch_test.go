@@ -78,12 +78,17 @@ func TestFetchRejectsMaliciousResponses(t *testing.T) {
 			w.Header().Set("Content-Type", "image/png")
 			fmt.Fprint(w, "<!doctype html><svg onload=alert(1)>")
 		}, 502, monitor.KindInvalidResponse},
+		{"png magic followed by html (polyglot)", base + "/thumbnail", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(append(pngBytes()[:16:16], []byte("<html><script>alert(1)</script>")...))
+		}, 502, monitor.KindInvalidResponse},
 		{"redirect", base, func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/aurora/v1/hello", http.StatusFound)
 		}, 502, monitor.KindBadStatus},
-		{"server error", base, func(w http.ResponseWriter, r *http.Request) {
+		// 相手の鯖の不調（5xx）は正しい相手でも起こるので点数にしない
+		{"server error is not scored", base, func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "x", 500)
-		}, 502, monitor.KindBadStatus},
+		}, 502, ""},
 		{"video id mismatch", base, func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, `{"id":"zzz0123456","title":"t","created_at":"2026-01-01T00:00:00Z"}`)
 		}, 502, monitor.KindInvalidResponse},
@@ -109,8 +114,14 @@ func TestFetchRejectsMaliciousResponses(t *testing.T) {
 		{"peer 503 on json passes through", base, func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "overloaded", 503)
 		}, 503, ""},
-		{"peer 502 is still scored", base, func(w http.ResponseWriter, r *http.Request) {
+		{"peer 502 is not scored", base, func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad gateway", 502)
+		}, 502, ""},
+		{"peer 401 is not scored", base, func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "x", 401)
+		}, 502, ""},
+		{"peer 204 is scored", base, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(204)
 		}, 502, monitor.KindBadStatus},
 	}
 	for _, c := range cases {
@@ -241,6 +252,33 @@ func TestFetchSegmentLosesSyncMidStream(t *testing.T) {
 	eventually(t, "invalid_response recorded", func() bool { return b.fmon.has(mid, monitor.KindInvalidResponse) })
 }
 
+// 先頭は正しい PNG で、後ろに HTML を隠したサムネイル（画像と HTML の両方として読める）は途中で切り、点数にする。
+func TestFetchThumbnailPolyglotMidStream(t *testing.T) {
+	b, m := setupEvil(t, 1e9)
+	mid := m.id.NodeID
+	m.set(func(w http.ResponseWriter, r *http.Request) {
+		body := append(pngBytes(), bytes.Repeat([]byte{7}, 200<<10)...)
+		body = append(body, []byte("<!DOCTYPE html><HTML><script>alert(document.cookie)</script>")...)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(body)
+	})
+	req, _ := http.NewRequest("GET", b.internal.URL+"/internal/v1/fetch/"+mid+"/videos/abc0123456/thumbnail", nil)
+	req.Header.Set("X-Aurora-Key", testKey)
+	resp, err := b.internal.Client().Do(req)
+	var got []byte
+	if err == nil {
+		got, err = io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("polyglot thumbnail was delivered completely")
+	}
+	if bytes.Contains(got, []byte("<script>")) {
+		t.Fatal("markup reached the caller")
+	}
+	eventually(t, "invalid_response recorded", func() bool { return b.fmon.has(mid, monitor.KindInvalidResponse) })
+}
+
 func TestFetchQuarantinesAtThreshold(t *testing.T) {
 	b, m := setupEvil(t, 100)
 	mid := m.id.NodeID
@@ -261,7 +299,7 @@ func TestFetchQuarantinesAtThreshold(t *testing.T) {
 		t.Fatalf("quarantined fetch: %d", resp.StatusCode)
 	}
 	// 隔離された相手は心拍の reports に載る
-	if r := b.n.ownReports(b.st.Snapshot()); len(r) != 1 || r[0].NodeID != mid {
+	if r := b.n.ownReports(b.st.Snapshot()); len(r) != 1 || r[0].NodeID != protocol.ReportTag(mid, b.id.NodeID) {
 		t.Fatalf("own reports %+v", r)
 	}
 	// 管理者が解くと点数も消え、トンネルに戻る

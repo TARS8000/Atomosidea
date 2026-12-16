@@ -1,8 +1,9 @@
 // Command aurora-attack は Aurora-Link の通し試験で使う確認用の道具（本番のイメージには入れない）。
 //
-// 役割は 2 つ。
+// 役割は 3 つ。
 //   - 鍵ファイルを使い、登録済みの相手としてトンネルの中へ依頼を流して、相手の検査（決まりにないパス・
 //     メソッド・回数・mTLS の鍵の食い違い）が効いているかを確かめる。
+//   - 登録済みの悪い相手の鯖として待ち受け（serve）、細工した応答を相手の edge が断るかを確かめる。
 //   - 鍵を知らないまま外側のポート（UDP・TCP）を叩いて、「鍵を知らない相手には何も返さない」ことを確かめる。
 //
 // 結果は 1 行の JSON で標準出力に出す（試験のスクリプトが読む）。ログは標準エラー
@@ -14,7 +15,12 @@
 //	            [--method M] [--path P] [--body-size N] [--count N] [--concurrency N]
 //	            [--header "K: V"]... [--wrong-tls-key] [--udp-port P] [--tcp-port P]
 //	            [--dial-timeout D] [--req-timeout D] [--settle D]
-//	tcp-garbage --addr host:port [--send-bytes N] [--timeout D]
+//	serve       --dir D --peer-wg K --peer-ed K --endpoint E [--udp-port P] [--heartbeat D] [--duration D]
+//	            [--list-flood N] [--list-delay D]
+//	            登録された悪い相手の鯖になり、細工した応答を返す（serve.go）
+//	tcp-garbage --addr host:port [--send-bytes N] [--frame-len N] [--timeout D]
+//	tcp-flood   --addr host:port [--conns N] [--frame none|tiny|valid4|malformed] [--duration D]
+//	            [--reconnect-delay D] [--once]   鍵なしで接続を開き続ける（flood.go）
 //	udp-probe   --addr host:port [--count N] [--wait D]
 //	idle                                    何もしないで待つ（compose の attacker の既定）
 //	selfcheck                               コンテナの守りを中から確かめる（書けてよいのは /data だけ）
@@ -70,6 +76,9 @@ func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 func main() {
+	if code, ok := selfcheck.ChildMain(os.Args[1:]); ok {
+		os.Exit(code)
+	}
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
@@ -86,8 +95,12 @@ func main() {
 		err = cmdInvite(args)
 	case "request":
 		err = cmdRequest(ctx, args, log)
+	case "serve":
+		err = cmdServe(ctx, args, log)
 	case "tcp-garbage":
 		err = cmdTCPGarbage(ctx, args)
+	case "tcp-flood":
+		err = cmdTCPFlood(ctx, args)
 	case "udp-probe":
 		err = cmdUDPProbe(ctx, args)
 	case "idle":
@@ -115,7 +128,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: aurora-attack identity|invite|request|tcp-garbage|udp-probe|idle|selfcheck [flags]")
+	fmt.Fprintln(os.Stderr, "usage: aurora-attack identity|invite|request|serve|tcp-garbage|tcp-flood|udp-probe|idle|selfcheck [flags]")
 }
 
 func newLogger() *slog.Logger {
@@ -529,6 +542,7 @@ func cmdTCPGarbage(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("tcp-garbage", flag.ContinueOnError)
 	addr := fs.String("addr", "", "host:port of the edge TCP transport")
 	sendBytes := fs.Int("send-bytes", 0, "random bytes to send before reading")
+	frameLen := fs.Int("frame-len", -1, "if 0..65535, the first 2 bytes sent are this big-endian frame length (the rest stays random)")
 	timeout := fs.Duration("timeout", 30*time.Second, "overall timeout")
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -538,6 +552,9 @@ func cmdTCPGarbage(ctx context.Context, args []string) error {
 	}
 	if *sendBytes < 0 || *sendBytes > maxSendGarbage {
 		return fmt.Errorf("%w: --send-bytes out of range", errUsage)
+	}
+	if *frameLen > 65535 || (*frameLen >= 0 && *sendBytes < 2) {
+		return fmt.Errorf("%w: --frame-len needs 0..65535 and --send-bytes >= 2", errUsage)
 	}
 	dctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
@@ -558,6 +575,9 @@ func cmdTCPGarbage(ctx context.Context, args []string) error {
 	if *sendBytes > 0 {
 		buf := make([]byte, *sendBytes)
 		_, _ = rand.Read(buf)
+		if *frameLen >= 0 {
+			buf[0], buf[1] = byte(*frameLen>>8), byte(*frameLen)
+		}
 		n, _ := conn.Write(buf)
 		sent = n
 	}

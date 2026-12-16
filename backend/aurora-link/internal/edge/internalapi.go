@@ -11,25 +11,28 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"aurora-link/internal/identity"
+	"aurora-link/internal/invite"
 	"aurora-link/internal/monitor"
 	"aurora-link/internal/protocol"
 	"aurora-link/internal/store"
+	"aurora-link/internal/tcpbind"
+	"aurora-link/internal/tunnel"
 )
 
 // 内部 API（core だけ、X-Aurora-Key 必須。Docs/AuroraLink.md §4.7）。
 const (
-	internalPrefix      = "/internal/v1/"
-	maxInternalBody     = 64 << 10
-	maxInternalInflight = 256
-	maxTTLHours         = 30 * 24
-	defaultEventsLimit  = 100
-	maxEventsLimit      = 500
+	internalPrefix     = "/internal/v1/"
+	maxInternalBody    = 64 << 10
+	maxTTLHours        = 30 * 24
+	defaultEventsLimit = 100
+	maxEventsLimit     = 500
 )
 
 func (n *Node) newInternalServer() *http.Server {
@@ -65,11 +68,22 @@ func remoteHost(r *http.Request) string {
 	return h
 }
 
-// serveInternal は内部 API の入口：healthz 以外は鍵 → 同時の数 → パスの検査 → 振り分け。
+// serveInternal は内部 API の入口：healthz 以外は接続元 → 鍵 → パスの検査 → 同時の数 → 振り分け。
+// 同時の数は、取り次ぎ（利用者の依頼から来る）は相手ごとと全体（handleFetch）、管理の依頼は別の枠。
+// 孤立化と孤立の解除はどの枠にも入れない（取り次ぎで枠が埋まっていても使えるように）。
 func (n *Node) serveInternal(w http.ResponseWriter, r *http.Request) {
 	raw := requestPath(r)
 	if r.Method == http.MethodGet && raw == internalPrefix+"healthz" {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	if !n.clients4in.allowed(r.Context(), r.RemoteAddr) {
+		// core のアドレスでない（aurora-edge-net の側など）。core が乗っ取られた印ではないので、トリップワイヤーにしない
+		if n.clients4in.warnOnce() {
+			n.log.Warn("internal api: request from a client not in AURORA_INTERNAL_CLIENTS (refused, not counted)", "remote", remoteHost(r))
+		}
+		w.Header().Set("Connection", "close")
+		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
 	if !n.checkKey(r) {
@@ -78,18 +92,24 @@ func (n *Node) serveInternal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	select {
-	case n.internalSem <- struct{}{}:
-		defer func() { <-n.internalSem }()
-	default:
-		writeError(w, http.StatusServiceUnavailable, "busy")
-		return
-	}
 	rest, ok := strings.CutPrefix(raw, internalPrefix)
 	if !ok || hasBadPathChars(raw) || r.URL.Path != raw {
 		n.coreViolation("bad path: " + raw)
 		writeError(w, http.StatusBadRequest, "bad path")
 		return
+	}
+	switch {
+	case rest == "isolate", rest == "release-isolation":
+	case strings.HasPrefix(rest, "fetch/"):
+		// 相手ごとの枠は handleFetch が取る
+	default:
+		select {
+		case n.ctrlSem <- struct{}{}:
+			defer func() { <-n.ctrlSem }()
+		default:
+			writeError(w, http.StatusServiceUnavailable, "busy")
+			return
+		}
 	}
 	n.routeInternal(w, r, rest)
 }
@@ -116,6 +136,11 @@ func (n *Node) routeInternal(w http.ResponseWriter, r *http.Request, rest string
 	case rest == "peers":
 		if want = http.MethodPost; m == want {
 			n.handleAddPeer(w, r)
+			return
+		}
+	case rest == "invites/inspect":
+		if want = http.MethodPost; m == want {
+			n.handleInspectInvite(w, r)
 			return
 		}
 	case rest == "settings":
@@ -194,9 +219,12 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any, optional bool) er
 	return nil
 }
 
+// handleEvents は出来事を返す。ふつうは新しい順に limit 件。
+// since=<seq> を付ければ Seq がそれより大きいものを古い順に返す（読んだ最後の seq を次に渡す）。
 func (n *Node) handleEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	limit := defaultEventsLimit
-	if s := r.URL.Query().Get("limit"); s != "" {
+	if s := q.Get("limit"); s != "" {
 		v, err := strconv.Atoi(s)
 		if err != nil || v < 1 {
 			writeError(w, http.StatusBadRequest, "bad limit")
@@ -204,12 +232,16 @@ func (n *Node) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = min(v, maxEventsLimit)
 	}
-	ev := n.mon.Events(limit)
-	if ev == nil {
-		ev = []monitor.Event{}
-	}
-	if len(ev) > limit {
-		ev = ev[:limit]
+	var ev []monitor.Event
+	if s := q.Get("since"); s != "" {
+		since, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad since")
+			return
+		}
+		ev = n.mon.EventsSince(since, limit)
+	} else {
+		ev = n.mon.Events(limit)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": ev})
 }
@@ -258,20 +290,20 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 		Invite     string `json:"invite"`
 		AllowView  *bool  `json:"allow_view"`
 		AllowShare *bool  `json:"allow_share"`
+		// ExpectedNodeID は管理者が相手と確かめたノード ID（画面が inspect の結果から送る）。違えば断る
+		ExpectedNodeID string `json:"expected_node_id"`
 	}
 	if err := decodeBody(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	code := strings.TrimSpace(req.Invite)
-	if code == "" || len(code) > 4096 {
-		writeError(w, http.StatusBadRequest, "invalid invite")
+	now := n.now()
+	inv, ok := n.parseInviteReq(w, req.Invite, now)
+	if !ok {
 		return
 	}
-	now := n.now()
-	inv, err := n.inv.Parse(code, now)
-	if err != nil || inv == nil {
-		writeError(w, http.StatusBadRequest, "invalid invite")
+	if req.ExpectedNodeID != "" && normalizeNodeID(req.ExpectedNodeID) != inv.NodeID {
+		writeError(w, http.StatusBadRequest, "node id differs from the confirmed one")
 		return
 	}
 	p, err := n.peerFromInvite(inv.NodeID, inv.Name, inv.EdPub, inv.WGPub, inv.Endpoints)
@@ -294,7 +326,7 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 			}
 			ip, _, ok := n.tunnelIPOf(q.WGPub)
 			if q.WGPub == p.WGPub || (ok && ip == newIP) {
-				return addPeerError("tunnel address collides with another peer")
+				return collisionError(q)
 			}
 		}
 		s.Peers = append(s.Peers, p)
@@ -314,6 +346,85 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 	n.log.Info("peer added", "peer", p.NodeID, "name", p.Name, "endpoints", p.Endpoints)
 	n.applyAfterAdmin()
 	n.writePeerStatus(w, p.NodeID)
+}
+
+// parseInviteReq は本文の招待コードを読む（だめなら 400 を書いて ok=false）。
+func (n *Node) parseInviteReq(w http.ResponseWriter, raw string, now time.Time) (*invite.Invite, bool) {
+	code := strings.TrimSpace(raw)
+	if code == "" || len(code) > 4096 {
+		writeError(w, http.StatusBadRequest, "invalid invite")
+		return nil, false
+	}
+	inv, err := n.inv.Parse(code, now)
+	if err != nil || inv == nil {
+		writeError(w, http.StatusBadRequest, "invalid invite")
+		return nil, false
+	}
+	return inv, true
+}
+
+// normalizeNodeID は表示用の形（4 文字ごとの "-"・大文字）も受け付ける。
+func normalizeNodeID(s string) string {
+	return strings.ToLower(strings.NewReplacer("-", "", " ", "").Replace(strings.TrimSpace(s)))
+}
+
+// collisionError は WireGuard の鍵（トンネルのアドレス）がすでに登録した相手 q と同じときの断り。
+// 招待は WireGuard の秘密鍵を持っていることを示さないので、他人の鍵を載せた招待を先に取り込まされることがある。
+// q が一度もつながっていなければ、管理者がそれを見分けて消せるように名前を出す。
+func collisionError(q store.Peer) error {
+	if q.VerifiedAt == 0 {
+		return addPeerError(fmt.Sprintf("tunnel address collides with peer %q (%s), which has never connected; if that peer is an impostor, delete it and add this invite again",
+			q.Name, identity.FormatNodeID(q.NodeID)))
+	}
+	return addPeerError("tunnel address collides with another peer")
+}
+
+// handleInspectInvite は招待コードを、取り込むときと同じ検査をして中身を返す（取り込まない）。
+// 画面はこの結果のノード ID を相手と確かめさせ、取り込むときに expected_node_id として送る
+// （ブラウザーで JSON を読み直すと、Go と別の値を読まされることがあるので）。
+func (n *Node) handleInspectInvite(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Invite string `json:"invite"`
+	}
+	if err := decodeBody(w, r, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	inv, ok := n.parseInviteReq(w, req.Invite, n.now())
+	if !ok {
+		return
+	}
+	p, err := n.peerFromInvite(inv.NodeID, inv.Name, inv.EdPub, inv.WGPub, inv.Endpoints)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	snap := n.st.Snapshot()
+	newIP, _, _ := n.tunnelIPOf(p.WGPub)
+	registered := false
+	var conflict error
+	for _, q := range snap.Peers {
+		if q.NodeID == p.NodeID || q.EdPub == p.EdPub {
+			registered = true
+			continue
+		}
+		if ip, _, ok := n.tunnelIPOf(q.WGPub); q.WGPub == p.WGPub || (ok && ip == newIP) {
+			conflict = collisionError(q)
+		}
+	}
+	out := map[string]any{
+		"node_id":            p.NodeID,
+		"node_id_display":    identity.FormatNodeID(p.NodeID),
+		"name":               p.Name,
+		"endpoints":          p.Endpoints,
+		"issued_at":          inv.IssuedAt,
+		"expires_at":         inv.ExpiresAt,
+		"already_registered": registered,
+	}
+	if conflict != nil {
+		out["conflict"] = conflict.Error()
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // peerFromInvite は招待の中身を確かめて store.Peer にする（自分・鍵の形・アドレスの重なり・接続先）。
@@ -343,6 +454,9 @@ func (n *Node) peerFromInvite(nodeID, name, edPub, wgPub string, endpoints []str
 		if err := n.inv.ValidateEndpoint(ep); err != nil {
 			return store.Peer{}, addPeerError("invalid invite endpoint")
 		}
+		if err := n.checkEndpointPolicy(ep); err != nil {
+			return store.Peer{}, err
+		}
 		eps = append(eps, ep)
 	}
 	name = protocol.SanitizeText(name, protocol.MaxNameRunes, false)
@@ -356,6 +470,25 @@ func (n *Node) peerFromInvite(nodeID, name, edPub, wgPub string, endpoints []str
 		WGPub:     identity.EncodeKey(wg[:]),
 		Endpoints: eps,
 	}, nil
+}
+
+// checkEndpointPolicy は IP で書いた接続先が、送るときに断る宛先（ループバック・未指定・マルチキャスト・
+// リンクローカル。tcpbind.CheckDestination）でないかを、tunnel と同じ読み方で確かめる。
+// ホスト名は取り込むときには解決しない（送るたびに解決したアドレスで tunnel・tcpbind が確かめる）。
+func (n *Node) checkEndpointPolicy(ep string) error {
+	_, host, _, err := tunnel.ParseEndpoint(ep)
+	if err != nil {
+		return addPeerError("invalid invite endpoint")
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return nil
+	}
+	if tcpbind.CheckDestination(ip, n.cfg.AllowLoopbackEndpoints) != nil {
+		return addPeerError("invite endpoint " + protocol.SanitizeText(ep, 80, false) +
+			" is not allowed (loopback, unspecified, multicast and link-local addresses are refused)")
+	}
+	return nil
 }
 
 func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID string) {
@@ -412,6 +545,7 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 	}
 	if req.Enabled != nil && !*req.Enabled {
 		n.dropClient(nodeID)
+		n.forgetVotesBy(nodeID)
 	}
 	n.applyAfterAdmin()
 	n.writePeerStatus(w, nodeID)
@@ -588,6 +722,8 @@ func (n *Node) writePeerStatus(w http.ResponseWriter, nodeID string) {
 
 // handleFetch は core の依頼を相手の GET /aurora/v1/{rest} に取り次ぎ、応答を検査して返す。
 // 形の違う依頼（ノード ID・パス・signals）は core_violation。未登録・無効・隔離中・見ないは 403/404 だけ。
+// 相手に送る依頼は相手ごとの回数・同時の数（limits.go）の中だけ。超えた分は送らずにすぐ 503 busy を返す
+// （この鯖の利用者がどれだけ依頼しても、相手にこの鯖を「回数の上限を超えた」と数えさせない）。
 func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) {
 	node, prest, ok := strings.Cut(rest, "/")
 	if !ok || !protocol.NodeIDRe.MatchString(node) {
@@ -631,43 +767,95 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		writeError(w, http.StatusForbidden, "peer not available")
 		return
 	}
-	if route.Kind == protocol.KindHello || route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist {
-		rel, ok := n.acquireBuf(r.Context())
+	// 内部 API の取り次ぎの枠（相手ごと・全体。待たない）
+	relFetch, ok := n.fetchPool.acquire(r.Context(), node, 0)
+	if !ok {
+		busy(w)
+		return
+	}
+	defer relFetch()
+	// 相手へ送っている依頼の数（相手ごと。少し待つ）
+	relOut, ok := n.outInfl.acquire(r.Context(), node, outInflightWait)
+	if !ok {
+		busy(w)
+		return
+	}
+	defer relOut()
+	if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail {
+		// 動画は相手の受ける上限（peerMediaConcurrency）より少なく
+		relMedia, ok := n.outMedia.acquire(r.Context(), node, outInflightWait)
 		if !ok {
-			writeError(w, http.StatusServiceUnavailable, "busy")
+			busy(w)
 			return
 		}
-		defer rel()
+		defer relMedia()
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), upstreamTimeout(route.Kind))
+	if until, down := n.fetchHold(peer); down {
+		// 届かない相手・429 の待ちの間は送らない
+		if !until.IsZero() {
+			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(until.Sub(n.now()).Seconds()+0.5))))
+			writeError(w, http.StatusTooManyRequests, "rate limited by peer")
+			return
+		}
+		writeError(w, http.StatusBadGateway, "peer unreachable")
+		return
+	}
+	if !n.outRL.Allow(node) {
+		busy(w)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), fetchTimeout(route.Kind))
 	defer cancel()
 	resp, err := n.peerGet(ctx, peer, route, q)
 	if err != nil {
+		if r.Context().Err() == nil {
+			// 呼び出し元が切ったのでなければ、相手に届かなかった（しばらく同じ相手へは送らない）
+			n.markDown(node)
+		}
 		n.log.Debug("fetch: peer unreachable", "peer", node, "kind", route.Kind.String(), "err", err)
 		writeError(w, http.StatusBadGateway, "peer unreachable")
 		return
 	}
 	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusNotFound:
+	n.clearDown(node)
+	switch code := resp.StatusCode; {
+	case code == http.StatusOK:
+	case code == http.StatusNotFound:
 		writeError(w, http.StatusNotFound, "not found")
 		return
-	case http.StatusForbidden:
+	case code == http.StatusForbidden:
 		writeError(w, http.StatusForbidden, "forbidden by peer")
 		return
-	case http.StatusTooManyRequests:
-		// 混み具合は不正ではない（点数にしない）
+	case code == http.StatusTooManyRequests:
+		// 混み具合は不正ではない（点数にしない）。Retry-After があればその間は送らない
+		if d := parseRetryAfter(resp.Header.Get("Retry-After")); d > 0 {
+			n.setCooldown(node, d)
+		}
 		writeError(w, http.StatusTooManyRequests, "rate limited by peer")
 		return
-	case http.StatusServiceUnavailable:
+	case code == http.StatusServiceUnavailable:
 		// 相手の鯖が混んでいる（相手の nginx の上限・相手の edge の枠）。点数にしない
-		writeError(w, http.StatusServiceUnavailable, "busy")
+		busy(w)
+		return
+	case code >= 400:
+		// 5xx（相手の鯖の不調・作り直し）と、ほかの 4xx は正しい相手でも返しうるので点数にしない
+		n.log.Debug("fetch: peer returned an error", "peer", node, "kind", route.Kind.String(), "status", code)
+		writeError(w, http.StatusBadGateway, "peer error")
 		return
 	default:
-		n.score(node, monitor.KindBadStatus, fmt.Sprintf("%s: status %d", route.Kind, resp.StatusCode))
+		// 1xx・200 以外の 2xx・3xx は、決まりどおりの edge は返さない
+		n.score(node, monitor.KindBadStatus, fmt.Sprintf("%s: status %d", route.Kind, code))
 		writeError(w, http.StatusBadGateway, "bad response from peer")
 		return
+	}
+	if route.Kind == protocol.KindHello || route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist {
+		// 本文を溜める枠は、相手が応答を返し始めてから取る（応答の遅い相手に枠を持たせない）
+		rel, ok := n.outBuf.acquire(r.Context(), node, bufWait)
+		if !ok {
+			busy(w)
+			return
+		}
+		defer rel()
 	}
 	report := func(kind monitor.Kind, detail string) {
 		n.score(node, kind, detail)
@@ -685,7 +873,64 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		n.mu.Unlock()
 		if hello.Status == protocol.StatusIsolating {
 			n.mon.Log(node, monitor.KindPeerIsolating, "hello status isolating")
-			n.quarantine(node, reasonPeerIsolatingPrefix+"hello", false)
+			n.quarantine(node, reasonPeerIsolatingPrefix+"hello", kindIsolating, false)
 		}
 	}
+}
+
+// busy は 503 {"error":"busy"}（Retry-After 付き）。
+func busy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeError(w, http.StatusServiceUnavailable, "busy")
+}
+
+// fetchTimeout は相手への取り次ぎの時間の上限（JSON は core の一覧の待ち時間（8 秒）に合わせる）。
+func fetchTimeout(k protocol.Kind) time.Duration {
+	switch k {
+	case protocol.KindSegment, protocol.KindThumbnail:
+		return upstreamTimeout(k)
+	}
+	return 8 * time.Second
+}
+
+// fetchHold は相手へ今は送らないか：429 の Retry-After の待ち（until が非ゼロ）か、
+// 届かなかったあとでハンドシェイクが新しくなっていない（downHold の間）。
+func (n *Node) fetchHold(p store.Peer) (until time.Time, hold bool) {
+	now := n.now()
+	n.mu.Lock()
+	cd := n.cooldown[p.NodeID]
+	down, isDown := n.downAt[p.NodeID]
+	n.mu.Unlock()
+	if now.Before(cd) {
+		return cd, true
+	}
+	if !isDown || now.Sub(down) >= downHold {
+		return time.Time{}, false
+	}
+	_, key, ok := n.tunnelIPOf(p.WGPub)
+	if !ok {
+		return time.Time{}, true
+	}
+	if hs := n.statsByKey()[key].LastHandshake; hs.After(down) {
+		return time.Time{}, false
+	}
+	return time.Time{}, true
+}
+
+func (n *Node) setCooldown(node string, d time.Duration) {
+	n.mu.Lock()
+	n.cooldown[node] = n.now().Add(d)
+	n.mu.Unlock()
+}
+
+func (n *Node) markDown(node string) {
+	n.mu.Lock()
+	n.downAt[node] = n.now()
+	n.mu.Unlock()
+}
+
+func (n *Node) clearDown(node string) {
+	n.mu.Lock()
+	delete(n.downAt, node)
+	n.mu.Unlock()
 }

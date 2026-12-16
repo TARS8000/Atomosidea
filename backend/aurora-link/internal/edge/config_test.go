@@ -248,3 +248,37 @@ func TestCLIRequestFilesAndStatusSummary(t *testing.T) {
 		t.Fatal("missing state accepted")
 	}
 }
+
+// AURORA_INTERNAL_CLIENTS（内部 API の接続元）と AURORA_PEER_MAX_BYTES_PER_SEC（相手ごとの帯域）。
+func TestConfigFromEnvInternalClientsAndPeerBytes(t *testing.T) {
+	env := func(kv ...string) func(string) string {
+		m := map[string]string{"AURORA_LINK_KEY": testKey}
+		for i := 0; i+1 < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return envFrom(m)
+	}
+	cfg, err := ConfigFromEnv(env())
+	if err != nil || len(cfg.InternalClients) != 0 || cfg.PeerMaxBytesPerSec != DefaultPeerMaxBytesPerSec {
+		t.Fatalf("defaults: %+v %v", cfg, err)
+	}
+	cfg, err = ConfigFromEnv(env("AURORA_INTERNAL_CLIENTS", "aurora-core, 172.30.0.0/16", "AURORA_PEER_MAX_BYTES_PER_SEC", "0"))
+	if err != nil || len(cfg.InternalClients) != 2 || cfg.PeerMaxBytesPerSec != -1 {
+		t.Fatalf("values: %+v %v", cfg, err)
+	}
+	cfg, err = ConfigFromEnv(env("AURORA_PEER_MAX_BYTES_PER_SEC", "1048576"))
+	if err != nil || cfg.PeerMaxBytesPerSec != 1<<20 {
+		t.Fatalf("1 MiB/s: %+v %v", cfg, err)
+	}
+	for _, kv := range [][2]string{
+		{"AURORA_INTERNAL_CLIENTS", "bad host!"},
+		{"AURORA_INTERNAL_CLIENTS", "10.0.0.0/33"},
+		{"AURORA_PEER_MAX_BYTES_PER_SEC", "-5"},
+		{"AURORA_PEER_MAX_BYTES_PER_SEC", "1000"},
+		{"AURORA_PEER_MAX_BYTES_PER_SEC", "x"},
+	} {
+		if _, err := ConfigFromEnv(env(kv[0], kv[1])); err == nil {
+			t.Errorf("%s=%q accepted", kv[0], kv[1])
+		}
+	}
+}

@@ -253,7 +253,7 @@ func DecodeKey32(s string) ([32]byte, error) {
 	return out, nil
 }
 
-// DecodeEdPub は標準 base64 の Ed25519 公開鍵を読む。
+// DecodeEdPub は標準 base64 の Ed25519 公開鍵を読む。小さな位数の点・正規でない表記（ValidEdPub）は誤り。
 func DecodeEdPub(s string) (ed25519.PublicKey, error) {
 	b, err := base64.StdEncoding.DecodeString(s)
 	if err != nil {
@@ -262,7 +262,64 @@ func DecodeEdPub(s string) (ed25519.PublicKey, error) {
 	if len(b) != ed25519.PublicKeySize {
 		return nil, errors.New("identity: ed25519 public key must be 32 bytes")
 	}
+	if !ValidEdPub(b) {
+		return nil, ErrWeakEdPub
+	}
 	return ed25519.PublicKey(b), nil
+}
+
+// ErrWeakEdPub は身元に使えない Ed25519 公開鍵（小さな位数の点か、正規でない表記）。
+var ErrWeakEdPub = errors.New("identity: weak or non-canonical ed25519 public key")
+
+// smallOrderY は位数が 8 以下の点（ねじれの部分群）の y 座標の表記（符号ビットを除く。libsodium の
+// blocklist と同じ）。y=0（位数 4）、y=1（単位元）、2 つの位数 8 の点、y=p-1（位数 2）と、
+// 正規でない表記 y=p（=0）・y=p+1（=1）。
+var smallOrderY = [][32]byte{
+	{},
+	{0x01},
+	{0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
+		0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05},
+	{0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
+		0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a},
+	edY(0xec), // p-1
+	edY(0xed), // p
+	edY(0xee), // p+1
+}
+
+// edY は 0x?? ff ff ... ff 7f（p 付近の y）の表記を作る。
+func edY(first byte) [32]byte {
+	var b [32]byte
+	for i := range b {
+		b[i] = 0xff
+	}
+	b[0] = first
+	b[31] = 0x7f
+	return b
+}
+
+// ValidEdPub は身元に使ってよい Ed25519 公開鍵の表記か：32 バイトで、y 座標が正規（p 未満）、
+// 小さな位数の点（とその符号ビット違い・正規でない表記）でないこと。
+// 小さな位数の鍵は、どの文にも通る署名を作れてしまう（招待・mTLS の鍵のピン留めで使わせない）。
+func ValidEdPub(pub []byte) bool {
+	if len(pub) != ed25519.PublicKeySize {
+		return false
+	}
+	var y [32]byte
+	copy(y[:], pub)
+	y[31] &= 0x7f // 符号ビットを除く
+	for _, bad := range smallOrderY {
+		if y == bad {
+			return false
+		}
+	}
+	// y < p = 2^255 - 19（リトルエンディアン。上から比べる）
+	p := edY(0xed)
+	for i := 31; i >= 0; i-- {
+		if y[i] != p[i] {
+			return y[i] < p[i]
+		}
+	}
+	return false // y == p
 }
 
 // TLSCertificate はトンネルの中の mTLS 用の自己署名証明書（Ed25519、CN=ノード ID）を作る。
@@ -298,6 +355,9 @@ func EdPubFromCert(cert *x509.Certificate) (ed25519.PublicKey, error) {
 	pub, ok := cert.PublicKey.(ed25519.PublicKey)
 	if !ok {
 		return nil, errors.New("identity: peer certificate is not ed25519")
+	}
+	if !ValidEdPub(pub) {
+		return nil, ErrWeakEdPub
 	}
 	return pub, nil
 }

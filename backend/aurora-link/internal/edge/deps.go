@@ -43,8 +43,11 @@ type watcher interface {
 	Score(nodeID string) float64
 	Reset(nodeID string)
 	Events(limit int) []monitor.Event
+	EventsSince(since uint64, limit int) []monitor.Event
 	AddReport(reporter, target, reason string) (distinctReporters int)
 	Reports(target string) map[string]string
+	RetractReport(reporter, target string)
+	ForgetReporter(reporter string)
 }
 
 // limiter は相手ごとの回数制限（*monitor.RateLimiter）。

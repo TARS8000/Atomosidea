@@ -104,6 +104,17 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	if cfg.MTU, err = strconv.Atoi(get("AURORA_MTU", strconv.Itoa(DefaultMTU))); err != nil {
 		return Config{}, fmt.Errorf("edge: AURORA_MTU: %w", err)
 	}
+	cfg.InternalClients = SplitEndpoints(getenv("AURORA_INTERNAL_CLIENTS"))
+	if v := strings.TrimSpace(getenv("AURORA_PEER_MAX_BYTES_PER_SEC")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return Config{}, errors.New("edge: AURORA_PEER_MAX_BYTES_PER_SEC must be a non-negative integer (0 = no limit)")
+		}
+		if n == 0 {
+			n = -1
+		}
+		cfg.PeerMaxBytesPerSec = n
+	}
 	switch v := strings.TrimSpace(getenv("AURORA_ALLOW_LOOPBACK_ENDPOINTS")); v {
 	case "", "0":
 	case "1":
@@ -190,6 +201,20 @@ func (c Config) normalized() (Config, error) {
 	}
 	if c.MTU == 0 {
 		c.MTU = DefaultMTU
+	}
+	if len(c.InternalClients) > maxInternalClients {
+		return Config{}, fmt.Errorf("edge: AURORA_INTERNAL_CLIENTS: at most %d entries", maxInternalClients)
+	}
+	for _, cl := range c.InternalClients {
+		if _, err := parseInternalClient(cl); err != nil {
+			return Config{}, fmt.Errorf("edge: AURORA_INTERNAL_CLIENTS: %w", err)
+		}
+	}
+	if c.PeerMaxBytesPerSec == 0 {
+		c.PeerMaxBytesPerSec = DefaultPeerMaxBytesPerSec
+	}
+	if c.PeerMaxBytesPerSec > 0 && c.PeerMaxBytesPerSec < minPeerBytesPerSec {
+		return Config{}, fmt.Errorf("edge: AURORA_PEER_MAX_BYTES_PER_SEC must be 0 or at least %d", minPeerBytesPerSec)
 	}
 	if c.MTU < minMTU || c.MTU > maxMTU {
 		return Config{}, fmt.Errorf("edge: AURORA_MTU must be %d-%d", minMTU, maxMTU)

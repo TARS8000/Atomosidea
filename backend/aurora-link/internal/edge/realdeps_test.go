@@ -77,9 +77,9 @@ func TestWithRealDependencies(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("playlist: %d", resp.StatusCode)
 	}
-	// B の core が細工した再生リストを返す → B の edge が止める（相手 A の点数にはしない）
+	// B の core が細工した再生リストを返す → B の edge が止めて「ない」（404）にする（相手 A の点数にはしない）
 	resp, _ = a.call("GET", "/internal/v1/fetch/"+b.id.NodeID+"/videos/abc0123456/hls/360p/playlist.m3u8", "", testKey)
-	if resp.StatusCode != 502 {
+	if resp.StatusCode != 404 {
 		t.Fatalf("bad core playlist: %d", resp.StatusCode)
 	}
 	if b.mon.Score(a.id.NodeID) != 0 {

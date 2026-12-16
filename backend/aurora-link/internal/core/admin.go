@@ -55,6 +55,7 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/aurora/admin/events", s.adminProxy(http.MethodGet, eventsTarget, false))
 	mux.HandleFunc("POST /api/aurora/admin/invite", s.adminProxy(http.MethodPost, fixed("/internal/v1/invite"), true))
 	mux.HandleFunc("POST /api/aurora/admin/peers", s.adminProxy(http.MethodPost, fixed("/internal/v1/peers"), true))
+	mux.HandleFunc("POST /api/aurora/admin/invite/inspect", s.adminProxy(http.MethodPost, fixed("/internal/v1/invites/inspect"), true))
 	mux.HandleFunc("PATCH /api/aurora/admin/peers/{node}", s.adminProxy(http.MethodPatch, peerTarget(""), true))
 	mux.HandleFunc("DELETE /api/aurora/admin/peers/{node}", s.adminProxy(http.MethodDelete, peerTarget(""), false))
 	mux.HandleFunc("POST /api/aurora/admin/peers/{node}/release", s.adminProxy(http.MethodPost, peerTarget("/release"), false))
@@ -70,7 +71,10 @@ type authError struct {
 }
 
 // requireAdmin は Authorization: Bearer <JWT> を /api/auth/me で確かめる（管理者で有効なときだけ通す）。
-// 通ったトークンは SHA-256 で 30 秒覚える。
+// 通ったトークンは SHA-256 で 30 秒覚える。断ったトークン（401・403）も 30 秒覚えて問い合わせ直さない。
+// 覚えていないトークンの問い合わせは接続元（X-Real-IP）ごとに毎秒 adminLookupIPRate 回、core 全体で毎秒
+// adminLookupRate 回まで（超えたら 429）。1 つの接続元がごみのトークンを送り続けても、ほかの接続元の管理者は
+// 確かめられる。管理者と確かめたことのあるトークン（12 時間）はこの上限に掛けない（攻撃中も管理者は締め出されない）。
 func (s *Server) requireAdmin(ctx context.Context, r *http.Request) *authError {
 	vals := r.Header.Values("Authorization")
 	if len(vals) == 0 {
@@ -85,23 +89,43 @@ func (s *Server) requireAdmin(ctx context.Context, r *http.Request) *authError {
 		return &authError{http.StatusUnauthorized, "unauthorized"}
 	}
 	key := sha256.Sum256([]byte(token))
-	if s.admins.ok(key) {
+	switch {
+	case s.admins.ok(key):
 		return nil
+	case s.unauth.ok(key):
+		return &authError{http.StatusUnauthorized, "unauthorized"}
+	case s.denied.ok(key):
+		return &authError{http.StatusForbidden, "forbidden"}
+	}
+	if !s.known.ok(key) && !s.allowLookup(r) {
+		return &authError{http.StatusTooManyRequests, "rate_limited"}
 	}
 	me, err := s.site.Me(ctx, "Bearer "+token)
 	switch {
 	case errors.Is(err, siteclient.ErrUnauthorized):
+		s.unauth.add(key)
 		return &authError{http.StatusUnauthorized, "unauthorized"}
 	case err != nil:
-		// 確かめられないときは通さない
+		// 確かめられないときは通さない（覚えない。サイトが戻ればすぐ通る）
 		s.log.Warn("admin check failed", "err", err.Error())
 		return &authError{http.StatusServiceUnavailable, "auth_unavailable"}
 	}
 	if !me.IsAdmin || me.Status != "active" {
+		s.denied.add(key)
 		return &authError{http.StatusForbidden, "forbidden"}
 	}
 	s.admins.add(key)
+	s.known.add(key)
 	return nil
+}
+
+// allowLookup は覚えていないトークンを /api/auth/me で確かめてよいか（接続元ごと、次に core 全体の回数）。
+// 接続元の枠で断ったときは全体の枠を減らさない（1 つの接続元が全体の枠を使い切れない）。
+func (s *Server) allowLookup(r *http.Request) bool {
+	if !s.ipLook.allow(clientKey(r)) {
+		return false
+	}
+	return s.lookups.allow()
 }
 
 // readAdminBody は本文（64 KiB まで、JSON のオブジェクトだけ、空なら {}）を読んで詰めた形にする。
@@ -143,6 +167,9 @@ func (s *Server) adminProxy(method string, target adminTarget, withBody bool) ht
 		ctx, cancel := context.WithTimeout(r.Context(), edgeAdminTimeout)
 		defer cancel()
 		if ae := s.requireAdmin(ctx, r); ae != nil {
+			if ae.code == http.StatusTooManyRequests {
+				w.Header().Set("Retry-After", "1")
+			}
 			writeError(w, ae.code, ae.msg)
 			return
 		}

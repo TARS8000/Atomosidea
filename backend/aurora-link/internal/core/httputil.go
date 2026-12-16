@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 
@@ -28,13 +29,17 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeRawJSON(w http.ResponseWriter, status int, b []byte) {
-	h := w.Header()
+	setJSONHeaders(w.Header(), len(b))
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+// setJSONHeaders は JSON の応答のヘッダーを付ける（n は本文のバイト数）。
+func setJSONHeaders(h http.Header, n int) {
 	h.Set("Content-Type", jsonContentType)
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Length", strconv.Itoa(len(b)))
-	w.WriteHeader(status)
-	_, _ = w.Write(b)
+	h.Set("Content-Length", strconv.Itoa(n))
 }
 
 // writeError は {"error":"<短い理由>"} を返す。
@@ -90,5 +95,16 @@ func sniffImage(b []byte) (ct string, ok bool) {
 	return hls.SniffImage(b)
 }
 
+// markupGuard は画像の残りの本文を、HTML・SVG の印（hls.HasMarkup）が無いか確かめながら読む io.Reader
+// （印があれば hls.ErrMarkup。streamBody が接続を切る）。prefix は確かめ済みの先頭（境目をまたぐ印のため）。
+func markupGuard(prefix []byte, rest io.Reader) io.Reader {
+	g := &hls.MarkupReader{R: rest}
+	g.S.Scan(prefix)
+	return g
+}
+
 // tsPrefixLen は TS の先頭を確かめるのに読む長さ。
 const tsPrefixLen = 188 * 3
+
+// imageSniffLen は画像の種類を確かめるのに読む長さ（edge と同じ）。
+const imageSniffLen = 512

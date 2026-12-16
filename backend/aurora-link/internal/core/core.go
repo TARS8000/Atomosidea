@@ -29,15 +29,14 @@ import (
 
 // Config は core の設定（cmd/aurora-core が環境変数から作る）。
 type Config struct {
-	Listen         string // AURORA_CORE_LISTEN（既定 ":8080"）
-	ExportListen   string // AURORA_EXPORT_LISTEN（既定 ":8081"）
-	EdgeURL        string // AURORA_EDGE_URL（既定 "http://aurora-edge:8080"）
-	InternalKey    string // AURORA_LINK_KEY
-	SiteURL        string // AURORA_SITE_URL（既定 "http://frontend:80"）
-	SiteHost       string // AURORA_SITE_HOST（既定 "localhost"）
-	DiscordWebhook string // ALERT_DISCORD_WEBHOOK_URL（空なら送らない）
-	Version        string
-	Logger         *slog.Logger
+	Listen       string // AURORA_CORE_LISTEN（既定 ":8080"）
+	ExportListen string // AURORA_EXPORT_LISTEN（既定 ":8081"）
+	EdgeURL      string // AURORA_EDGE_URL（既定 "http://aurora-edge:8080"）
+	InternalKey  string // AURORA_LINK_KEY
+	SiteURL      string // AURORA_SITE_URL（既定 "http://frontend:80"）
+	SiteHost     string // AURORA_SITE_HOST（既定 "localhost"）
+	Version      string
+	Logger       *slog.Logger
 }
 
 // MinKeyLength は AURORA_LINK_KEY の最短の長さ。
@@ -85,9 +84,19 @@ type Server struct {
 	edge     *edgeClient
 	site     *siteclient.Client
 	status   *statusCache
-	admins   *authCache
+	admins   *authCache   // 管理者と確かめたトークン（30 秒、確かめ直さない）
+	known    *authCache   // 管理者と確かめたことのあるトークン（12 時間、回数の上限に掛けない）
+	unauth   *authCache   // /api/auth/me が受け付けなかったトークン（30 秒）
+	denied   *authCache   // 管理者でない・有効でないトークン（30 秒）
+	lookups  *tokenBucket // 覚えていないトークンの確かめ（core 全体）
+	ipLook   *ipLimiter   // 同じ（接続元ごと）
+	jsonBuf  *byteGate    // 利用者向けの JSON を丸ごと読む枠（バイト）
+	plBuf    *byteGate    // 利用者向けの再生リストを丸ごと読む枠（バイト。JSON とは別）
+	lists    *listFlights // 集めた一覧の相手ごとの問い合わせ（同じものはまとめ、?q= なしだけ少し覚える。listBudget まで）
+	aggSlots gate         // 同時に動く集めた一覧（/api/aurora/videos）の数（aggregateSlots）
+	expBuf   gate
+	bufWait  time.Duration
 	public   *publicCache
-	notifier *notifier
 	now      func() time.Time
 }
 
@@ -118,15 +127,18 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.status = &statusCache{edge: edge, now: s.nowTime}
 	s.admins = newAuthCache(adminCacheMax, adminCacheTTL, s.nowTime)
+	s.known = newAuthCache(adminCacheMax, knownAdminTTL, s.nowTime)
+	s.unauth = newAuthCache(deniedCacheMax, deniedCacheTTL, s.nowTime)
+	s.denied = newAuthCache(deniedCacheMax, deniedCacheTTL, s.nowTime)
+	s.lookups = newTokenBucket(adminLookupRate, adminLookupBurst, s.nowTime)
+	s.ipLook = newIPLimiter(adminLookupIPRate, adminLookupIPBurst, adminLookupIPMax, s.nowTime)
+	s.jsonBuf = newByteGate(userJSONBudget)
+	s.plBuf = newByteGate(userPlaylistBudget)
+	s.lists = newListFlights(listBudget, s.nowTime)
+	s.aggSlots = newGate(aggregateSlots)
+	s.expBuf = newGate(exportBufSlots)
+	s.bufWait = bufWait
 	s.public = newPublicCache(publicCacheMax, s.nowTime)
-	if cfg.DiscordWebhook != "" {
-		if DiscordWebhookAllowed(cfg.DiscordWebhook) {
-			s.notifier = newNotifier(cfg.DiscordWebhook, s, cfg.Logger)
-		} else {
-			// URL は秘密を含むのでログに出さない
-			cfg.Logger.Warn("ALERT_DISCORD_WEBHOOK_URL is not a discord webhook url; notifications disabled")
-		}
-	}
 	return s, nil
 }
 
@@ -141,7 +153,7 @@ func Run(ctx context.Context, cfg Config) error {
 	return s.Run(ctx)
 }
 
-// Run は 2 つの待ち受けと Discord への知らせを動かし、ctx が終わったら止める。
+// Run は 2 つの待ち受けを動かし、ctx が終わったら止める。
 func (s *Server) Run(ctx context.Context) error {
 	pubLn, err := net.Listen("tcp", s.cfg.Listen)
 	if err != nil {
@@ -161,17 +173,8 @@ func (s *Server) Run(ctx context.Context) error {
 	errc := make(chan error, 2)
 	go func() { errc <- pubSrv.Serve(pubLn) }()
 	go func() { errc <- expSrv.Serve(expLn) }()
-	done := make(chan struct{})
-	if s.notifier != nil {
-		go func() {
-			defer close(done)
-			s.notifier.run(ctx)
-		}()
-	} else {
-		close(done)
-	}
 	s.log.Info("aurora-core started", "listen", s.cfg.Listen, "export_listen", s.cfg.ExportListen,
-		"version", s.cfg.Version, "discord", s.notifier != nil)
+		"version", s.cfg.Version)
 
 	var runErr error
 	select {
@@ -186,7 +189,6 @@ func (s *Server) Run(ctx context.Context) error {
 	defer scancel()
 	_ = pubSrv.Shutdown(sctx)
 	_ = expSrv.Shutdown(sctx)
-	<-done
 	s.log.Info("aurora-core stopped")
 	return runErr
 }
@@ -253,7 +255,7 @@ func parseServiceURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// stripURLError は *url.Error から URL を落とす（Webhook の URL などをログに出さない）。
+// stripURLError は *url.Error から URL を落とす（内部の URL をログや利用者への誤りに出さない）。
 func stripURLError(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) {

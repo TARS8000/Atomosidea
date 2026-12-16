@@ -5,8 +5,14 @@
 package protocol
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"time"
@@ -31,7 +37,7 @@ const (
 	MaxSignalBytes    = 16 << 10 // signals の本文
 	MaxPlaylistBytes  = 256 << 10
 	MaxSegmentBytes   = 64 << 20
-	MaxThumbnailBytes = 5 << 20
+	MaxThumbnailBytes = 5 << 20 // これより大きいサムネイルは共有しない（export は 404）
 	MaxListItems      = 100
 	MaxTitleRunes     = 200
 	MaxDescRunes      = 5000
@@ -40,6 +46,10 @@ const (
 	MaxReasonRunes    = 200
 	MaxReports        = 32
 	MaxVersionRunes   = 64
+
+	// MaxFutureSkew は動画の created_at が今より先でもよい幅。これより先の日付の項目は一覧から落とし
+	// （「すべての鯖」の並びの先頭を取らせない）、詳細では今の時刻に直す。
+	MaxFutureSkew = 24 * time.Hour
 
 	StatusOK        = "ok"
 	StatusIsolating = "isolating"
@@ -238,7 +248,19 @@ type Signal struct {
 	Reports []Report `json:"reports,omitempty"` // 送り手が最近隔離した相手
 }
 
-// Report は「送り手がこのノードを隔離した」という知らせ。
+// reportTagEncoding はノード ID と同じ字（小文字 base32、パディングなし）。
+var reportTagEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
+// ReportTag は心拍の reports に載せる対象の印：HMAC-SHA256(鍵 = 対象のノード ID, "aurora-link/report/v1\n" + 送り手のノード ID)
+// の先頭 20 バイトを小文字 base32 にした 32 文字（ノード ID と同じ形）。受け手は自分と自分の相手について
+// 同じ印を計算して照らし合わせるので、送り手の相手のうち受け手が知らないノードの ID は伝わらない。
+func ReportTag(target, sender string) string {
+	mac := hmac.New(sha256.New, []byte(target))
+	mac.Write([]byte("aurora-link/report/v1\n" + sender))
+	return reportTagEncoding.EncodeToString(mac.Sum(nil)[:20])
+}
+
+// Report は「送り手がこのノードを隔離した」という知らせ。NodeID は対象のノード ID か ReportTag の印。
 type Report struct {
 	NodeID string `json:"node_id"`
 	Reason string `json:"reason"`
@@ -281,10 +303,19 @@ func isBidiControl(r rune) bool {
 	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F || r == 0x061C
 }
 
-// Clean は Video を整え（文字列を SanitizeText）、形を確かめる。
+// nowFunc は今の時刻（試験で替える）。
+var nowFunc = time.Now
+
+// Clean は Video を整え（文字列を SanitizeText）、形を確かめる。created_at が MaxFutureSkew より先なら今の時刻に直す。
 func (v *Video) Clean() error {
+	_, err := v.clean(nowFunc())
+	return err
+}
+
+// clean は Clean の中身。future は created_at が now + MaxFutureSkew より先だった（今の時刻に直した）とき true。
+func (v *Video) clean(now time.Time) (future bool, err error) {
 	if !VideoIDRe.MatchString(v.ID) {
-		return errors.New("protocol: bad video id")
+		return false, errors.New("protocol: bad video id")
 	}
 	v.Title = SanitizeText(v.Title, MaxTitleRunes, false)
 	v.Description = SanitizeText(v.Description, MaxDescRunes, true)
@@ -293,31 +324,200 @@ func (v *Video) Clean() error {
 	}
 	t, err := time.Parse(time.RFC3339Nano, v.CreatedAt)
 	if err != nil {
-		return fmt.Errorf("protocol: bad created_at: %w", err)
+		return false, fmt.Errorf("protocol: bad created_at: %w", err)
+	}
+	if t.After(now.Add(MaxFutureSkew)) {
+		t, future = now, true
 	}
 	v.CreatedAt = t.UTC().Format(time.RFC3339)
-	return nil
+	return future, nil
 }
 
 // Clean は一覧の各項目を Clean し、件数の上限と ID の重複を確かめる。
+// created_at が MaxFutureSkew より先の項目は落とす（相手が自分の動画を並びの先頭に居座らせないように）。
 func (l *VideoList) Clean() error {
 	if len(l.Videos) > MaxListItems {
 		return errors.New("protocol: too many videos")
 	}
+	now := nowFunc()
 	seen := make(map[string]bool, len(l.Videos))
+	out := l.Videos[:0]
 	for i := range l.Videos {
-		if err := l.Videos[i].Clean(); err != nil {
+		v := l.Videos[i]
+		future, err := v.clean(now)
+		if err != nil {
 			return err
 		}
-		if seen[l.Videos[i].ID] {
+		if seen[v.ID] {
 			return errors.New("protocol: duplicate video id")
 		}
-		seen[l.Videos[i].ID] = true
+		seen[v.ID] = true
+		if future {
+			continue
+		}
+		out = append(out, v)
 	}
+	// 落とした分の後ろには Clean する前の文字列が残る（配列は使い回す）：消して、整えた中身だけを持つ
+	clear(l.Videos[len(out):])
+	l.Videos = out
 	if l.Videos == nil {
 		l.Videos = []Video{}
 	}
 	return nil
+}
+
+// DecodeVideoList は一覧の JSON を、配列の要素を 1 つずつ読みながら VideoList にする（Clean はしない）。
+// 要素がオブジェクトでないもの・MaxListItems を超えるものはその場で誤りにする（{"videos":[0,0,...]} の
+// ような本文で、検査の前に大量のメモリを確保させない）。"videos" 以外の項目は読み飛ばす。
+func DecodeVideoList(body []byte) (VideoList, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return VideoList{}, errors.New("protocol: video list is not an object")
+	}
+	var l VideoList
+	found := false
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return VideoList{}, errors.New("protocol: bad json")
+		}
+		k, _ := t.(string)
+		if k != "videos" {
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return VideoList{}, errors.New("protocol: bad json")
+			}
+			continue
+		}
+		if found {
+			return VideoList{}, errors.New("protocol: duplicate videos")
+		}
+		found = true
+		vs, err := decodeObjects[Video](dec, MaxListItems, "videos")
+		if err != nil {
+			return VideoList{}, err
+		}
+		l.Videos = vs
+	}
+	if err := endObject(dec); err != nil {
+		return VideoList{}, err
+	}
+	if l.Videos == nil {
+		l.Videos = []Video{}
+	}
+	return l, nil
+}
+
+// DecodeSignal は signals の本文を読む（reports は 1 つずつ読み、MaxReports を超えたらその場で誤り）。
+func DecodeSignal(body []byte) (Signal, error) {
+	var raw struct {
+		Type    string          `json:"type"`
+		NodeID  string          `json:"node_id"`
+		Status  string          `json:"status"`
+		Reason  string          `json:"reason"`
+		Version string          `json:"version"`
+		Time    int64           `json:"time"`
+		Reports json.RawMessage `json:"reports"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return Signal{}, errors.New("protocol: bad json")
+	}
+	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time}
+	if r := bytes.TrimSpace(raw.Reports); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
+		dec := json.NewDecoder(bytes.NewReader(r))
+		reps, err := decodeObjects[Report](dec, MaxReports, "reports")
+		if err != nil {
+			return Signal{}, err
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			return Signal{}, errors.New("protocol: bad json")
+		}
+		s.Reports = reps
+	}
+	return s, nil
+}
+
+// decodeObjects は dec の次の値（オブジェクトの配列）を 1 つずつ読む。max を超えるか、オブジェクトでない
+// 要素があればその場で誤り。
+func decodeObjects[T any](dec *json.Decoder, max int, what string) ([]T, error) {
+	t, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("protocol: bad json")
+	}
+	if t == nil {
+		return nil, nil
+	}
+	if t != json.Delim('[') {
+		return nil, fmt.Errorf("protocol: %s is not an array", what)
+	}
+	out := []T{}
+	for dec.More() {
+		if len(out) >= max {
+			return nil, fmt.Errorf("protocol: too many %s", what)
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, errors.New("protocol: bad json")
+		}
+		if len(raw) == 0 || raw[0] != '{' {
+			return nil, fmt.Errorf("protocol: %s item is not an object", what)
+		}
+		var v T
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, errors.New("protocol: bad json")
+		}
+		out = append(out, v)
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim(']') {
+		return nil, errors.New("protocol: bad json")
+	}
+	return out, nil
+}
+
+// endObject はオブジェクトの終わりと、その後ろに何もないことを確かめる。
+func endObject(dec *json.Decoder) error {
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return errors.New("protocol: bad json")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("protocol: trailing data")
+	}
+	return nil
+}
+
+// MarshalVideoList は一覧を JSON にし、max バイトを超えるなら後ろの項目から落として収める
+// （json.Marshal と同じ形。説明に "&" "<" ">" が多いと 1 文字が 6 バイトになり、100 件で 1 MiB を超えうる）。
+// dropped は落とした件数。
+func MarshalVideoList(l VideoList, max int) (out []byte, dropped int, err error) {
+	const head, tail = `{"videos":[`, `]}`
+	items := make([][]byte, 0, len(l.Videos))
+	size := len(head) + len(tail)
+	for i := range l.Videos {
+		b, err := json.Marshal(l.Videos[i])
+		if err != nil {
+			return nil, 0, err
+		}
+		add := len(b)
+		if len(items) > 0 {
+			add++ // ","
+		}
+		if size+add > max {
+			dropped = len(l.Videos) - i
+			break
+		}
+		size += add
+		items = append(items, b)
+	}
+	buf := make([]byte, 0, size)
+	buf = append(buf, head...)
+	for i, b := range items {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, b...)
+	}
+	buf = append(buf, tail...)
+	return buf, dropped, nil
 }
 
 // Clean は Hello を整え、形を確かめる。

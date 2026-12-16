@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -554,17 +555,131 @@ func CheckTSPrefix(b []byte) error {
 }
 
 // SniffImage は画像の先頭のバイトから種類を決める（JPEG・PNG・WebP・GIF だけ）。
-// SVG・HTML などは ok=false。
+// SVG・HTML などは ok=false。マジックの後ろの形も見る（PNG は最初のチャンクが IHDR、JPEG は SOI の次が
+// マーカー、GIF は論理画面の記述子まで、WebP は VP8 / VP8L / VP8X のチャンク）。先頭に HTML・SVG の印
+// （HasMarkup）があれば、画像のマジックで始まっていても通さない（画像と HTML の両方として読める
+// 「ポリグロット」）。本文の残りは MarkupScanner・MarkupReader で流しながら確かめる。
 func SniffImage(b []byte) (contentType string, ok bool) {
+	var ct string
 	switch {
-	case len(b) >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF:
-		return "image/jpeg", true
-	case bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n")):
-		return "image/png", true
-	case bytes.HasPrefix(b, []byte("GIF87a")) || bytes.HasPrefix(b, []byte("GIF89a")):
-		return "image/gif", true
-	case len(b) >= 12 && bytes.Equal(b[0:4], []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WEBP")):
-		return "image/webp", true
+	case len(b) >= 4 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF && jpegMarker(b[3]):
+		ct = "image/jpeg"
+	case len(b) >= 16 && bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n")) && bytes.Equal(b[8:16], []byte("\x00\x00\x00\x0dIHDR")):
+		ct = "image/png"
+	case len(b) >= 10 && (bytes.HasPrefix(b, []byte("GIF87a")) || bytes.HasPrefix(b, []byte("GIF89a"))):
+		ct = "image/gif"
+	case len(b) >= 16 && bytes.Equal(b[0:4], []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WEBP")) &&
+		(bytes.Equal(b[12:16], []byte("VP8 ")) || bytes.Equal(b[12:16], []byte("VP8L")) || bytes.Equal(b[12:16], []byte("VP8X"))):
+		ct = "image/webp"
+	default:
+		return "", false
 	}
-	return "", false
+	if HasMarkup(b) {
+		return "", false
+	}
+	return ct, true
+}
+
+// jpegMarker は SOI（FF D8）の次の FF の後ろに来てよいマーカーか（APPn・DQT・DHT・SOFn・DRI・COM）。
+func jpegMarker(m byte) bool {
+	return (m >= 0xE0 && m <= 0xEF) || (m >= 0xC0 && m <= 0xCF && m != 0xC8) || m == 0xDB || m == 0xDD || m == 0xFE
+}
+
+// markupTokens は画像の中にあってはならない HTML・SVG・スクリプトの印（大文字・小文字は区別しない）。
+// 圧縮された画像のデータに偶然現れにくい長さのものだけ（5 MiB の画像で偶然現れる見込みは 1 万分の 1 程度より小さい）。
+var markupTokens = [][]byte{
+	[]byte("<script"),
+	[]byte("<!doctype"),
+	[]byte("<html"),
+	[]byte("<iframe"),
+	[]byte("<object"),
+	[]byte("<embed "),
+	[]byte("<svg "),
+	[]byte("<svg>"),
+	[]byte("<body"),
+	[]byte("javascript:"),
+}
+
+// maxMarkupToken は markupTokens のいちばん長いものの長さ。
+const maxMarkupToken = len("javascript:")
+
+// HasMarkup は b に HTML・SVG・スクリプトの印（markupTokens、大文字・小文字は区別しない）があるか。
+func HasMarkup(b []byte) bool {
+	for i := range b {
+		c := b[i]
+		if c != '<' && c != 'j' && c != 'J' {
+			continue
+		}
+		for _, t := range markupTokens {
+			if hasFoldPrefix(b[i:], t) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasFoldPrefix は b が t（小文字）で始まるか（ASCII の大文字・小文字は区別しない）。
+func hasFoldPrefix(b, t []byte) bool {
+	if len(b) < len(t) {
+		return false
+	}
+	for k, c := range t {
+		x := b[k]
+		if 'A' <= x && x <= 'Z' {
+			x += 'a' - 'A'
+		}
+		if x != c {
+			return false
+		}
+	}
+	return true
+}
+
+// MarkupScanner は流れてくる画像の本文に HTML・SVG・スクリプトの印（HasMarkup）が無いかを、チャンクの境目を
+// またいでも確かめる。ゼロ値で使える（先頭を SniffImage で確かめた本文なら、その先頭も Scan に渡してから残りを渡す）。
+type MarkupScanner struct {
+	tail []byte // これまでの最後の maxMarkupToken-1 バイト
+}
+
+// Scan は p を読み、境目をまたぐものも含めて印があれば true を返す。
+func (s *MarkupScanner) Scan(p []byte) bool {
+	if len(p) == 0 {
+		return false
+	}
+	if len(s.tail) > 0 {
+		// 前の残りと p の先頭をつないだところ（境目をまたぐ印）
+		n := min(len(p), maxMarkupToken-1)
+		joined := make([]byte, 0, len(s.tail)+n)
+		joined = append(append(joined, s.tail...), p[:n]...)
+		if HasMarkup(joined) {
+			return true
+		}
+	}
+	if HasMarkup(p) {
+		return true
+	}
+	t := append(s.tail, p[max(0, len(p)-(maxMarkupToken-1)):]...)
+	if len(t) > maxMarkupToken-1 {
+		t = t[len(t)-(maxMarkupToken-1):]
+	}
+	s.tail = append([]byte(nil), t...)
+	return false
+}
+
+// ErrMarkup は画像の本文に HTML・SVG・スクリプトの印があったときの誤り（MarkupReader。errors.Is で ErrInvalid でもある）。
+var ErrMarkup = fmt.Errorf("%w: markup in image", ErrInvalid)
+
+// MarkupReader は R を読みながら S で確かめる（印があれば ErrMarkup を返し、その分は渡さない）。
+type MarkupReader struct {
+	R io.Reader
+	S MarkupScanner
+}
+
+func (m *MarkupReader) Read(p []byte) (int, error) {
+	n, err := m.R.Read(p)
+	if n > 0 && m.S.Scan(p[:n]) {
+		return 0, ErrMarkup
+	}
+	return n, err
 }

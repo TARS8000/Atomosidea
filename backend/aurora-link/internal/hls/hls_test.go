@@ -9,6 +9,7 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -600,7 +601,9 @@ func TestSniffImage(t *testing.T) {
 		{"gif89a", encodeImage(t, "gif"), "image/gif"},
 		{"gif87a", []byte("GIF87a\x01\x00\x01\x00"), "image/gif"},
 		{"webp", webp, "image/webp"},
-		{"jpeg minimal", []byte{0xFF, 0xD8, 0xFF}, "image/jpeg"},
+		{"jpeg minimal", []byte{0xFF, 0xD8, 0xFF, 0xE0}, "image/jpeg"},
+		{"png header only", []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"), "image/png"},
+		{"webp lossless", append([]byte("RIFF\x24\x00\x00\x00WEBPVP8L"), make([]byte, 32)...), "image/webp"},
 	}
 	for _, tc := range ok {
 		ct, good := SniffImage(tc.b)
@@ -627,11 +630,56 @@ func TestSniffImage(t *testing.T) {
 		"ico":           {0x00, 0x00, 0x01, 0x00},
 		"text":          []byte("hello"),
 		"json":          []byte(`{"a":1}`),
+		// 画像のマジックで始まるが、形が違う・HTML などの印がある（画像と HTML の両方として読める）
+		"jpeg 3 bytes":       {0xFF, 0xD8, 0xFF},
+		"jpeg no marker":     []byte("\xFF\xD8\xFF<html>"),
+		"png no ihdr":        []byte("\x89PNG\r\n\x1a\n<html><script>alert(1)</script></html>"),
+		"png+html polyglot":  append(encodeImage(t, "png")[:33:33], []byte("\x00\x00\x00\x30tEXtComment\x00<HTML><Script>alert(document.cookie)</script>")...),
+		"jpeg+svg polyglot":  append(encodeImage(t, "jpeg")[:20:20], []byte("<svg onload=alert(1)>")...),
+		"gif+js polyglot":    []byte("GIF89a\x01\x00\x01\x00\x00\x00\x00/*JavaScript:alert(1)*/"),
+		"gif short":          []byte("GIF89a\x01\x00"),
+		"webp unknown chunk": append([]byte("RIFF\x24\x00\x00\x00WEBPXXXX"), make([]byte, 32)...),
 	}
 	for name, b := range bad {
 		if ct, good := SniffImage(b); good || ct != "" {
 			t.Errorf("%s: got %q %v", name, ct, good)
 		}
+	}
+}
+
+func TestMarkupScanner(t *testing.T) {
+	img := encodeImage(t, "png")
+	// 印がチャンクの境目をまたいでも見つける（1 バイトずつ・いくつかの大きさに分けて・まとめて）
+	body := append(append([]byte{}, img...), []byte("....<sCrIpT>alert(1)</script>")...)
+	for _, chunk := range []int{1, 3, 7, 10, 11, 64, len(body)} {
+		var s MarkupScanner
+		found := false
+		for off := 0; off < len(body) && !found; off += chunk {
+			found = s.Scan(body[off:min(off+chunk, len(body))])
+		}
+		if !found {
+			t.Errorf("chunk %d: markup not found", chunk)
+		}
+	}
+	// 本物の画像（PNG・JPEG・GIF）には印が無い
+	for _, kind := range []string{"png", "jpeg", "gif"} {
+		b := encodeImage(t, kind)
+		var s MarkupScanner
+		for off := 0; off < len(b); off += 5 {
+			if s.Scan(b[off:min(off+5, len(b))]) {
+				t.Errorf("%s: false positive at %d", kind, off)
+				break
+			}
+		}
+	}
+	// MarkupReader は印を見たら ErrMarkup（ErrInvalid でもある）
+	r := &MarkupReader{R: bytes.NewReader(append(make([]byte, 100000), []byte("<iframe src=x>")...))}
+	if _, err := io.Copy(io.Discard, r); !errors.Is(err, ErrMarkup) || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("MarkupReader: %v", err)
+	}
+	r = &MarkupReader{R: bytes.NewReader(img)}
+	if n, err := io.Copy(io.Discard, r); err != nil || n != int64(len(img)) {
+		t.Fatalf("MarkupReader on a real PNG: %d %v", n, err)
 	}
 }
 

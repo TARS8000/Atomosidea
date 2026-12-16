@@ -144,6 +144,12 @@ func (s *Server) publicVideo(ctx context.Context, id string, useCache bool) (sit
 			return e.video, nil
 		}
 	}
+	// 詳細の JSON（2 MiB まで）を丸ごと読むので、同時の数に上限がある（覚えているものは要らない）
+	release, ok := s.expBuf.acquire(ctx, s.bufWait)
+	if !ok {
+		return siteclient.SiteVideo{}, errBusy
+	}
+	defer release()
 	v, err := s.site.PublicVideo(ctx, id)
 	switch {
 	case err == nil:

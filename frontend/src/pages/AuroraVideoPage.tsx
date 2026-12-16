@@ -18,12 +18,13 @@ import {
 } from '@mui/material';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import HubIcon from '@mui/icons-material/Hub';
-import Hls from 'hls.js';
+import Hls, { FetchLoader } from 'hls.js';
 import {
   AuroraVideo,
   NOT_IN_USE_TEXT,
   auroraApi,
   auroraErrorText,
+  auroraHlsFetchSetup,
   auroraPlaylistUrl,
   formatDate,
   formatNodeId,
@@ -32,6 +33,13 @@ import {
   isNodeId,
   isVideoId,
 } from '../api/aurora';
+
+// hls.js の FetchLoader が使えるか（fetch・ReadableStream・AbortController）
+const canFetch = (): boolean =>
+  typeof self.fetch === 'function' &&
+  typeof self.AbortController === 'function' &&
+  typeof self.ReadableStream === 'function' &&
+  typeof self.Request === 'function';
 
 // 再生の誤りを文にする（HTTP のステータスが分かるときはそれに合わせる）
 const playErrorText = (code: number): string => {
@@ -114,9 +122,20 @@ const AuroraVideoPage = () => {
       const vId = video.id;
       const hls = new Hls({
         debug: false,
+        // この鯖の HLS に無い機能は切っておく（相手の鯖が書いた再生リストで、別の URL・別の再生器を開かせない）
+        enableInterstitialPlayback: false,
+        enableDateRangeMetadataCues: false,
+        enableEmsgMetadataCues: false,
+        enableID3MetadataCues: false,
+        enableWebVTT: false,
+        enableIMSC1: false,
+        // 読み込みは fetch で、ログインの情報（Authorization ヘッダー・Cookie）を付けずに、同じオリジンにだけ行う。
         // 再生リストに書かれた URL のうち、この動画の HLS の決まった形だけを読む（ほかは読まずに誤りにする）
-        xhrSetup: (_xhr, url) => {
+        ...(canFetch() ? { loader: FetchLoader, fetchSetup: auroraHlsFetchSetup(vNode, vId) } : {}),
+        // fetch が使えない古いブラウザーだけ XHR（同じオリジンなので Cookie は送られるが、Authorization ヘッダーは付けない）
+        xhrSetup: (xhr, url) => {
           if (!isAllowedHlsUrl(url, vNode, vId)) throw new Error('blocked url');
+          xhr.withCredentials = false;
         },
       });
       hlsRef.current = hls;
@@ -159,7 +178,8 @@ const AuroraVideoPage = () => {
       };
     }
     if (el.canPlayType('application/vnd.apple.mpegurl')) {
-      // Safari など HLS をそのまま再生できるブラウザ（画質の選択は出ない）
+      // Safari など HLS をそのまま再生できるブラウザ（画質の選択は出ない）。
+      // ブラウザーが自分で読むので、同じオリジンの Cookie は送られる（Authorization ヘッダーは付かない）
       el.src = src;
       return () => {
         el.removeAttribute('src');

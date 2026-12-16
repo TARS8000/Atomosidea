@@ -1,6 +1,7 @@
 package siteclient
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -335,5 +336,28 @@ func TestStripURLError(t *testing.T) {
 	_, err := c.ListPublic(context.Background(), "secret-ish")
 	if err == nil || strings.Contains(err.Error(), "127.0.0.1:1/api") || strings.Contains(fmt.Sprint(err), "secret-ish") {
 		t.Fatalf("error should not contain the url: %v", err)
+	}
+}
+
+// 長さが分かっていれば 1 回だけ領域を取り、言った長さ・上限と違えば誤り。
+func TestReadCappedLen(t *testing.T) {
+	data := []byte("0123456789")
+	if b, err := ReadCappedLen(bytes.NewReader(data), 10, 10); err != nil || string(b) != "0123456789" || cap(b) != 10 {
+		t.Fatalf("exact: %q %v cap=%d", b, err, cap(b))
+	}
+	if _, err := ReadCappedLen(bytes.NewReader(data), 9, 10); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("declared over max: %v", err)
+	}
+	if _, err := ReadCappedLen(bytes.NewReader(data), 100, 5); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("more than declared: %v", err)
+	}
+	if _, err := ReadCappedLen(bytes.NewReader(data), 100, 20); err == nil {
+		t.Fatal("shorter than declared accepted")
+	}
+	if b, err := ReadCappedLen(bytes.NewReader(data), 10, -1); err != nil || len(b) != 10 {
+		t.Fatalf("unknown length: %v", err)
+	}
+	if _, err := ReadCappedLen(bytes.NewReader(data), 9, -1); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("unknown length over max: %v", err)
 	}
 }

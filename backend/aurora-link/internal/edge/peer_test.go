@@ -98,11 +98,14 @@ func TestProxyToCoreBuildsFreshRequestsAndCleansResponses(t *testing.T) {
 		t.Fatalf("core got forwarded headers %v", r.Header)
 	}
 
-	// core が 500 → 相手には 502（相手の点数にはしない）
+	// core が 500 → B は A に 503 unavailable（この鯖の不調。A はそれを 503 busy として返し、点数にしない）
 	b.core.set(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "boom", 500) })
 	resp, _ = a.call("GET", "/internal/v1/fetch/"+b.id.NodeID+"/videos/abc0123456", "", testKey)
-	if resp.StatusCode != http.StatusBadGateway {
+	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("core 500: A got %d", resp.StatusCode)
+	}
+	if a.fmon.has(b.id.NodeID, monitor.KindBadStatus) {
+		t.Fatal("A scored B for B's core error")
 	}
 	if len(b.fmon.kinds(a.id.NodeID)) != 0 {
 		t.Fatalf("A scored at B: %v", b.fmon.kinds(a.id.NodeID))
@@ -235,7 +238,7 @@ func TestSignals(t *testing.T) {
 	b.n.mu.Lock()
 	recv := b.n.rt[a.id.NodeID]
 	b.n.mu.Unlock()
-	if recv == nil || recv.lastHBRecv.IsZero() || recv.remoteStatus != "ok" || recv.remoteVersion != "test-1" {
+	if recv == nil || recv.lastHBRecv.IsZero() || recv.remoteStatus != "ok" || recv.remoteVersion != "test" {
 		t.Fatalf("B did not record heartbeat: %+v", recv)
 	}
 	a.n.mu.Lock()
@@ -410,12 +413,21 @@ func TestOwnReportsAndHeartbeatBody(t *testing.T) {
 	ev := newEvilPeer(t, fn, nil)
 	a.addPeer(peerRecord(ev.id, "E"))
 	now := a.clock.Now().Unix()
-	for i, reason := range []string{"点数 120（traversal）", "3" + reasonReportsSuffix, reasonPeerIsolatingPrefix + "x"} {
+	var traversal string
+	for i, reason := range []string{"点数 120（traversal）", "3" + reasonReportsSuffix, reasonPeerIsolatingPrefix + "x", "点数 100（bad_status）", "点数 100（rate_limited）"} {
 		id, _ := identity.Generate()
 		p := peerRecord(id, fmt.Sprint("Q", i))
-		p.Quarantined, p.QuarantineReason, p.QuarantinedAt = true, reason, now-10
+		p.Quarantined, p.QuarantineReason, p.QuarantinedAt, p.VerifiedAt = true, reason, now-10, 1
 		a.addPeer(p)
+		if i == 0 {
+			traversal = id.NodeID
+		}
 	}
+	// 一度もつながっていない相手（WireGuard の鍵が他人のものかもしれない）は知らせない
+	squat, _ := identity.Generate()
+	sp := peerRecord(squat, "SQUAT")
+	sp.Quarantined, sp.QuarantineReason, sp.QuarantinedAt, sp.QuarantineKind = true, "点数 1000（identity_mismatch）", now-5, "identity_mismatch"
+	a.addPeer(sp)
 	old, _ := identity.Generate()
 	p := peerRecord(old, "OLD")
 	p.Quarantined, p.QuarantineReason, p.QuarantinedAt = true, "点数 500（x）", now-25*3600
@@ -428,10 +440,11 @@ func TestOwnReportsAndHeartbeatBody(t *testing.T) {
 		w.WriteHeader(204)
 	})
 	a.n.sendHeartbeats(t.Context())
-	if got.Type != "heartbeat" || got.NodeID != a.id.NodeID || got.Status != "ok" || got.Version != "test-1" {
+	if got.Type != "heartbeat" || got.NodeID != a.id.NodeID || got.Status != "ok" || got.Version != "test" {
 		t.Fatalf("heartbeat %+v", got)
 	}
-	if len(got.Reports) != 1 || got.Reports[0].Reason != "点数 120（traversal）" {
+	// 載るのは強い兆候（traversal）で隔離したものだけ。対象は印で、理由は決まった形
+	if len(got.Reports) != 1 || got.Reports[0].Reason != "点数（traversal）" || got.Reports[0].NodeID != protocol.ReportTag(traversal, a.id.NodeID) {
 		t.Fatalf("reports %+v", got.Reports)
 	}
 }

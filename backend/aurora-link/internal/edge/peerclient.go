@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"aurora-link/internal/identity"
+	"aurora-link/internal/monitor"
 	"aurora-link/internal/protocol"
 	"aurora-link/internal/store"
 )
@@ -97,11 +98,12 @@ func (n *Node) clientFor(p store.Peer) (*http.Client, error) {
 			}
 			return tc, nil
 		},
-		TLSNextProto:           map[string]func(string, *tls.Conn) http.RoundTripper{}, // HTTP/2 を使わない
-		ForceAttemptHTTP2:      false,
-		DisableCompression:     true,
-		MaxIdleConns:           4,
-		MaxIdleConnsPerHost:    4,
+		TLSNextProto:       map[string]func(string, *tls.Conn) http.RoundTripper{}, // HTTP/2 を使わない
+		ForceAttemptHTTP2:  false,
+		DisableCompression: true,
+		// 接続を使い回す（相手は接続の作り方の回数を数える）
+		MaxIdleConns:           peerMaxConnsPerHost,
+		MaxIdleConnsPerHost:    peerMaxConnsPerHost,
 		MaxConnsPerHost:        peerMaxConnsPerHost,
 		IdleConnTimeout:        60 * time.Second,
 		ResponseHeaderTimeout:  peerHeaderTimeout,
@@ -197,7 +199,7 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 		Type:    protocol.SignalHeartbeat,
 		NodeID:  n.id.NodeID,
 		Status:  protocol.StatusOK,
-		Version: n.cfg.Version,
+		Version: peerVersion(n.cfg.Version),
 		Time:    n.now().Unix(),
 		Reports: n.ownReports(snap),
 	}
@@ -233,21 +235,56 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 	wg.Wait()
 }
 
+// reportableKinds は心拍の reports に載せる（ほかの鯖に知らせる）隔離のきっかけ。正しい鯖では起こらない、
+// はっきりした不正の兆候だけ。相手の鯖の不調・混雑（bad_status・rate_limited）、読めない依頼、ほかの鯖の知らせ、
+// 相手の孤立による隔離は載せない（1 つの鯖の不調が鯖から鯖へ広がらないように）。
+var reportableKinds = map[string]bool{
+	string(monitor.KindTraversal):        true,
+	string(monitor.KindUnknownPath):      true,
+	string(monitor.KindBadMethod):        true,
+	string(monitor.KindOversizeReq):      true,
+	string(monitor.KindBadSignal):        true,
+	string(monitor.KindIdentityMismatch): true,
+	string(monitor.KindInvalidResponse):  true,
+	string(monitor.KindOversizeResp):     true,
+}
+
+// quarantineKindOf は隔離のきっかけの種類（古い state.json では理由の文から読む）。
+func quarantineKindOf(p store.Peer) string {
+	if p.QuarantineKind != "" {
+		return p.QuarantineKind
+	}
+	switch r := p.QuarantineReason; {
+	case strings.HasSuffix(r, reasonReportsSuffix):
+		return kindReport
+	case strings.HasPrefix(r, reasonPeerIsolatingPrefix):
+		return kindIsolating
+	case strings.HasPrefix(r, "点数 "):
+		if i := strings.LastIndex(r, "（"); i >= 0 {
+			return strings.TrimSuffix(r[i+len("（"):], "）")
+		}
+	}
+	return ""
+}
+
 // ownReports は心拍に載せる「24 時間以内にこちらが隔離した相手」（新しい順、最大 32 件）。
-// ほかの鯖の知らせで隔離したもの・相手の孤立で隔離したものは載せない（知らせが鯖から鯖へ増幅されないように）。
+// 載せるのは reportableKinds で隔離した、一度は鍵のピン留めの mTLS が通った相手だけ（WireGuard の鍵を
+// 他人のものにした招待の相手は、鍵の食い違いで隔離しても知らせない）。対象は ReportTag の印で送り、
+// 理由は決まった形（「点数 N（種類）」）だけ。
 func (n *Node) ownReports(snap store.State) []protocol.Report {
 	since := n.now().Add(-reportWindow).Unix()
 	var out []protocol.Report
 	for _, p := range snap.Peers {
-		if !p.Quarantined || p.QuarantinedAt < since {
+		if !p.Quarantined || p.QuarantinedAt < since || p.VerifiedAt == 0 {
 			continue
 		}
-		if strings.HasSuffix(p.QuarantineReason, reasonReportsSuffix) || strings.HasPrefix(p.QuarantineReason, reasonPeerIsolatingPrefix) {
+		kind := quarantineKindOf(p)
+		if !reportableKinds[kind] {
 			continue
 		}
 		out = append(out, protocol.Report{
-			NodeID: p.NodeID,
-			Reason: protocol.SanitizeText(p.QuarantineReason, protocol.MaxReasonRunes, false),
+			NodeID: protocol.ReportTag(p.NodeID, n.id.NodeID),
+			Reason: "点数（" + kind + "）",
 			At:     p.QuarantinedAt,
 		})
 	}
@@ -258,14 +295,30 @@ func (n *Node) ownReports(snap store.State) []protocol.Report {
 	return out
 }
 
+// peerVersion は相手に見せる版（"1.4.2-abc" → "1.4"。細かい版で狙われないように）。
+func peerVersion(v string) string {
+	if i := strings.IndexAny(v, "-+ "); i >= 0 {
+		v = v[:i]
+	}
+	if parts := strings.SplitN(v, ".", 3); len(parts) > 2 {
+		v = parts[0] + "." + parts[1]
+	}
+	if v == "" {
+		v = "dev"
+	}
+	return v
+}
+
 // broadcastIsolating は有効な相手全員に「孤立します」を送る（並行、各 isolatingTimeout まで）。
-func (n *Node) broadcastIsolating(snap store.State, reason string) {
+// 理由は入口の種類（admin・cli・tripwire:<名前>）だけを送り、自由な文（トリップワイヤーの接続元の
+// アドレス・パスなど）はこの鯖の記録にだけ残す。
+func (n *Node) broadcastIsolating(snap store.State, source string) {
 	sig := protocol.Signal{
 		Type:    protocol.SignalIsolating,
 		NodeID:  n.id.NodeID,
 		Status:  protocol.StatusIsolating,
-		Reason:  protocol.SanitizeText(reason, protocol.MaxReasonRunes, false),
-		Version: n.cfg.Version,
+		Reason:  protocol.SanitizeText("孤立化（"+source+"）", protocol.MaxReasonRunes, false),
+		Version: peerVersion(n.cfg.Version),
 		Time:    n.now().Unix(),
 	}
 	body, err := json.Marshal(sig)

@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 
@@ -64,13 +63,13 @@ func (s *Server) ExportHandler() http.Handler {
 // writeSiteError はこの鯖の API の誤りを edge への応答にする。
 // nginx の回数・同時の数の上限（429）と 503 は「混んでいる」（503 busy）にし、ほかは 502。
 func writeSiteError(w http.ResponseWriter, err error) {
-	if errors.Is(err, siteclient.ErrNotFound) {
+	// 上限より大きい中身（5 MiB を超えるサムネイルなど）は相手に出さない。502 にすると相手が何度も取りに来るので 404
+	if errors.Is(err, siteclient.ErrNotFound) || errors.Is(err, siteclient.ErrTooLarge) {
 		writeError(w, http.StatusNotFound, "not_found")
 		return
 	}
-	if siteBusy(err) {
-		w.Header().Set("Retry-After", "5")
-		writeError(w, http.StatusServiceUnavailable, "busy")
+	if siteBusy(err) || errors.Is(err, errBusy) {
+		exportBusy(w)
 		return
 	}
 	writeError(w, http.StatusBadGateway, "site_unavailable")
@@ -82,12 +81,24 @@ func siteBusy(err error) bool {
 	return errors.As(err, &se) && (se.Code == http.StatusTooManyRequests || se.Code == http.StatusServiceUnavailable)
 }
 
+// exportBusy は丸ごと読む枠が空かないとき（503 busy。相手の edge は点数にしない）。
+func exportBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	writeError(w, http.StatusServiceUnavailable, "busy")
+}
+
 func (s *Server) exportList(w http.ResponseWriter, r *http.Request) {
 	q, ok := queryParam(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "query_too_long")
 		return
 	}
+	release, ok := s.expBuf.acquire(r.Context(), s.bufWait)
+	if !ok {
+		exportBusy(w)
+		return
+	}
+	defer release()
 	vs, err := s.site.ListPublic(r.Context(), q)
 	if err != nil {
 		writeSiteError(w, err)
@@ -125,26 +136,28 @@ func (s *Server) exportThumbnail(w http.ResponseWriter, r *http.Request, route p
 		notFound(w, r)
 		return
 	}
-	body, _, err := s.site.OpenThumbnail(r.Context(), sv.ThumbnailPath)
+	body, size, err := s.site.OpenThumbnail(r.Context(), sv.ThumbnailPath)
 	if err != nil {
 		writeSiteError(w, err)
 		return
 	}
 	defer body.Close()
-	data, err := siteclient.ReadCapped(body, protocol.MaxThumbnailBytes)
-	if err != nil {
-		writeSiteError(w, err)
+	// 丸ごと読まず、先頭で種類を確かめてから流す（5 MiB の画像を重ねて読ませない）
+	prefix, ok := readMediaPrefix(body, imageSniffLen)
+	if !ok {
+		writeSiteError(w, errors.New("thumbnail read failed"))
 		return
 	}
-	ct, ok := sniffImage(data)
-	if !ok {
+	ct, ok := sniffImage(prefix)
+	if !ok || len(prefix) == 0 {
 		// 画像でないもの（SVG・HTML など）は外に出さない
 		notFound(w, r)
 		return
 	}
-	setMediaHeaders(w.Header(), ct, int64(len(data)))
+	setMediaHeaders(w.Header(), ct, size)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	// 残りに HTML・SVG の印があれば途中で切る（相手の edge は途中で切れた応答を点数にしない）
+	streamBody(w, prefix, markupGuard(prefix, body), protocol.MaxThumbnailBytes, size)
 }
 
 func (s *Server) exportHLS(w http.ResponseWriter, r *http.Request, route protocol.Route) {
@@ -152,6 +165,14 @@ func (s *Server) exportHLS(w http.ResponseWriter, r *http.Request, route protoco
 	if _, err := s.publicVideo(r.Context(), route.VideoID, true); err != nil {
 		writeSiteError(w, err)
 		return
+	}
+	if route.Kind == protocol.KindPlaylist {
+		release, ok := s.expBuf.acquire(r.Context(), s.bufWait)
+		if !ok {
+			exportBusy(w)
+			return
+		}
+		defer release()
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -163,7 +184,7 @@ func (s *Server) exportHLS(w http.ResponseWriter, r *http.Request, route protoco
 	defer body.Close()
 
 	if route.Kind == protocol.KindPlaylist {
-		data, err := siteclient.ReadCapped(body, protocol.MaxPlaylistBytes)
+		data, err := siteclient.ReadCappedLen(body, protocol.MaxPlaylistBytes, size)
 		if err != nil {
 			writeSiteError(w, err)
 			return
@@ -179,13 +200,11 @@ func (s *Server) exportHLS(w http.ResponseWriter, r *http.Request, route protoco
 		return
 	}
 
-	prefix := make([]byte, tsPrefixLen)
-	n, err := io.ReadFull(body, prefix)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		writeSiteError(w, err)
+	prefix, ok := readMediaPrefix(body, tsPrefixLen)
+	if !ok {
+		writeSiteError(w, errors.New("segment read failed"))
 		return
 	}
-	prefix = prefix[:n]
 	if checkTSPrefix(prefix) != nil {
 		notFound(w, r)
 		return

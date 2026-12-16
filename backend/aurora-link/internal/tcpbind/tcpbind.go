@@ -1,11 +1,22 @@
 // Package tcpbind は WireGuard のパケットを TCP で運ぶ conn.Bind（wireguard-go）。
 //
-// 1 つのパケット＝2 バイト（ビッグエンディアン）の長さ＋本体。長さ 0 と 65535 を超えるものは誤りとして切る。
+// 1 つのパケット＝2 バイト（ビッグエンディアン）の長さ＋本体。長さ 0 と 65535 を超えるもの、WireGuard の
+// メッセージの形（種類 1〜4 と、その種類の大きさ）でないものは誤りとして切る。
 // 待ち受け側の守り：
 //   - 同時の接続数は MaxConns、同じ送信元 IP（IPv6 は /64）からは MaxConnsPerIP まで。超えたら受け付けてすぐ閉じる。
+//   - まだ認証していない接続（device が 1 度も送っていない接続）は MaxPendingConns まで。それを超えるか MaxConns に
+//     達したら、新しい接続を断るのではなく、いちばん古い未認証の接続を切って空ける（未認証の接続で枠を埋めて、
+//     正しい相手の TCP を締め出せないように）。認証した接続は追い出さない。
 //   - 接続してから AuthTimeout のあいだに WireGuard の device がその接続へ 1 度も送らなければ切る
 //     （device が送るのは正しいハンドシェイクを受けたあとだけなので、鍵を知らない相手は何も受け取れずに切られる）。
+//   - 未認証の接続から device へ渡すのは preAuthFrames 件・preAuthBytes バイトまで。それを超えたら、認証するか
+//     切られるまで読むのを止める（TCP の流れの制御で相手の送信も止まる）。鍵を知らない相手は小さなフレームを
+//     流し続けても CPU を使わせられない。
+//   - 接続ごとに FrameRate 件/秒（FrameBurst まで溜められる）を超えて読まない（超えたら待つ）。
 //   - IdleTimeout のあいだ何も来なければ切る。
+//   - 認証したあとも、SendIdleTimeout のあいだ device がその接続へ送らなければ切る（受け取るだけでは延びない。
+//     相手を WireGuard から外したり隔離したりしたあと、相手が送り続けて接続を持ち続けられないように）。
+//     Disconnect でその接続先の接続をすぐ切ることもできる（tunnel が相手を外すときに使う）。
 //
 // つなぎに行く側：Send の宛先が "tcp://host:port" で、その宛先への接続がなければ DialTimeout でつなぐ。
 // 切れていたら次の Send でつなぎ直す（WireGuard の keepalive・再送に任せる）。
@@ -48,7 +59,19 @@ type Options struct {
 	AuthTimeout   time.Duration // 既定 10 秒
 	IdleTimeout   time.Duration // 既定 180 秒
 	DialTimeout   time.Duration // 既定 10 秒
-	AllowLoopback bool          // ループバック（127.0.0.0/8・::1）へもつなぐ（試験だけ。AURORA_ALLOW_LOOPBACK_ENDPOINTS）
+	// MaxPendingConns は未認証の受け付けた接続の上限（既定 64、MaxConns まで）。超えたらいちばん古いものを切る
+	MaxPendingConns int
+	// SendIdleTimeout は device がその接続へ送らないまま持っておく長さ（既定 300 秒）。鍵の更新（約 2 分ごと）より長くする
+	SendIdleTimeout time.Duration
+	FrameRate       int // 接続ごとに読むフレームの数の上限（件/秒、既定 20000）
+	FrameBurst      int // FrameRate を超えて続けて読める数（既定 2048）
+	// ConnRate は送信元（IPv4 のアドレス・IPv6 の /64）ごとに受け付ける新しい接続の数（件/秒、既定 5。負なら制限なし）。
+	// 超えた接続は受け付けた直後に（読み書きを始めず、何も割り当てずに）閉じる。正しい相手がつなぎ直すのは
+	// 数十秒に 1 回ほどなので当たらない。鍵を持たない相手が接続を開いては切られるのを繰り返す洪水の重さを抑える
+	ConnRate int
+	// ConnBurst は ConnRate を超えて続けて受け付けられる数（既定 20）
+	ConnBurst     int
+	AllowLoopback bool // ループバック（127.0.0.0/8・::1）へもつなぐ（試験だけ。AURORA_ALLOW_LOOPBACK_ENDPOINTS）
 	Logger        *slog.Logger
 }
 
@@ -64,6 +87,18 @@ const (
 	defaultAuthTimeout   = 10 * time.Second
 	defaultIdleTimeout   = 180 * time.Second
 	defaultDialTimeout   = 10 * time.Second
+	defaultMaxPending    = 64
+	defaultSendIdle      = 300 * time.Second
+	defaultFrameRate     = 20000
+	defaultFrameBurst    = 2048
+	defaultConnRate      = 5
+	defaultConnBurst     = 20
+	maxConnRateEntries   = 4096 // 新しい接続の回数を覚える送信元の数
+
+	// 未認証の接続から device へ渡す上限。正しい相手が認証の前に送るのはハンドシェイクの始まり（148 バイト）を
+	// 数回（cookie のやり直しを含む）か、つなぎ直したあとの今のセッションのデータ数件で、device はその最初の 1 件に答える。
+	preAuthFrames = 16
+	preAuthBytes  = 32 << 10
 
 	headerSize        = 2
 	recvQueueLen      = 128              // 全接続で共有する受信の待ち行列（件数）
@@ -79,7 +114,15 @@ const (
 	maxEndpointLen    = 300
 	maxHostLen        = 253
 
-	messageCookieReply = 3 // WireGuard の cookie reply（mac1 だけで返るので、認証の印にしない）
+	// WireGuard のメッセージの種類と大きさ（golang.zx2c4.com/wireguard/device の noise-protocol.go と同じ）
+	messageInitiation     = 1
+	messageResponse       = 2
+	messageCookieReply    = 3 // mac1 だけで返るので、認証の印にしない
+	messageTransport      = 4
+	messageInitiationSize = 148
+	messageResponseSize   = 92
+	messageCookieSize     = 64
+	messageTransportMin   = 32 // 中身のない transport（keepalive）
 )
 
 var (
@@ -119,7 +162,14 @@ type Counters struct {
 	BadFrames    uint64 // 長さの誤りで切った接続
 	DialFailures uint64 // つなげなかった回数
 	DialRefused  uint64 // 宛先が CheckDestination で断られた回数（DialFailures にも数える）
+	Evicted      uint64 // 未認証の枠を空けるために切った接続
+	PreAuthHeld  uint64 // 未認証のまま上限まで送ってきて、読むのを止めた接続
+	Throttled    uint64 // FrameRate を超えて待たせた回数
+	SendIdle     uint64 // 認証のあと SendIdleTimeout のあいだ device が送らずに切った接続
+	Disconnected uint64 // Disconnect で切った接続
+	RateLimited  uint64 // 送信元ごとの新しい接続の回数（ConnRate）を超えて閉じた接続
 	Inbound      int    // 今の受け付けた接続
+	Pending      int    // そのうち未認証のもの
 	Outbound     int    // 今のつなぎに行った接続（つなぎかけを含む）
 }
 
@@ -139,6 +189,12 @@ type Bind struct {
 	badFrames    atomic.Uint64
 	dialFailures atomic.Uint64
 	dialRefused  atomic.Uint64
+	evicted      atomic.Uint64
+	preAuthHeld  atomic.Uint64
+	throttled    atomic.Uint64
+	sendIdle     atomic.Uint64
+	disconnected atomic.Uint64
+	rateLimited  atomic.Uint64
 }
 
 var _ conn.Bind = (*Bind)(nil)
@@ -159,6 +215,25 @@ func New(opts Options) *Bind {
 	}
 	if opts.DialTimeout <= 0 {
 		opts.DialTimeout = defaultDialTimeout
+	}
+	if opts.MaxPendingConns <= 0 {
+		opts.MaxPendingConns = defaultMaxPending
+	}
+	opts.MaxPendingConns = min(opts.MaxPendingConns, opts.MaxConns)
+	if opts.SendIdleTimeout <= 0 {
+		opts.SendIdleTimeout = defaultSendIdle
+	}
+	if opts.FrameRate <= 0 {
+		opts.FrameRate = defaultFrameRate
+	}
+	if opts.FrameBurst <= 0 {
+		opts.FrameBurst = defaultFrameBurst
+	}
+	if opts.ConnRate == 0 {
+		opts.ConnRate = defaultConnRate
+	}
+	if opts.ConnBurst <= 0 {
+		opts.ConnBurst = defaultConnBurst
 	}
 	if opts.ListenPort > 65535 {
 		opts.ListenPort = 0
@@ -186,7 +261,9 @@ func (b *Bind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 		ctx:      ctx,
 		cancel:   cancel,
 		inbound:  make(map[*tcpConn]struct{}),
+		pending:  make(map[*tcpConn]struct{}),
 		perIP:    make(map[netip.Addr]int),
+		connRate: make(map[netip.Addr]*rateLimiter),
 		outbound: make(map[string]*tcpConn),
 		dialFail: make(map[string]time.Time),
 	}
@@ -210,6 +287,8 @@ func (b *Bind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 		s.wg.Add(1)
 		go s.acceptLoop()
 	}
+	s.wg.Add(1)
+	go s.reapLoop()
 	b.sess = s
 	return []conn.ReceiveFunc{s.receive}, uint16(s.port), nil
 }
@@ -277,7 +356,8 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	}
 	if auth {
 		// device がこの接続へ送った＝相手は正しいハンドシェイクを通した
-		c.authed.Store(true)
+		c.lastSend.Store(time.Now().UnixNano())
+		c.markAuthed()
 	}
 	c.enqueue(frame)
 	return nil
@@ -312,6 +392,36 @@ func (b *Bind) HasInbound(endpoint string) bool {
 	return false
 }
 
+// Disconnect は DstToString が endpoint の接続（受け付けた接続と、その宛先へつなぎに行った接続）をすぐ切る。
+// 切った数を返す。相手を WireGuard から外したときに、その相手が持っている接続を残さないために使う。
+func (b *Bind) Disconnect(endpoint string) int {
+	b.mu.Lock()
+	s := b.sess
+	b.mu.Unlock()
+	if s == nil || !strings.HasPrefix(endpoint, Scheme) {
+		return 0
+	}
+	var list []*tcpConn
+	s.mu.Lock()
+	for c := range s.inbound {
+		if c.ep.str == endpoint {
+			list = append(list, c)
+		}
+	}
+	if c := s.outbound[endpoint[len(Scheme):]]; c != nil {
+		list = append(list, c)
+	}
+	s.mu.Unlock()
+	for _, c := range list {
+		if !c.isClosed() {
+			b.disconnected.Add(1)
+			b.log.Debug("tcp connection closed (peer removed)", "endpoint", endpoint)
+		}
+		c.close()
+	}
+	return len(list)
+}
+
 // Counters は守りが働いた回数と今の接続数を返す。
 func (b *Bind) Counters() Counters {
 	c := Counters{
@@ -322,6 +432,12 @@ func (b *Bind) Counters() Counters {
 		BadFrames:    b.badFrames.Load(),
 		DialFailures: b.dialFailures.Load(),
 		DialRefused:  b.dialRefused.Load(),
+		Evicted:      b.evicted.Load(),
+		PreAuthHeld:  b.preAuthHeld.Load(),
+		Throttled:    b.throttled.Load(),
+		SendIdle:     b.sendIdle.Load(),
+		Disconnected: b.disconnected.Load(),
+		RateLimited:  b.rateLimited.Load(),
 	}
 	b.mu.Lock()
 	s := b.sess
@@ -329,6 +445,7 @@ func (b *Bind) Counters() Counters {
 	if s != nil {
 		s.mu.Lock()
 		c.Inbound = len(s.inbound)
+		c.Pending = len(s.pending)
 		c.Outbound = len(s.outbound)
 		s.mu.Unlock()
 	}
@@ -353,6 +470,25 @@ func encodeFrames(bufs [][]byte) (frame []byte, auth bool, err error) {
 		}
 	}
 	return frame, auth, nil
+}
+
+// validMessage は WireGuard のメッセージの形か（種類は 4 バイトのリトルエンディアンで 1〜4、大きさはその種類のもの）。
+// device はこれ以外を読み捨てるだけなので、正しい相手がこれ以外を送ることはない。
+func validMessage(p []byte) bool {
+	if len(p) < messageTransportMin || p[1] != 0 || p[2] != 0 || p[3] != 0 {
+		return false
+	}
+	switch p[0] {
+	case messageInitiation:
+		return len(p) == messageInitiationSize
+	case messageResponse:
+		return len(p) == messageResponseSize
+	case messageCookieReply:
+		return len(p) == messageCookieSize
+	case messageTransport:
+		return true
+	}
+	return false
 }
 
 // ---- 受信の待ち行列とバッファ ----
@@ -400,8 +536,11 @@ type session struct {
 
 	mu       sync.Mutex
 	closing  bool
+	seq      uint64 // 受け付けた順の番号（古い未認証の接続を選ぶ）
 	inbound  map[*tcpConn]struct{}
+	pending  map[*tcpConn]struct{} // inbound のうち未認証のもの
 	perIP    map[netip.Addr]int
+	connRate map[netip.Addr]*rateLimiter // 送信元ごとの新しい接続の回数（Options.ConnRate）
 	outbound map[string]*tcpConn
 	dialFail map[string]time.Time
 }
@@ -523,24 +662,58 @@ func (s *session) admit(nc net.Conn) {
 	ap = netip.AddrPortFrom(ip, ap.Port())
 	opts := &s.b.opts
 
+	// 送信元ごとの新しい接続の回数（超えたら何も割り当てずに閉じる）
+	if opts.ConnRate > 0 {
+		s.mu.Lock()
+		ok := s.allowConnLocked(limitKey(ip), time.Now())
+		s.mu.Unlock()
+		if !ok {
+			s.b.rateLimited.Add(1)
+			reject(nc)
+			return
+		}
+	}
+
 	c := newConn(s, true, "")
 	c.ip = limitKey(ip)
 	c.nc = nc
 	c.ep = &Endpoint{c: c, addr: ap, str: Scheme + ap.String()}
 
 	s.mu.Lock()
-	if s.closing || len(s.inbound) >= opts.MaxConns || s.perIP[c.ip] >= opts.MaxConnsPerIP {
+	if s.closing || s.perIP[c.ip] >= opts.MaxConnsPerIP {
 		s.mu.Unlock()
 		s.b.rejected.Add(1)
 		s.b.log.Debug("tcp connection rejected (limit)", "remote", ip.String())
 		reject(nc)
 		return
 	}
+	var victim *tcpConn
+	if len(s.pending) >= opts.MaxPendingConns || len(s.inbound) >= opts.MaxConns {
+		// 未認証の接続の枠か全体が埋まっている。いちばん古い未認証の接続を切って空ける
+		// （認証した接続しかなければ断る）
+		victim = s.oldestPendingLocked()
+		if victim == nil {
+			s.mu.Unlock()
+			s.b.rejected.Add(1)
+			s.b.log.Debug("tcp connection rejected (limit)", "remote", ip.String())
+			reject(nc)
+			return
+		}
+		s.dropInboundLocked(victim)
+	}
+	c.seq = s.seq
+	s.seq++
 	s.inbound[c] = struct{}{}
+	s.pending[c] = struct{}{}
 	s.perIP[c.ip]++
 	s.wg.Add(2)
 	s.mu.Unlock()
 	s.b.accepted.Add(1)
+	if victim != nil {
+		s.b.evicted.Add(1)
+		s.b.log.Debug("tcp connection evicted (pending limit)", "remote", victim.ep.str)
+		victim.close()
+	}
 
 	if tc, ok := nc.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -617,18 +790,106 @@ func (s *session) remove(c *tcpConn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if c.inbound {
-		if _, ok := s.inbound[c]; ok {
-			delete(s.inbound, c)
-			if n := s.perIP[c.ip] - 1; n > 0 {
-				s.perIP[c.ip] = n
-			} else {
-				delete(s.perIP, c.ip)
-			}
-		}
+		s.dropInboundLocked(c)
 		return
 	}
 	if s.outbound[c.key] == c {
 		delete(s.outbound, c.key)
+	}
+}
+
+// dropInboundLocked は受け付けた接続を表から外す（s.mu を持って呼ぶ。外したあとの close は表に触らない）。
+func (s *session) dropInboundLocked(c *tcpConn) {
+	if _, ok := s.inbound[c]; !ok {
+		return
+	}
+	delete(s.inbound, c)
+	delete(s.pending, c)
+	if n := s.perIP[c.ip] - 1; n > 0 {
+		s.perIP[c.ip] = n
+	} else {
+		delete(s.perIP, c.ip)
+	}
+}
+
+// allowConnLocked は送信元 key の新しい接続を受け付けてよいか（Options.ConnRate のトークンバケット）。s.mu を持って呼ぶ。
+// 覚える送信元が maxConnRateEntries を超えるなら、満タンに戻った（しばらく来ていない）ものから忘れる。
+func (s *session) allowConnLocked(key netip.Addr, now time.Time) bool {
+	opts := &s.b.opts
+	l := s.connRate[key]
+	if l == nil {
+		if len(s.connRate) >= maxConnRateEntries {
+			for k, v := range s.connRate {
+				if v.tokens+now.Sub(v.last).Seconds()*v.rate >= v.burst {
+					delete(s.connRate, k)
+				}
+			}
+			for k := range s.connRate {
+				if len(s.connRate) < maxConnRateEntries {
+					break
+				}
+				delete(s.connRate, k)
+			}
+		}
+		l = newRateLimiter(opts.ConnRate, opts.ConnBurst)
+		s.connRate[key] = l
+	}
+	return l.allow(now)
+}
+
+// oldestPendingLocked はいちばん古い未認証の受け付けた接続（なければ nil）。s.mu を持って呼ぶ。
+func (s *session) oldestPendingLocked() *tcpConn {
+	var old *tcpConn
+	for c := range s.pending {
+		if old == nil || c.seq < old.seq {
+			old = c
+		}
+	}
+	return old
+}
+
+// markPendingDone は認証した接続を未認証の表から外す。
+func (s *session) markPendingDone(c *tcpConn) {
+	s.mu.Lock()
+	delete(s.pending, c)
+	s.mu.Unlock()
+}
+
+// reapLoop は、device が SendIdleTimeout のあいだ送っていない接続を切る（受け取るだけの接続を残さない）。
+// 未認証の受け付けた接続は AuthTimeout に任せる。
+func (s *session) reapLoop() {
+	defer s.wg.Done()
+	limit := s.b.opts.SendIdleTimeout
+	every := min(max(limit/4, 50*time.Millisecond), 30*time.Second)
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.closed:
+			return
+		case <-tick.C:
+		}
+		cutoff := time.Now().Add(-limit).UnixNano()
+		var stale []*tcpConn
+		s.mu.Lock()
+		for c := range s.inbound {
+			if c.authed.Load() && c.lastSend.Load() < cutoff {
+				stale = append(stale, c)
+			}
+		}
+		for _, c := range s.outbound {
+			if c.lastSend.Load() < cutoff {
+				stale = append(stale, c)
+			}
+		}
+		s.mu.Unlock()
+		for _, c := range stale {
+			if !c.isClosed() {
+				s.b.sendIdle.Add(1)
+				s.b.log.Debug("tcp connection closed (device stopped sending)", "endpoint", c.name())
+			}
+			c.close()
+		}
 	}
 }
 
@@ -671,11 +932,15 @@ type tcpConn struct {
 	ip      netip.Addr // 受け付けた接続の送信元（perIP の数え方）
 	ep      *Endpoint  // 受信したパケットに付ける Endpoint（読み始める前に決める）
 
+	seq    uint64 // 受け付けた順（未認証の接続を追い出す順）
 	sendq  chan []byte
 	queued atomic.Int64
 	authed atomic.Bool
-	done   chan struct{}
-	once   sync.Once
+	authCh chan struct{} // 認証したら閉じる（未認証の上限で止めた読み取りを再開する）
+	// lastSend は device が最後にこの接続へ（cookie reply 以外を）送った時刻（UnixNano）。作ったときの時刻から始める
+	lastSend atomic.Int64
+	done     chan struct{}
+	once     sync.Once
 
 	mu        sync.Mutex
 	nc        net.Conn // つなぎに行く側はつながるまで nil
@@ -683,12 +948,34 @@ type tcpConn struct {
 }
 
 func newConn(s *session, inbound bool, key string) *tcpConn {
-	return &tcpConn{
+	c := &tcpConn{
 		s:       s,
 		inbound: inbound,
 		key:     key,
 		sendq:   make(chan []byte, sendQueueLen),
+		authCh:  make(chan struct{}),
 		done:    make(chan struct{}),
+	}
+	c.lastSend.Store(time.Now().UnixNano())
+	return c
+}
+
+// name はログ用の接続先（c.ep はつなぎに行く側ではつながってから決まるので、ほかのゴルーチンからは読まない）。
+func (c *tcpConn) name() string {
+	if c.inbound {
+		return c.ep.str
+	}
+	return Scheme + c.key
+}
+
+// markAuthed は device がこの接続へ送った印を付ける（1 度だけ）。
+func (c *tcpConn) markAuthed() {
+	if c.authed.Load() || !c.authed.CompareAndSwap(false, true) {
+		return
+	}
+	close(c.authCh)
+	if c.inbound {
+		c.s.markPendingDone(c)
 	}
 }
 
@@ -770,7 +1057,34 @@ func (c *tcpConn) readLoop(nc net.Conn) {
 	br := bufio.NewReaderSize(nc, readBufferSize)
 	payloadTimeout := min(opts.IdleTimeout, frameTimeout)
 	var hdr [headerSize]byte
+	var preFrames, preBytes int
+	lim := newRateLimiter(opts.FrameRate, opts.FrameBurst)
 	for {
+		// 未認証のまま上限まで渡したら、認証するか切られるまで読まない
+		if !c.authed.Load() && (preFrames >= preAuthFrames || preBytes >= preAuthBytes) {
+			c.s.b.preAuthHeld.Add(1)
+			c.s.b.log.Debug("tcp connection held (pre-auth limit)", "remote", c.name())
+			select {
+			case <-c.authCh:
+			case <-c.done:
+				return
+			case <-c.s.closed:
+				return
+			}
+		}
+		if wait := lim.take(time.Now()); wait > 0 {
+			c.s.b.throttled.Add(1)
+			t := time.NewTimer(wait)
+			select {
+			case <-t.C:
+			case <-c.done:
+				t.Stop()
+				return
+			case <-c.s.closed:
+				t.Stop()
+				return
+			}
+		}
 		_ = nc.SetReadDeadline(time.Now().Add(opts.IdleTimeout))
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			c.noteReadErr(err)
@@ -779,7 +1093,7 @@ func (c *tcpConn) readLoop(nc net.Conn) {
 		n := int(binary.BigEndian.Uint16(hdr[:]))
 		if n == 0 || n > MaxPacketSize {
 			c.s.b.badFrames.Add(1)
-			c.s.b.log.Debug("tcp connection closed (bad frame)", "remote", c.ep.str)
+			c.s.b.log.Debug("tcp connection closed (bad frame)", "remote", c.name())
 			return
 		}
 		_ = nc.SetReadDeadline(time.Now().Add(payloadTimeout))
@@ -788,6 +1102,16 @@ func (c *tcpConn) readLoop(nc net.Conn) {
 			putBuf(buf)
 			c.noteReadErr(err)
 			return
+		}
+		if !validMessage((*buf)[:n]) {
+			putBuf(buf)
+			c.s.b.badFrames.Add(1)
+			c.s.b.log.Debug("tcp connection closed (not a wireguard message)", "remote", c.name())
+			return
+		}
+		if !c.authed.Load() {
+			preFrames++
+			preBytes += n
 		}
 		select {
 		case c.s.recv <- packet{buf: buf, n: n, ep: c.ep}:
@@ -805,7 +1129,7 @@ func (c *tcpConn) noteReadErr(err error) {
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() && !c.isClosed() {
 		c.s.b.idleTimeouts.Add(1)
-		c.s.b.log.Debug("tcp connection closed (idle)", "remote", c.ep.str)
+		c.s.b.log.Debug("tcp connection closed (idle)", "remote", c.name())
 	}
 }
 
@@ -862,6 +1186,45 @@ func (c *tcpConn) runOutbound() {
 		c.readLoop(nc)
 	}()
 	c.writeLoop(nc)
+}
+
+// ---- フレームの数の上限（トークンバケット） ----
+
+type rateLimiter struct {
+	rate   float64 // 1 秒に増える数
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newRateLimiter(rate, burst int) *rateLimiter {
+	return &rateLimiter{rate: float64(rate), burst: float64(burst), tokens: float64(burst)}
+}
+
+// allow は 1 件ぶんあれば使って true、なければ使わずに false（待たない）。
+func (l *rateLimiter) allow(now time.Time) bool {
+	if !l.last.IsZero() {
+		l.tokens = min(l.burst, l.tokens+now.Sub(l.last).Seconds()*l.rate)
+	}
+	l.last = now
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
+// take は 1 件ぶん使う。足りなければ、足りるまでの待ち時間を返す（そのぶんは先に使ったことにする）。
+func (l *rateLimiter) take(now time.Time) time.Duration {
+	if !l.last.IsZero() {
+		l.tokens = min(l.burst, l.tokens+now.Sub(l.last).Seconds()*l.rate)
+	}
+	l.last = now
+	l.tokens--
+	if l.tokens >= 0 {
+		return 0
+	}
+	return time.Duration(-l.tokens / l.rate * float64(time.Second))
 }
 
 // ---- Endpoint ----

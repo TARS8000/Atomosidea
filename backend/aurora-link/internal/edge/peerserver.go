@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"aurora-link/internal/identity"
@@ -55,6 +56,48 @@ func (n *Node) newPeerServer() *http.Server {
 		DisableGeneralOptionsHandler: true,
 		ErrorLog:                     slog.NewLogLogger(n.log.With("part", "peer-http").Handler(), slog.LevelDebug),
 		BaseContext:                  func(net.Listener) context.Context { return n.ctx },
+		ConnContext:                  n.trackConn,
+		ConnState:                    n.connState,
+	}
+}
+
+// connTrack は 1 つの接続で読み始めた依頼の数と、servePeer まで届いた依頼の数。
+// 差は net/http が読めずに断った依頼（400・431・501 など）で、正しい相手は送らない。
+type connTrack struct {
+	active  atomic.Int32
+	handled atomic.Int32
+}
+
+type connTrackKey struct{}
+
+func (n *Node) trackConn(ctx context.Context, c net.Conn) context.Context {
+	t := &connTrack{}
+	n.conns.Store(c, t)
+	return context.WithValue(ctx, connTrackKey{}, t)
+}
+
+// connState は読めずに断った依頼を、接続を閉じるときに相手の点数にする（malformed_request。1 秒に 1 回まで）。
+func (n *Node) connState(c net.Conn, st http.ConnState) {
+	v, ok := n.conns.Load(c)
+	if !ok {
+		return
+	}
+	t := v.(*connTrack)
+	switch st {
+	case http.StateActive:
+		t.active.Add(1)
+	case http.StateClosed, http.StateHijacked:
+		n.conns.Delete(c)
+		if t.active.Load() <= t.handled.Load() {
+			return
+		}
+		ip, ok := netAddrToTunnelIP(c.RemoteAddr())
+		if !ok {
+			return
+		}
+		if p, ok := n.peerByTunnelIP(n.st.Snapshot(), ip); ok {
+			n.score(p.NodeID, monitor.KindMalformedReq, "request rejected by the http parser")
+		}
 	}
 }
 
@@ -127,7 +170,26 @@ func (n *Node) verifyPinned(nodeID string, want ed25519.PublicKey, raw [][]byte)
 		n.score(nodeID, monitor.KindIdentityMismatch, "tls key differs from registered key")
 		return errors.New("edge: peer key mismatch")
 	}
+	n.markVerified(nodeID)
 	return nil
+}
+
+// markVerified は相手と鍵のピン留めの mTLS が通ったことを一度だけ保存する（相手が WireGuard の鍵と
+// Ed25519 の鍵の両方を持っていると分かった。招待はそれを示さないので）。
+func (n *Node) markVerified(nodeID string) {
+	if p, ok := n.st.Peer(nodeID); !ok || p.VerifiedAt != 0 {
+		return
+	}
+	at := n.now().Unix()
+	n.goAsync(func(context.Context) {
+		_ = n.st.Update(func(s *store.State) error {
+			if p := s.FindPeer(nodeID); p != nil && p.VerifiedAt == 0 {
+				p.VerifiedAt = max(at, 1)
+				return nil
+			}
+			return errNoChange
+		})
+	})
 }
 
 func keyEqual(a, b []byte) bool {
@@ -151,6 +213,9 @@ func hasBadPathChars(p string) bool {
 // servePeer は相手からの依頼（トンネルの中の mTLS）。
 // 順番：相手の確認（トンネルのアドレス・鍵）→ パスの検査（ParsePeerPath）→ メソッド → 回数 → 同時の数 → 中身。
 func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
+	if t, ok := r.Context().Value(connTrackKey{}).(*connTrack); ok {
+		t.handled.Add(1)
+	}
 	peer, ok := n.peerFromRequest(r)
 	if !ok {
 		w.Header().Set("Connection", "close")
@@ -189,18 +254,29 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	// 回数・同時の数を超えたら 429。点数にはするが、rate_limited は 1 分に 1 回しか数えないので、
+	// これだけで隔離されることはない（この鯖の利用者に押された正しい相手を隔離しない）
 	if !n.rl.Allow(id) {
 		n.score(id, monitor.KindRateLimited, route.Kind.String())
+		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusTooManyRequests, "rate limited")
 		return
 	}
 	release, ok := n.acquirePeerSlot(id)
 	if !ok {
 		n.score(id, monitor.KindRateLimited, "too many concurrent requests")
+		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusTooManyRequests, "too many concurrent requests")
 		return
 	}
 	defer release()
+	if route.Kind == protocol.KindSignals && !n.sigRL.Allow(id) {
+		// 心拍は AURORA_HEARTBEAT（5 秒以上）ごと。続けて送ってくる相手の知らせで出来事の記録を埋めさせない
+		n.score(id, monitor.KindRateLimited, "too many signals")
+		w.Header().Set("Retry-After", "2")
+		writeError(w, http.StatusTooManyRequests, "too many signals")
+		return
+	}
 
 	if route.Kind != protocol.KindSignals && (r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
 		n.score(id, monitor.KindOversizeReq, "body on GET")
@@ -237,6 +313,16 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "query too long")
 				return
 			}
+		}
+		if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail {
+			rel, ok := n.mediaPool.acquire(r.Context(), id, 0)
+			if !ok {
+				// 動画は相手ごとに同時 peerMediaConcurrency 本まで（帯域を 1 つの相手に取らせない）。点数にしない
+				w.Header().Set("Retry-After", "2")
+				writeError(w, http.StatusServiceUnavailable, "busy")
+				return
+			}
+			defer rel()
 		}
 		n.proxyToCore(w, r, peer, route, q)
 	}
@@ -277,7 +363,7 @@ func (n *Node) serveHello(w http.ResponseWriter, peer store.Peer, snap store.Sta
 		Protocol: protocol.ProtocolVersion,
 		NodeID:   n.id.NodeID,
 		Name:     snap.Settings.NodeName,
-		Version:  n.cfg.Version,
+		Version:  peerVersion(n.cfg.Version),
 		Sharing:  snap.Settings.ShareEnabled && peer.AllowShare,
 		Status:   status,
 		Time:     n.now().Unix(),
@@ -304,9 +390,9 @@ func (n *Node) serveSignals(w http.ResponseWriter, r *http.Request, peer store.P
 		writeError(w, http.StatusBadRequest, "read failed")
 		return
 	}
-	var sig protocol.Signal
-	if err := json.Unmarshal(body, &sig); err != nil {
-		n.score(id, monitor.KindBadSignal, "bad json")
+	sig, err := protocol.DecodeSignal(body)
+	if err != nil {
+		n.score(id, monitor.KindBadSignal, err.Error())
 		writeError(w, http.StatusBadRequest, "bad signal")
 		return
 	}
@@ -327,11 +413,15 @@ func (n *Node) serveSignals(w http.ResponseWriter, r *http.Request, peer store.P
 
 // proxyToCore は相手の依頼を core の export API に取り次ぐ（新しい依頼を組み立てる。相手のヘッダーは渡さない）。
 // core の応答も相手からの応答と同じように検査し、大きさの上限で切る。
+// この鯖の側の不調（core に届かない・core の 5xx・core の中身を検査で断った）は、相手が点数にしない
+// 503 unavailable（中身が外に出せないものなら 404）で返す。相手の edge は 502 を返されても点数にしないが、
+// 正しい鯖の不調を「不正」に見せる応答は返さない。
 func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Peer, route protocol.Route, q string) {
 	buffered := route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist
 	if buffered {
-		rel, ok := n.acquireBuf(r.Context())
+		rel, ok := n.inBuf.acquire(r.Context(), peer.NodeID, bufWait)
 		if !ok {
+			w.Header().Set("Retry-After", "5")
 			writeError(w, http.StatusServiceUnavailable, "busy")
 			return
 		}
@@ -346,7 +436,7 @@ func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Pe
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal error")
+		unavailable(w)
 		return
 	}
 	req.Header = http.Header{}
@@ -356,16 +446,16 @@ func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Pe
 	resp, err := n.coreHTTP.Do(req)
 	if err != nil {
 		n.log.Warn("core export request failed", "kind", route.Kind.String(), "err", err)
-		writeError(w, http.StatusBadGateway, "upstream unavailable")
+		unavailable(w)
 		return
 	}
 	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusNotFound:
+	switch {
+	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusNotFound:
 		writeError(w, http.StatusNotFound, "not found")
 		return
-	case http.StatusServiceUnavailable:
+	case resp.StatusCode == http.StatusServiceUnavailable:
 		// この鯖の nginx が混んでいる（core が 429・503 を 503 busy にする）。相手には「混んでいる」と伝え、
 		// 相手の edge はこれを点数にしない（負荷を不正に見せない）
 		n.log.Debug("core export busy", "kind", route.Kind.String())
@@ -373,27 +463,67 @@ func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Pe
 		writeError(w, http.StatusServiceUnavailable, "busy")
 		return
 	default:
+		// core・この鯖のサイトの不調（作り直し中の 502・504、サイトの 500 など）
 		n.log.Warn("core export returned unexpected status", "kind", route.Kind.String(), "status", resp.StatusCode)
-		writeError(w, http.StatusBadGateway, "upstream error")
+		unavailable(w)
 		return
 	}
+	rejected := false
 	report := func(kind monitor.Kind, detail string) {
 		// core の誤りは相手の点数にしない（記録だけ）
+		rejected = true
 		n.mon.Log("", monitor.KindInfo, "core export: "+string(kind)+": "+detail)
 		n.log.Warn("core export response rejected", "kind", route.Kind.String(), "problem", string(kind), "detail", detail)
 	}
-	if _, ok := n.relay(w, resp, route, expect{videoID: route.VideoID}, report); !ok {
-		writeError(w, http.StatusBadGateway, "upstream error")
+	exp := expect{videoID: route.VideoID}
+	if route.Kind == protocol.KindVideoList {
+		exp.maxBytes = coreListMaxBytes // 収まらなければ cleanJSON が後ろの項目を落とす
+	}
+	if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail {
+		exp.pace = n.pacerFor(r.Context(), peer.NodeID)
+	}
+	if _, ok := n.relay(w, resp, route, exp, report); !ok {
+		if rejected {
+			// この鯖の中身が決まりに合わない（大きすぎるサムネイルなど）。外に出せないものは「ない」
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		unavailable(w)
 	}
 }
 
+// unavailable は 503 {"error":"unavailable"}（この鯖の側の一時的な不調。Retry-After 付き）。
+func unavailable(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	writeError(w, http.StatusServiceUnavailable, "unavailable")
+}
+
+// pacerFor は相手 nodeID へ送る動画の帯域の上限（制限なしなら nil）。
+func (n *Node) pacerFor(ctx context.Context, nodeID string) func(int) bool {
+	if n.cfg.PeerMaxBytesPerSec <= 0 {
+		return nil
+	}
+	n.mu.Lock()
+	p := n.pacers[nodeID]
+	if p == nil {
+		p = newBytePacer(n.cfg.PeerMaxBytesPerSec)
+		n.pacers[nodeID] = p
+	}
+	n.mu.Unlock()
+	return func(size int) bool { return p.wait(ctx, size) }
+}
+
 // score は相手の出来事を点数にし、しきい値を超えたら隔離する。
+// 点数を付けたあとに管理者が隔離を解いていたら（relGen が変わっていたら）、古い点数で隔離し直さない。
 func (n *Node) score(nodeID string, kind monitor.Kind, detail string) {
 	detail = protocol.SanitizeText(detail, 200, false)
+	n.mu.Lock()
+	gen := n.relGen[nodeID]
+	n.mu.Unlock()
 	s, tripped := n.mon.Record(nodeID, kind, detail)
 	if tripped {
 		// 鍵の食い違う相手には知らせない（ピン留めで届かない）
-		n.quarantine(nodeID, fmt.Sprintf("点数 %.0f（%s）", s, kind), kind != monitor.KindIdentityMismatch)
+		n.quarantineGen(nodeID, fmt.Sprintf("点数 %.0f（%s）", s, kind), string(kind), kind != monitor.KindIdentityMismatch, gen, true)
 	}
 }
 

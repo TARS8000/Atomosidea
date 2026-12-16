@@ -140,14 +140,14 @@ func (m *fakeMonitor) Record(nodeID string, kind monitor.Kind, detail string) (f
 	defer m.mu.Unlock()
 	m.scores[nodeID] += monitor.Weights[kind]
 	s := m.scores[nodeID]
-	m.events = append(m.events, monitor.Event{NodeID: nodeID, Kind: kind, Detail: detail, Score: s})
+	m.events = append(m.events, monitor.Event{Seq: uint64(len(m.events) + 1), NodeID: nodeID, Kind: kind, Detail: detail, Score: s})
 	return s, s >= m.threshold
 }
 
 func (m *fakeMonitor) Log(nodeID string, kind monitor.Kind, detail string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.events = append(m.events, monitor.Event{NodeID: nodeID, Kind: kind, Detail: detail})
+	m.events = append(m.events, monitor.Event{Seq: uint64(len(m.events) + 1), NodeID: nodeID, Kind: kind, Detail: detail})
 }
 
 func (m *fakeMonitor) Score(nodeID string) float64 {
@@ -181,6 +181,31 @@ func (m *fakeMonitor) AddReport(reporter, target, reason string) int {
 	}
 	m.reports[target][reporter] = reason
 	return len(m.reports[target])
+}
+
+func (m *fakeMonitor) EventsSince(since uint64, limit int) []monitor.Event {
+	all := m.Events(1 << 30)
+	out := []monitor.Event{}
+	for i := len(all) - 1; i >= 0; i-- {
+		if all[i].Seq > since && (limit <= 0 || len(out) < limit) {
+			out = append(out, all[i])
+		}
+	}
+	return out
+}
+
+func (m *fakeMonitor) RetractReport(reporter, target string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.reports[target], reporter)
+}
+
+func (m *fakeMonitor) ForgetReporter(reporter string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, by := range m.reports {
+		delete(by, reporter)
+	}
 }
 
 func (m *fakeMonitor) Reports(target string) map[string]string {
@@ -539,6 +564,11 @@ type nodeOpt struct {
 	tripLimit map[string]int
 	realStore bool
 	realMon   bool
+	// realLimiter なら相手ごとの回数制限に本物（peerRate・peerBurst、実時間）を使う
+	realLimiter     bool
+	internalClients []string
+	allowLoopback   bool
+	peerBytes       int64
 }
 
 // fakeCore は core の export API の偽物。
@@ -599,6 +629,10 @@ func newTestNode(t *testing.T, fn *fakeNet, o nodeOpt) *testNode {
 		Version:         "test-1",
 		Logger:          testLogger().With("node", o.name),
 		Tripwires:       o.tripwires,
+
+		InternalClients:        o.internalClients,
+		AllowLoopbackEndpoints: o.allowLoopback,
+		PeerMaxBytesPerSec:     o.peerBytes,
 	}
 	cfg, err = cfg.normalized()
 	if err != nil {
@@ -639,8 +673,12 @@ func newTestNode(t *testing.T, fn *fakeNet, o nodeOpt) *testNode {
 		tn.trips[name] = ft
 		trips[name] = ft
 	}
+	var lim limiter = tn.lim
+	if o.realLimiter {
+		lim = monitor.NewRateLimiter(peerRate, peerBurst)
+	}
 	n, err := newNode(t.Context(), nodeOptions{
-		Config: cfg, Identity: id, Store: tn.st, Monitor: tn.mon, Tunnel: tn.tun, Limiter: tn.lim,
+		Config: cfg, Identity: id, Store: tn.st, Monitor: tn.mon, Tunnel: tn.tun, Limiter: lim,
 		Tripwires: trips, Checker: testChecker(t), Invite: testInvite(), Now: tn.clock.Now,
 	})
 	if err != nil {
@@ -652,7 +690,7 @@ func newTestNode(t *testing.T, fn *fakeNet, o nodeOpt) *testNode {
 		t.Fatal(err)
 	}
 	srv := n.newPeerServer()
-	go func() { _ = srv.Serve(tls.NewListener(newConnLimiter(ln), n.serverTLSConfig())) }()
+	go func() { _ = srv.Serve(tls.NewListener(n.peerListener(ln), n.serverTLSConfig())) }()
 	n.goAsync(n.applyLoop)
 	tn.internal = httptest.NewServer(http.HandlerFunc(n.serveInternal))
 	t.Cleanup(func() {

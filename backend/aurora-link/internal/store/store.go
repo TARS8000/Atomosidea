@@ -68,7 +68,15 @@ type Peer struct {
 	Quarantined      bool     `json:"quarantined"`
 	QuarantineReason string   `json:"quarantine_reason,omitempty"`
 	QuarantinedAt    int64    `json:"quarantined_at,omitempty"`
-	AddedAt          int64    `json:"added_at"`
+	// QuarantineKind は隔離のきっかけの種類（monitor.Kind の値か "report"・"isolating"）。心拍の reports に
+	// 載せる（ほかの鯖に知らせる）かを決める。古い state.json では空（理由の文から判断する）
+	QuarantineKind string `json:"quarantine_kind,omitempty"`
+	// ReleasedAt は管理者が最後に隔離を解いた時刻（＋時計のずれの幅）。これ以前の時刻の「隔離した」という
+	// 知らせでは、また隔離しない（管理者の判断を、同じ古い知らせで覆さない）
+	ReleasedAt int64 `json:"released_at,omitempty"`
+	// VerifiedAt は、この相手と鍵のピン留めの mTLS が初めて通った時刻（0 ならまだ一度も通っていない）
+	VerifiedAt int64 `json:"verified_at,omitempty"`
+	AddedAt    int64 `json:"added_at"`
 }
 
 // Active は WireGuard に載せてよい相手か（有効・未隔離）。自分の孤立・全体停止は呼び出し側が別に見る。
@@ -89,6 +97,7 @@ func (p *Peer) Unquarantine() {
 	p.Quarantined = false
 	p.QuarantineReason = ""
 	p.QuarantinedAt = 0
+	p.QuarantineKind = ""
 }
 
 // TunnelIP は相手のトンネルのアドレス（WGPub が読めなければ ok=false）。
@@ -454,7 +463,10 @@ func (p *Peer) validate() ([32]byte, error) {
 	if !validText(p.QuarantineReason, protocol.MaxReasonRunes) {
 		return zero, fmt.Errorf("%s: quarantine_reason too long or not utf-8", p.NodeID)
 	}
-	if p.QuarantinedAt < 0 || p.AddedAt < 0 {
+	if !validText(p.QuarantineKind, MaxSourceRunes) {
+		return zero, fmt.Errorf("%s: quarantine_kind too long or not utf-8", p.NodeID)
+	}
+	if p.QuarantinedAt < 0 || p.AddedAt < 0 || p.ReleasedAt < 0 || p.VerifiedAt < 0 {
 		return zero, fmt.Errorf("%s: negative time", p.NodeID)
 	}
 	return wg, nil

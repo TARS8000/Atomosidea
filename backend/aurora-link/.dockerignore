@@ -10,7 +10,9 @@
 Dockerfile
 .dockerignore
 *.md
-seccomp
+# seccomp/ は aurora.json だけ（unittest の段の selfcheck の試験が形を確かめる）。README などは入れない
+seccomp/*
+!seccomp/aurora.json
 
 # 秘密値（実行時の設定は compose の environment から渡す。イメージに焼き込まない）
 **/.env

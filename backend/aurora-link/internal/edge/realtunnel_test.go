@@ -194,7 +194,7 @@ func runTwoNodes(t *testing.T, transport string) {
 	_, body = a.call(t, "GET", "/internal/v1/status", "")
 	var s Status
 	if json.Unmarshal(body, &s) != nil || len(s.Peers) != 1 || !s.Peers[0].Quarantined ||
-		!strings.Contains(s.Peers[0].QuarantineReason, "real tunnel test") {
+		!strings.Contains(s.Peers[0].QuarantineReason, "孤立化（admin）") {
 		t.Fatalf("A did not quarantine B: %s", body)
 	}
 

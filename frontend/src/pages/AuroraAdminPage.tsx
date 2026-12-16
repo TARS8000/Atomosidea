@@ -41,7 +41,7 @@ import {
   AlertPolicy,
   AuroraEvent,
   AuroraInvite,
-  AuroraPeerPatch,
+  AuroraInviteInspection,
   AuroraPeerStatus,
   AuroraSettings,
   AuroraStatus,
@@ -50,6 +50,7 @@ import {
   MAX_REASON_LEN,
   NOT_IN_USE_TEXT,
   auroraAdminApi,
+  auroraCodeText,
   auroraErrorText,
   errorStatus,
   formatAgo,
@@ -59,8 +60,10 @@ import {
   isCoreMissing,
   nodeIdGroups,
   normalizeInviteCode,
+  peerDisplayNames,
   previewInvite,
   serverErrorCode,
+  shortNodeId,
 } from '../api/aurora';
 
 // 自動で読み直す間隔
@@ -116,6 +119,9 @@ const sourceLabel = (s: string): string => {
   }
   return s || '不明';
 };
+
+// 今すぐ孤立する、を確かめるために打ち込ませる言葉
+const ISOLATE_WORD = 'ISOLATE';
 
 const LOCKED_TEXT = '間違いが続いたので、しばらく受け付けません。10 分ほど待ってからお試しください。';
 
@@ -201,7 +207,12 @@ const NodeIdBig = ({ id }: { id: string }) => (
   </Box>
 );
 
-/** 確かめるためのダイアログ。 */
+/** 打ち込んで確かめる言葉の比べ方（全角・半角、大文字・小文字、空白と「-」の違いは問わない）。 */
+const normalizeWord = (s: string): string => s.normalize('NFKC').replace(/[\s\-‐－―ー]/g, '').toLowerCase();
+
+/**
+ * 確かめるためのダイアログ。typeWord を渡すと、その言葉を打ち込むまで実行のボタンを押せない（危ない操作用）。
+ */
 const ConfirmDialog = ({
   open,
   title,
@@ -211,6 +222,7 @@ const ConfirmDialog = ({
   busy,
   error,
   disabled,
+  typeWord,
   onConfirm,
   onClose,
 }: {
@@ -218,33 +230,64 @@ const ConfirmDialog = ({
   title: string;
   children: ReactNode;
   confirmLabel: string;
-  color?: 'primary' | 'error';
+  color?: 'primary' | 'error' | 'warning';
   busy: boolean;
   error?: string;
   disabled?: boolean;
+  typeWord?: string;
   onConfirm: () => void;
   onClose: () => void;
-}) => (
-  <Dialog open={open} onClose={busy ? undefined : onClose} maxWidth="sm" fullWidth>
-    <DialogTitle>{title}</DialogTitle>
-    <DialogContent>
-      {children}
-      {error && (
-        <Alert severity="error" sx={{ mt: 2 }}>
-          {error}
-        </Alert>
-      )}
-    </DialogContent>
-    <DialogActions>
-      <Button onClick={onClose} disabled={busy}>
-        やめる
-      </Button>
-      <Button onClick={onConfirm} variant="contained" color={color} disabled={busy || disabled}>
-        {busy ? <CircularProgress size={20} color="inherit" /> : confirmLabel}
-      </Button>
-    </DialogActions>
-  </Dialog>
-);
+}) => {
+  const [typed, setTyped] = useState('');
+  // 開き直すたびに打ち込んだ言葉を消す
+  useEffect(() => {
+    if (open) setTyped('');
+  }, [open, typeWord]);
+  const typedOk = !typeWord || normalizeWord(typed) === normalizeWord(typeWord);
+  const canConfirm = !busy && !disabled && typedOk;
+  return (
+    <Dialog open={open} onClose={busy ? undefined : onClose} maxWidth="sm" fullWidth>
+      <DialogTitle>{title}</DialogTitle>
+      <DialogContent>
+        {children}
+        {typeWord && (
+          <Box sx={{ mt: 2 }}>
+            <Typography variant="body2" sx={{ mb: 1 }}>
+              確かめのため、<Box component="strong" sx={{ fontFamily: 'monospace', fontSize: '1.05em' }}>{typeWord}</Box>{' '}
+              と打ち込んでください。
+            </Typography>
+            <TextField
+              value={typed}
+              onChange={(e) => setTyped(e.target.value)}
+              size="small"
+              fullWidth
+              autoComplete="off"
+              placeholder={typeWord}
+              inputProps={{ maxLength: 64, spellCheck: false, 'aria-label': `確かめの言葉（${typeWord}）` }}
+              InputProps={{ sx: { fontFamily: 'monospace' } }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && canConfirm) onConfirm();
+              }}
+            />
+          </Box>
+        )}
+        {error && (
+          <Alert severity="error" sx={{ mt: 2 }}>
+            {error}
+          </Alert>
+        )}
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={onClose} disabled={busy}>
+          やめる
+        </Button>
+        <Button onClick={onConfirm} variant="contained" color={color} disabled={!canConfirm}>
+          {busy ? <CircularProgress size={20} color="inherit" /> : confirmLabel}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+};
 
 /** 相手の状態の札。 */
 const PeerStateChip = ({ peer }: { peer: AuroraPeerStatus }) => {
@@ -416,6 +459,42 @@ const SettingsSection = ({
       : '';
   const invalid = !!(nameError || alertError || quarantineError);
 
+  // 保存の前に、変わる項目を並べて確かめる（守りに効く切り替えを 1 回の操作で変えない）
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const onOff = (v: boolean) => (v ? 'ON' : 'OFF');
+  const changes: { label: string; from: string; to: string; risky: boolean }[] = [];
+  if (form.enabled !== settings.enabled) changes.push({ label: 'Aurora-Link を使う', from: onOff(settings.enabled), to: onOff(form.enabled), risky: true });
+  if (form.share_enabled !== settings.share_enabled)
+    changes.push({ label: 'この鯖の動画を見せる', from: onOff(settings.share_enabled), to: onOff(form.share_enabled), risky: true });
+  if (name !== settings.node_name) changes.push({ label: '相手に見せるこの鯖の名前', from: settings.node_name || '(なし)', to: name, risky: false });
+  if (form.alert_policy !== settings.alert_policy)
+    changes.push({
+      label: '他の鯖からの隔離の知らせ',
+      from: POLICY_LABELS[settings.alert_policy],
+      to: POLICY_LABELS[form.alert_policy],
+      risky: true,
+    });
+  if (!alertError && alertThreshold !== settings.alert_threshold)
+    changes.push({ label: '知らせのしきい値（鯖の数）', from: String(settings.alert_threshold), to: String(alertThreshold), risky: true });
+  if (!quarantineError && quarantineThreshold !== settings.quarantine_threshold)
+    changes.push({ label: '隔離する点数', from: String(settings.quarantine_threshold), to: String(quarantineThreshold), risky: true });
+  // 守りを弱める変更（自動の隔離をやめる・しきい値を上げる）
+  const weakens =
+    (settings.alert_policy === 'auto' && form.alert_policy !== 'auto') ||
+    (form.alert_policy === 'off' && settings.alert_policy !== 'off') ||
+    (!quarantineError && quarantineThreshold > settings.quarantine_threshold) ||
+    (!alertError && form.alert_policy === 'auto' && alertThreshold > settings.alert_threshold);
+
+  const askSave = () => {
+    if (invalid) return;
+    setError('');
+    if (changes.length === 0) {
+      setDirty(false);
+      return;
+    }
+    setConfirmOpen(true);
+  };
+
   const save = async () => {
     if (invalid) return;
     setBusy(true);
@@ -430,6 +509,7 @@ const SettingsSection = ({
         quarantine_threshold: quarantineThreshold,
       });
       setDirty(false);
+      setConfirmOpen(false);
       onSaved(st);
       notify('success', '設定を保存しました。');
     } catch (err) {
@@ -516,9 +596,9 @@ const SettingsSection = ({
             sx={{ width: 260 }}
           />
         </Stack>
-        {error && <Alert severity="error">{error}</Alert>}
+        {error && !confirmOpen && <Alert severity="error">{error}</Alert>}
         <Stack direction="row" spacing={2}>
-          <Button variant="contained" onClick={save} disabled={busy || invalid || !dirty}>
+          <Button variant="contained" onClick={askSave} disabled={busy || invalid || !dirty}>
             {busy ? <CircularProgress size={20} color="inherit" /> : '保存'}
           </Button>
           <Button onClick={reset} disabled={busy || !dirty}>
@@ -526,11 +606,73 @@ const SettingsSection = ({
           </Button>
         </Stack>
       </Stack>
+      <ConfirmDialog
+        open={confirmOpen}
+        title="設定を変えますか？"
+        confirmLabel="変える"
+        color={weakens || (settings.enabled && !form.enabled) ? 'warning' : 'primary'}
+        busy={busy}
+        error={error}
+        disabled={invalid || changes.length === 0}
+        onConfirm={save}
+        onClose={() => setConfirmOpen(false)}
+      >
+        <Stack spacing={1.5}>
+          <Typography variant="body2">次の項目を変えます。</Typography>
+          <Box component="ul" sx={{ my: 0, pl: 3 }}>
+            {changes.map((c) => (
+              <li key={c.label}>
+                <Typography variant="body2" sx={{ wordBreak: 'break-word' }}>
+                  {c.label}：{c.from} → <strong>{c.to}</strong>
+                </Typography>
+              </li>
+            ))}
+          </Box>
+          {settings.enabled && !form.enabled && (
+            <Alert severity="warning">止めると、待ち受けのポートを閉じ、どの相手ともやり取りしなくなります。</Alert>
+          )}
+          {!settings.share_enabled && form.share_enabled && (
+            <Alert severity="info">相手ごとの「見せる」が ON の相手に、この鯖の公開動画を見せ始めます。</Alert>
+          )}
+          {weakens && (
+            <Alert severity="warning">
+              おかしな相手を自動で隔離しにくくなる変更です。理由があるときだけにしてください。
+            </Alert>
+          )}
+        </Stack>
+      </ConfirmDialog>
     </Section>
   );
 };
 
 // --- 相手の表 ---
+
+type ToggleKey = 'enabled' | 'allow_view' | 'allow_share';
+
+// 相手ごとの切り替え。on / off は、切り替えたときに何が起きるか（確かめのダイアログに出す）
+const TOGGLES: { key: ToggleKey; label: string; help: string; on: string; off: string }[] = [
+  {
+    key: 'enabled',
+    label: 'つなぐ',
+    help: 'この相手とトンネルをつなぐ',
+    on: 'この相手とトンネルをつなぎます。相手から届くようになります。',
+    off: 'この相手とのトンネルを切ります。相手の動画も見られず、相手にも見せません。',
+  },
+  {
+    key: 'allow_view',
+    label: '見る',
+    help: 'この鯖の利用者が相手の動画を見る',
+    on: 'この鯖の利用者が、相手の鯖の動画（題・説明・サムネイル・動画）を見られるようにします。相手が送るデータをこの鯖で表示します。',
+    off: 'この鯖の利用者は、相手の鯖の動画を見られなくなります。',
+  },
+  {
+    key: 'allow_share',
+    label: '見せる',
+    help: '相手にこの鯖の動画を見せる',
+    on: '相手の鯖に、この鯖の公開動画（ログインしていない人にも見える動画）を見せます。',
+    off: '相手の鯖に、この鯖の動画を見せなくなります。',
+  },
+];
 
 const PeersSection = ({
   status,
@@ -546,37 +688,36 @@ const PeersSection = ({
   nameOf: NameOf;
 }) => {
   const [pending, setPending] = useState<Record<string, boolean>>({});
-  const [confirm, setConfirm] = useState<{ kind: 'delete' | 'release'; peer: AuroraPeerStatus } | null>(null);
+  // 確かめてから行う操作（削除・隔離の解除・切り替え）
+  const [confirm, setConfirm] = useState<
+    | { kind: 'delete' | 'release'; peer: AuroraPeerStatus }
+    | { kind: 'toggle'; peer: AuroraPeerStatus; key: ToggleKey; on: boolean }
+    | null
+  >(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState('');
   const threshold = status.settings.quarantine_threshold;
 
-  const label = (p: AuroraPeerStatus) => p.name || formatNodeId(p.node_id);
+  const label = (p: AuroraPeerStatus) => nameOf(p.node_id);
 
-  const patch = async (p: AuroraPeerStatus, change: AuroraPeerPatch, what: string, on: boolean) => {
-    setPending((s) => ({ ...s, [p.node_id]: true }));
-    try {
-      onPeer(await auroraAdminApi.updatePeer(p.node_id, change));
-      notify('success', `「${label(p)}」の「${what}」を${on ? ' ON ' : ' OFF '}にしました。`);
-    } catch (err) {
-      notify('error', auroraErrorText(err, '変えられませんでした。'));
-    } finally {
-      setPending((s) => ({ ...s, [p.node_id]: false }));
-    }
-  };
-
-  const openConfirm = (kind: 'delete' | 'release', peer: AuroraPeerStatus) => {
+  const openConfirm = (c: NonNullable<typeof confirm>) => {
     setConfirmError('');
-    setConfirm({ kind, peer });
+    setConfirm(c);
   };
 
   const runConfirm = async () => {
     if (!confirm) return;
-    const { kind, peer } = confirm;
+    const { peer } = confirm;
     setConfirmBusy(true);
     setConfirmError('');
+    setPending((s) => ({ ...s, [peer.node_id]: true }));
     try {
-      if (kind === 'delete') {
+      if (confirm.kind === 'toggle') {
+        const { key, on } = confirm;
+        const t = TOGGLES.find((x) => x.key === key);
+        onPeer(await auroraAdminApi.updatePeer(peer.node_id, { [key]: on }));
+        notify('success', `「${label(peer)}」の「${t?.label ?? key}」を${on ? ' ON ' : ' OFF '}にしました。`);
+      } else if (confirm.kind === 'delete') {
         await auroraAdminApi.deletePeer(peer.node_id);
         notify('success', `「${label(peer)}」を削除しました。`);
       } else {
@@ -586,17 +727,20 @@ const PeersSection = ({
       setConfirm(null);
       reload();
     } catch (err) {
-      setConfirmError(auroraErrorText(err, kind === 'delete' ? '削除できませんでした。' : '隔離を解けませんでした。'));
+      setConfirmError(
+        auroraErrorText(
+          err,
+          confirm.kind === 'delete' ? '削除できませんでした。' : confirm.kind === 'release' ? '隔離を解けませんでした。' : '変えられませんでした。',
+        ),
+      );
     } finally {
       setConfirmBusy(false);
+      setPending((s) => ({ ...s, [peer.node_id]: false }));
     }
   };
 
-  const toggles: { key: 'enabled' | 'allow_view' | 'allow_share'; label: string; help: string }[] = [
-    { key: 'enabled', label: 'つなぐ', help: 'この相手とトンネルをつなぐ' },
-    { key: 'allow_view', label: '見る', help: 'この鯖の利用者が相手の動画を見る' },
-    { key: 'allow_share', label: '見せる', help: '相手にこの鯖の動画を見せる' },
-  ];
+  const toggles = TOGGLES;
+  const confirmToggle = confirm?.kind === 'toggle' ? TOGGLES.find((t) => t.key === confirm.key) : undefined;
 
   return (
     <Section title={`相手の鯖（${status.peers.length}）`}>
@@ -683,11 +827,12 @@ const PeersSection = ({
                     </TableCell>
                     {toggles.map((t) => (
                       <TableCell key={t.key} align="center">
+                        {/* すぐには変えず、確かめのダイアログを出す */}
                         <Switch
                           size="small"
                           checked={p[t.key]}
                           disabled={busy}
-                          onChange={(e) => patch(p, { [t.key]: e.target.checked }, t.label, e.target.checked)}
+                          onChange={(e) => openConfirm({ kind: 'toggle', peer: p, key: t.key, on: e.target.checked })}
                           inputProps={{ 'aria-label': `${t.label}（${p.name || p.node_id}）` }}
                         />
                       </TableCell>
@@ -695,11 +840,17 @@ const PeersSection = ({
                     <TableCell align="right">
                       <Stack direction="row" spacing={1} justifyContent="flex-end">
                         {p.quarantined && (
-                          <Button size="small" variant="outlined" disabled={busy} onClick={() => openConfirm('release', p)} sx={{ whiteSpace: 'nowrap' }}>
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            disabled={busy}
+                            onClick={() => openConfirm({ kind: 'release', peer: p })}
+                            sx={{ whiteSpace: 'nowrap' }}
+                          >
                             隔離を解く
                           </Button>
                         )}
-                        <Button size="small" color="error" disabled={busy} onClick={() => openConfirm('delete', p)}>
+                        <Button size="small" color="error" disabled={busy} onClick={() => openConfirm({ kind: 'delete', peer: p })}>
                           削除
                         </Button>
                       </Stack>
@@ -714,9 +865,25 @@ const PeersSection = ({
 
       <ConfirmDialog
         open={!!confirm}
-        title={confirm?.kind === 'delete' ? '相手を削除' : '隔離を解く'}
-        confirmLabel={confirm?.kind === 'delete' ? '削除する' : '隔離を解く'}
-        color={confirm?.kind === 'delete' ? 'error' : 'primary'}
+        title={
+          confirm?.kind === 'delete'
+            ? '相手を削除'
+            : confirm?.kind === 'release'
+              ? '隔離を解く'
+              : `「${confirmToggle?.label ?? ''}」を ${confirm?.kind === 'toggle' && confirm.on ? 'ON' : 'OFF'} にしますか？`
+        }
+        confirmLabel={
+          confirm?.kind === 'delete'
+            ? '削除する'
+            : confirm?.kind === 'release'
+              ? '隔離を解く'
+              : confirm?.kind === 'toggle' && confirm.on
+                ? 'ON にする'
+                : 'OFF にする'
+        }
+        color={confirm?.kind === 'delete' ? 'error' : confirm?.kind === 'release' ? 'warning' : 'primary'}
+        // 削除と隔離の解除は、相手のノード ID の頭を打ち込んでから（別の相手を選んでいないかを確かめる）
+        typeWord={confirm && confirm.kind !== 'toggle' ? shortNodeId(confirm.peer.node_id) : undefined}
         busy={confirmBusy}
         error={confirmError}
         onConfirm={runConfirm}
@@ -727,11 +894,12 @@ const PeersSection = ({
             <Typography sx={{ wordBreak: 'break-word' }}>
               「{label(confirm.peer)}」（{formatNodeId(confirm.peer.node_id)}）
             </Typography>
-            {confirm.kind === 'delete' ? (
+            {confirm.kind === 'delete' && (
               <Typography variant="body2">
                 トンネルを切り、登録を消します。もう一度つなぐには、招待コードをやり取りし直す必要があります。
               </Typography>
-            ) : (
+            )}
+            {confirm.kind === 'release' && (
               <>
                 <Typography variant="body2">
                   隔離を解くと点数が 0 に戻り、またつなぎます。隔離の理由を確かめ、相手の管理者と話してから解いてください。
@@ -740,6 +908,19 @@ const PeersSection = ({
                   <Typography variant="body2" color="error" sx={{ wordBreak: 'break-word' }}>
                     隔離の理由：{confirm.peer.quarantine_reason}
                   </Typography>
+                )}
+                {confirm.peer.reports.length > 0 && (
+                  <Typography variant="body2" color="warning.main">
+                    ほかの鯖からも、この相手を隔離したという知らせが {confirm.peer.reports.length} 件届いています。
+                  </Typography>
+                )}
+              </>
+            )}
+            {confirm.kind === 'toggle' && confirmToggle && (
+              <>
+                <Typography variant="body2">{confirm.on ? confirmToggle.on : confirmToggle.off}</Typography>
+                {confirm.on && confirm.peer.quarantined && (
+                  <Alert severity="info">この相手は隔離中です。ON にしても、隔離を解くまではやり取りしません。</Alert>
                 )}
               </>
             )}
@@ -759,10 +940,14 @@ const AddPeerSection = ({ status, reload, notify }: { status: AuroraStatus; relo
   const [open, setOpen] = useState(false);
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [inspecting, setInspecting] = useState(false);
+  const [inspectError, setInspectError] = useState('');
   const [error, setError] = useState('');
+  // サーバー（edge）が取り込むときと同じ検査で読んだ中身。ダイアログはこちらのノード ID を出す
+  const [inspected, setInspected] = useState<{ code: string; info: AuroraInviteInspection } | null>(null);
 
   const normalized = normalizeInviteCode(code);
-  // 表示のためだけに真ん中を読む（署名・期限・鍵の一致はサーバーが確かめる）
+  // 貼ったときの下見（表示と形の確かめだけ。署名・期限・鍵の一致・ノード ID はサーバーが確かめる）
   const preview = useMemo(() => (normalized ? previewInvite(normalized) : null), [normalized]);
   const expired = !!preview && preview.expires_at > 0 && preview.expires_at * 1000 < Date.now();
   const problem = !normalized
@@ -779,22 +964,54 @@ const AddPeerSection = ({ status, reload, notify }: { status: AuroraStatus; relo
               ? '招待コードの期限が切れています。相手に作り直してもらってください。'
               : '';
 
-  const openDialog = () => {
+  // 貼り直したら、読んでもらった中身は使わない
+  useEffect(() => {
+    setInspected(null);
+    setInspectError('');
+  }, [normalized]);
+
+  const info = inspected && inspected.code === normalized ? inspected.info : null;
+  // ブラウザーで読んだノード ID と、サーバーが読んだノード ID が違う（同じ名前の項目が重なった招待など）
+  const mismatch = !!info && !!preview && info.node_id !== preview.node_id;
+  const blocked = !info || mismatch || info.already_registered || !!info.conflict || info.node_id === status.node_id;
+
+  const openDialog = async () => {
+    if (!preview || problem) return;
     setChecked(false);
     setError('');
-    setOpen(true);
+    setInspectError('');
+    setInspecting(true);
+    try {
+      const res = await auroraAdminApi.inspectInvite(normalized);
+      setInspected({ code: normalized, info: res });
+      setOpen(true);
+    } catch (err) {
+      setInspected(null);
+      setInspectError(auroraErrorText(err, '招待コードを確かめられませんでした。'));
+    } finally {
+      setInspecting(false);
+    }
   };
 
   const submit = async () => {
-    if (!preview || problem || !checked) return;
+    if (!info || blocked || !checked) return;
     setBusy(true);
     setError('');
     try {
-      await auroraAdminApi.addPeer(normalized, allowView, allowShare);
+      // 確かめたノード ID を送る（サーバーが読み直したものと違えば断られる）
+      const added = await auroraAdminApi.addPeer(normalized, allowView, allowShare, info.node_id);
       setOpen(false);
       setCode('');
-      notify('success', `「${preview.name || formatNodeId(preview.node_id)}」を追加しました。相手もこの鯖の招待コードを追加すると、数十秒でつながります。`);
       reload();
+      // 確かめたノード ID と、実際に登録されたノード ID が違えば知らせる（すり替えに気づけるように）
+      if (added.node_id !== info.node_id) {
+        notify(
+          'error',
+          `追加された相手のノード ID（${formatNodeId(added.node_id)}）が、確かめたもの（${formatNodeId(info.node_id)}）と違います。相手の表で確かめ、違っていれば削除してください。`,
+        );
+        return;
+      }
+      notify('success', `「${info.name || shortNodeId(info.node_id)}」を追加しました。相手もこの鯖の招待コードを追加すると、数十秒でつながります。`);
     } catch (err) {
       setError(auroraErrorText(err, '追加できませんでした。'));
     } finally {
@@ -822,12 +1039,9 @@ const AddPeerSection = ({ status, reload, notify }: { status: AuroraStatus; relo
       {preview && (
         <Box sx={{ mt: 1, p: 2, border: 1, borderColor: 'divider', borderRadius: 1 }}>
           <Typography variant="caption" color="text.secondary">
-            招待コードの中身（まだ確かめていません）
+            招待コードの中身（下見。まだ確かめていません。ノード ID は次の画面で、この鯖が確かめたものを出します）
           </Typography>
           <InfoRow label="名前">{preview.name || '(名前なし)'}</InfoRow>
-          <InfoRow label="ノード ID" mono>
-            {formatNodeId(preview.node_id)}
-          </InfoRow>
           <InfoRow label="接続先">
             {preview.endpoints.length > 0 ? preview.endpoints.join('、') : 'なし（この鯖からはつなぎに行かず、相手からつないでくるのを待ちます）'}
           </InfoRow>
@@ -844,8 +1058,13 @@ const AddPeerSection = ({ status, reload, notify }: { status: AuroraStatus; relo
           label="相手にこの鯖の動画を見せる"
         />
       </Stack>
-      <Button variant="contained" sx={{ mt: 1 }} disabled={!preview || !!problem} onClick={openDialog}>
-        ノード ID を確かめて追加する
+      {inspectError && (
+        <Alert severity="error" sx={{ mt: 1 }}>
+          {inspectError}
+        </Alert>
+      )}
+      <Button variant="contained" sx={{ mt: 1 }} disabled={!preview || !!problem || inspecting} onClick={openDialog}>
+        {inspecting ? <CircularProgress size={20} color="inherit" /> : 'ノード ID を確かめて追加する'}
       </Button>
 
       <ConfirmDialog
@@ -854,22 +1073,41 @@ const AddPeerSection = ({ status, reload, notify }: { status: AuroraStatus; relo
         confirmLabel="追加する"
         busy={busy}
         error={error}
-        disabled={!checked}
+        disabled={!checked || blocked}
         onConfirm={submit}
         onClose={() => setOpen(false)}
       >
-        {preview && (
+        {info && (
           <Stack spacing={2}>
             <Typography sx={{ wordBreak: 'break-word' }}>
-              相手の名前：<strong>{preview.name || '(名前なし)'}</strong>
+              相手の名前：<strong>{info.name || '(名前なし)'}</strong>
             </Typography>
-            <NodeIdBig id={preview.node_id} />
+            <NodeIdBig id={info.node_id} />
+            {mismatch && (
+              <Alert severity="error">
+                このブラウザーで読んだノード ID（{formatNodeId(preview?.node_id ?? '')}）と、この鯖が読んだノード ID が違います。
+                招待コードが細工されているおそれがあります。追加しないでください。
+              </Alert>
+            )}
+            {info.already_registered && <Alert severity="warning">この相手はもう登録されています。</Alert>}
+            {info.conflict && (
+              <Alert severity="warning">
+                {auroraCodeText(info.conflict) ?? 'トンネルのアドレスがほかの相手とぶつかります。このままでは追加できません。'}
+              </Alert>
+            )}
+            <InfoRow label="接続先">
+              {info.endpoints.length > 0 ? info.endpoints.join('、') : 'なし（相手からつないでくるのを待ちます）'}
+            </InfoRow>
+            {info.expires_at > 0 && <InfoRow label="期限">{formatUnixTime(info.expires_at)}</InfoRow>}
+            <InfoRow label="見る・見せる">
+              相手の動画を{allowView ? '見る' : '見ない'}・この鯖の動画を{allowShare ? '見せる' : '見せない'}
+            </InfoRow>
             <Typography variant="body2">
               相手の鯖の管理者に、相手の画面の「この鯖」にあるノード ID を電話や対面で読み上げてもらい、上と 1 文字も違わないか確かめてください。
               違っていたら、招待コードがすり替えられているおそれがあります。追加しないでください。
             </Typography>
             <FormControlLabel
-              control={<Checkbox checked={checked} onChange={(e) => setChecked(e.target.checked)} />}
+              control={<Checkbox checked={checked} disabled={blocked} onChange={(e) => setChecked(e.target.checked)} />}
               label="ノード ID を相手と確かめた"
             />
           </Stack>
@@ -909,8 +1147,12 @@ const IsolatedBanner = ({
       notify('success', '孤立を解きました。相手の鯖でこの鯖が隔離されているときは、相手の管理者に解いてもらってください。');
     } catch (err) {
       const s = errorStatus(err);
-      if (s === 429 || /too many|locked|later/i.test(serverErrorCode(err))) setError(LOCKED_TEXT);
-      else if (s === 403) setError('解除コードが違います。');
+      const sc = serverErrorCode(err);
+      // 解除コードの締め出しは edge の "too many wrong codes; try again later"（429）。
+      // 同じ 429 でも core の "rate_limited"・nginx の 429 は回数の上限なので、下の auroraErrorText に任せる
+      if (s === 429 && /^too many wrong codes|try again later|locked/i.test(sc)) setError(LOCKED_TEXT);
+      // 403 でも "forbidden" は管理者でない（ログインが切れた・権限が外れた）とき
+      else if (s === 403 && sc !== 'forbidden') setError('解除コードが違います。');
       else setError(auroraErrorText(err, '孤立を解けませんでした。'));
     } finally {
       setBusy(false);
@@ -1040,6 +1282,7 @@ const EmergencySection = ({
         title="今すぐ孤立しますか？"
         confirmLabel="孤立する"
         color="error"
+        typeWord={ISOLATE_WORD}
         busy={busy}
         error={error}
         onConfirm={submit}
@@ -1206,13 +1449,17 @@ const AuroraAdminPage = () => {
     setStatus((prev) => (prev ? { ...prev, peers: prev.peers.map((x) => (x.node_id === p.node_id ? p : x)) } : prev));
   }, []);
 
+  // 相手の表示名（ほかの相手・「この鯖」・この鯖の名前と同じ名前なら、ノード ID の頭を添える）
+  const displayNames = useMemo(
+    () => peerDisplayNames(status?.peers ?? [], status ? ['この鯖', status.name] : ['この鯖']),
+    [status],
+  );
   const nameOf = useCallback<NameOf>(
     (id) => {
       if (status && id === status.node_id) return 'この鯖';
-      const p = status?.peers.find((x) => x.node_id === id);
-      return p?.name || formatNodeId(id);
+      return displayNames.get(id) || formatNodeId(id);
     },
-    [status],
+    [status, displayNames],
   );
 
   if (!isAuthenticated || !user) {

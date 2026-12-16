@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link as RouterLink, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import {
@@ -33,15 +33,71 @@ import {
   formatNodeId,
   isCoreMissing,
   isNodeId,
+  peerDisplayNames,
+  shortNodeId,
 } from '../api/aurora';
 
-/** サムネイル。無い・読めないときは動画のアイコンを出す（相手の鯖の画像は /api/aurora/... からだけ読む）。 */
+/**
+ * サムネイル。無い・読めないときは動画のアイコンを出す（相手の鯖の画像は /api/aurora/... からだけ読む）。
+ * <img src> で読むと Cookie が付くので、ログインの情報を送らない口で画像を読み、Blob の URL で出す。
+ * 画面に近づいてから読む（一覧が長くても、見えていないカードの画像はまとめて読まない）。
+ */
 const Thumb = ({ video }: { video: AuroraVideo }) => {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+  const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
-  const src = video.has_thumbnail ? auroraThumbnailUrl(video.node_id, video.id) : null;
-  if (!src || failed) {
+  const wanted = video.has_thumbnail && !!auroraThumbnailUrl(video.node_id, video.id);
+
+  // 画面に近づいたら読む
+  useEffect(() => {
+    if (!wanted || visible) return;
+    const el = boxRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setVisible(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: '200px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [wanted, visible]);
+
+  useEffect(() => {
+    if (!wanted || !visible) return;
+    const ctrl = new AbortController();
+    let objectUrl: string | null = null;
+    setFailed(false);
+    auroraApi
+      .thumbnail(video.node_id, video.id, ctrl.signal)
+      .then((blob) => {
+        if (ctrl.signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setSrc(objectUrl);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setFailed(true);
+      });
+    return () => {
+      ctrl.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      setSrc(null);
+    };
+  }, [wanted, visible, video.node_id, video.id]);
+
+  if (!wanted || failed || !src) {
     return (
-      <Box sx={{ height: 140, bgcolor: 'grey.900', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <Box
+        ref={boxRef}
+        sx={{ height: 140, bgcolor: 'grey.900', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+      >
         <VideocamIcon sx={{ fontSize: 48, color: 'grey.600' }} />
       </Box>
     );
@@ -51,7 +107,6 @@ const Thumb = ({ video }: { video: AuroraVideo }) => {
       component="img"
       image={src}
       alt=""
-      loading="lazy"
       onError={() => setFailed(true)}
       sx={{ height: 140, objectFit: 'cover', bgcolor: 'black' }}
     />
@@ -159,10 +214,9 @@ const AuroraPage = () => {
     return () => ctrl.abort();
   }, [usable, node, query, reloadKey]);
 
-  const peerName = useCallback(
-    (id: string) => peers.find((p) => p.node_id === id)?.name || `${formatNodeId(id).slice(0, 9)}…`,
-    [peers],
-  );
+  // 表示名（ほかの鯖・この鯖と同じ名前なら、ノード ID の頭を添える）
+  const displayNames = useMemo(() => peerDisplayNames(peers, status?.name ? [status.name] : []), [peers, status?.name]);
+  const peerName = useCallback((id: string) => displayNames.get(id) || `${shortNodeId(id)}…`, [displayNames]);
 
   const selectNode = (id: string) => {
     const next = new URLSearchParams(searchParams);
@@ -238,7 +292,7 @@ const AuroraPage = () => {
               {peers.map((p) => (
                 <Chip
                   key={p.node_id}
-                  label={p.name || formatNodeId(p.node_id).slice(0, 9)}
+                  label={peerName(p.node_id)}
                   title={formatNodeId(p.node_id)}
                   color={node === p.node_id ? 'primary' : 'default'}
                   variant={p.online ? 'filled' : 'outlined'}
@@ -308,7 +362,7 @@ const AuroraPage = () => {
                         <Stack direction="row" alignItems="center" spacing={0.5} sx={{ minWidth: 0 }}>
                           <HubIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
                           <Typography variant="body2" color="text.secondary" noWrap>
-                            {v.node_name || peerName(v.node_id)}
+                            {displayNames.get(v.node_id) || v.node_name || peerName(v.node_id)}
                           </Typography>
                         </Stack>
                         {formatDate(v.created_at) && (

@@ -7,7 +7,7 @@
 # ネットワーク：
 #   wan       edge-a/b/c/d（と attacker）だけ。インターネットの代わり（internal なので外へは出ない）
 #   x-int     edge-x と core-x（本番の aurora-internal と同じ）
-#   x-site    core-x と site-x（本番の atmosidea-network の代わり）
+#   x-site    core-x と site-x（本番の aurora-site の代わり：frontend（nginx）と aurora-core だけのネットワーク。site-x が frontend の役）
 #   x-ctl     core-x の 8080 を 127.0.0.1 に出すためだけ（internal のネットワークだけのコンテナは
 #             ポートを公開できない。Docker Desktop 29 で確かめた）
 #
@@ -247,7 +247,8 @@ services:
 
   # ---- 攻撃者（鍵を持つ・持たない両方の試験に使う。既定は idle で待つ） ----
   # 相手の edge と同じ wan にいる（インターネットの代わり）。試験は docker compose run/exec で
-  # サブコマンド（identity / invite / request / tcp-garbage / udp-probe）を呼ぶ。
+  # サブコマンド（identity / invite / request / serve / tcp-garbage / tcp-flood / udp-probe）を呼ぶ。
+  # serve・tcp-flood は compose run -d で名前（aurora-e2e-evilpeer・aurora-e2e-hold-N）を付けて動かし、試験の最後に消す。
   attacker:
     <<: *hardening
     image: aurora-e2e-attack

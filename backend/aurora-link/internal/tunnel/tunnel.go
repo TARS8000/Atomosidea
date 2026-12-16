@@ -17,7 +17,11 @@
 //   - 接続先を持つ相手で、今の接続先が設定と違い、ハンドシェイクが 180 秒より古いか、相手から受け付けた
 //     TCP の接続がもう切れているときは、30 秒ごとの見直しで設定の接続先に戻す。Up でも全部戻す
 //     （Down で受け付けた接続は全部切れているので）。
-//   - udp:// のホスト名は SetPeers と 5 分ごとの見直しで IP に解決し直す。
+//   - udp:// のホスト名は裏で IP に解決する（SetPeers は名前解決を待たない。解決できたら device に当てる）。
+//     5 分ごとに解決し直し、解決できなかった名前は 30 秒ごとにやり直す。名前解決が遅い・返らない接続先があっても、
+//     SetPeers（と、それを呼ぶ edge の反映・孤立化）は止まらない。
+//   - 外した相手が使っていた TCP の接続（相手から受け付けたもの・こちらからつないだもの）は SetPeers ですぐ切る
+//     （隔離・削除した相手に接続を持たせ続けない）。
 //   - 宛先は解決したあとのアドレスで確かめる（tcpbind.CheckDestination）。ループバック・未指定・マルチキャスト・
 //     リンクローカル（169.254.0.0/16・fe80::/10）には送らない。UDP は SetPeers と解決し直しのとき、
 //     TCP は tcpbind がつなぐたびに確かめる。AllowLoopbackEndpoints はループバックだけを許す（試験だけ）。
@@ -85,7 +89,7 @@ const (
 	maxMTU         = 9000
 	maxKeepalive   = 3600
 	resolveTimeout = 5 * time.Second
-	resolveWorkers = 8
+	resolveWorkers = 8                // 同時に問い合わせる名前の数
 	logEvery       = 30 * time.Second // device の同じ種類の誤りは 30 秒に 1 回だけログに出す
 	maxLogMsg      = 512
 )
@@ -94,7 +98,13 @@ const (
 var (
 	maintainEvery = 30 * time.Second
 	resolveEvery  = 5 * time.Minute
+	resolveRetry  = 30 * time.Second // 解決できなかった名前をやり直すまで
 	staleAfter    = 180 * time.Second
+
+	// lookupNetIP は名前解決（試験で差し替える）。
+	lookupNetIP = func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		return net.DefaultResolver.LookupNetIP(ctx, network, host)
+	}
 )
 
 // testTCPOptions は試験で tcpbind の設定（AuthTimeout など）を変えるためのもの。
@@ -109,9 +119,12 @@ type Tunnel struct {
 	tnet *netstack.Net
 	tcp  *tcpbind.Bind
 
-	mu    sync.Mutex // peers と device の相手の設定
+	mu    sync.Mutex // peers・names と device の相手の設定
 	peers map[[32]byte]*peerState
 	dirty bool // device の相手の設定が分からなくなった（次の SetPeers で丸ごと入れ替える）
+	// names は udp:// のホスト名の接続先（設定の書き方のまま）ごとの解決の状態。今の相手が使うものだけ持つ
+	names      map[string]*nameState
+	resolveSem chan struct{}
 
 	upMu sync.Mutex
 	up   bool
@@ -124,9 +137,31 @@ type Tunnel struct {
 }
 
 type peerState struct {
-	cfg        PeerConfig
-	resolved   string    // device に渡した接続先（"udp://ip:port" / "tcp://host:port" / ""）
-	resolvedAt time.Time // 最後に名前解決を試した時刻（IP の接続先では使わない）
+	cfg      PeerConfig
+	resolved string // device に渡した接続先（"udp://ip:port" / "tcp://host:port" / ""）
+	ka       int    // device に渡した keepalive（接続先の名前を初めて解決しているあいだは 0）
+}
+
+// nameState は udp:// のホスト名の接続先 1 つの解決の状態。
+type nameState struct {
+	res  string    // 最後に解決できた結果（"udp://ip:port"。まだなければ ""）
+	at   time.Time // 最後に解決を終えた時刻（まだなら zero）
+	ok   bool      // 最後の解決が成功したか
+	busy bool      // 裏で解決している
+}
+
+// due は解決し直す時か。
+func (ns *nameState) due(now time.Time) bool {
+	switch {
+	case ns.busy:
+		return false
+	case ns.at.IsZero():
+		return true
+	case ns.ok:
+		return now.Sub(ns.at) >= resolveEvery
+	default:
+		return now.Sub(ns.at) >= resolveRetry
+	}
 }
 
 // Start はトンネルを作って上げる（相手はまだいない）。
@@ -198,9 +233,12 @@ func Start(cfg Config) (*Tunnel, error) {
 		tnet:   tnet,
 		tcp:    tb,
 		peers:  make(map[[32]byte]*peerState),
+		names:  make(map[string]*nameState),
 		up:     true,
 		ctx:    ctx,
 		cancel: cancel,
+
+		resolveSem: make(chan struct{}, resolveWorkers),
 	}
 	t.wg.Add(1)
 	go t.maintain()
@@ -214,9 +252,10 @@ func listenPort(cfg Config) int {
 	return cfg.TCPPort
 }
 
-// SetPeers は相手を丸ごと入れ替える（replace_peers）。ホスト名の接続先はここで名前解決する
-// （UDP は IP にしてから渡す。TCP はホスト名のまま持っておき、つなぐたびに解決してよい）。
-// 解決できない接続先はその相手の Endpoint を空にして続ける（エラーにしない、ログに出す）。
+// SetPeers は相手を丸ごと入れ替える（replace_peers）。名前解決は待たない：udp:// のホスト名は前に解決できた
+// 結果があればそれを使い、なければ接続先なしで載せて、裏で解決できたら device に当てる。TCP はホスト名のまま
+// 渡す（tcpbind がつなぐたびに解決する）。使えない接続先はその相手の Endpoint を空にして続ける（エラーにしない、ログに出す）。
+// 外した相手が今使っている TCP の接続は切る。
 //
 // 形の誤った相手（鍵が空・自分の鍵・重複・トンネルのアドレスの誤りや重複・接続先の書き方の誤り）は
 // 載せずに飛ばし、ほかの相手は当てたうえでエラーを返す。
@@ -245,22 +284,50 @@ func (t *Tunnel) SetPeers(peers []PeerConfig) error {
 		order = append(order, p.PublicKey)
 	}
 
-	// 接続先を決める（前と同じで新しい解決結果があれば使い回す）
-	var toResolve []*peerState
+	// 接続先を決める（名前解決は待たない）
 	now := time.Now()
 	for _, k := range order {
 		ps := desired[k]
-		if ps.cfg.Endpoint == "" {
+		ep := ps.cfg.Endpoint
+		if ep == "" {
 			continue
 		}
-		if old := t.peers[k]; old != nil && old.cfg.Endpoint == ps.cfg.Endpoint && old.resolved != "" &&
-			now.Sub(old.resolvedAt) < resolveEvery {
-			ps.resolved, ps.resolvedAt = old.resolved, old.resolvedAt
+		if t.cfg.UDPPort != 0 && isHostnameUDP(ep) {
+			ns := t.names[ep]
+			if ns == nil {
+				ns = &nameState{}
+				t.names[ep] = ns
+			}
+			ps.resolved = ns.res
+			if ns.due(now) {
+				t.startResolveLocked(ep, ns)
+			}
 			continue
 		}
-		toResolve = append(toResolve, ps)
+		// IP の UDP と TCP は名前解決なしで決まる
+		if old := t.peers[k]; old != nil && old.cfg.Endpoint == ep && old.resolved != "" {
+			ps.resolved = old.resolved
+			continue
+		}
+		if r, err := t.resolveEndpoint(t.ctx, ep); err == nil {
+			ps.resolved = r
+		} else {
+			t.log.Warn("tunnel endpoint not usable", "endpoint", ep, "err", err)
+		}
 	}
-	t.resolveAll(toResolve)
+	t.pruneNamesLocked(desired)
+
+	// 外す相手が今使っている TCP の接続先（device から外したあとで切る）
+	var removed []string
+	for k := range t.peers {
+		if _, ok := desired[k]; !ok {
+			removed = append(removed, hex.EncodeToString(k[:]))
+		}
+	}
+	var cut []string
+	if len(removed) > 0 {
+		cut = t.tcpEndpointsToCutLocked(desired)
+	}
 
 	// device に当てる
 	var b strings.Builder
@@ -268,20 +335,25 @@ func (t *Tunnel) SetPeers(peers []PeerConfig) error {
 	if full {
 		b.WriteString("replace_peers=true\n")
 	} else {
-		for k := range t.peers {
-			if _, ok := desired[k]; !ok {
-				fmt.Fprintf(&b, "public_key=%s\nremove=true\n", hex.EncodeToString(k[:]))
-			}
+		for _, k := range removed {
+			fmt.Fprintf(&b, "public_key=%s\nremove=true\n", k)
 		}
 	}
 	for _, k := range order {
 		ps := desired[k]
 		old := t.peers[k]
-		if full || old == nil {
+		fresh := full || old == nil
+		newEndpoint := ps.resolved != "" && (fresh || ps.resolved != old.resolved)
+		if !fresh && ps.resolved == "" && old.resolved != "" {
+			// 接続先は UAPI では消せないので、前の接続先のまま（相手からつないでくれば移る）
+			ps.resolved = old.resolved
+		}
+		ps.ka = t.deviceKeepaliveLocked(ps)
+		if fresh {
 			fmt.Fprintf(&b, "public_key=%s\n", hex.EncodeToString(k[:]))
 			fmt.Fprintf(&b, "replace_allowed_ips=true\nallowed_ip=%s\n", hostPrefix(ps.cfg.TunnelIP))
-			fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", ps.cfg.Keepalive)
-			if ps.resolved != "" {
+			fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", ps.ka)
+			if newEndpoint {
 				fmt.Fprintf(&b, "endpoint=%s\n", ps.resolved)
 			}
 			continue
@@ -290,20 +362,18 @@ func (t *Tunnel) SetPeers(peers []PeerConfig) error {
 		if old.cfg.TunnelIP != ps.cfg.TunnelIP {
 			fmt.Fprintf(&lines, "replace_allowed_ips=true\nallowed_ip=%s\n", hostPrefix(ps.cfg.TunnelIP))
 		}
-		if old.cfg.Keepalive != ps.cfg.Keepalive {
-			fmt.Fprintf(&lines, "persistent_keepalive_interval=%d\n", ps.cfg.Keepalive)
+		if old.ka != ps.ka {
+			fmt.Fprintf(&lines, "persistent_keepalive_interval=%d\n", ps.ka)
 		}
-		if ps.resolved != "" && ps.resolved != old.resolved {
+		if newEndpoint {
 			fmt.Fprintf(&lines, "endpoint=%s\n", ps.resolved)
-		} else if ps.resolved == "" && old.resolved != "" {
-			// 接続先は UAPI では消せないので、前の接続先のまま（相手からつないでくれば移る）
-			ps.resolved = old.resolved
 		}
 		if lines.Len() > 0 {
 			fmt.Fprintf(&b, "public_key=%s\nupdate_only=true\n", hex.EncodeToString(k[:]))
 			b.WriteString(lines.String())
 		}
 	}
+	defer t.cutTCP(cut) // 外すのに失敗しても（次の SetPeers で丸ごと入れ替える）接続は切る
 	if b.Len() > 0 {
 		if err := t.dev.IpcSet(b.String()); err != nil {
 			t.dirty = true
@@ -315,6 +385,158 @@ func (t *Tunnel) SetPeers(peers []PeerConfig) error {
 	t.dirty = false
 	t.peers = desired
 	return errors.Join(errs...)
+}
+
+// tcpEndpointsToCutLocked は、外す相手（t.peers にいて desired にいない）が device で今使っている TCP の接続先のうち、
+// 残る相手が使っていないもの。t.mu を持って呼ぶ。
+func (t *Tunnel) tcpEndpointsToCutLocked(desired map[[32]byte]*peerState) []string {
+	s, err := t.dev.IpcGet()
+	if err != nil {
+		return nil
+	}
+	keep := map[string]bool{}
+	var cand []string
+	for _, st := range parseStats(s) {
+		if _, ok := desired[st.PublicKey]; ok {
+			keep[st.Endpoint] = true
+			continue
+		}
+		if _, ok := t.peers[st.PublicKey]; ok && strings.HasPrefix(st.Endpoint, tcpbind.Scheme) {
+			cand = append(cand, st.Endpoint)
+		}
+	}
+	for _, ps := range desired {
+		keep[ps.resolved] = true
+	}
+	var out []string
+	for _, ep := range cand {
+		if !keep[ep] {
+			out = append(out, ep)
+		}
+	}
+	return out
+}
+
+// cutTCP は TCP の接続先の接続を切る。
+func (t *Tunnel) cutTCP(eps []string) {
+	for _, ep := range eps {
+		if n := t.tcp.Disconnect(ep); n > 0 {
+			t.log.Info("tunnel: closed tcp connection of removed peer", "endpoint", ep)
+		}
+	}
+}
+
+// deviceKeepaliveLocked は device に渡す keepalive。接続先の名前を初めて解決しているあいだは 0 にしておき、
+// 解決が終わったら設定の値にする（接続先のないまま keepalive を入れると device が送ろうとして失敗し、
+// ハンドシェイクの再送の 5 秒を待つことになる。0 から変わると device はすぐ送る）。
+func (t *Tunnel) deviceKeepaliveLocked(ps *peerState) int {
+	if ps.resolved == "" && ps.cfg.Endpoint != "" {
+		if ns := t.names[ps.cfg.Endpoint]; ns != nil && ns.busy {
+			return 0
+		}
+	}
+	return ps.cfg.Keepalive
+}
+
+// isHostnameUDP は udp:// のホスト名の接続先か（裏で名前解決するもの）。
+func isHostnameUDP(ep string) bool {
+	scheme, host, _, err := ParseEndpoint(ep)
+	if err != nil || scheme != "udp" {
+		return false
+	}
+	_, err = netip.ParseAddr(host)
+	return err != nil
+}
+
+// pruneNamesLocked は今の相手が使わない名前の状態を消す（裏で解決中のものは終わったときに消す）。
+func (t *Tunnel) pruneNamesLocked(peers map[[32]byte]*peerState) {
+	used := make(map[string]bool, len(t.names))
+	for _, ps := range peers {
+		used[ps.cfg.Endpoint] = true
+	}
+	for ep, ns := range t.names {
+		if !used[ep] && !ns.busy {
+			delete(t.names, ep)
+		}
+	}
+}
+
+// startResolveLocked は名前を裏で解決し始める（t.mu を持って呼ぶ）。同時に問い合わせるのは resolveWorkers まで、
+// 1 つの名前は resolveTimeout まで。終わったら finishResolve が結果を当てる。
+func (t *Tunnel) startResolveLocked(ep string, ns *nameState) {
+	if t.closed.Load() {
+		return // Close が t.wg を待ち始めたあとに数を増やさない（Close は t.mu を取ってから closed にする）
+	}
+	ns.busy = true
+	t.wg.Add(1)
+	go func() {
+		defer t.wg.Done()
+		select {
+		case t.resolveSem <- struct{}{}:
+		case <-t.ctx.Done():
+			t.finishResolve(ep, ns, "", t.ctx.Err())
+			return
+		}
+		r, err := t.resolveEndpoint(t.ctx, ep)
+		<-t.resolveSem
+		t.finishResolve(ep, ns, r, err)
+	}()
+}
+
+// finishResolve は裏の名前解決の結果を覚え、その接続先を使う相手の接続先が変われば device に当てる。
+func (t *Tunnel) finishResolve(ep string, ns *nameState, r string, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ns.busy = false
+	ns.at = time.Now()
+	ns.ok = err == nil
+	if err == nil {
+		ns.res = r
+	}
+	if t.closed.Load() || t.ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		t.log.Warn("tunnel endpoint not usable", "endpoint", ep, "err", err)
+	}
+	if t.names[ep] != ns {
+		return
+	}
+	var b strings.Builder
+	used := false
+	for k, ps := range t.peers {
+		if ps.cfg.Endpoint != ep {
+			continue
+		}
+		used = true
+		if t.dirty {
+			continue // 次の SetPeers で丸ごと入れ替える（そのとき ns.res を使う）
+		}
+		var lines strings.Builder
+		if err == nil && ps.resolved != r {
+			ps.resolved = r
+			fmt.Fprintf(&lines, "endpoint=%s\n", r)
+		}
+		if ka := t.deviceKeepaliveLocked(ps); ka != ps.ka {
+			// 初めての解決が終わった。keepalive が 0 から設定の値に変わるので、device がすぐハンドシェイクを始める
+			ps.ka = ka
+			fmt.Fprintf(&lines, "persistent_keepalive_interval=%d\n", ka)
+		}
+		if lines.Len() > 0 {
+			fmt.Fprintf(&b, "public_key=%s\nupdate_only=true\n", hex.EncodeToString(k[:]))
+			b.WriteString(lines.String())
+		}
+	}
+	if !used {
+		delete(t.names, ep)
+		return
+	}
+	if b.Len() > 0 {
+		if err := t.dev.IpcSet(b.String()); err != nil {
+			t.dirty = true
+			t.log.Warn("tunnel endpoint update failed", "err", err)
+		}
+	}
 }
 
 func (t *Tunnel) checkPeer(p PeerConfig, desired map[[32]byte]*peerState, usedIP map[netip.Addr]bool) error {
@@ -348,31 +570,6 @@ func hostPrefix(ip netip.Addr) string {
 	return netip.PrefixFrom(ip, ip.BitLen()).String()
 }
 
-// resolveAll は接続先を並行に解決する（各 resolveTimeout まで）。解決できなければ空にしてログに出す。
-func (t *Tunnel) resolveAll(list []*peerState) {
-	if len(list) == 0 {
-		return
-	}
-	sem := make(chan struct{}, resolveWorkers)
-	var wg sync.WaitGroup
-	for _, ps := range list {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			r, err := t.resolveEndpoint(t.ctx, ps.cfg.Endpoint)
-			ps.resolvedAt = time.Now()
-			if err != nil {
-				t.log.Warn("tunnel endpoint not usable", "endpoint", ps.cfg.Endpoint, "err", err)
-				return
-			}
-			ps.resolved = r
-		}()
-	}
-	wg.Wait()
-}
-
 // resolveEndpoint は設定の接続先を device に渡す形にする（udp:// は IP に解決する）。
 func (t *Tunnel) resolveEndpoint(ctx context.Context, ep string) (string, error) {
 	scheme, host, port, err := ParseEndpoint(ep)
@@ -401,7 +598,7 @@ func (t *Tunnel) resolveEndpoint(ctx context.Context, ep string) (string, error)
 	}
 	ctx, cancel := context.WithTimeout(ctx, resolveTimeout)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	addrs, err := lookupNetIP(ctx, "ip", host)
 	if err != nil {
 		return "", errors.New("name resolution failed")
 	}
@@ -448,7 +645,8 @@ func (t *Tunnel) maintain() {
 	}
 }
 
-// refresh は udp:// のホスト名を 5 分ごとに解決し直し、ハンドシェイクが古い相手を設定の接続先に戻す。
+// refresh は udp:// のホスト名の解決し直しを裏で始め（5 分ごと、解決できなかったものは 30 秒ごと）、
+// ハンドシェイクが古い相手・受け付けた TCP の接続が切れた相手を設定の接続先に戻す。名前解決は待たない。
 func (t *Tunnel) refresh() {
 	if !t.IsUp() || t.closed.Load() {
 		return
@@ -462,66 +660,29 @@ func (t *Tunnel) refresh() {
 		current[s.PublicKey] = s
 	}
 
-	type job struct {
-		key [32]byte
-		ps  *peerState
-		cfg PeerConfig
-		old string
-		res string
-		at  time.Time
-	}
 	now := time.Now()
-	t.mu.Lock()
-	var jobs []*job
-	for k, ps := range t.peers {
-		if ps.cfg.Endpoint == "" {
-			continue
-		}
-		jobs = append(jobs, &job{key: k, ps: ps, cfg: ps.cfg, old: ps.resolved, res: ps.resolved, at: ps.resolvedAt})
-	}
-	t.mu.Unlock()
-
-	for _, j := range jobs {
-		scheme, host, _, err := ParseEndpoint(j.cfg.Endpoint)
-		if err != nil || scheme != "udp" {
-			continue
-		}
-		if _, err := netip.ParseAddr(host); err == nil {
-			continue
-		}
-		if j.old != "" && now.Sub(j.at) < resolveEvery {
-			continue
-		}
-		j.at = time.Now()
-		if r, err := t.resolveEndpoint(t.ctx, j.cfg.Endpoint); err == nil {
-			j.res = r
-		} else {
-			t.log.Warn("tunnel endpoint not usable", "endpoint", j.cfg.Endpoint, "err", err)
-		}
-	}
-
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.dirty {
 		return
 	}
-	var b strings.Builder
-	for _, j := range jobs {
-		if t.peers[j.key] != j.ps {
-			continue // この間に SetPeers で変わった
+	for ep, ns := range t.names {
+		if ns.due(now) {
+			t.startResolveLocked(ep, ns)
 		}
-		j.ps.resolvedAt = j.at
-		if j.res == "" {
+	}
+	var b strings.Builder
+	for k, ps := range t.peers {
+		if ps.resolved == "" {
 			continue
 		}
-		st, ok := current[j.key]
+		st, ok := current[k]
 		stale := !ok || st.LastHandshake.IsZero() || now.Sub(st.LastHandshake) > staleAfter
-		if !stale && st.Endpoint != j.res && strings.HasPrefix(st.Endpoint, tcpbind.Scheme) {
+		if !stale && st.Endpoint != ps.resolved && strings.HasPrefix(st.Endpoint, tcpbind.Scheme) {
 			stale = !t.tcp.HasInbound(st.Endpoint) // 相手から受け付けた接続が切れたまま
 		}
-		if j.res != j.old || (stale && st.Endpoint != j.res) {
-			j.ps.resolved = j.res
-			fmt.Fprintf(&b, "public_key=%s\nupdate_only=true\nendpoint=%s\n", hex.EncodeToString(j.key[:]), j.res)
+		if stale && st.Endpoint != ps.resolved {
+			fmt.Fprintf(&b, "public_key=%s\nupdate_only=true\nendpoint=%s\n", hex.EncodeToString(k[:]), ps.resolved)
 		}
 	}
 	if b.Len() > 0 {
@@ -714,7 +875,9 @@ func endpointString(s string) string {
 // Close はトンネルを止める。
 func (t *Tunnel) Close() error {
 	t.closeOnce.Do(func() {
+		t.mu.Lock() // 裏の名前解決を始めている途中（t.wg.Add）と競合しないように
 		t.closed.Store(true)
+		t.mu.Unlock()
 		t.cancel()
 		t.wg.Wait()
 		t.dev.Close()

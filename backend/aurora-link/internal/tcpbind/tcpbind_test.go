@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -113,6 +114,22 @@ func dialRaw(t *testing.T, port int) net.Conn {
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	return c
+}
+
+// dialRejected は断られるはずの接続を開き、閉じられるまでのバイト数と時間を返す。断る側は SetLinger(0) で
+// RST を返すので、遅い環境（-race）では connect の結果を確かめる前に RST が届き、dial そのものが
+// ECONNRESET になることがある。それも「すぐ閉じられた」として扱う。
+func dialRejected(t *testing.T, port int, limit time.Duration) (int, time.Duration) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(port), 2*time.Second)
+	if err != nil {
+		if errors.Is(err, syscall.ECONNRESET) {
+			return 0, 0
+		}
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return waitClosed(t, c, limit)
 }
 
 // waitClosed は相手が接続を閉じるまで読み、読めたバイト数と閉じるまでの時間を返す。
@@ -323,25 +340,24 @@ func TestUnauthenticatedSilentConnClosed(t *testing.T) {
 	})
 }
 
+// WireGuard の形をしたごみ（鍵を知らない相手）は device へ渡るが、AuthTimeout で 0 バイトのまま切られる。
 func TestUnauthenticatedGarbageConnClosed(t *testing.T) {
 	const auth = 400 * time.Millisecond
 	b, fn, port := openBind(t, Options{ListenPort: -1, AuthTimeout: auth})
-	r := startReceiver(t, b, fn, nil) // device は形の誤ったパケットに何も返さない
+	r := startReceiver(t, b, fn, nil) // device は形だけのパケットに何も返さない
 	c := dialRaw(t, port)
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
+		sizes := map[byte]int{1: 148, 2: 92, 3: 64, 4: 1000}
 		for i := 0; ; i++ {
 			select {
 			case <-stop:
 				return
 			case <-time.After(10 * time.Millisecond):
 			}
-			p := msg(byte(1+i%4), 148, byte(i))
-			if i%7 == 0 {
-				p = bytes.Repeat([]byte{0xff}, MaxPacketSize)
-			}
-			if _, err := c.Write(frame(p)); err != nil {
+			typ := byte(1 + i%4)
+			if _, err := c.Write(frame(msg(typ, sizes[typ], byte(i)))); err != nil {
 				return
 			}
 		}
@@ -354,7 +370,153 @@ func TestUnauthenticatedGarbageConnClosed(t *testing.T) {
 		t.Fatalf("closed after %v", took)
 	}
 	if len(r.out) == 0 {
-		t.Fatal("garbage frames should still reach the device (which drops them)")
+		t.Fatal("well-formed frames should reach the device (which drops them)")
+	}
+}
+
+// WireGuard のメッセージの形でないフレーム（1 バイト・種類の誤り・種類と大きさが合わない）は、
+// device に渡さずにすぐ切る（鍵を知らない相手が小さなフレームを流して CPU を使わせられないように）。
+func TestMalformedMessageClosesConn(t *testing.T) {
+	b, fn, port := openBind(t, Options{ListenPort: -1, AuthTimeout: 5 * time.Second})
+	r := startReceiver(t, b, fn, nil)
+	bad := [][]byte{
+		{0x01},         // 1 バイト
+		msg(4, 31, 0),  // transport の最小（32）より小さい
+		msg(1, 147, 0), // 種類 1 は 148 バイトだけ
+		msg(2, 148, 0), // 種類 2 は 92 バイトだけ
+		msg(3, 92, 0),  // 種類 3 は 64 バイトだけ
+		msg(5, 148, 0), // 種類 5 はない
+		append([]byte{4, 1, 0, 0}, make([]byte, 28)...), // 種類の上位バイトが 0 でない
+	}
+	for i, p := range bad {
+		c := dialRaw(t, port)
+		// 正しいフレームを 1 つ先に送っても、誤ったフレームで切られる
+		if _, err := c.Write(append(frame(msg(1, 148, 0)), frame(p)...)); err != nil {
+			t.Fatal(err)
+		}
+		n, took := waitClosed(t, c, 3*time.Second)
+		if n != 0 || took > time.Second {
+			t.Fatalf("case %d: n=%d took=%v", i, n, took)
+		}
+		want := uint64(i + 1)
+		waitFor(t, time.Second, "bad frame counter", func() bool { return b.Counters().BadFrames == want })
+	}
+	// 渡ったのは先に送った正しいフレームだけ
+	for len(r.out) > 0 {
+		if p := <-r.out; len(p.data) != 148 || p.data[0] != 1 {
+			t.Fatalf("malformed frame reached the device: %d bytes type %d", len(p.data), p.data[0])
+		}
+	}
+}
+
+func TestValidMessage(t *testing.T) {
+	good := [][]byte{msg(1, 148, 0), msg(2, 92, 0), msg(3, 64, 0), msg(4, 32, 0), msg(4, 1500, 0), msg(4, MaxPacketSize, 0)}
+	for _, p := range good {
+		if !validMessage(p) {
+			t.Errorf("type %d size %d: want valid", p[0], len(p))
+		}
+	}
+	bad := [][]byte{nil, {1}, msg(0, 148, 0), msg(1, 92, 0), msg(2, 64, 0), msg(3, 148, 0), msg(4, 31, 0), msg(5, 148, 0), msg(255, 1000, 0)}
+	for _, p := range bad {
+		if validMessage(p) {
+			t.Errorf("%d bytes: want invalid", len(p))
+		}
+	}
+	p := msg(1, 148, 0)
+	p[3] = 1
+	if validMessage(p) {
+		t.Error("non-zero reserved bytes must be invalid")
+	}
+}
+
+// 鍵を知らない相手が形の正しいフレームを流し続けても、device へ渡るのは preAuthFrames 件まで。
+// そのあとは読むのを止め（CPU を使わせない）、AuthTimeout で切る。
+func TestPreAuthFrameBudget(t *testing.T) {
+	const auth = 1500 * time.Millisecond
+	b, fn, port := openBind(t, Options{ListenPort: -1, AuthTimeout: auth})
+	r := startReceiver(t, b, fn, nil)
+	c := dialRaw(t, port)
+	var flood []byte
+	for i := 0; i < 400; i++ {
+		flood = append(flood, frame(msg(4, 32, byte(i)))...)
+	}
+	go func() { _, _ = c.Write(flood) }()
+	waitFor(t, 2*time.Second, "pre-auth hold", func() bool { return b.Counters().PreAuthHeld == 1 })
+	time.Sleep(200 * time.Millisecond)
+	if got := len(r.out); got != preAuthFrames {
+		t.Fatalf("device got %d frames from an unauthenticated connection, want %d", got, preAuthFrames)
+	}
+	n, took := waitClosed(t, c, 5*time.Second)
+	if n != 0 || took > auth+time.Second {
+		t.Fatalf("n=%d took=%v", n, took)
+	}
+	if got := len(r.out); got != preAuthFrames {
+		t.Fatalf("device got %d frames, want %d", got, preAuthFrames)
+	}
+	// 大きなフレームはバイト数の上限で止まる
+	c2 := dialRaw(t, port)
+	var big []byte
+	for i := 0; i < 8; i++ {
+		big = append(big, frame(msg(4, 20000, byte(i)))...)
+	}
+	go func() { _, _ = c2.Write(big) }()
+	waitFor(t, 2*time.Second, "pre-auth hold (bytes)", func() bool { return b.Counters().PreAuthHeld == 2 })
+	time.Sleep(200 * time.Millisecond)
+	if got := len(r.out) - preAuthFrames; got != (preAuthBytes+19999)/20000 {
+		t.Fatalf("device got %d large frames", got)
+	}
+}
+
+// 認証の前に上限まで送っても、device が答えれば（正しい相手）残りもすべて届く。
+func TestPreAuthHoldReleasedByAuth(t *testing.T) {
+	b, fn, port := openBind(t, Options{ListenPort: -1, AuthTimeout: 5 * time.Second})
+	r := startReceiver(t, b, fn, replyAuth)
+	c := dialRaw(t, port)
+	const extra = 100
+	data := frame(msg(1, 148, 0))
+	for i := 0; i < extra; i++ {
+		data = append(data, frame(msg(4, 64, byte(i)))...)
+	}
+	if _, err := c.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 1+extra; i++ {
+		r.next(t, 3*time.Second)
+	}
+	if p := readFrame(t, c, 2*time.Second); len(p) != 92 {
+		t.Fatalf("bad response %d bytes", len(p))
+	}
+}
+
+// 接続ごとのフレームの数の上限：超えたぶんは待たせる（捨てない）。
+func TestFrameRateLimit(t *testing.T) {
+	b, fn, port := openBind(t, Options{ListenPort: -1, AuthTimeout: 5 * time.Second, FrameRate: 200, FrameBurst: 10})
+	r := startReceiver(t, b, fn, replyAuth)
+	c := dialRaw(t, port)
+	if _, err := c.Write(frame(msg(1, 148, 0))); err != nil {
+		t.Fatal(err)
+	}
+	r.next(t, 2*time.Second)
+	readFrame(t, c, 2*time.Second)
+	time.Sleep(100 * time.Millisecond) // バケットを満たす
+	const n = 110
+	var data []byte
+	for i := 0; i < n; i++ {
+		data = append(data, frame(msg(4, 32, byte(i)))...)
+	}
+	start := time.Now()
+	if _, err := c.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		r.next(t, 3*time.Second)
+	}
+	// バースト 10 件のあとは 200 件/秒：100 件で 0.5 秒
+	if took := time.Since(start); took < 350*time.Millisecond {
+		t.Fatalf("%d frames read in %v despite the rate limit", n, took)
+	}
+	if b.Counters().Throttled == 0 {
+		t.Fatal("throttled counter not increased")
 	}
 }
 
@@ -420,8 +582,7 @@ func TestMaxConnsPerIP(t *testing.T) {
 	c1 := dialRaw(t, port)
 	c2 := dialRaw(t, port)
 	waitFor(t, 2*time.Second, "2 inbound", func() bool { return b.Counters().Inbound == 2 })
-	c3 := dialRaw(t, port)
-	if n, took := waitClosed(t, c3, 3*time.Second); n != 0 || took > time.Second {
+	if n, took := dialRejected(t, port, 3*time.Second); n != 0 || took > time.Second {
 		t.Fatalf("third conn: n=%d took=%v", n, took)
 	}
 	stillOpen(t, c1, 100*time.Millisecond)
@@ -436,15 +597,210 @@ func TestMaxConnsPerIP(t *testing.T) {
 	stillOpen(t, c4, 200*time.Millisecond)
 }
 
+// 送信元ごとの新しい接続の回数を超えたら、受け付けた直後に（何も割り当てずに）閉じる。時間がたてばまた受け付ける。
+// （開いては切られるのを繰り返す洪水で edge を重くさせない。e2e の 12a・12b）
+func TestConnRateLimit(t *testing.T) {
+	b, fn, port := openBind(t, Options{ListenPort: -1, AuthTimeout: 10 * time.Second, MaxConnsPerIP: 64, ConnRate: 4, ConnBurst: 3})
+	startReceiver(t, b, fn, nil)
+	var open []net.Conn
+	for i := 0; i < 3; i++ {
+		open = append(open, dialRaw(t, port))
+	}
+	waitFor(t, 2*time.Second, "3 inbound", func() bool { return b.Counters().Inbound == 3 })
+	if n, took := dialRejected(t, port, 3*time.Second); n != 0 || took > time.Second {
+		t.Fatalf("conn over the rate: n=%d took=%v", n, took)
+	}
+	for _, c := range open {
+		stillOpen(t, c, 50*time.Millisecond)
+	}
+	if c := b.Counters(); c.RateLimited < 1 || c.Accepted != 3 || c.Inbound != 3 {
+		t.Fatalf("counters %+v", c)
+	}
+	// 4 件/秒なので、少し待てばまた受け付ける
+	time.Sleep(400 * time.Millisecond)
+	again := dialRaw(t, port)
+	stillOpen(t, again, 200*time.Millisecond)
+	if c := b.Counters(); c.Accepted != 4 {
+		t.Fatalf("counters after refill %+v", c)
+	}
+
+	// 負なら制限しない
+	b2, fn2, port2 := openBind(t, Options{ListenPort: -1, AuthTimeout: 10 * time.Second, MaxConnsPerIP: 64, ConnRate: -1})
+	startReceiver(t, b2, fn2, nil)
+	for i := 0; i < 30; i++ {
+		_ = dialRaw(t, port2)
+	}
+	waitFor(t, 3*time.Second, "30 inbound without a rate limit", func() bool { return b2.Counters().Inbound == 30 })
+	if c := b2.Counters(); c.RateLimited != 0 {
+		t.Fatalf("rate limited with ConnRate<0: %+v", c)
+	}
+}
+
+// 覚える送信元の数には上限がある（満タンに戻ったものから忘れる）。
+func TestConnRateEntriesBounded(t *testing.T) {
+	s := &session{b: New(Options{}), connRate: map[netip.Addr]*rateLimiter{}}
+	now := time.Now()
+	for i := 0; i < maxConnRateEntries+500; i++ {
+		ip := netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)})
+		if !s.allowConnLocked(ip, now) {
+			t.Fatalf("first conn from %v refused", ip)
+		}
+		if len(s.connRate) > maxConnRateEntries {
+			t.Fatalf("entries %d > %d", len(s.connRate), maxConnRateEntries)
+		}
+	}
+}
+
+// 全体の上限に達したら、未認証の接続のいちばん古いものを切って新しい接続を受け付ける。
+// 認証した接続しかなければ断る。
 func TestMaxConns(t *testing.T) {
 	b, fn, port := openBind(t, Options{ListenPort: -1, MaxConns: 2, MaxConnsPerIP: 8, AuthTimeout: 10 * time.Second})
-	startReceiver(t, b, fn, nil)
-	dialRaw(t, port)
-	dialRaw(t, port)
+	startReceiver(t, b, fn, replyAuth)
+	c1 := dialRaw(t, port)
+	waitFor(t, 2*time.Second, "1 inbound", func() bool { return b.Counters().Inbound == 1 })
+	c2 := dialRaw(t, port)
 	waitFor(t, 2*time.Second, "2 inbound", func() bool { return b.Counters().Inbound == 2 })
 	c3 := dialRaw(t, port)
-	if n, took := waitClosed(t, c3, 3*time.Second); n != 0 || took > time.Second {
-		t.Fatalf("third conn: n=%d took=%v", n, took)
+	if n, took := waitClosed(t, c1, 3*time.Second); n != 0 || took > time.Second {
+		t.Fatalf("oldest pending conn must be evicted: n=%d took=%v", n, took)
+	}
+	stillOpen(t, c3, 100*time.Millisecond)
+	// c2・c3 を認証させると、全部が認証済みなので次は断る
+	for _, c := range []net.Conn{c2, c3} {
+		if _, err := c.Write(frame(msg(1, 148, 0))); err != nil {
+			t.Fatal(err)
+		}
+		readFrame(t, c, 2*time.Second)
+	}
+	waitFor(t, 2*time.Second, "authenticated", func() bool { return b.Counters().Pending == 0 })
+	if n, took := dialRejected(t, port, 3*time.Second); n != 0 || took > time.Second {
+		t.Fatalf("fourth conn: n=%d took=%v", n, took)
+	}
+	stillOpen(t, c2, 100*time.Millisecond)
+	stillOpen(t, c3, 100*time.Millisecond)
+	if c := b.Counters(); c.Evicted != 1 || c.Rejected != 1 || c.Inbound != 2 {
+		t.Fatalf("counters %+v", c)
+	}
+}
+
+// 未認証の接続の枠（MaxPendingConns）が埋まったら、新しい接続を断らずにいちばん古い未認証の接続を切る
+// （多くの送信元から未認証の接続を開き続けて、正しい相手の TCP を締め出せないように）。認証した接続は残る。
+func TestPendingConnsEvictOldest(t *testing.T) {
+	b, fn, port := openBind(t, Options{ListenPort: -1, MaxConns: 16, MaxPendingConns: 3, MaxConnsPerIP: 16, AuthTimeout: 10 * time.Second})
+	startReceiver(t, b, fn, replyAuth)
+	// 正しい相手：認証する
+	good := dialRaw(t, port)
+	if _, err := good.Write(frame(msg(1, 148, 0))); err != nil {
+		t.Fatal(err)
+	}
+	readFrame(t, good, 2*time.Second)
+	// 攻撃：未認証の接続を枠より多く開く
+	var silent []net.Conn
+	for i := 0; i < 8; i++ {
+		silent = append(silent, dialRaw(t, port))
+		want := min(i+1, 3)
+		waitFor(t, 2*time.Second, "pending", func() bool { return b.Counters().Pending == want })
+	}
+	for i, c := range silent[:5] {
+		if n, took := waitClosed(t, c, 3*time.Second); n != 0 || took > time.Second {
+			t.Fatalf("silent %d must be evicted: n=%d took=%v", i, n, took)
+		}
+	}
+	for _, c := range silent[5:] {
+		stillOpen(t, c, 50*time.Millisecond)
+	}
+	stillOpen(t, good, 50*time.Millisecond)
+	// 枠が埋まっていても、新しい正しい相手はつながって認証できる
+	late := dialRaw(t, port)
+	if _, err := late.Write(frame(msg(1, 148, 0))); err != nil {
+		t.Fatal(err)
+	}
+	if p := readFrame(t, late, 2*time.Second); len(p) != 92 {
+		t.Fatalf("late peer response %d bytes", len(p))
+	}
+	if c := b.Counters(); c.Evicted != 6 || c.Rejected != 0 || c.Inbound != 4 || c.Pending != 2 {
+		t.Fatalf("counters %+v", c)
+	}
+}
+
+// 認証したあとでも、device が SendIdleTimeout のあいだ送らなければ切る（相手が送り続けても延びない）。
+// device が送り続けている接続は残る。
+func TestSendIdleClosesAuthenticatedConn(t *testing.T) {
+	const sendIdle = 500 * time.Millisecond
+	b, fn, port := openBind(t, Options{ListenPort: -1, AuthTimeout: 5 * time.Second, IdleTimeout: 10 * time.Second, SendIdleTimeout: sendIdle})
+	startReceiver(t, b, fn, replyAuth) // 種類 1 にだけ答える
+	quiet := dialRaw(t, port)          // 認証のあとは種類 4 だけ送る（device は答えない）
+	live := dialRaw(t, port)           // 種類 1 を送り続ける（device が答え続ける）
+	for _, c := range []net.Conn{quiet, live} {
+		if _, err := c.Write(frame(msg(1, 148, 0))); err != nil {
+			t.Fatal(err)
+		}
+		readFrame(t, c, 2*time.Second)
+	}
+	go func() { _, _ = io.Copy(io.Discard, live) }()
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			_, _ = quiet.Write(frame(msg(4, 32, byte(i))))
+			if i%2 == 0 {
+				_, _ = live.Write(frame(msg(1, 148, byte(i))))
+			}
+		}
+	}()
+	start := time.Now()
+	_, took := waitClosed(t, quiet, 5*time.Second)
+	if took > sendIdle+time.Second || time.Since(start) < sendIdle/2 {
+		t.Fatalf("quiet conn closed after %v (send idle %v)", took, sendIdle)
+	}
+	time.Sleep(sendIdle)
+	if c := b.Counters(); c.SendIdle != 1 || c.Inbound != 1 {
+		t.Fatalf("counters %+v", c)
+	}
+}
+
+// Disconnect はその接続先の接続（受け付けたもの・つなぎに行ったもの）をすぐ切る。
+func TestDisconnect(t *testing.T) {
+	srv, sfn, port := openBind(t, Options{ListenPort: -1, AuthTimeout: 5 * time.Second})
+	sr := startReceiver(t, srv, sfn, replyAuth)
+	cli, cfn, _ := openBind(t, Options{AllowLoopback: true})
+	startReceiver(t, cli, cfn, nil)
+	ep, _ := ParseEndpoint("tcp://127.0.0.1:" + strconv.Itoa(port))
+	if err := cli.Send([][]byte{msg(1, 148, 0)}, ep); err != nil {
+		t.Fatal(err)
+	}
+	in := sr.next(t, 3*time.Second).ep
+	if srv.Disconnect("tcp://127.0.0.1:1") != 0 || srv.Disconnect("udp://"+in.DstToString()[len(Scheme):]) != 0 {
+		t.Fatal("unrelated endpoint must not be closed")
+	}
+	if n := srv.Disconnect(in.DstToString()); n != 1 {
+		t.Fatalf("disconnect inbound: %d", n)
+	}
+	if srv.HasInbound(in.DstToString()) {
+		t.Fatal("inbound must be closed")
+	}
+	waitFor(t, 2*time.Second, "client notices", func() bool { return cli.Counters().Outbound == 0 })
+	if err := srv.Send([][]byte{msg(4, 32, 0)}, in); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("send to disconnected endpoint: %v", err)
+	}
+	// つなぎに行った接続も切れる
+	if err := cli.Send([][]byte{msg(1, 148, 0)}, ep); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "outbound", func() bool { return cli.Counters().Outbound == 1 })
+	if n := cli.Disconnect(ep.DstToString()); n != 1 {
+		t.Fatalf("disconnect outbound: %d", n)
+	}
+	if c := cli.Counters(); c.Outbound != 0 || c.Disconnected != 1 {
+		t.Fatalf("client counters %+v", c)
+	}
+	if c := srv.Counters(); c.Disconnected != 1 {
+		t.Fatalf("server counters %+v", c)
 	}
 }
 

@@ -208,7 +208,7 @@ func TestEventsOrderAndLimit(t *testing.T) {
 		t.Fatalf("empty events = %#v", got)
 	}
 	for i := 0; i < 3; i++ {
-		m.Record(nid(1), KindBadStatus, fmt.Sprint("e", i))
+		m.Record(nid(1), KindUnknownPath, fmt.Sprint("e", i))
 		clk.Add(time.Second)
 	}
 	m.Log("", KindIsolation, "self")
@@ -219,7 +219,7 @@ func TestEventsOrderAndLimit(t *testing.T) {
 	if ev[0].Kind != KindIsolation || ev[0].NodeID != "" || ev[0].Score != 0 || ev[1].Detail != "e2" || ev[3].Detail != "e0" {
 		t.Fatalf("order: %+v", ev)
 	}
-	if ev[3].Time != clk.Now().Unix()-3 || ev[3].NodeID != nid(1) || ev[3].Score != 5 {
+	if ev[3].Time != clk.Now().Unix()-3 || ev[3].NodeID != nid(1) || ev[3].Score != 10 {
 		t.Fatalf("first event: %+v", ev[3])
 	}
 	if got := m.Events(2); len(got) != 2 || got[0].Kind != KindIsolation || got[1].Detail != "e2" {

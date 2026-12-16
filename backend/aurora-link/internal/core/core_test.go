@@ -285,7 +285,7 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if s.cfg.Listen != ":8080" || s.cfg.ExportListen != ":8081" || s.edge.base != "http://aurora-edge:8080" ||
-		s.site.BaseURL != "http://frontend:80" || s.site.Host != "localhost" || s.notifier != nil {
+		s.site.BaseURL != "http://frontend:80" || s.site.Host != "localhost" {
 		t.Fatalf("defaults not applied: %+v", s.cfg)
 	}
 }
@@ -871,3 +871,159 @@ func TestSegmentTruncatedAborts(t *testing.T) {
 }
 
 func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+// ---- 集めた一覧：今の時刻を書いた相手が、ほかの相手の動画を押し出せない ----
+
+func TestAggregationFairShare(t *testing.T) {
+	old := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	counts := map[string]int{nodeA: 100, nodeB: 100, nodeC: 100, nodeD: 100}
+	var mu sync.Mutex
+	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		c := map[string]int{}
+		for k, v := range counts {
+			c[k] = v
+		}
+		mu.Unlock()
+		edgeMux(statusJSON(true, false,
+			tp{nodeA, "A", true, true, false, true},
+			tp{nodeB, "B", true, true, false, true},
+			tp{nodeC, "C", true, true, false, true},
+			tp{nodeD, "Evil", true, true, false, true}),
+			func(w http.ResponseWriter, r *http.Request, node, rest string) {
+				if node == nodeD {
+					// 悪い相手：全部の created_at を今にする（24 時間の未来の上限の内側）
+					writeJ(w, 200, videoListJSON("ddd", c[node], time.Now().UTC(), 0))
+					return
+				}
+				writeJ(w, 200, videoListJSON(node[:3], c[node], old.Add(-time.Duration(node[0]-'a')*time.Second), time.Minute))
+			})(w, r)
+	}, nil)
+	get := func(q string) map[string]int {
+		w := serve(h.pub, "GET", "/api/aurora/videos?q="+q, "", nil)
+		got := decode[struct {
+			Videos []nodeVideo `json:"videos"`
+		}](t, w)
+		if len(got.Videos) != aggregateMaxVideos {
+			t.Fatalf("want %d videos, got %d", aggregateMaxVideos, len(got.Videos))
+		}
+		per := map[string]int{}
+		for i, v := range got.Videos {
+			per[v.NodeID]++
+			if i > 0 && got.Videos[i-1].CreatedAt < v.CreatedAt {
+				t.Fatalf("not newest-first at %d", i)
+			}
+		}
+		return per
+	}
+	// 4 つの相手が 100 件ずつ：どれも 50 件（今の時刻を書いた相手も 50 件まで）
+	per := get("a")
+	for _, n := range []string{nodeA, nodeB, nodeC, nodeD} {
+		if per[n] != aggregateMaxVideos/4 {
+			t.Fatalf("unfair share: %v", per)
+		}
+	}
+	// 少ない相手の余りはほかに回る
+	mu.Lock()
+	counts[nodeA] = 10
+	mu.Unlock()
+	per = get("b")
+	if per[nodeA] != 10 || per[nodeB]+per[nodeC]+per[nodeD] != 190 {
+		t.Fatalf("redistribution: %v", per)
+	}
+	for _, n := range []string{nodeB, nodeC, nodeD} {
+		if per[n] < 63 || per[n] > 64 {
+			t.Fatalf("redistribution not even: %v", per)
+		}
+	}
+}
+
+func TestFairMergeLastRoundByTime(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	mk := func(node string, n int, base time.Time) []aggItem {
+		var l []aggItem
+		for i := 0; i < n; i++ {
+			// 相手が並べた順は信じない（逆順で渡す）
+			l = append(l, aggItem{nodeVideo{protocol.Video{ID: fmt.Sprint(node, i)}, node, ""}, base.Add(time.Duration(i) * time.Hour)})
+		}
+		return l
+	}
+	out := fairMerge([][]aggItem{mk("a", 3, t0), mk("b", 3, t0.Add(time.Minute)), mk("c", 1, t0.Add(-time.Hour))}, 5)
+	// 1 回目：a2・b2・c0、2 回目（2 件分）：b1・a1（新しい順）
+	var ids []string
+	for _, it := range out {
+		ids = append(ids, it.v.ID)
+	}
+	if strings.Join(ids, ",") != "b2,a2,b1,a1,c0" {
+		t.Fatalf("order: %v", ids)
+	}
+	if len(fairMerge(nil, 5)) != 0 || len(fairMerge([][]aggItem{mk("a", 3, t0)}, 0)) != 0 {
+		t.Fatal("empty")
+	}
+}
+
+// ---- 同じ相手・同じ ?q= への問い合わせはまとめ、少しだけ覚える ----
+
+func TestAggregationCollapsesIdenticalFanOuts(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	open := func() { gateOnce.Do(func() { close(gate) }) }
+	h := newHarness(t, edgeMux(statusJSON(true, false,
+		tp{nodeA, "A", true, true, false, true},
+		tp{nodeB, "B", true, true, false, true}),
+		func(w http.ResponseWriter, r *http.Request, node, rest string) {
+			<-gate
+			writeJ(w, 200, videoListJSON(node[:3], 2, t0, time.Minute))
+		}), nil)
+	t.Cleanup(open)
+	var wg sync.WaitGroup
+	codes := make([]int, aggregateSlots) // 同時に動くのは aggregateSlots 本まで
+	for i := range codes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes[i] = serve(h.pub, "GET", "/api/aurora/videos?q=same", "", nil).Code
+		}()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for h.edge.count("/internal/v1/fetch/") < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("fan-out did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // ほかの依頼が問い合わせを始めてしまう余地を与える
+	open()
+	wg.Wait()
+	for i, c := range codes {
+		if c != 200 {
+			t.Fatalf("request %d: %d", i, c)
+		}
+	}
+	if n := h.edge.count("/internal/v1/fetch/"); n != 2 {
+		t.Fatalf("%d identical lists caused %d peer fetches (want 2)", len(codes), n)
+	}
+	// ?q= の付いた一覧は覚えない（同時のものをまとめるだけ）：終わったあとの同じ依頼は問い合わせ直す
+	serve(h.pub, "GET", "/api/aurora/videos?q=same", "", nil)
+	if n := h.edge.count("/internal/v1/fetch/"); n != 4 {
+		t.Fatalf("q results must not be cached: %d", n)
+	}
+	// ?q= なしの一覧は覚える。期限が過ぎれば問い合わせ直す
+	serve(h.pub, "GET", "/api/aurora/videos", "", nil)
+	serve(h.pub, "GET", "/api/aurora/videos", "", nil)
+	if n := h.edge.count("/internal/v1/fetch/"); n != 6 {
+		t.Fatalf("empty query cached: %d", n)
+	}
+	h.clock.Advance(listCacheTTL)
+	serve(h.pub, "GET", "/api/aurora/videos", "", nil)
+	if n := h.edge.count("/internal/v1/fetch/"); n != 8 {
+		t.Fatalf("after ttl: %d", n)
+	}
+	c := h.s.lists
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.flights) != 0 || len(c.cache) != 2 || c.used <= 0 || c.used > c.budget {
+		t.Fatalf("flights %d cache %d used %d", len(c.flights), len(c.cache), c.used)
+	}
+}

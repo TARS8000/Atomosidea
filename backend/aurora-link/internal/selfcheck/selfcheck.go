@@ -8,31 +8,28 @@
 //   - 書ける場所が許した場所（edge なら /data）だけ。ほかの場所にはファイルを作れない。
 //   - 独自の seccomp だけが断るシステムコール（AF_UNIX・AF_NETLINK のソケット、実行できるメモリ）が断られる
 //     （Docker の既定の seccomp ならこれらは通るので、独自のものが効いていることが分かる）。
+//   - 32 ビットの互換 ABI（int $0x80）の socketcall・old_mmap も通らない（子のプロセスで試す。child.go）。
+//   - サーバーと同じ Landlock を掛けた子が、/proc/self/mem を書き込みで開けず、execve できないこと。
 //
 // 何も変えない（作ったファイルはすぐ消す。断られるはずの呼び出しが通ってしまったら、すぐ閉じる）。
 package selfcheck
 
 import (
 	"bufio"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// CABundle は Go が Linux で読む CA 証明書の束（Dockerfile が core のイメージに写す）。
-const CABundle = "/etc/ssl/certs/ca-certificates.crt"
-
 // Options は確かめ方。
 type Options struct {
-	Writable       []string // 書けてよい場所（例 "/data"。core は空）
-	RequireCACerts bool     // CA 証明書の束が要る（core：Discord の Webhook に HTTPS で送る）
+	Writable []string // 書けてよい場所（例 "/data"。core は空）
 }
 
 // Report は確かめた結果。OK は Problems が空のとき true。
@@ -44,9 +41,10 @@ type Report struct {
 	Self     ProcStatus        `json:"self"`
 	PID1     *ProcStatus       `json:"pid1,omitempty"`
 	Shells   []string          `json:"shells"`
-	Writable map[string]string `json:"writable"` // 場所 → "writable" / 断られた理由 / "absent"
-	Denied   map[string]string `json:"denied"`   // 試したシステムコール → 断られた理由（"allowed" なら通った）
-	CACerts  int               `json:"ca_certificates"`
+	Writable map[string]string `json:"writable"`   // 場所 → "writable" / 断られた理由 / "absent"
+	Denied   map[string]string `json:"denied"`     // 試したシステムコール → 断られた理由（"allowed" なら通った）
+	Compat   map[string]string `json:"compat_abi"` // 互換 ABI の呼び出し → "killed (...)" / "denied" / "no compat abi" / "allowed"
+	Sandbox  SandboxReport     `json:"sandbox"`    // Landlock
 }
 
 // ProcStatus は /proc/<pid>/status のうち守りに関わる項目。
@@ -77,6 +75,8 @@ func Run(opts Options) Report {
 		Shells:   []string{},
 		Writable: map[string]string{},
 		Denied:   map[string]string{},
+		Compat:   map[string]string{},
+		Sandbox:  SandboxReport{Results: map[string]string{}},
 	}
 	bad := func(format string, a ...any) { r.Problems = append(r.Problems, fmt.Sprintf(format, a...)) }
 
@@ -109,12 +109,13 @@ func Run(opts Options) Report {
 		bad("shell or tools present: %s", strings.Join(r.Shells, ","))
 	}
 
+	exe, exeErr := os.Executable()
 	allowed := map[string]bool{}
 	for _, d := range writableOK {
 		allowed[filepath.Clean(d)] = true
 	}
 	dirs := append([]string{}, probeDirs...)
-	if exe, err := os.Executable(); err == nil {
+	if exeErr == nil {
 		dirs = append(dirs, filepath.Dir(exe))
 		// 自分のバイナリを書き換えられない
 		if f, err := os.OpenFile(exe, os.O_WRONLY, 0); err == nil {
@@ -145,45 +146,22 @@ func Run(opts Options) Report {
 			bad("syscall not blocked by seccomp: %s", name)
 		}
 	}
-	n, err := countCACerts(CABundle)
-	r.CACerts = n
-	if opts.RequireCACerts && n == 0 {
-		bad("no CA certificates at %s: %v", CABundle, err)
+	if runtime.GOOS == "linux" {
+		if exeErr != nil {
+			bad("cannot find own executable for the child probes: %v", exeErr)
+		} else {
+			for name, res := range probeCompat(exe) {
+				r.Compat[name] = res
+				if res == "allowed" || strings.HasPrefix(res, "probe failed") || strings.HasPrefix(res, "unexpected") {
+					bad("32-bit compat syscall not blocked by seccomp: %s: %s", name, res)
+				}
+			}
+			r.Sandbox = probeSandbox(exe, writableOK, bad)
+		}
 	}
 	sort.Strings(r.Problems)
 	r.OK = len(r.Problems) == 0
 	return r
-}
-
-// countCACerts は束の中の、読める証明書の数（8 MiB まで）。
-func countCACerts(path string) (int, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 8<<20))
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for {
-		var block *pem.Block
-		block, data = pem.Decode(data)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		if _, err := x509.ParseCertificate(block.Bytes); err == nil {
-			n++
-		}
-	}
-	if n == 0 {
-		return 0, errors.New("no certificates")
-	}
-	return n, nil
 }
 
 func checkProc(r *Report, who string, s ProcStatus) {

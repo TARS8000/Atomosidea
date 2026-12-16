@@ -238,6 +238,15 @@ func TestVideoListClean(t *testing.T) {
 	if err := many.Clean(); err != nil {
 		t.Errorf("max items: %v", err)
 	}
+	// 落とした項目（created_at が先すぎる）の分、配列の後ろに Clean する前の文字列を残さない（core が覚える一覧の大きさ）
+	far := Video{ID: "f000000000", Title: "far", Description: strings.Repeat("d", 4096), CreatedAt: "2999-01-01T00:00:00Z"}
+	l = VideoList{Videos: []Video{far, mk("a000000000"), mk("b000000000")}}
+	if err := l.Clean(); err != nil || len(l.Videos) != 2 {
+		t.Fatalf("future item: %v %d", err, len(l.Videos))
+	}
+	if tail := l.Videos[:3][2]; tail != (Video{}) {
+		t.Fatalf("stale item kept behind the list: %+v", tail.ID)
+	}
 }
 
 func TestHelloClean(t *testing.T) {
