@@ -7,8 +7,13 @@
  *   status = 'public' のもの（チーム限定は can_view のとき）だけを返し、ほかは 404（ゲームのチーム限定は 403）。
  *   さらにここでは、status が 'public' で team_id が空（全体公開）のものだけを使う。公開チームの作品は匿名でも読めるが、
  *   一覧（GET /api/videos など）にも出さない扱いなので、OGP にも出さない。
- * - 読めない・形が違う・遅い（2 秒）・大きすぎる（256 KiB）ときは null を返す（呼ぶ側はサイト全体の既定に任せる）。
- * - 同じ作品への依頼が続いても API を叩きすぎないよう、結果（null も）を 60 秒だけメモリに覚える。
+ * - 読めない・形が違う・遅い（1 秒）・大きすぎる（256 KiB）ときは null を返す（呼ぶ側はサイト全体の既定に任せる）。
+ * - 同じ作品への依頼が続いても API を叩きすぎないよう、結果をメモリに覚える。はっきりした結果（公開の作品・200 だが公開でない・
+ *   404・403）は 60 秒、一時的な失敗（429・5xx・時間切れ・つながらない）は 5 秒だけ。一時的な失敗を長く覚えると、
+ *   存在しない ID を大量に送って API の回数制限（nginx の req_api。OGP の読み込みはすべて frontend-web の 1 つの IP から出る）に
+ *   当てるだけで、本物の作品の OGP を消し続けられるため。
+ * - HTML は generateMetadata が終わるまで返らないので、API が遅い・止まっているときに Node の接続を握り続けないよう、
+ *   読み込み中は同時に 8 本まで（超えたら読まずに null）、一時的な失敗が 5 回続いたら 15 秒は読まずに null にする。
  */
 
 import type { Metadata } from 'next';
@@ -63,10 +68,23 @@ const WORK_ID_PATTERN = /^[a-z0-9]{10}$/;
 
 export const isValidWorkId = (id: unknown): id is string => typeof id === 'string' && WORK_ID_PATTERN.test(id);
 
-const TIMEOUT_MS = 2000;
+const TIMEOUT_MS = 1000;
 const MAX_BODY_BYTES = 256 * 1024;
 const CACHE_TTL_MS = 60 * 1000;
+const TRANSIENT_CACHE_TTL_MS = 5 * 1000;
 const CACHE_MAX_ENTRIES = 500;
+const MAX_IN_FLIGHT = 8;
+const BREAKER_FAILURES = 5;
+const BREAKER_OPEN_MS = 15 * 1000;
+
+/** 読んだ結果。transient は一時的な失敗（あとで読み直せば変わりうる）。 */
+interface LoadResult {
+  work: PublicWork | null;
+  transient: boolean;
+}
+
+const definite = (work: PublicWork | null): LoadResult => ({ work, transient: false });
+const TRANSIENT: LoadResult = { work: null, transient: true };
 
 /** OGP_API_ORIGIN（http/https のオリジンだけ。パスなどは捨てる）。無い・おかしいときは null（API を読まない）。 */
 const apiOrigin = (): string | null => {
@@ -129,12 +147,12 @@ const toPublicWork = (kind: WorkKind, id: string, data: unknown): PublicWork | n
   return { title: o.title, description, thumbnailPath };
 };
 
-const loadPublicWork = async (kind: WorkKind, id: string): Promise<PublicWork | null> => {
+const loadPublicWork = async (kind: WorkKind, id: string): Promise<LoadResult> => {
   const origin = apiOrigin();
-  if (!origin) return null;
+  if (!origin) return definite(null);
   const url = new URL(KINDS[kind].apiPath + encodeURIComponent(id), origin);
   // 組み立てた URL が OGP_API_ORIGIN のまま・決めたパスのままかを念のため確かめる
-  if (url.origin !== origin || url.pathname !== KINDS[kind].apiPath + id || url.search || url.hash) return null;
+  if (url.origin !== origin || url.pathname !== KINDS[kind].apiPath + id || url.search || url.hash) return definite(null);
   try {
     const res = await fetch(url, {
       method: 'GET',
@@ -147,19 +165,45 @@ const loadPublicWork = async (kind: WorkKind, id: string): Promise<PublicWork | 
     });
     if (res.status !== 200) {
       await res.body?.cancel().catch(() => undefined);
-      return null;
+      // 公開でない・無い（404・403 など 4xx）ははっきりした結果。429 と 5xx は一時的な失敗
+      return res.status === 429 || res.status >= 500 ? TRANSIENT : definite(null);
     }
     const type = res.headers.get('content-type') ?? '';
     if (!/^application\/json(\s*;|$)/i.test(type)) {
       await res.body?.cancel().catch(() => undefined);
-      return null;
+      return definite(null);
     }
     const text = await readLimited(res);
-    if (text === null) return null;
-    return toPublicWork(kind, id, JSON.parse(text));
+    if (text === null) return definite(null);
+    return definite(toPublicWork(kind, id, JSON.parse(text)));
   } catch {
-    // 時間切れ・つながらない・JSON でない・UTF-8 でない など
-    return null;
+    // 時間切れ・つながらない・途中で切れた・JSON でない・UTF-8 でない など（区別せず一時的な失敗として短く覚える）
+    return TRANSIENT;
+  }
+};
+
+let inFlight = 0;
+let consecutiveFailures = 0;
+let breakerOpenUntil = 0;
+
+/** 同時に読む本数と、失敗が続いたときの休みを守って読む。読まなかったときは一時的な失敗。 */
+const guardedLoad = async (kind: WorkKind, id: string): Promise<LoadResult> => {
+  if (Date.now() < breakerOpenUntil || inFlight >= MAX_IN_FLIGHT) return TRANSIENT;
+  inFlight += 1;
+  try {
+    const result = await loadPublicWork(kind, id);
+    if (result.transient) {
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= BREAKER_FAILURES) {
+        breakerOpenUntil = Date.now() + BREAKER_OPEN_MS;
+        consecutiveFailures = 0;
+      }
+    } else {
+      consecutiveFailures = 0;
+    }
+    return result;
+  } finally {
+    inFlight -= 1;
   }
 };
 
@@ -173,7 +217,7 @@ const cache = new Map<string, CacheEntry>();
 
 /**
  * 全体公開の作品の情報を返す。ID の形が違う・公開でない・読めないときは null。
- * 結果は 60 秒覚える（null も覚える。存在しない ID を続けて送られても API を叩きすぎない）。
+ * 結果は 60 秒（一時的な失敗は 5 秒）覚える（null も覚える。存在しない ID を続けて送られても API を叩きすぎない）。
  */
 export const fetchPublicWork = (kind: WorkKind, id: unknown): Promise<PublicWork | null> => {
   if (!isValidWorkId(id)) return Promise.resolve(null);
@@ -194,9 +238,13 @@ export const fetchPublicWork = (kind: WorkKind, id: unknown): Promise<PublicWork
       cache.delete(oldest);
     }
   }
-  const value = loadPublicWork(kind, id);
-  cache.set(key, { expires: now + CACHE_TTL_MS, value });
-  return value;
+  const entry: CacheEntry = { expires: now + CACHE_TTL_MS, value: Promise.resolve(null) };
+  entry.value = guardedLoad(kind, id).then((result) => {
+    if (result.transient) entry.expires = Math.min(entry.expires, Date.now() + TRANSIENT_CACHE_TTL_MS);
+    return result.work;
+  });
+  cache.set(key, entry);
+  return entry.value;
 };
 
 /**

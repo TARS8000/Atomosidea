@@ -12,8 +12,17 @@ import { AuroraAppKind, appKindPath } from './aurora';
  */
 const APP_PAGE_RE = /^\/aurora\/([a-z2-7]{32})\/(games|sites)\/([a-z0-9]{10})\/?$/;
 
-// この文書を読んだときのパス（モジュールは文書を読んだときに 1 回だけ評価される。SPA の中の移動では変わらない）
-const documentPath = window.location.pathname;
+// この文書を読んだときのパス（nginx が CSP を決めた依頼の URL。SPA の中の移動や replaceState では変わらない）。
+// このモジュールが評価されるのは文書を読んでから少しあと（Next.js の束のあと）なので、その間に戻る・進むがあっても
+// ずれないよう、今の location でなく文書の navigation の記録から取る
+const documentPath = (() => {
+  const nav = performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
+  try {
+    return new URL(nav?.name || window.location.href).pathname;
+  } catch {
+    return window.location.pathname;
+  }
+})();
 
 export const isAppPagePath = (pathname: string): boolean => APP_PAGE_RE.test(pathname);
 

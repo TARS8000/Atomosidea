@@ -507,6 +507,12 @@ services:
       # OGP のために公開 API を読む先（この鯖の nginx。匿名で読む）
       OGP_API_ORIGIN: http://frontend:80
       NODE_OPTIONS: --max-old-space-size=256
+    # Node のエラーの記録（呼び出し履歴つき）でディスクを埋めさせない
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       # nginx（frontend）とだけ。internal なので外へは出られない
       - frontend-web-net

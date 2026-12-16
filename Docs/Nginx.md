@@ -22,7 +22,7 @@
 
 Nginxは`frontend`コンテナ内に組み込まれ、すべてのHTTPリクエストを受け付ける唯一のエントリポイントです。主な役割は次の2つです。
 
-- **画面の中継:** `/` などのAPI以外のパスは、画面の Next.js（`frontend-web:3000`、[Frontend.md](Frontend.md)）へ中継します。GET/HEAD だけを通し（Server Actions は使わない）、`Next-Action` ヘッダーは 404、`x-middleware-subrequest` は消して渡します。`/_next/static/`（ハッシュ付きの JS・CSS）は nginx でキャッシュします。
+- **画面の中継:** `/` などのAPI以外のパスは、画面の Next.js（`frontend-web:3000`、[Frontend.md](Frontend.md)）へ中継します。GET/HEAD だけを通し（Server Actions は使わない）、`Next-Action` ヘッダーは 404、`x-middleware-subrequest` と Next.js の移動用のヘッダー（`RSC` など）は消して渡します。HTML の `Cache-Control` は `no-cache` に替えます（Next.js の `no-store` のままだと戻るボタンの bfcache に入らない）。Next.js が 400・500 を返したときと `//` を 308 でまとめるときは、トップの文書を返します（旧 SPA の `try_files` と同じ）。`/_next/static/`（ハッシュ付きの JS・CSS）は nginx でキャッシュします。詳しくは [Frontend.md](Frontend.md) の「仕組み」「守り」。
 - **動的コンテンツの振り分け:** `/api/...` へのリクエストを、パスに応じて適切なバックエンドサービスにプロキシします。
 
 また、MinIOストレージに保存された動画（HLS）、サムネイル、プロフィール画像も直接配信します。ゲームと静的サイトの本体は、アプリとは別オリジンのサブドメイン用 Server Block から配信します（メインオリジンでは配信しません）。
