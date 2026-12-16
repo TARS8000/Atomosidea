@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { useParams, useNavigate } from '../next/router';
+import { useParams, useNavigate } from 'react-router-dom';
 import {
   Container,
   Typography,

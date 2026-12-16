@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { useNavigate } from '../next/router';
+import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { Container, TextField, Button, Typography, Box, Alert, CircularProgress, Avatar } from '@mui/material';

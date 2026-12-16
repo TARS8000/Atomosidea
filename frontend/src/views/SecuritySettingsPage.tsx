@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useNavigate, useSearchParams } from '../next/router';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import QRCode from 'qrcode';
 import {

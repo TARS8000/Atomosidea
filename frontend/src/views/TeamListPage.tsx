@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { useNavigate } from '../next/router';
+import { useNavigate } from 'react-router-dom';
 import {
   Container, Typography, Box, Paper, Card, CardActionArea, Grid, Button, TextField,
   Dialog, DialogTitle, DialogContent, DialogActions, FormControlLabel, Checkbox,

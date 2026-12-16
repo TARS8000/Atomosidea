@@ -3,21 +3,22 @@
 /**
  * 画面の中身はブラウザだけで描く（旧 Vite の SPA と同じ）。サーバー（Next.js）が作るのは <head>（OGP など）だけ。
  *
- * 理由：
- * - ログインの状態は localStorage のトークンで持つ（src/api/session.ts）。サーバーでは誰が見ているか分からないので、
- *   サーバーで本文を描いても、ブラウザで描き直したときに中身が食い違う（画面のちらつき・見た目の変化になる）。
- * - ページや部品には、読み込んだ時点で window・localStorage を見るものがある（例：src/api/auroraAppPage.ts の
- *   「文書を読んだときのパス」）。サーバーで評価すると落ちるか、意味が変わる。
- * - MUI（emotion）のスタイルも、旧 SPA と同じくブラウザで <head> の末尾に入る。入る順番が変わらないので見た目も変わらない。
+ * ここで描くのは旧 SPA の src/App.tsx そのもの（テーマ・react-router の BrowserRouter・認証・ヘッダー・各ページ）。
+ * ページを移るのは今までどおり react-router（history.pushState）で、Next.js のサーバーには依頼しない。
+ * Next.js は pushState / replaceState / popstate を見て自分の状態を合わせる（react-router の履歴の状態は残す）。
  *
- * ssr: false の dynamic import は、Shell とページ全部を 1 つの束としてブラウザで読み込む。束が読み込まれるまで本文は
- * 空（旧 SPA の空の <div id="root"> と同じ）。
+ * ブラウザだけで描く理由：
+ * - ログインの状態は localStorage のトークンで持つ（src/api/session.ts）。サーバーでは誰が見ているか分からない。
+ * - ページや部品には、読み込んだ時点で window を見るものがある（例：src/api/auroraAppPage.ts の「文書を読んだときのパス」。
+ *   この束は文書を読んだ直後に 1 回だけ評価されるので、旧 SPA と同じ値になる）。
+ * - MUI（emotion）のスタイルも旧 SPA と同じくブラウザで <head> の末尾に入るので、見た目が変わらない。
+ *
+ * ssr: false の dynamic import が読み込まれるまで本文は空（旧 SPA の空の <div id="root"> と同じ）。
  */
 import dynamic from 'next/dynamic';
-import type { ReactNode } from 'react';
 
-const Shell = dynamic(() => import('./Shell'), { ssr: false });
+const App = dynamic(() => import('../App'), { ssr: false });
 
-export default function ClientRoot({ children }: { children: ReactNode }) {
-  return <Shell>{children}</Shell>;
+export default function ClientRoot() {
+  return <App />;
 }

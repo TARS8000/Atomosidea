@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { useLocation } from '../next/router';
+import { useLocation } from 'react-router-dom';
 import { needsFullLoad } from '../api/auroraAppPage';
 
 /**

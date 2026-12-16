@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import { Container, Typography, Grid, Card, CardContent, CardMedia, Box, CircularProgress, Alert, Avatar, Tabs, Tab, useTheme, TextField } from '@mui/material';
-import { Link } from '../next/router';
+import { Link } from 'react-router-dom';
 import VideocamIcon from '@mui/icons-material/Videocam';
 import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';

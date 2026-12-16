@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { Container, Typography, Box, Tab, Tabs, Card, CardContent, CardMedia, Grid, CircularProgress, Alert, CardActions, IconButton, Avatar, Paper, Button as MuiButton, Dialog, DialogContent, DialogTitle, DialogActions, useTheme } from '@mui/material';
-import { Link, useNavigate } from '../next/router';
+import { Link, useNavigate } from 'react-router-dom';
 import EditIcon from '@mui/icons-material/Edit';
 import DeleteIcon from '@mui/icons-material/Delete';
 import TuneIcon from '@mui/icons-material/Tune';

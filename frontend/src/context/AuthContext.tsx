@@ -2,7 +2,7 @@ import { createContext, useState, useContext, useEffect, useRef, ReactNode, useC
 import { Alert, Snackbar } from '@mui/material';
 import { jwtDecode } from 'jwt-decode';
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
-import { useLocation, useNavigate } from '../next/router';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   MUST_CHANGE_EVENT,
   SESSION_EXPIRED_EVENT,

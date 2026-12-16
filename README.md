@@ -246,7 +246,7 @@ graph LR
 
 | 分類 | 技術 |
 |---|---|
-| フロントエンド | Next.js 16（App Router）、React 19、TypeScript、MUI、Axios、hls.js、jwt-decode、react-image-crop（[Docs/Frontend.md](Docs/Frontend.md)） |
+| フロントエンド | Next.js 16（App Router。サーバーは `<head>`・OGP だけ）、React 19、TypeScript、MUI、Axios、React Router（画面の中のルーティング）、hls.js、jwt-decode、react-image-crop（[Docs/Frontend.md](Docs/Frontend.md)） |
 | バックエンド | Go 1.27、Gin（監視サービスは gorilla/mux）、pgx/v5、minio-go/v7、go-redis/v8、golang-jwt/v5 |
 | データ | PostgreSQL 16、Redis 7、MinIO（S3 互換） |
 | セキュリティ | ClamAV、YARA（Docker サンドボックスで実行） |

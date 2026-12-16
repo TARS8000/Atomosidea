@@ -6,7 +6,7 @@ import '../src/index.css';
 
 /**
  * すべてのページの外側（旧 index.html）。<html lang>・<title>・viewport は旧 index.html と同じ値にしている。
- * 本文は ClientRoot がブラウザだけで描く（理由は src/next/ClientRoot.tsx）。サーバーが作るのは <head> だけ。
+ * 本文は ClientRoot がブラウザだけで描く（旧 SPA の src/App.tsx。理由は src/next/ClientRoot.tsx）。サーバーが作るのは <head> だけ。
  */
 export const metadata: Metadata = siteMetadata();
 
@@ -28,7 +28,9 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
       <body>
-        <ClientRoot>{children}</ClientRoot>
+        <ClientRoot />
+        {/* ページ（app/[[...slug]]/page.tsx）は何も描かない。OGP のためにある */}
+        {children}
       </body>
     </html>
   );

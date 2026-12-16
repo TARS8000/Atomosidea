@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { useParams, useNavigate, Link as RouterLink, useLocation } from '../next/router';
+import { useParams, useNavigate, Link as RouterLink, useLocation } from 'react-router-dom';
 import axios from 'axios';
 import { Container, Typography, Box, CircularProgress, Alert, Paper, Button, IconButton, Tooltip } from '@mui/material';
 import FullscreenIcon from '@mui/icons-material/Fullscreen';

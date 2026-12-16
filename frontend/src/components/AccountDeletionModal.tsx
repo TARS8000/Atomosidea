@@ -1,7 +1,7 @@
 import { Dialog, DialogTitle, DialogContent, DialogContentText, DialogActions, Button, CircularProgress, Alert } from '@mui/material';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
-import { useNavigate } from '../next/router';
+import { useNavigate } from 'react-router-dom';
 import { useState } from 'react';
 
 /** AccountDeletionModal の props。 */

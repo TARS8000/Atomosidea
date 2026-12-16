@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useParams, useLocation, useNavigate } from '../next/router';
+import { useParams, useLocation, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { Box, Typography, Container, Paper, CircularProgress, Alert, Button, Stack } from '@mui/material';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';

@@ -1,6 +1,6 @@
 /**
- * どのルートにも当たらない URL。旧 SPA（react-router）はヘッダーと空の本文を出していたので、同じく本文は空にする
- * （外枠とヘッダーは layout が出す）。HTTP の状態は 404 になる。
+ * ルートは app/[[...slug]] がどの URL も受けるので、ふつうはここに来ない（Next.js がルートの前で弾いたときなど）。
+ * 旧 SPA と同じ外枠（layout）に、空の本文を出す。
  */
 export default function NotFound() {
   return null;
