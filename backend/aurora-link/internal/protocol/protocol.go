@@ -79,6 +79,11 @@ const (
 	KindPlaylist
 	KindSegment
 	KindSignals
+	// ゲーム・静的サイト（アプリ。Docs/AuroraLink.md 4.13）
+	KindAppList
+	KindAppDetail
+	KindAppThumbnail
+	KindAppFile
 )
 
 func (k Kind) String() string {
@@ -97,8 +102,21 @@ func (k Kind) String() string {
 		return "segment"
 	case KindSignals:
 		return "signals"
+	case KindAppList:
+		return "app_list"
+	case KindAppDetail:
+		return "app_detail"
+	case KindAppThumbnail:
+		return "app_thumbnail"
+	case KindAppFile:
+		return "app_file"
 	}
 	return "invalid"
+}
+
+// IsApp はゲーム・静的サイト（アプリ）の種類か。
+func (k Kind) IsApp() bool {
+	return k == KindAppList || k == KindAppDetail || k == KindAppThumbnail || k == KindAppFile
 }
 
 // Route は検証済みのノード同士の API の 1 つの依頼先。
@@ -106,12 +124,20 @@ type Route struct {
 	Kind    Kind
 	VideoID string // KindVideoDetail / KindThumbnail / KindPlaylist / KindSegment
 	HLSPath string // KindPlaylist / KindSegment（例 "playlist.m3u8", "360p/segment001.ts"）
+	// App は AppGame か AppSite（KindApp* のとき）
+	App string
+	// AppID はアプリの ID（KindAppDetail / KindAppThumbnail / KindAppFile）
+	AppID string
+	// FilePath はアプリのファイルのパス（KindAppFile。ParseAppPath を通ったもの、例 "Build/game.wasm.gz"）
+	FilePath string
+	// Encoded は FilePath が "<名前>.<内側>.gz|br" で、内側が圧縮の印を付けてよい種類（KindAppFile）
+	Encoded bool
 }
 
 // ParsePeerPath は "/aurora/v1/" より後ろ（例 "videos/abc0123456/hls/360p/playlist.m3u8"）を読む。
 // 形が少しでも違えば ok=false。"..", "//", "%", "\\", 大文字の ID などはすべて正規表現で落ちる。
 func ParsePeerPath(rest string) (Route, bool) {
-	if len(rest) > 128 || strings.ContainsAny(rest, "%\\?#") {
+	if len(rest) > maxAppRestBytes || strings.ContainsAny(rest, "%\\?#") {
 		return Route{}, false
 	}
 	switch rest {
@@ -121,6 +147,17 @@ func ParsePeerPath(rest string) (Route, bool) {
 		return Route{Kind: KindVideoList}, true
 	case "signals":
 		return Route{Kind: KindSignals}, true
+	case "games":
+		return Route{Kind: KindAppList, App: AppGame}, true
+	case "sites":
+		return Route{Kind: KindAppList, App: AppSite}, true
+	}
+	if r, ok, isApp := parseAppRoute(rest); isApp {
+		return r, ok
+	}
+	// files/ の形（parseAppRoute）のほかは今までどおり 128 バイトまで
+	if len(rest) > 128 {
+		return Route{}, false
 	}
 	const vp = "videos/"
 	if !strings.HasPrefix(rest, vp) {
@@ -176,6 +213,14 @@ func (r Route) Rest() string {
 		return "videos/" + r.VideoID + "/thumbnail"
 	case KindPlaylist, KindSegment:
 		return "videos/" + r.VideoID + "/hls/" + r.HLSPath
+	case KindAppList:
+		return AppPlural(r.App)
+	case KindAppDetail:
+		return AppPlural(r.App) + "/" + r.AppID
+	case KindAppThumbnail:
+		return AppPlural(r.App) + "/" + r.AppID + "/thumbnail"
+	case KindAppFile:
+		return AppPlural(r.App) + "/" + r.AppID + "/files/" + r.FilePath
 	}
 	return ""
 }
@@ -186,10 +231,12 @@ func (r Route) Path() string { return PathPrefix + r.Rest() }
 // MaxBytes はその種類の応答の大きさの上限。
 func (r Route) MaxBytes() int64 {
 	switch r.Kind {
-	case KindHello, KindVideoList, KindVideoDetail, KindSignals:
+	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail:
 		return MaxJSONBytes
-	case KindThumbnail:
+	case KindThumbnail, KindAppThumbnail:
 		return MaxThumbnailBytes
+	case KindAppFile:
+		return MaxAppFileBytes
 	case KindPlaylist:
 		return MaxPlaylistBytes
 	case KindSegment:
@@ -199,11 +246,14 @@ func (r Route) MaxBytes() int64 {
 }
 
 // ContentType はその種類の応答に付ける Content-Type（相手の言い分は使わない）。
-// サムネイルは中身を見て決めるので空を返す（hls.SniffImage）。
+// サムネイルは中身を見て決めるので空を返す（hls.SniffImage）。アプリのファイルは gzip の印が無いときの種類
+// （印のあるときは AppFileType(path, true)）。
 func (r Route) ContentType() string {
 	switch r.Kind {
-	case KindHello, KindVideoList, KindVideoDetail, KindSignals:
+	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail:
 		return "application/json; charset=utf-8"
+	case KindAppFile:
+		return AppFileType(r.FilePath, false)
 	case KindPlaylist:
 		return "application/vnd.apple.mpegurl"
 	case KindSegment:
@@ -221,6 +271,8 @@ type Hello struct {
 	Sharing  bool   `json:"sharing"` // いま呼び出し元に動画を見せているか
 	Status   string `json:"status"`  // "ok" | "isolating"
 	Time     int64  `json:"time"`
+	// Apps はいま呼び出し元にゲーム・静的サイトを見せているか（4.13.1。古い版の相手は送らない＝false）
+	Apps bool `json:"apps,omitempty"`
 }
 
 // Video は外に見せてよい動画の項目だけ（投稿者 ID・チーム・ファイル名・処理の詳細は出さない）。
@@ -246,6 +298,8 @@ type Signal struct {
 	Version string   `json:"version"`
 	Time    int64    `json:"time"`
 	Reports []Report `json:"reports,omitempty"` // 送り手が最近隔離した相手
+	// Apps は送り手がこの受け手にゲーム・静的サイトを見せているか（心拍。4.13.1。古い版の相手は送らない＝false）
+	Apps bool `json:"apps,omitempty"`
 }
 
 // reportTagEncoding はノード ID と同じ字（小文字 base32、パディングなし）。
@@ -418,11 +472,12 @@ func DecodeSignal(body []byte) (Signal, error) {
 		Version string          `json:"version"`
 		Time    int64           `json:"time"`
 		Reports json.RawMessage `json:"reports"`
+		Apps    bool            `json:"apps"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return Signal{}, errors.New("protocol: bad json")
 	}
-	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time}
+	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps}
 	if r := bytes.TrimSpace(raw.Reports); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(r))
 		reps, err := decodeObjects[Report](dec, MaxReports, "reports")

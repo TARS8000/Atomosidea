@@ -38,6 +38,8 @@ func (n *Node) handleSignal(peer store.Peer, sig protocol.Signal) {
 	r.lastHBRecv = n.now()
 	r.remoteStatus = sig.Status
 	r.remoteVersion = sig.Version
+	// 心拍ごとに置き換える（apps の無い心拍・孤立の知らせは「見せていない」）
+	r.remoteApps = sig.Type == protocol.SignalHeartbeat && sig.Apps
 	n.mu.Unlock()
 
 	switch sig.Type {
@@ -247,8 +249,9 @@ func (n *Node) quarantineGen(nodeID, reason, kind string, notify bool, gen uint6
 		n.mu.Unlock()
 	}
 	n.quarMu.Unlock()
-	// 隔離した鯖の票はもう数えない
+	// 隔離した鯖の票はもう数えない。「アプリを見せている」も忘れる（4.13.1）
 	n.forgetVotesBy(nodeID)
+	n.setRemoteApps(nodeID, false)
 	n.mon.Log(nodeID, monitor.KindQuarantine, reason)
 	n.log.Warn("peer quarantined", "peer", nodeID, "reason", reason)
 	if notify && target.NodeID == nodeID {

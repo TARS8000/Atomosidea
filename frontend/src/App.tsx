@@ -20,7 +20,10 @@ import TeamDetailPage from './pages/TeamDetailPage'; // 新しく追加したペ
 import SecuritySettingsPage from './pages/SecuritySettingsPage';
 import AuroraPage from './pages/AuroraPage';
 import AuroraVideoPage from './pages/AuroraVideoPage';
+import AuroraGamePage from './pages/AuroraGamePage';
+import AuroraSitePage from './pages/AuroraSitePage';
 import AuroraAdminPage from './pages/AuroraAdminPage';
+import AuroraAppDocumentGuard from './components/AuroraAppDocumentGuard';
 import { Container, CssBaseline, ThemeProvider } from '@mui/material';
 import theme from './theme';
 
@@ -34,6 +37,8 @@ function App() {
       <CssBaseline />
       <Router>
         <AuthProvider>
+          {/* ほかの鯖のアプリのページは、SPA の中の移動でなく読み直して開く（CSP の frame-src。Docs/AuroraLink.md 4.13.10） */}
+          <AuroraAppDocumentGuard />
           <Header />
           {/* ヘッダーは position="fixed" で本文に重なるため、上側に余白（pt: 12）を取る */}
           <Container component="main" sx={{ pt: 12, mb: 4 }}>
@@ -62,6 +67,8 @@ function App() {
               {/* Aurora-Link（つながっている他の鯖の動画と、管理者の設定） */}
               <Route path="/aurora" element={<AuroraPage />} />
               <Route path="/aurora/:node/videos/:id" element={<AuroraVideoPage />} />
+              <Route path="/aurora/:node/games/:id" element={<AuroraGamePage />} />
+              <Route path="/aurora/:node/sites/:id" element={<AuroraSitePage />} />
               <Route path="/admin/aurora" element={<AuroraAdminPage />} />
             </Routes>
           </Container>

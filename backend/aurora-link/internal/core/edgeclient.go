@@ -137,7 +137,7 @@ func fetchPath(node string, route protocol.Route) string {
 // fetch は edge の取り次ぎを呼ぶ。q は一覧のときだけ（整えたもの）。
 func (e *edgeClient) fetch(ctx context.Context, node string, route protocol.Route, q string) (*http.Response, error) {
 	var vals url.Values
-	if route.Kind == protocol.KindVideoList && q != "" {
+	if (route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList) && q != "" {
 		vals = url.Values{"q": {q}}
 	}
 	return e.request(ctx, http.MethodGet, fetchPath(node, route), vals, nil)
@@ -148,8 +148,9 @@ type edgeStatus struct {
 	NodeID   string `json:"node_id"`
 	Name     string `json:"name"`
 	Settings struct {
-		Enabled      bool `json:"enabled"`
-		ShareEnabled bool `json:"share_enabled"`
+		Enabled         bool `json:"enabled"`
+		ShareEnabled    bool `json:"share_enabled"`
+		AppsViewEnabled bool `json:"apps_view_enabled"`
 	} `json:"settings"`
 	Isolation struct {
 		Isolated bool `json:"isolated"`
@@ -164,10 +165,24 @@ type edgePeer struct {
 	AllowView   bool   `json:"allow_view"`
 	Quarantined bool   `json:"quarantined"`
 	Online      bool   `json:"online"`
+	// ゲーム・静的サイト（4.13.1）
+	AllowAppsView bool `json:"allow_apps_view"`
+	RemoteApps    bool `json:"remote_apps"`
 }
 
 // viewable はこちらの利用者が見てよい相手か（有効・見る・未隔離）。
 func (p edgePeer) viewable() bool { return p.Enabled && p.AllowView && !p.Quarantined }
+
+// appsEnabled はこの鯖の利用者がほかの鯖のアプリを見られるか（4.13.7 の status.apps.enabled）：AURORA_APPS_ORIGIN が
+// ある ∧ 全体が有効 ∧ 孤立していない ∧ apps_view_enabled。
+func (s *Server) appsEnabled(st *edgeStatus) bool {
+	return s.apps != nil && st.Settings.Enabled && !st.Isolation.Isolated && st.Settings.AppsViewEnabled
+}
+
+// appsViewable はこの鯖の利用者が相手 p のアプリを見てよいか（4.13.1 の「見る」条件。オンラインかは問わない）。
+func (s *Server) appsViewable(st *edgeStatus, p edgePeer) bool {
+	return s.appsEnabled(st) && p.Enabled && !p.Quarantined && p.AllowAppsView && p.RemoteApps
+}
 
 // clean は edge から来た状態を整える（形の違う相手は捨てる）。
 func (st *edgeStatus) clean() {

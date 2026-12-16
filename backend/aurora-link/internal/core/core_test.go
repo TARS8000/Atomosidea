@@ -294,7 +294,7 @@ func TestRunStartsAndStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
 	go func() {
-		errc <- Run(ctx, Config{InternalKey: testKey, Listen: "127.0.0.1:0", ExportListen: "127.0.0.1:0",
+		errc <- Run(ctx, Config{InternalKey: testKey, Listen: "127.0.0.1:0", ExportListen: "127.0.0.1:0", AppsListen: "127.0.0.1:0",
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	}()
 	time.Sleep(200 * time.Millisecond)
@@ -479,7 +479,7 @@ func TestStatusAndPeers(t *testing.T) {
 func TestStatusEdgeDown(t *testing.T) {
 	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }, nil)
 	w := serve(h.pub, "GET", "/api/aurora/status", "", nil)
-	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"available":false,"enabled":false}` {
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"available":false,"enabled":false,"apps":{"configured":false,"enabled":false,"peers_online":0}}` {
 		t.Fatalf("status when edge down: %d %s", w.Code, w.Body)
 	}
 	w = serve(h.pub, "GET", "/api/aurora/videos", "", nil)

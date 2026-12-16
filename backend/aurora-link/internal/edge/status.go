@@ -20,7 +20,7 @@ type Status struct {
 	TunnelIP      string          `json:"tunnel_ip"`
 	Endpoints     []string        `json:"endpoints"`
 	Listening     Listening       `json:"listening"`
-	Settings      store.Settings  `json:"settings"`
+	Settings      SettingsStatus  `json:"settings"`
 	Isolation     IsolationStatus `json:"isolation"`
 	ReportedUs    []ReportedUs    `json:"reported_us"`
 	Peers         []PeerStatus    `json:"peers"`
@@ -84,15 +84,27 @@ type ReportedUs struct {
 	At     int64  `json:"at"`
 }
 
+// SettingsStatus は状態に載せる設定。state.json では省く（omitempty）アプリの 2 つの設定も、ここでは必ず載せる
+// （浅い方のフィールドが勝つ）。
+type SettingsStatus struct {
+	store.Settings
+	AppsViewEnabled  bool `json:"apps_view_enabled"`
+	AppsShareEnabled bool `json:"apps_share_enabled"`
+}
+
 // PeerStatus は相手 1 件の状態。
 type PeerStatus struct {
-	NodeID           string       `json:"node_id"`
-	NodeIDDisplay    string       `json:"node_id_display"`
-	Name             string       `json:"name"`
-	Endpoints        []string     `json:"endpoints"`
-	Enabled          bool         `json:"enabled"`
-	AllowView        bool         `json:"allow_view"`
-	AllowShare       bool         `json:"allow_share"`
+	NodeID         string   `json:"node_id"`
+	NodeIDDisplay  string   `json:"node_id_display"`
+	Name           string   `json:"name"`
+	Endpoints      []string `json:"endpoints"`
+	Enabled        bool     `json:"enabled"`
+	AllowView      bool     `json:"allow_view"`
+	AllowShare     bool     `json:"allow_share"`
+	AllowAppsView  bool     `json:"allow_apps_view"`
+	AllowAppsShare bool     `json:"allow_apps_share"`
+	// RemoteApps は相手が最後の心拍・hello で「この鯖にアプリを見せている」と知らせてきたか（メモリだけ）
+	RemoteApps       bool         `json:"remote_apps"`
 	Quarantined      bool         `json:"quarantined"`
 	QuarantineReason string       `json:"quarantine_reason"`
 	QuarantinedAt    int64        `json:"quarantined_at"`
@@ -144,7 +156,7 @@ func (n *Node) status() Status {
 		TunnelIP:      n.id.TunnelIP.String(),
 		Endpoints:     append([]string{}, n.cfg.PublicEndpoints...),
 		Listening:     Listening{UDP: n.cfg.UDPPort, TCP: n.cfg.TCPPort, Up: n.tun.IsUp()},
-		Settings:      snap.Settings,
+		Settings:      SettingsStatus{Settings: snap.Settings, AppsViewEnabled: snap.Settings.AppsViewEnabled, AppsShareEnabled: snap.Settings.AppsShareEnabled},
 		Isolation: IsolationStatus{
 			Isolated: n.isIsolated(snap),
 			Reason:   snap.Isolation.Reason,
@@ -179,6 +191,8 @@ func (n *Node) peerStatus(p store.Peer, stats map[[32]byte]tunnel.PeerStats, now
 		Enabled:          p.Enabled,
 		AllowView:        p.AllowView,
 		AllowShare:       p.AllowShare,
+		AllowAppsView:    p.AllowAppsView,
+		AllowAppsShare:   p.AllowAppsShare,
 		Quarantined:      p.Quarantined,
 		QuarantineReason: p.QuarantineReason,
 		QuarantinedAt:    p.QuarantinedAt,
@@ -200,6 +214,7 @@ func (n *Node) peerStatus(p store.Peer, stats map[[32]byte]tunnel.PeerStats, now
 		}
 		ps.RemoteStatus = r.remoteStatus
 		ps.RemoteVersion = r.remoteVersion
+		ps.RemoteApps = r.remoteApps
 	}
 	n.mu.Unlock()
 	ps.LastHeartbeat = unixOrZero(hb)

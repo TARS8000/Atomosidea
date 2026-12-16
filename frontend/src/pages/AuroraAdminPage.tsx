@@ -50,6 +50,7 @@ import {
   MAX_REASON_LEN,
   NOT_IN_USE_TEXT,
   auroraAdminApi,
+  auroraApi,
   auroraCodeText,
   auroraErrorText,
   errorStatus,
@@ -404,6 +405,8 @@ const ThisNodeSection = ({ status, notify }: { status: AuroraStatus; notify: Not
 interface SettingsForm {
   enabled: boolean;
   share_enabled: boolean;
+  apps_view_enabled: boolean;
+  apps_share_enabled: boolean;
   node_name: string;
   alert_policy: AlertPolicy;
   alert_threshold: string;
@@ -413,6 +416,8 @@ interface SettingsForm {
 const toForm = (s: AuroraSettings): SettingsForm => ({
   enabled: s.enabled,
   share_enabled: s.share_enabled,
+  apps_view_enabled: s.apps_view_enabled,
+  apps_share_enabled: s.apps_share_enabled,
   node_name: s.node_name,
   alert_policy: s.alert_policy,
   alert_threshold: String(s.alert_threshold),
@@ -441,6 +446,23 @@ const SettingsSection = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [serverKey, dirty]);
 
+  // ほかの鯖のゲーム・静的サイトを出す先（AURORA_APPS_ORIGIN）が設定されているか（公開の状態から読む。null は読めていない）
+  const [appsConfigured, setAppsConfigured] = useState<boolean | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    auroraApi
+      .status()
+      .then((st) => {
+        if (!cancelled) setAppsConfigured(st.apps.configured);
+      })
+      .catch(() => {
+        if (!cancelled) setAppsConfigured(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const change = <K extends keyof SettingsForm>(key: K, value: SettingsForm[K]) => {
     setForm((f) => ({ ...f, [key]: value }));
     setDirty(true);
@@ -466,6 +488,20 @@ const SettingsSection = ({
   if (form.enabled !== settings.enabled) changes.push({ label: 'Aurora-Link を使う', from: onOff(settings.enabled), to: onOff(form.enabled), risky: true });
   if (form.share_enabled !== settings.share_enabled)
     changes.push({ label: 'この鯖の動画を見せる', from: onOff(settings.share_enabled), to: onOff(form.share_enabled), risky: true });
+  if (form.apps_view_enabled !== settings.apps_view_enabled)
+    changes.push({
+      label: 'ほかの鯖のゲーム・静的サイトを見られるようにする',
+      from: onOff(settings.apps_view_enabled),
+      to: onOff(form.apps_view_enabled),
+      risky: form.apps_view_enabled,
+    });
+  if (form.apps_share_enabled !== settings.apps_share_enabled)
+    changes.push({
+      label: 'この鯖のゲーム・静的サイトを見せる',
+      from: onOff(settings.apps_share_enabled),
+      to: onOff(form.apps_share_enabled),
+      risky: form.apps_share_enabled,
+    });
   if (name !== settings.node_name) changes.push({ label: '相手に見せるこの鯖の名前', from: settings.node_name || '(なし)', to: name, risky: false });
   if (form.alert_policy !== settings.alert_policy)
     changes.push({
@@ -503,6 +539,9 @@ const SettingsSection = ({
       const st = await auroraAdminApi.updateSettings({
         enabled: form.enabled,
         share_enabled: form.share_enabled,
+        // ゲーム・静的サイトの 2 つは、変えたときだけ送る（送らなければ edge は今の値のまま）
+        ...(form.apps_view_enabled !== settings.apps_view_enabled ? { apps_view_enabled: form.apps_view_enabled } : {}),
+        ...(form.apps_share_enabled !== settings.apps_share_enabled ? { apps_share_enabled: form.apps_share_enabled } : {}),
         node_name: name,
         alert_policy: form.alert_policy,
         alert_threshold: alertThreshold,
@@ -544,6 +583,37 @@ const SettingsSection = ({
           />
           <FormHelperText sx={{ mt: 0 }}>
             見せるのは、ログインしていない人にも見える動画（公開・チームなし）だけです。相手ごとの「見せる」も ON のときだけ見せます。
+          </FormHelperText>
+        </Box>
+        <Box>
+          <FormControlLabel
+            control={
+              <Switch
+                checked={form.apps_view_enabled}
+                // 出す先（AURORA_APPS_ORIGIN）が無ければ ON にできない（OFF に戻すことはできる）
+                disabled={appsConfigured === false && !form.apps_view_enabled}
+                onChange={(e) => change('apps_view_enabled', e.target.checked)}
+              />
+            }
+            label="ほかの鯖のゲーム・静的サイトを見られるようにする"
+          />
+          <FormHelperText sx={{ mt: 0 }}>
+            相手の鯖の利用者が作ったゲーム・静的サイト（HTML・JavaScript）を、この鯖とは別のサイト（AURORA_APPS_ORIGIN で決めたドメイン）で
+            動かして、この鯖の利用者に見せます。相手ごとの「アプリを見る」も ON のときだけです。
+          </FormHelperText>
+          {appsConfigured === false && (
+            <FormHelperText sx={{ mt: 0 }} error>
+              AURORA_APPS_ORIGIN が設定されていないので使えません（Docs/AuroraLink.md 4.13）。
+            </FormHelperText>
+          )}
+        </Box>
+        <Box>
+          <FormControlLabel
+            control={<Switch checked={form.apps_share_enabled} onChange={(e) => change('apps_share_enabled', e.target.checked)} />}
+            label="この鯖のゲーム・静的サイトを見せる"
+          />
+          <FormHelperText sx={{ mt: 0 }}>
+            見せるのは、ログインしていない人にも遊べる・見られるもの（公開・チームなし）だけです。相手ごとの「アプリを見せる」も ON のときだけ見せます。
           </FormHelperText>
         </Box>
         <TextField
@@ -610,7 +680,7 @@ const SettingsSection = ({
         open={confirmOpen}
         title="設定を変えますか？"
         confirmLabel="変える"
-        color={weakens || (settings.enabled && !form.enabled) ? 'warning' : 'primary'}
+        color={weakens || (settings.enabled && !form.enabled) || (!settings.apps_view_enabled && form.apps_view_enabled) || (!settings.apps_share_enabled && form.apps_share_enabled) ? 'warning' : 'primary'}
         busy={busy}
         error={error}
         disabled={invalid || changes.length === 0}
@@ -634,6 +704,14 @@ const SettingsSection = ({
           {!settings.share_enabled && form.share_enabled && (
             <Alert severity="info">相手ごとの「見せる」が ON の相手に、この鯖の公開動画を見せ始めます。</Alert>
           )}
+          {!settings.apps_view_enabled && form.apps_view_enabled && (
+            <Alert severity="warning">
+              ほかの鯖の利用者が作ったプログラムを、この鯖の利用者のブラウザーで動かすようになります（この鯖とは別のサイトに閉じ込めます）。
+            </Alert>
+          )}
+          {!settings.apps_share_enabled && form.apps_share_enabled && (
+            <Alert severity="warning">相手ごとの「アプリを見せる」が ON の相手に、この鯖の公開ゲーム・静的サイトを見せ始めます。</Alert>
+          )}
           {weakens && (
             <Alert severity="warning">
               おかしな相手を自動で隔離しにくくなる変更です。理由があるときだけにしてください。
@@ -647,7 +725,7 @@ const SettingsSection = ({
 
 // --- 相手の表 ---
 
-type ToggleKey = 'enabled' | 'allow_view' | 'allow_share';
+type ToggleKey = 'enabled' | 'allow_view' | 'allow_share' | 'allow_apps_view' | 'allow_apps_share';
 
 // 相手ごとの切り替え。on / off は、切り替えたときに何が起きるか（確かめのダイアログに出す）
 const TOGGLES: { key: ToggleKey; label: string; help: string; on: string; off: string }[] = [
@@ -671,6 +749,24 @@ const TOGGLES: { key: ToggleKey; label: string; help: string; on: string; off: s
     help: '相手にこの鯖の動画を見せる',
     on: '相手の鯖に、この鯖の公開動画（ログインしていない人にも見える動画）を見せます。',
     off: '相手の鯖に、この鯖の動画を見せなくなります。',
+  },
+  {
+    key: 'allow_apps_view',
+    label: 'アプリを見る',
+    help: 'この鯖の利用者が相手のゲーム・静的サイトを見る',
+    on:
+      'この鯖の利用者が、相手の鯖のゲーム・静的サイトを遊べる・見られるようにします。中身は相手の鯖の人が作ったプログラムで、' +
+      'この鯖とは別のサイトで動かします。全体の「ほかの鯖のゲーム・静的サイトを見られるようにする」も ON のときだけ見られます。',
+    off: 'この鯖の利用者は、相手の鯖のゲーム・静的サイトを見られなくなります（キャッシュにあるものも数秒で出なくなります）。',
+  },
+  {
+    key: 'allow_apps_share',
+    label: 'アプリを見せる',
+    help: '相手にこの鯖のゲーム・静的サイトを見せる',
+    on:
+      '相手の鯖に、この鯖の公開ゲーム・静的サイト（ログインしていない人にも見えるもの）を見せます。' +
+      '全体の「この鯖のゲーム・静的サイトを見せる」も ON のときだけ見せます。',
+    off: '相手の鯖に、この鯖のゲーム・静的サイトを見せなくなります（相手の鯖のキャッシュに 10 分ほど残ることがあります）。',
   },
 ];
 
@@ -788,6 +884,9 @@ const PeersSection = ({
                           版 {p.remote_version}
                         </Typography>
                       )}
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        相手はこの鯖にアプリを見せて{p.remote_apps ? 'いる' : 'いない'}
+                      </Typography>
                     </TableCell>
                     <TableCell>
                       <PeerStateChip peer={p} />

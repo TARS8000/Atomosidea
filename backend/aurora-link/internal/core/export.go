@@ -53,6 +53,8 @@ func (s *Server) ExportHandler() http.Handler {
 			s.exportThumbnail(w, r, route)
 		case protocol.KindPlaylist, protocol.KindSegment:
 			s.exportHLS(w, r, route)
+		case protocol.KindAppList, protocol.KindAppDetail, protocol.KindAppThumbnail, protocol.KindAppFile:
+			s.exportApps(w, r, route)
 		default:
 			// hello は edge が自分で答える。signals は core には来ない
 			notFound(w, r)

@@ -44,13 +44,13 @@ const (
 	//       一覧はこのどちらかに数えられているあいだだけ参照される（依頼は応答を書き終えてから返す）。足りなければ
 	//       覚えた一覧を捨て、それでも足りなければその相手は errors に busy（まとめずに読むことはしない）。
 	//   (2) 依頼ごとの一時的なもの：同時に動く依頼は aggregateSlots = 4 本まで（空かなければ bufWait 待って 503 busy。
-	//       相手の点数にはしない）。1 本が使うのは aggregateRequestBytes（約 6.7 MiB）まで：
-	//         応答の JSON（1 件ずつ作る）200 件 × aggItemMaxJSON 32 KiB = 6.25 MiB
-	//         並べるための写し（文字列は一覧と分け合う）(32 相手 × 100 件 + 2 × 200 件) × aggItemBytes 160 B ≈ 0.55 MiB
-	//       4 本で約 27 MiB。
+	//       相手の点数にはしない）。1 本が使うのは aggregateRequestBytes（動画は約 6.7 MiB、アプリ（4.13.7）は約 9.0 MiB）まで：
+	//         応答の JSON（1 件ずつ作る）200 件 × aggItemMaxJSON 32 KiB = 6.25 MiB（アプリは aggAppItemMaxJSON 40 KiB ＋ url で約 8 MiB）
+	//         並べるための写し（文字列は一覧と分け合う）(32 相手 × 100 件 + 2 × 200 件) × aggItemBytes 160 B ≈ 0.55 MiB（アプリは 256 B で 0.9 MiB）
+	//       4 本で約 36 MiB（アプリのとき）。
 	//
-	// 合わせて 24 + 27 ≈ 51 MiB。一覧を読むあいだの本文と Clean する前の中身は userJSONBudget の側（32 MiB まで）。
-	// どれも最悪の場合で、足しても 83 MiB ほど。GOMEMLIMIT 200 MiB（コンテナ 256 MiB）より十分小さい。
+	// 合わせて 24 + 36 ≈ 60 MiB。一覧を読むあいだの本文と Clean する前の中身は userJSONBudget の側（32 MiB まで）。
+	// どれも最悪の場合で、足しても 92 MiB ほど。GOMEMLIMIT 200 MiB（コンテナ 256 MiB）より十分小さい。
 	// ふつうの使い方（相手が数個・見る人が 1 人）では、1 本の依頼の問い合わせ（同時に aggregateConcurrency 本）が
 	// listBudget に入るので、前と同じように全部の相手の一覧が届く（試験で確かめる）。
 	//
@@ -64,18 +64,35 @@ const (
 	videoHeaderBytes = 96
 	// listEntryOverhead は一覧 1 つの、中身のほかの大きさ（map の項目・構造体・キー）。
 	listEntryOverhead = 1 << 10
-	// listFlightReserve は Clean したあとの一覧 1 つの最大の大きさ（約 2 MiB）：100 件、配列は伸ばしたときの余りを見て
+	// videoListReserve は Clean したあとの動画の一覧 1 つの最大の大きさ（約 2 MiB）：100 件、配列は伸ばしたときの余りを見て
 	// 2 倍、文字列は ID 10 バイト・題 200 字・説明 5000 字（UTF-8 で 1 字 4 バイトまで）・created_at（32 バイトとみる）。
-	listFlightReserve = listEntryOverhead +
+	videoListReserve = listEntryOverhead +
 		protocol.MaxListItems*(2*videoHeaderBytes+16+4*protocol.MaxTitleRunes+4*protocol.MaxDescRunes+32)
+	// appHeaderBytes は protocol.App 1 件の、文字列の中身を除いた大きさ（unsafe.Sizeof は 144。余裕をみる）。
+	appHeaderBytes = 192
+	// appListReserve は Clean したあとのアプリ（ゲーム・静的サイト）の一覧 1 つの最大の大きさ（約 2.1 MiB）：動画の分に
+	// 種類（4 バイト）と entry（MaxAppPathBytes）を足したもの。
+	appListReserve = listEntryOverhead +
+		protocol.MaxAppListItems*(2*appHeaderBytes+16+4+4*protocol.MaxTitleRunes+4*protocol.MaxDescRunes+32+protocol.MaxAppPathBytes)
+	// listFlightReserve は問い合わせ中の 1 本ごとに取る枠（動画とアプリの一覧の大きいほう）。
+	listFlightReserve = max(videoListReserve, appListReserve)
 	// aggItemMaxJSON は集めた一覧の応答の 1 件（nodeVideo）の JSON の最大：題 200 字・説明 5000 字・相手の名前 64 字が
 	// 1 字 6 バイト（"<" は < になる）、ほかに ID・日時・ノード ID・項目名（試験で確かめる）。
 	aggItemMaxJSON = 32 << 10
 	// aggItemBytes は並べるための 1 件（aggItem：nodeVideo と時刻。文字列の中身は一覧と分け合う）の大きさ（unsafe.Sizeof は 128）。
 	aggItemBytes = 160
-	// aggregateRequestBytes は集めた一覧の依頼 1 本が一時的に使う最大（上の (2)）。
-	aggregateRequestBytes = aggregateMaxVideos*aggItemMaxJSON +
-		(aggregateMaxPeers*protocol.MaxListItems+2*aggregateMaxVideos)*aggItemBytes
+	// aggAppItemMaxJSON は集めたアプリの一覧の 1 件（nodeApp）の JSON の最大：nodeVideo の分に entry（512 バイト）と
+	// url（オリジン 300 バイトまで ＋ entry）・数の項目を足したもの（試験で確かめる。約 33 KB）。
+	aggAppItemMaxJSON = 40 << 10
+	// aggAppItemBytes は並べるための 1 件（aggAppItem）の大きさ（unsafe.Sizeof は 216。URL の中身は選んだ 200 件だけ別に数える）。
+	aggAppItemBytes = 256
+	// appURLMaxBytes は 1 件の url の中身の最大（オリジン 300 ＋ "/" ＋ entry 512）。
+	appURLMaxBytes = 300 + 1 + protocol.MaxAppPathBytes
+	// aggregateRequestBytes は集めた一覧の依頼 1 本が一時的に使う最大（上の (2)。動画とアプリの大きいほう：アプリは
+	// 200 件 × 40 KiB ＋ (32 × 100 ＋ 2 × 200) × 256 B ＋ 200 × 813 B ≈ 9.0 MiB）。
+	aggregateRequestBytes = max(
+		aggregateMaxVideos*aggItemMaxJSON+(aggregateMaxPeers*protocol.MaxListItems+2*aggregateMaxVideos)*aggItemBytes,
+		aggregateMaxVideos*(aggAppItemMaxJSON+appURLMaxBytes)+(aggregateMaxPeers*protocol.MaxAppListItems+2*aggregateMaxVideos)*aggAppItemBytes)
 
 	// 覚えていないトークンで /api/auth/me を呼ぶ回数の上限。接続元（nginx の X-Real-IP）ごとに
 	// adminLookupIPRate 回/秒・続けて adminLookupIPBurst 回まで、core 全体で adminLookupRate 回/秒・続けて

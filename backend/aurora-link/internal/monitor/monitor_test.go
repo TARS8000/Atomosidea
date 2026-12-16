@@ -514,6 +514,40 @@ func TestRateLimiterBurstAndRefill(t *testing.T) {
 	}
 }
 
+// AllowAbove は reserve 回分を残す（アプリのファイルが動画・一覧の分を使い切らない。Docs/AuroraLink.md 4.13.5）。
+func TestRateLimiterAllowAbove(t *testing.T) {
+	clk := newClock()
+	r := NewRateLimiterWith(10, 5, RateLimiterOptions{Now: clk.Now})
+	// 5 回分のうち、2 回分を残すなら 3 回まで
+	for i := 0; i < 3; i++ {
+		if !r.AllowAbove("a", 2) {
+			t.Fatalf("above %d denied", i)
+		}
+	}
+	if r.AllowAbove("a", 2) {
+		t.Fatal("reserve consumed")
+	}
+	// 残した分はふつうの Allow が使える
+	if !r.Allow("a") || !r.Allow("a") || r.Allow("a") {
+		t.Fatal("reserve not available to Allow")
+	}
+	// 戻っても、reserve を超えた分だけ
+	clk.Add(300 * time.Millisecond) // 3 回分
+	if !r.AllowAbove("a", 2) || r.AllowAbove("a", 2) {
+		t.Fatal("refill above reserve")
+	}
+	// 負・NaN の reserve は 0
+	clk.Add(time.Hour)
+	for i := 0; i < 5; i++ {
+		if !r.AllowAbove("a", math.NaN()) {
+			t.Fatalf("NaN reserve %d", i)
+		}
+	}
+	if r.AllowAbove("a", -3) {
+		t.Fatal("negative reserve gave extra tokens")
+	}
+}
+
 func TestRateLimiterBadParams(t *testing.T) {
 	clk := newClock()
 	r := NewRateLimiterWith(math.NaN(), 0, RateLimiterOptions{Now: clk.Now})

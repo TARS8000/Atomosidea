@@ -109,6 +109,8 @@ type evilServer struct {
 	// listDelay は一覧（/videos）を返す前に待つ長さ。相手の一覧が遅いときに、同じ一覧の同時の依頼が
 	// 1 本の問い合わせにまとまるかを、時刻のぶれなしに確かめる（e2e 13b）
 	listDelay time.Duration
+	// apps なら hello と心拍で「アプリを見せている」と知らせ、細工したゲーム・静的サイトを返す（serveapps.go。e2e 15）
+	apps bool
 
 	mu   sync.Mutex
 	hits map[string]int
@@ -116,7 +118,7 @@ type evilServer struct {
 
 func (s *evilServer) hit(key string) {
 	s.mu.Lock()
-	if len(s.hits) < 1000 {
+	if _, ok := s.hits[key]; ok || len(s.hits) < 1000 {
 		s.hits[key]++
 	}
 	s.mu.Unlock()
@@ -152,7 +154,10 @@ func (s *evilServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.RawQuery != "" {
 		key += "?" + r.URL.RawQuery
 	}
-	s.hit(key)
+	// 予算を試すゲームのファイルはパスごとに数えない（数千の違うパス。serveApp が "budget-file" で数える）
+	if !strings.Contains(r.URL.Path, "/games/"+evilAppBudget+"/files/") {
+		s.hit(key)
+	}
 	rest, ok := strings.CutPrefix(r.URL.Path, protocol.PathPrefix)
 	if !ok {
 		http.NotFound(w, r)
@@ -174,7 +179,7 @@ func (s *evilServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case rest == "hello":
 		writeJSONBody(w, protocol.Hello{Protocol: protocol.ProtocolVersion, NodeID: s.selfID, Name: s.name, Version: "1.0",
-			Sharing: true, Status: protocol.StatusOK, Time: time.Now().Unix()})
+			Sharing: true, Status: protocol.StatusOK, Time: time.Now().Unix(), Apps: s.apps})
 		return
 	case rest == "videos":
 		if s.listDelay > 0 {
@@ -203,6 +208,14 @@ func (s *evilServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route, ok := protocol.ParsePeerPath(rest)
 	if !ok {
 		http.NotFound(w, r)
+		return
+	}
+	if route.Kind.IsApp() {
+		if !s.apps {
+			http.NotFound(w, r)
+			return
+		}
+		s.serveApp(w, r, route)
 		return
 	}
 	var v *evilVideo
@@ -386,6 +399,7 @@ func cmdServe(ctx context.Context, args []string, log *slog.Logger) error {
 	duration := fs.Duration("duration", 15*time.Minute, "stop after this long")
 	listFlood := fs.Int("list-flood", 0, "answer /videos with this many videos stamped created_at=now instead of the crafted ones (0..100)")
 	listDelay := fs.Duration("list-delay", 0, "wait this long before answering /videos (0..5s)")
+	withApps := fs.Bool("apps", false, "announce apps (hello/heartbeat apps:true) and serve crafted games/sites")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -426,7 +440,7 @@ func cmdServe(ctx context.Context, args []string, log *slog.Logger) error {
 		return err
 	}
 	es := &evilServer{selfID: id.NodeID, name: *name, png: evilPNG(), flood: *listFlood, listDelay: *listDelay,
-		hits: map[string]int{}}
+		apps: *withApps, hits: map[string]int{}}
 	srv := &http.Server{
 		Handler:           es,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -461,7 +475,8 @@ func cmdServe(ctx context.Context, args []string, log *slog.Logger) error {
 	var sent, okHB int
 	var hbMu sync.Mutex
 	sendHB := func() {
-		body, _ := json.Marshal(protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: id.NodeID, Status: protocol.StatusOK, Version: "1.0", Time: time.Now().Unix()})
+		body, _ := json.Marshal(protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: id.NodeID, Status: protocol.StatusOK, Version: "1.0",
+			Time: time.Now().Unix(), Apps: *withApps})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+target.String()+protocol.PathPrefix+"signals", bytes.NewReader(body))
 		if err != nil {
 			return

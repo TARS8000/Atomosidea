@@ -150,7 +150,8 @@ func (n *Node) peerGet(ctx context.Context, p store.Peer, route protocol.Route, 
 		return nil, err
 	}
 	u := peerURL(p, route)
-	if route.Kind == protocol.KindVideoList && q != "" {
+	// 一覧の検索語（動画・ゲーム・静的サイト。core と edge で CleanQuery 済み）
+	if (route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList) && q != "" {
 		u += "?q=" + url.QueryEscape(q)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -207,6 +208,12 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	// アプリを見せる相手には apps を付けた心拍（相手ごとに違う。4.13.1）
+	sig.Apps = true
+	appsBody, err := json.Marshal(sig)
+	if err != nil {
+		return
+	}
 	sem := make(chan struct{}, heartbeatParallel)
 	var wg sync.WaitGroup
 	for _, p := range snap.Peers {
@@ -219,18 +226,22 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 			wg.Wait()
 			return
 		}
+		b := body
+		if n.appsShared(snap, p) {
+			b = appsBody
+		}
 		wg.Add(1)
-		go func(p store.Peer) {
+		go func(p store.Peer, b []byte) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := n.postSignal(ctx, p, body, heartbeatTimeout); err != nil {
+			if err := n.postSignal(ctx, p, b, heartbeatTimeout); err != nil {
 				n.log.Debug("heartbeat failed", "peer", p.NodeID, "err", err)
 				return
 			}
 			n.mu.Lock()
 			n.rtLocked(p.NodeID).lastHBSent = n.now()
 			n.mu.Unlock()
-		}(p)
+		}(p, b)
 	}
 	wg.Wait()
 }

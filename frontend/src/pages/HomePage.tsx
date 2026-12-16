@@ -190,8 +190,8 @@ const HomePage = () => {
             {tabIndex === 3 && renderContentGrid(staticSites)}
           </>
         )}
-        {/* Aurora-Link でつながっている鯖の動画（「すべて」と「動画」のタブだけ。使われていなければ何も出ない） */}
-        {(tabIndex === 0 || tabIndex === 1) && <AuroraHomeSection query={debouncedSearchTerm} />}
+        {/* Aurora-Link でつながっている鯖の動画・ゲーム・静的サイト（タブに合わせて出す。使われていなければ何も出ない） */}
+        <AuroraHomeSection query={debouncedSearchTerm} tab={tabIndex} />
       </Box>
     </Container>
   );

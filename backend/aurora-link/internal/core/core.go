@@ -35,8 +35,15 @@ type Config struct {
 	InternalKey  string // AURORA_LINK_KEY
 	SiteURL      string // AURORA_SITE_URL（既定 "http://frontend:80"）
 	SiteHost     string // AURORA_SITE_HOST（既定 "localhost"）
-	Version      string
-	Logger       *slog.Logger
+	// ゲーム・静的サイト（Docs/AuroraLink.md 4.13）
+	AppsListen       string // AURORA_APPS_LISTEN（既定 ":8082"）
+	AppsOrigin       string // AURORA_APPS_ORIGIN（空なら機能は無い）
+	MainOrigin       string // AURORA_MAIN_ORIGIN（この鯖の画面のオリジン。AppsOrigin があれば要る）
+	StaticSiteDomain string // AURORA_STATIC_SITE_DOMAIN（既定 "localhost"）
+	// AppsAllowPublicDNS は AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS=true（AppsOrigin に nip.io などを使ってよい。§5）
+	AppsAllowPublicDNS bool
+	Version            string
+	Logger             *slog.Logger
 }
 
 // MinKeyLength は AURORA_LINK_KEY の最短の長さ。
@@ -49,6 +56,8 @@ const (
 	DefaultEdgeURL      = "http://aurora-edge:8080"
 	DefaultSiteURL      = "http://frontend:80"
 	DefaultSiteHost     = "localhost"
+	DefaultAppsListen   = ":8082"
+	DefaultStaticDomain = "localhost"
 )
 
 // ApplyDefaults は空の項目に既定値を入れる。
@@ -67,6 +76,12 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.SiteHost == "" {
 		c.SiteHost = DefaultSiteHost
+	}
+	if c.AppsListen == "" {
+		c.AppsListen = DefaultAppsListen
+	}
+	if c.StaticSiteDomain == "" {
+		c.StaticSiteDomain = DefaultStaticDomain
 	}
 	if c.Version == "" {
 		c.Version = "dev"
@@ -98,6 +113,11 @@ type Server struct {
 	bufWait  time.Duration
 	public   *publicCache
 	now      func() time.Time
+
+	// ゲーム・静的サイト（4.13）
+	apps             *appsOrigin // AURORA_APPS_ORIGIN（nil なら機能は無い）
+	appStreams       gate        // :8082 で同時に流すファイル（appStreamsMax）
+	exportAppStreams gate        // 相手向けに同時に流すファイル（exportAppStreamsMax）
 }
 
 // New は設定を確かめて Server を作る（鍵が短い・URL の形が違えば誤り）。
@@ -117,6 +137,13 @@ func New(cfg Config) (*Server, error) {
 	if err := site.CheckConfig(); err != nil {
 		return nil, fmt.Errorf("core: AURORA_SITE_URL / AURORA_SITE_HOST: %w", err)
 	}
+	appsCfg, err := parseAppsOrigin(cfg.AppsOrigin, cfg.MainOrigin, cfg.StaticSiteDomain, cfg.AppsAllowPublicDNS)
+	if err != nil {
+		return nil, err
+	}
+	if appsCfg != nil {
+		site.AppDomain = strings.ToLower(cfg.StaticSiteDomain)
+	}
 	s := &Server{
 		cfg:     cfg,
 		log:     cfg.Logger,
@@ -124,7 +151,10 @@ func New(cfg Config) (*Server, error) {
 		edge:    edge,
 		site:    site,
 		now:     time.Now,
+		apps:    appsCfg,
 	}
+	s.appStreams = newGate(appStreamsMax)
+	s.exportAppStreams = newGate(exportAppStreamsMax)
 	s.status = &statusCache{edge: edge, now: s.nowTime}
 	s.admins = newAuthCache(adminCacheMax, adminCacheTTL, s.nowTime)
 	s.known = newAuthCache(adminCacheMax, knownAdminTTL, s.nowTime)
@@ -153,7 +183,7 @@ func Run(ctx context.Context, cfg Config) error {
 	return s.Run(ctx)
 }
 
-// Run は 2 つの待ち受けを動かし、ctx が終わったら止める。
+// Run は 3 つの待ち受け（利用者向け・相手向け・アプリの配信口）を動かし、ctx が終わったら止める。
 func (s *Server) Run(ctx context.Context) error {
 	pubLn, err := net.Listen("tcp", s.cfg.Listen)
 	if err != nil {
@@ -164,17 +194,29 @@ func (s *Server) Run(ctx context.Context) error {
 		pubLn.Close()
 		return fmt.Errorf("core: listen %s: %w", s.cfg.ExportListen, err)
 	}
+	// アプリの配信口は AURORA_APPS_ORIGIN が無くても待ち受ける（nginx の auth_request に 403、ほかは 404 で答える）
+	appsLn, err := net.Listen("tcp", s.cfg.AppsListen)
+	if err != nil {
+		pubLn.Close()
+		expLn.Close()
+		return fmt.Errorf("core: listen %s: %w", s.cfg.AppsListen, err)
+	}
 	errLog := slog.NewLogLogger(s.log.Handler(), slog.LevelWarn)
 	pubSrv := newHTTPServer(s.PublicHandler(), errLog)
 	expSrv := newHTTPServer(s.ExportHandler(), errLog)
+	appsSrv := newAppsHTTPServer(s.AppsHandler(), errLog)
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errc := make(chan error, 2)
+	errc := make(chan error, 3)
 	go func() { errc <- pubSrv.Serve(pubLn) }()
 	go func() { errc <- expSrv.Serve(expLn) }()
+	go func() { errc <- appsSrv.Serve(appsLn) }()
 	s.log.Info("aurora-core started", "listen", s.cfg.Listen, "export_listen", s.cfg.ExportListen,
-		"version", s.cfg.Version)
+		"apps_listen", s.cfg.AppsListen, "apps", s.apps != nil, "version", s.cfg.Version)
+	if s.apps == nil {
+		s.log.Info("AURORA_APPS_ORIGIN is empty; peer games/sites are off")
+	}
 
 	var runErr error
 	select {
@@ -189,6 +231,7 @@ func (s *Server) Run(ctx context.Context) error {
 	defer scancel()
 	_ = pubSrv.Shutdown(sctx)
 	_ = expSrv.Shutdown(sctx)
+	_ = appsSrv.Shutdown(sctx)
 	s.log.Info("aurora-core stopped")
 	return runErr
 }
@@ -201,6 +244,19 @@ func newHTTPServer(h http.Handler, errLog *log.Logger) *http.Server {
 		WriteTimeout:      150 * time.Second, // TS は 64 MiB まで
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    32 << 10,
+		ErrorLog:          errLog,
+	}
+}
+
+// newAppsHTTPServer は :8082 の http.Server（ファイルは 128 MiB まで流すので書き込みの時間が長い。ヘッダーは小さく）。
+func newAppsHTTPServer(h http.Handler, errLog *log.Logger) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      330 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          errLog,
 	}
 }

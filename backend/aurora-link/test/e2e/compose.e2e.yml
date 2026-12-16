@@ -10,6 +10,12 @@
 #   x-site    core-x と site-x（本番の aurora-site の代わり：frontend（nginx）と aurora-core だけのネットワーク。site-x が frontend の役）
 #   x-ctl     core-x の 8080 を 127.0.0.1 に出すためだけ（internal のネットワークだけのコンテナは
 #             ポートを公開できない。Docker Desktop 29 で確かめた）
+#   a-web     web-a（本物の frontend/nginx/aurora-apps.conf と起動スクリプトの nginx）と core-a（別名 aurora-core）。
+#             本番の aurora-site の代わり（場面 16。Docs/AuroraLink.md 4.13.11）
+#
+# ゲーム・静的サイト（4.13）：core-a/b/c は AURORA_APPS_ORIGIN=http://{label}.apps.aurora-e2e.test:3102（画面は
+# http://127.0.0.1:3102 という形だけ。試験は Host を付けて 127.0.0.1:18191（core-a の :8082）・18192（web-a）へ送る）。
+# core-d は AURORA_APPS_ORIGIN なし（使えない鯖。:8082 は 127.0.0.1:18194）。
 #
 # 接続先：A は udp://edge-a:51820、B は tcp://edge-b:7443、C は両方を招待に載せる（UDP と TCP の両方を通す）。
 # D は udp://edge-d:51820。接続先はすべて Docker のプライベートのアドレスに解決される（ループバック・リンクローカルは
@@ -85,7 +91,12 @@ x-edge-env: &edge-env
 x-core-env: &core-env
   AURORA_CORE_LISTEN: ":8080"
   AURORA_EXPORT_LISTEN: ":8081"
+  AURORA_APPS_LISTEN: ":8082"
   AURORA_SITE_HOST: localhost
+  AURORA_STATIC_SITE_DOMAIN: localhost
+  AURORA_MAIN_ORIGIN: http://127.0.0.1:3102
+
+x-apps-origin: &apps-origin "http://{label}.apps.aurora-e2e.test:3102"
 
 services:
   # ---- 偽の Atomosidea ----
@@ -137,8 +148,13 @@ services:
       AURORA_LINK_KEY: 6a1f0c3e9b27d4858e0f6b1d2c3a4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f
       AURORA_EDGE_URL: http://edge-a:8080
       AURORA_SITE_URL: http://site-a:8080
-    networks: [a-int, a-site, a-ctl]
-    ports: ["127.0.0.1:18181:8080"]
+      AURORA_APPS_ORIGIN: *apps-origin
+    networks:
+      a-int: {}
+      a-site: {}
+      a-ctl: {}
+      a-web: { aliases: [aurora-core] }
+    ports: ["127.0.0.1:18181:8080", "127.0.0.1:18191:8082"]
     depends_on:
       edge-a: { condition: service_started }
       site-a: { condition: service_healthy }
@@ -168,6 +184,7 @@ services:
       AURORA_LINK_KEY: 0b9e8d7c6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c
       AURORA_EDGE_URL: http://edge-b:8080
       AURORA_SITE_URL: http://site-b:8080
+      AURORA_APPS_ORIGIN: *apps-origin
     networks: [b-int, b-site, b-ctl]
     ports: ["127.0.0.1:18182:8080"]
     depends_on:
@@ -199,6 +216,7 @@ services:
       AURORA_LINK_KEY: c4d1e8f2a7b3960d5e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f
       AURORA_EDGE_URL: http://edge-c:8080
       AURORA_SITE_URL: http://site-c:8080
+      AURORA_APPS_ORIGIN: *apps-origin
     networks: [c-int, c-site, c-ctl]
     ports: ["127.0.0.1:18183:8080"]
     depends_on:
@@ -239,11 +257,35 @@ services:
       AURORA_EDGE_URL: http://edge-d:8080
       AURORA_SITE_URL: http://site-d:8080
     networks: [d-int, d-site, d-ctl]
-    ports: ["127.0.0.1:18184:8080"]
+    ports: ["127.0.0.1:18184:8080", "127.0.0.1:18194:8082"]
     depends_on:
       edge-d: { condition: service_started }
       site-d: { condition: service_healthy }
     healthcheck: { <<: *health, test: ["CMD", "/aurora-core", "healthcheck"] }
+
+  # ---- A のアプリのホストの nginx（場面 16。本物の frontend/nginx/aurora-apps.conf と起動スクリプトをそのまま使う） ----
+  # 本番の frontend のイメージ（npm の build）の代わりに、公式の nginx に読み取り専用で付ける。起動スクリプトは公式の入口が
+  # 動かすよう 0755 で /docker-entrypoint.d/ に写してから入口を呼ぶ（Windows のバインドマウントは実行の印が当てにならない）。
+  # 試験だけのコンテナ（本番の守りの対象外。10a の inspect も見ない）。
+  web-a:
+    image: nginx:1.30.8-alpine
+    entrypoint:
+      - /bin/sh
+      - -c
+      - install -m 0755 /aurora/40-aurora-apps-origin.sh /docker-entrypoint.d/40-aurora-apps-origin.sh && exec /docker-entrypoint.sh "$$@"
+      - sh
+    command: ["nginx", "-g", "daemon off;"]
+    environment:
+      AURORA_APPS_ORIGIN: *apps-origin
+      AURORA_MAIN_ORIGIN: http://127.0.0.1:3102
+      AURORA_STATIC_SITE_DOMAIN: localhost
+    volumes:
+      - ../../../../frontend/nginx/aurora-apps.conf:/etc/nginx/aurora-apps.conf:ro
+      - ../../../../frontend/docker-entrypoint.d/40-aurora-apps-origin.sh:/aurora/40-aurora-apps-origin.sh:ro
+      - ./web/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks: [a-web, a-ctl]
+    ports: ["127.0.0.1:18192:80"]
+    restart: "no"
 
   # ---- 攻撃者（鍵を持つ・持たない両方の試験に使う。既定は idle で待つ） ----
   # 相手の edge と同じ wan にいる（インターネットの代わり）。試験は docker compose run/exec で
@@ -282,3 +324,4 @@ networks:
   b-ctl: { ipam: { config: [{ subnet: 10.231.22.0/24 }] } }
   c-ctl: { ipam: { config: [{ subnet: 10.231.23.0/24 }] } }
   d-ctl: { ipam: { config: [{ subnet: 10.231.24.0/24 }] } }
+  a-web: { internal: true, ipam: { config: [{ subnet: 10.231.31.0/24 }] } }

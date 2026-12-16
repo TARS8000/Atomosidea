@@ -82,7 +82,7 @@ func evict[K comparable, V any](m map[K]V, now time.Time, expiry func(V) time.Ti
 	}
 }
 
-// publicCache は動画が公開かどうかを覚える（公開 60 秒・非公開 10 秒、数に上限）。
+// publicCache は動画・ゲーム・静的サイトが公開かどうかを覚える（公開 60 秒・非公開 10 秒、数に上限）。
 type publicCache struct {
 	mu  sync.Mutex
 	m   map[string]pubEntry
@@ -94,6 +94,7 @@ type pubEntry struct {
 	exp    time.Time
 	public bool
 	video  siteclient.SiteVideo
+	app    siteclient.SiteApp // ゲーム・静的サイト（キーは "g:<id>"・"s:<id>"）
 }
 
 func newPublicCache(max int, now func() time.Time) *publicCache {
@@ -115,6 +116,15 @@ func (c *publicCache) get(id string) (pubEntry, bool) {
 }
 
 func (c *publicCache) put(id string, public bool, v siteclient.SiteVideo) {
+	c.putEntry(id, public, pubEntry{video: v})
+}
+
+// putApp はゲーム・静的サイトの公開を覚える（キーは appCacheKey）。
+func (c *publicCache) putApp(key string, public bool, a siteclient.SiteApp) {
+	c.putEntry(key, public, pubEntry{app: a})
+}
+
+func (c *publicCache) putEntry(id string, public bool, e pubEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
@@ -125,7 +135,8 @@ func (c *publicCache) put(id string, public bool, v siteclient.SiteVideo) {
 	if public {
 		ttl = publicOKTTL
 	}
-	c.m[id] = pubEntry{exp: now.Add(ttl), public: public, video: v}
+	e.exp, e.public = now.Add(ttl), public
+	c.m[id] = e
 }
 
 func (c *publicCache) len() int {

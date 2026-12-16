@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"aurora-link/internal/apps"
 	"aurora-link/internal/identity"
 	"aurora-link/internal/invite"
 	"aurora-link/internal/monitor"
@@ -290,6 +291,9 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 		Invite     string `json:"invite"`
 		AllowView  *bool  `json:"allow_view"`
 		AllowShare *bool  `json:"allow_share"`
+		// ゲーム・静的サイト（4.13.1）は省けば OFF
+		AllowAppsView  *bool `json:"allow_apps_view"`
+		AllowAppsShare *bool `json:"allow_apps_share"`
 		// ExpectedNodeID は管理者が相手と確かめたノード ID（画面が inspect の結果から送る）。違えば断る
 		ExpectedNodeID string `json:"expected_node_id"`
 	}
@@ -314,6 +318,8 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 	p.Enabled = true
 	p.AllowView = req.AllowView == nil || *req.AllowView
 	p.AllowShare = req.AllowShare == nil || *req.AllowShare
+	p.AllowAppsView = req.AllowAppsView != nil && *req.AllowAppsView
+	p.AllowAppsShare = req.AllowAppsShare != nil && *req.AllowAppsShare
 	p.AddedAt = now.Unix()
 	newIP, _, _ := n.tunnelIPOf(p.WGPub)
 	err = n.st.Update(func(s *store.State) error {
@@ -501,6 +507,9 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		Enabled    *bool   `json:"enabled"`
 		AllowView  *bool   `json:"allow_view"`
 		AllowShare *bool   `json:"allow_share"`
+		// ゲーム・静的サイト（4.13.1）
+		AllowAppsView  *bool `json:"allow_apps_view"`
+		AllowAppsShare *bool `json:"allow_apps_share"`
 	}
 	if err := decodeBody(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -531,6 +540,12 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 			if req.AllowShare != nil {
 				s.Peers[i].AllowShare = *req.AllowShare
 			}
+			if req.AllowAppsView != nil {
+				s.Peers[i].AllowAppsView = *req.AllowAppsView
+			}
+			if req.AllowAppsShare != nil {
+				s.Peers[i].AllowAppsShare = *req.AllowAppsShare
+			}
 			return nil
 		}
 		return errNotFound
@@ -546,6 +561,8 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 	if req.Enabled != nil && !*req.Enabled {
 		n.dropClient(nodeID)
 		n.forgetVotesBy(nodeID)
+		// 無効にした相手の「見せている」は忘れる（つなぎ直したら次の心拍・hello で知る）
+		n.setRemoteApps(nodeID, false)
 	}
 	n.applyAfterAdmin()
 	n.writePeerStatus(w, nodeID)
@@ -602,6 +619,8 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Enabled             *bool    `json:"enabled"`
 		ShareEnabled        *bool    `json:"share_enabled"`
+		AppsViewEnabled     *bool    `json:"apps_view_enabled"`
+		AppsShareEnabled    *bool    `json:"apps_share_enabled"`
 		NodeName            *string  `json:"node_name"`
 		AlertPolicy         *string  `json:"alert_policy"`
 		AlertThreshold      *int     `json:"alert_threshold"`
@@ -641,6 +660,12 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.ShareEnabled != nil {
 			s.Settings.ShareEnabled = *req.ShareEnabled
+		}
+		if req.AppsViewEnabled != nil {
+			s.Settings.AppsViewEnabled = *req.AppsViewEnabled
+		}
+		if req.AppsShareEnabled != nil {
+			s.Settings.AppsShareEnabled = *req.AppsShareEnabled
 		}
 		if req.NodeName != nil {
 			s.Settings.NodeName = name
@@ -738,7 +763,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		return
 	}
 	q := ""
-	if route.Kind == protocol.KindVideoList {
+	if route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList {
 		vals, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "bad query")
@@ -763,35 +788,28 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		writeError(w, http.StatusNotFound, "unknown peer")
 		return
 	}
-	if !n.peerActive(peer) || !peer.AllowView {
+	if route.Kind.IsApp() {
+		// ゲーム・静的サイトは動画の「見る」とは別の条件（4.13.1・4.13.5）。相手が「見せている」と知らせてきて
+		// いなければ送らない（古い版の相手に送ると unknown_path の点数にされる）
+		if !n.peerActive(peer) {
+			writeError(w, http.StatusForbidden, "peer not available")
+			return
+		}
+		if !n.appsViewable(snap, peer) {
+			writeError(w, http.StatusForbidden, "apps not shared")
+			return
+		}
+		// 予算を超えたアプリの新しいファイルは、TTL のあいだ相手に取りに行かない（4.13.5。超えたときに app_budget を記録済み）
+		if route.Kind == protocol.KindAppFile && n.budget.Refuses(apps.Key(node, route.App, route.AppID), route.FilePath) {
+			writeError(w, http.StatusForbidden, "app too large")
+			return
+		}
+	} else if !n.peerActive(peer) || !peer.AllowView {
 		writeError(w, http.StatusForbidden, "peer not available")
 		return
 	}
-	// 内部 API の取り次ぎの枠（相手ごと・全体。待たない）
-	relFetch, ok := n.fetchPool.acquire(r.Context(), node, 0)
-	if !ok {
-		busy(w)
-		return
-	}
-	defer relFetch()
-	// 相手へ送っている依頼の数（相手ごと。少し待つ）
-	relOut, ok := n.outInfl.acquire(r.Context(), node, outInflightWait)
-	if !ok {
-		busy(w)
-		return
-	}
-	defer relOut()
-	if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail {
-		// 動画は相手の受ける上限（peerMediaConcurrency）より少なく
-		relMedia, ok := n.outMedia.acquire(r.Context(), node, outInflightWait)
-		if !ok {
-			busy(w)
-			return
-		}
-		defer relMedia()
-	}
 	if until, down := n.fetchHold(peer); down {
-		// 届かない相手・429 の待ちの間は送らない
+		// 届かない相手・429 の待ちの間は送らない（枠も回数も使わない）
 		if !until.IsZero() {
 			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(until.Sub(n.now()).Seconds()+0.5))))
 			writeError(w, http.StatusTooManyRequests, "rate limited by peer")
@@ -800,7 +818,52 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		writeError(w, http.StatusBadGateway, "peer unreachable")
 		return
 	}
-	if !n.outRL.Allow(node) {
+	isFile := route.Kind == protocol.KindAppFile
+	if isFile {
+		// ファイル（4.13.5）：ページを開くと一度にたくさん読むので待つが、待つあいだはほかの枠を持たない
+		// （待っているファイルで fetchPool・outInfl を埋めて、動画・一覧・詳細・サムネイルを 503 にさせない）。
+		// 1. 相手ごとのファイルの枠（outApps。相手の受ける上限 peerAppConcurrency より少なく）を待つ。持てるのは 8 本だけ
+		relApp, ok := n.outApps.acquire(r.Context(), node, appWait)
+		if !ok {
+			busy(w)
+			return
+		}
+		defer relApp()
+		// 2. 送る回数を、appRateReserve 回分を残して待つ（持っているのは outApps だけ）。動画などは残した分を使う
+		if !waitAllow(r.Context(), func() bool { return n.outRL.AllowAbove(node, appRateReserve) }, appWait) {
+			busy(w)
+			return
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(appFetchWriteTimeout))
+	}
+	// 内部 API の取り次ぎの枠（相手ごと・全体。待たない）。ファイルは outApps の 8 本までしかここに来ない
+	relFetch, ok := n.fetchPool.acquire(r.Context(), node, 0)
+	if !ok {
+		busy(w)
+		return
+	}
+	defer relFetch()
+	// 相手へ送っている依頼の数（相手ごと。少し待つ。ファイルは appWait まで。ファイルが持てるのは 12 のうち 8 まで）
+	inflWait := outInflightWait
+	if isFile {
+		inflWait = appWait
+	}
+	relOut, ok := n.outInfl.acquire(r.Context(), node, inflWait)
+	if !ok {
+		busy(w)
+		return
+	}
+	defer relOut()
+	if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail || route.Kind == protocol.KindAppThumbnail {
+		// 動画は相手の受ける上限（peerMediaConcurrency）より少なく
+		relMedia, ok := n.outMedia.acquire(r.Context(), node, outInflightWait)
+		if !ok {
+			busy(w)
+			return
+		}
+		defer relMedia()
+	}
+	if !isFile && !n.outRL.Allow(node) {
 		busy(w)
 		return
 	}
@@ -848,7 +911,8 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		writeError(w, http.StatusBadGateway, "bad response from peer")
 		return
 	}
-	if route.Kind == protocol.KindHello || route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist {
+	if route.Kind == protocol.KindHello || route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist ||
+		route.Kind == protocol.KindAppList || route.Kind == protocol.KindAppDetail {
 		// 本文を溜める枠は、相手が応答を返し始めてから取る（応答の遅い相手に枠を持たせない）
 		rel, ok := n.outBuf.acquire(r.Context(), node, bufWait)
 		if !ok {
@@ -860,7 +924,15 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 	report := func(kind monitor.Kind, detail string) {
 		n.score(node, kind, detail)
 	}
-	hello, ok := n.relay(w, resp, route, expect{nodeID: node, videoID: route.VideoID}, report)
+	exp := expect{nodeID: node, videoID: route.VideoID}
+	if isFile {
+		key := apps.Key(node, route.App, route.AppID)
+		exp.budget = func(size int64) (*apps.Ticket, error) { return n.budget.Begin(key, route.FilePath, size) }
+		exp.overBudget = func(detail string) {
+			n.score(node, monitor.KindAppBudget, route.App+" "+route.AppID+": "+detail)
+		}
+	}
+	hello, ok := n.relay(w, resp, route, exp, report)
 	if !ok {
 		writeError(w, http.StatusBadGateway, "bad response from peer")
 		return
@@ -870,6 +942,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		rt := n.rtLocked(node)
 		rt.remoteStatus = hello.Status
 		rt.remoteVersion = hello.Version
+		rt.remoteApps = hello.Apps
 		n.mu.Unlock()
 		if hello.Status == protocol.StatusIsolating {
 			n.mon.Log(node, monitor.KindPeerIsolating, "hello status isolating")
@@ -887,8 +960,10 @@ func busy(w http.ResponseWriter) {
 // fetchTimeout は相手への取り次ぎの時間の上限（JSON は core の一覧の待ち時間（8 秒）に合わせる）。
 func fetchTimeout(k protocol.Kind) time.Duration {
 	switch k {
-	case protocol.KindSegment, protocol.KindThumbnail:
+	case protocol.KindSegment, protocol.KindThumbnail, protocol.KindAppThumbnail:
 		return upstreamTimeout(k)
+	case protocol.KindAppFile:
+		return 300 * time.Second
 	}
 	return 8 * time.Second
 }

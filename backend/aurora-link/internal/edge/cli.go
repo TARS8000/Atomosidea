@@ -79,6 +79,8 @@ type CLIStatusPeer struct {
 	Enabled          bool     `json:"enabled"`
 	AllowView        bool     `json:"allow_view"`
 	AllowShare       bool     `json:"allow_share"`
+	AllowAppsView    bool     `json:"allow_apps_view"`
+	AllowAppsShare   bool     `json:"allow_apps_share"`
 	Quarantined      bool     `json:"quarantined"`
 	QuarantineReason string   `json:"quarantine_reason"`
 	QuarantinedAt    int64    `json:"quarantined_at"`
@@ -139,6 +141,8 @@ func ReadCLIStatus(dataDir string) (CLIStatus, error) {
 			Enabled:          p.Enabled,
 			AllowView:        p.AllowView,
 			AllowShare:       p.AllowShare,
+			AllowAppsView:    p.AllowAppsView,
+			AllowAppsShare:   p.AllowAppsShare,
 			Quarantined:      p.Quarantined,
 			QuarantineReason: clean(p.QuarantineReason, protocol.MaxReasonRunes),
 			QuarantinedAt:    p.QuarantinedAt,
@@ -174,6 +178,8 @@ func StatusSummary(dataDir string) (string, error) {
 	fmt.Fprintf(&b, "  名前            : %s\n", st.Name)
 	fmt.Fprintf(&b, "  全体            : %s\n", onOff(st.Settings.Enabled))
 	fmt.Fprintf(&b, "  共有            : %s\n", onOff(st.Settings.ShareEnabled))
+	fmt.Fprintf(&b, "  アプリ          : 見る %s・見せる %s", onOff(st.Settings.AppsViewEnabled), onOff(st.Settings.AppsShareEnabled))
+	fmt.Fprintln(&b)
 	fmt.Fprintf(&b, "  知らせの方針    : %s（しきい値 %d）、隔離の点数 %.0f\n",
 		st.Settings.AlertPolicy, st.Settings.AlertThreshold, st.Settings.QuarantineThreshold)
 	if st.Isolation.Isolated {
@@ -198,8 +204,8 @@ func StatusSummary(dataDir string) (string, error) {
 		if p.Quarantined {
 			state = "隔離中（" + p.QuarantineReason + "、" + ts(p.QuarantinedAt) + "）"
 		}
-		fmt.Fprintf(&b, "    - %s [%s] %s  見る:%s 見せる:%s\n",
-			p.Name, p.NodeIDDisplay, state, onOff(p.AllowView), onOff(p.AllowShare))
+		fmt.Fprintf(&b, "    - %s [%s] %s  見る:%s 見せる:%s アプリを見る:%s アプリを見せる:%s\n",
+			p.Name, p.NodeIDDisplay, state, onOff(p.AllowView), onOff(p.AllowShare), onOff(p.AllowAppsView), onOff(p.AllowAppsShare))
 		if len(p.Endpoints) > 0 {
 			fmt.Fprintf(&b, "      接続先: %s\n", strings.Join(p.Endpoints, ", "))
 		}

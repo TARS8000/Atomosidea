@@ -6,6 +6,7 @@
 //	GET /api/videos/{id}                   詳細（匿名と同じ扱い：公開・チームなし以外は 404）
 //	GET /api/videos/{id}/stream/{path...}  HLS（本物の nginx → MinIO と同じく、公開でない動画のものも返す）
 //	GET /videos/thumbnails/{name}          サムネイル
+//	GET /api/games・/api/static-sites ...  ゲーム・静的サイト（apps.go）
 //	GET /api/auth/me                       "Bearer admin-token"・"Bearer second-admin-token" → 管理者、
 //	                                       "Bearer user-token" → 一般、ほかは 401
 //	GET /healthz                           ヘルスチェック
@@ -90,9 +91,11 @@ type siteVideo struct {
 // file は配る 1 つのファイル。gen があれば中身をその場で作って流す（巨大なセグメント）。
 type file struct {
 	contentType string
-	data        []byte
-	size        int64
-	gen         func(w io.Writer) error
+	// encoding は Content-Encoding（game-worker が .gz に付ける "gzip"。空なら付けない）
+	encoding string
+	data     []byte
+	size     int64
+	gen      func(w io.Writer) error
 }
 
 func (f *file) hash() (string, int64, error) {
@@ -136,7 +139,10 @@ type site struct {
 	mode   string
 	videos []*video // 新しい順
 	byID   map[string]*video
-	thumbs map[string]*file // サムネイルの名前 → 中身
+	thumbs map[string]*file // サムネイルの名前 → 中身（アプリのものは "app:<ID>"）
+	// apps はゲーム・静的サイト（新しい順。apps.go）
+	apps     []*siteApp
+	appsByID map[string]*siteApp
 }
 
 // videoID は名前と枠から決まった動画 ID（[0-9a-f]{10}、本物の ^[a-z0-9]{10}$ に合う）を作る。
@@ -356,6 +362,7 @@ func newSite(name, mode string) (*site, error) {
 		s.byID[id] = v
 	}
 	sort.SliceStable(s.videos, func(i, j int) bool { return s.videos[i].Meta.CreatedAt.After(s.videos[j].Meta.CreatedAt) })
+	s.newApps()
 	return s, nil
 }
 
@@ -374,6 +381,9 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func serveFile(w http.ResponseWriter, r *http.Request, f *file) {
 	w.Header().Set("Content-Type", f.contentType)
+	if f.encoding != "" {
+		w.Header().Set("Content-Encoding", f.encoding)
+	}
 	if f.gen != nil {
 		// 長さを言わずに流す（chunked）。受け取る側が途中で上限を確かめるかを試す
 		w.WriteHeader(http.StatusOK)
@@ -522,8 +532,13 @@ func logRequests(log *slog.Logger, h http.Handler) http.Handler {
 			path = path[:300]
 		}
 		remote, _, _ := net.SplitHostPort(r.RemoteAddr)
-		log.Info("request", "method", r.Method, "path", path, "status", rec.code, "bytes", rec.bytes,
-			"remote", remote, "auth", r.Header.Get("Authorization") != "", "ms", time.Since(start).Milliseconds())
+		host := r.Host
+		if len(host) > 100 {
+			host = host[:100]
+		}
+		log.Info("request", "method", r.Method, "host", host, "path", path, "status", rec.code, "bytes", rec.bytes,
+			"remote", remote, "auth", r.Header.Get("Authorization") != "", "cookie", r.Header.Get("Cookie") != "",
+			"accept_encoding", r.Header.Get("Accept-Encoding"), "ms", time.Since(start).Milliseconds())
 	})
 }
 
@@ -537,7 +552,20 @@ func (s *site) handler(log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET /api/videos/{id}/stream/{path...}", s.handleStream)
 	mux.HandleFunc("GET /videos/thumbnails/{name}", s.handleThumb)
 	mux.HandleFunc("GET /api/auth/me", handleMe)
-	return logRequests(log, mux)
+	mux.HandleFunc("GET /api/games", s.handleAppList(appGame))
+	mux.HandleFunc("GET /api/games/{id}", s.handleAppDetail(appGame))
+	mux.HandleFunc("GET /api/static-sites", s.handleAppList(appSite))
+	mux.HandleFunc("GET /api/static-sites/{id}", s.handleAppDetail(appSite))
+	mux.HandleFunc("GET /games/thumbnails/{name}", s.handleAppThumb(appGame))
+	mux.HandleFunc("GET /static-sites/thumbnails/{name}", s.handleAppThumb(appSite))
+	return logRequests(log, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Host が "<10 文字の ID>.<なにか>" なら nginx の server 1（ゲーム・静的サイトのファイル）
+		if id, ok := appHostID(r.Host); ok {
+			s.serveAppHost(w, r, id)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 }
 
 func listenAddr() string {
@@ -604,7 +632,22 @@ type manifestFile struct {
 	Size        int64  `json:"size"`
 	SHA256      string `json:"sha256"`
 	ContentType string `json:"content_type"`
+	Encoding    string `json:"encoding,omitempty"`
 	Streamed    bool   `json:"streamed,omitempty"`
+}
+
+type manifestApp struct {
+	Slot         string                  `json:"slot"`
+	Kind         string                  `json:"kind"`
+	ID           string                  `json:"id"`
+	Title        string                  `json:"title"`
+	Status       string                  `json:"status"`
+	TeamID       string                  `json:"team_id"`
+	Entry        string                  `json:"entry"`
+	ThumbnailURL string                  `json:"thumbnail_url"`
+	ExpectPublic bool                    `json:"expect_public"`
+	ExpectListed bool                    `json:"expect_listed"`
+	Files        map[string]manifestFile `json:"files"`
 }
 
 type manifestVideo struct {
@@ -633,7 +676,8 @@ func runManifest() error {
 		Name   string          `json:"name"`
 		Mode   string          `json:"mode"`
 		Videos []manifestVideo `json:"videos"`
-	}{Name: s.name, Mode: s.mode}
+		Apps   []manifestApp   `json:"apps"`
+	}{Name: s.name, Mode: s.mode, Apps: []manifestApp{}}
 	for _, v := range s.videos {
 		mv := manifestVideo{
 			Slot: v.Slot, ID: v.Meta.ID, Title: v.Meta.Title, Status: v.Meta.Status, TeamID: v.Meta.TeamID,
@@ -656,6 +700,19 @@ func runManifest() error {
 			mv.Thumbnail = &manifestFile{Size: n, SHA256: sum, ContentType: f.contentType}
 		}
 		out.Videos = append(out.Videos, mv)
+	}
+	for _, a := range s.apps {
+		ma := manifestApp{Slot: a.Slot, Kind: a.Kind, ID: a.ID, Title: a.Title, Status: a.Status, TeamID: a.Team,
+			Entry: a.Entry, ThumbnailURL: a.thumbnailURL(), ExpectPublic: a.ExpectPublic, ExpectListed: a.ExpectListed,
+			Files: map[string]manifestFile{}}
+		for p, f := range a.Files {
+			sum, n, err := f.hash()
+			if err != nil {
+				return err
+			}
+			ma.Files[p] = manifestFile{Size: n, SHA256: sum, ContentType: f.contentType, Encoding: f.encoding}
+		}
+		out.Apps = append(out.Apps, ma)
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")

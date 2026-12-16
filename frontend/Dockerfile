@@ -23,5 +23,10 @@ RUN npm run build
 FROM nginx:1.30.8-alpine
 COPY --from=builder /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/nginx.conf
+# Aurora-Link のほかの鯖のゲーム・静的サイト（Docs/AuroraLink.md 4.13.9）。アプリのホストの server（静的）と、
+# 起動のたびに AURORA_APPS_ORIGIN から /etc/nginx/aurora.d/*.conf を作るスクリプト（公式イメージの入口が動かす）
+COPY nginx/aurora-apps.conf /etc/nginx/aurora-apps.conf
+COPY docker-entrypoint.d/40-aurora-apps-origin.sh /docker-entrypoint.d/40-aurora-apps-origin.sh
+RUN chmod 0755 /docker-entrypoint.d/40-aurora-apps-origin.sh && mkdir -p /etc/nginx/aurora.d
 EXPOSE 80
 CMD ["nginx", "-g", "daemon off;"]

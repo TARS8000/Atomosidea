@@ -42,6 +42,20 @@ const (
 	peerMediaConcurrency = 8
 	outMediaInflight     = 6
 
+	// ゲーム・静的サイトのファイル（Docs/AuroraLink.md 4.13.4・4.13.5）。受ける側は相手ごとに同時 peerAppConcurrency 本
+	// （超えたら 503 busy、点数なし）、送る側は outAppsInflight 本までにして、正しい鯖どうしでは当たらない。
+	// ページを開くと数十〜数百のファイルを一度に読むので、送る側は枠・回数の空きを appWait まで待つ（すぐには断らない）。
+	peerAppConcurrency = 10
+	outAppsInflight    = 8
+	appWait            = 10 * time.Second
+	// アプリのファイルは送る回数（outRL）を appRateReserve 回分残して使う（ファイルの嵐でも、動画・一覧・詳細・
+	// サムネイルは残した分で送れる。動画などは待たずに 1 回だけ Allow するので、ファイルが空くたびに取り切ると 503 になる）
+	appRateReserve = 50
+	// ファイルの書き込みの時間の上限（相手向けのサーバーの WriteTimeout 120 秒を、ファイルだけ依頼ごとに延ばす）
+	appFileWriteTimeout = 300 * time.Second
+	// 内部 API でファイルを取り次ぐときの書き込みの時間の上限（相手への問い合わせ 300 秒より長く）
+	appFetchWriteTimeout = 310 * time.Second
+
 	// トンネルの中の接続の作り方の回数（相手のアドレスごと）。正しい相手は接続を使い回すので、ここまでは来ない
 	connRate  = 10
 	connBurst = 40
@@ -288,4 +302,28 @@ func parseRetryAfter(v string) time.Duration {
 		return 0
 	}
 	return min(time.Duration(n)*time.Second, maxRetryAfter)
+}
+
+// waitAllow は allow が true になるまで wait まで待つ（ctx が終われば false）。
+// 待つあいだはほかの枠を持たないこと（Docs/AuroraLink.md 4.13.5）。
+func waitAllow(ctx context.Context, allow func() bool, wait time.Duration) bool {
+	if allow() {
+		return true
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+			return false
+		case <-tick.C:
+			if allow() {
+				return true
+			}
+		}
+	}
 }

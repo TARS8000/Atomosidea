@@ -63,8 +63,15 @@ func serve() int {
 		InternalKey:  os.Getenv("AURORA_LINK_KEY"),
 		SiteURL:      os.Getenv("AURORA_SITE_URL"),
 		SiteHost:     os.Getenv("AURORA_SITE_HOST"),
-		Version:      version,
-		Logger:       logger,
+		// ゲーム・静的サイト（Docs/AuroraLink.md 4.13。AURORA_APPS_ORIGIN が空なら機能は無い）
+		AppsListen:       os.Getenv("AURORA_APPS_LISTEN"),
+		AppsOrigin:       os.Getenv("AURORA_APPS_ORIGIN"),
+		MainOrigin:       os.Getenv("AURORA_MAIN_ORIGIN"),
+		StaticSiteDomain: os.Getenv("AURORA_STATIC_SITE_DOMAIN"),
+		// nip.io・sslip.io などは、ちょうど "true" のときだけ（Docs/AuroraLink.md 4.13.1・§5）
+		AppsAllowPublicDNS: os.Getenv("AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS") == "true",
+		Version:            version,
+		Logger:             logger,
 	}
 	if len(cfg.InternalKey) < core.MinKeyLength {
 		logger.Error("AURORA_LINK_KEY is missing or too short", "min_length", core.MinKeyLength)

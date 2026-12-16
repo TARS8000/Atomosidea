@@ -36,6 +36,8 @@ const (
 	KindInvalidResponse Kind = "invalid_response" // 形が違う（JSON・再生リスト・TS・画像）
 	KindOversizeResp    Kind = "oversize_response"
 	KindBadStatus       Kind = "bad_status" // 決まりにない HTTP ステータス
+	// KindAppBudget は相手の 1 アプリのファイルの数・合計の大きさが予算を超えた（Docs/AuroraLink.md 4.13.5。知らせには載せない）
+	KindAppBudget Kind = "app_budget"
 	// 他の鯖からの知らせ
 	KindPeerReport Kind = "peer_report"
 	// 記録だけ（点数 0）
@@ -63,6 +65,7 @@ var Weights = map[Kind]float64{
 	KindOversizeResp:     25,
 	KindBadStatus:        5,
 	KindMalformedReq:     5,
+	KindAppBudget:        5,
 }
 
 // Spacing は「この間隔より短く続いた同じ種類の出来事は数えない（点数にも記録にもしない）」という種類ごとの間隔。
@@ -72,6 +75,7 @@ var Spacing = map[Kind]time.Duration{
 	KindBadStatus:    time.Minute,
 	KindRateLimited:  time.Minute,
 	KindMalformedReq: time.Second,
+	KindAppBudget:    time.Minute,
 }
 
 // critical は、相手の出来事に押し出されないよう別の記録に残す種類（数は相手の数で抑えられる）。
@@ -733,6 +737,15 @@ func NewRateLimiterWith(rate float64, burst int, opts RateLimiterOptions) *RateL
 
 // Allow は 1 回分を使えれば true。
 func (r *RateLimiter) Allow(key string) bool {
+	return r.AllowAbove(key, 0)
+}
+
+// AllowAbove は 1 回分を使っても reserve 回分が残るときだけ使って true（残りを優先するほかの依頼のために取っておく）。
+// reserve が負・NaN なら 0。
+func (r *RateLimiter) AllowAbove(key string, reserve float64) bool {
+	if math.IsNaN(reserve) || reserve < 0 {
+		reserve = 0
+	}
 	if len(key) > MaxKeyBytes {
 		key = key[:MaxKeyBytes]
 	}
@@ -756,7 +769,7 @@ func (r *RateLimiter) Allow(key string) bool {
 		b = &bucket{key: key, tokens: r.burst, last: now}
 		r.buckets[key] = r.lru.PushFront(b)
 	}
-	if b.tokens >= 1 {
+	if b.tokens >= 1+reserve {
 		b.tokens--
 		return true
 	}

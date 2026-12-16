@@ -118,6 +118,9 @@ type Client struct {
 	BaseURL string // 例 "http://frontend:80"
 	Host    string // Host ヘッダー（nginx の default_server に当たる名前。既定 "localhost"）
 	HTTP    *http.Client
+	// AppDomain はこの鯖の利用者のゲーム・静的サイトのドメイン（AURORA_STATIC_SITE_DOMAIN。OpenAppFile が
+	// Host "<id>.<AppDomain>" で読む。空ならアプリのファイルは読まない）
+	AppDomain string
 }
 
 // New は Client を作る。

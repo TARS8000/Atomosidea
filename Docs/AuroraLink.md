@@ -6,7 +6,8 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を、**�
 - 通信路：WireGuard（無料の OSS、`golang.zx2c4.com/wireguard`）をユーザー空間で動かす。外側は UDP か TCP。
   下に Tailscale などの VPN があってもよい（Deskmini の検証では Tailscale の上を通す）。
 - トンネルの中：相手の公開鍵をピン留めした mTLS（TLS 1.3、Ed25519）の HTTP/1.1。
-- 見せるもの：**ログインしていない人に見えるもの（公開・チームなしの動画）だけ**。
+- 見せるもの：**ログインしていない人に見えるもの（公開・チームなしの動画）だけ**。ゲーム・静的サイトも同じ範囲で見せられる
+  （既定は OFF。相手のゲーム・静的サイトは、この鯖の画面とは別のサイト（`AURORA_APPS_ORIGIN`）でだけ動かす。4.13）。
 - 相互監視：相手から来る依頼と、相手から返ってくる中身を全部検査し、不正が続く相手は自動で隔離する。
 - 感染時の孤立化：自分の鯖がおかしいとき（管理者の操作・トリップワイヤー・ホストの検知ツール）、
   全部の相手に「孤立します」と知らせてからトンネルを全部切る。解除はコードかホストの操作が要る。
@@ -31,7 +32,7 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を、**�
 | コンテナ | 役割 | ネットワーク | 持つ秘密 |
 |---|---|---|---|
 | `aurora-edge` | トンネル・相手の検査・隔離・自分の孤立化・設定の保存 | `aurora-edge-net`（外へ出る・ポート公開）、`aurora-internal` | ノードの鍵（`/data/identity.json`）、`AURORA_LINK_KEY` |
-| `aurora-core` | 利用者・管理者向け API、相手への公開データの用意 | `aurora-internal`、`aurora-site`（frontend だけ）。どちらも internal | `AURORA_LINK_KEY` だけ（DB・MinIO・Redis・JWT の鍵は持たない） |
+| `aurora-core` | 利用者・管理者向け API（:8080）、相手への公開データの用意（:8081）、相手のゲーム・静的サイトの配信（:8082。アプリのホストだけ） | `aurora-internal`、`aurora-site`（frontend だけ）。どちらも internal | `AURORA_LINK_KEY` だけ（DB・MinIO・Redis・JWT の鍵は持たない） |
 
 - edge は Atomosidea のどのサービスにも直接届かない（`aurora-internal` には core しかいない）。外へ出るのは `aurora-edge-net` からだけ。
 - core はこの鯖の nginx の公開 API を**匿名で**読むだけ。管理者の確認は利用者のトークンで `/api/auth/me`。
@@ -40,6 +41,9 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を、**�
   edge を通すだけ。隔離・孤立化を Discord などに知らせる仕組みは無い（管理画面の出来事の記録と edge のログで見る）。
 - edge・core は起動の直後に自分を Landlock で閉じ込める（何も実行できない、書けるのは edge の `/data` だけ。`internal/sandbox`）。
 - 既存のサービスの変更は、nginx に `/api/aurora/` の行き先を足すことと、画面（ページ 3 つ・ヘッダーのリンク）だけ。
+  ゲーム・静的サイト（4.13）で足すのは、nginx のアプリのホストの server（`frontend/nginx/aurora-apps.conf`）と起動スクリプト、
+  画面の CSP の `frame-src`、ページ 2 つ、トップページの 1 行。game・static-site のサービスは変えない（匿名の公開 API と、
+  `<id>.<STATIC_SITE_DOMAIN>` の配信をそのまま読む）。
 
 ## 2. 守りたいことと、その手段
 
@@ -47,6 +51,7 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を、**�
 |---|---|
 | ポートは Atomosidea 同士だけ | WireGuard は鍵を知らない相手のパケットに一切答えない（UDP はスキャンしても閉じて見える）。TCP は接続してから 10 秒のあいだに正しいハンドシェイクが通らなければ、何も返さずに切る（それまでに device へ渡すのは 16 件までで、WireGuard の形でないフレームはその場で切る。未認証の接続の枠が埋まれば古いものから追い出すので、鍵を知らない相手は CPU も接続の枠も奪えない）。外した・隔離した相手の TCP の接続はすぐ切る。登録した相手の公開鍵だけが通る。さらにトンネルの中で mTLS（相手の Ed25519 鍵のピン留め、トンネルのアドレスと鍵の両方が一致すること） |
 | 他鯖の動画を見られる | `/aurora`（一覧）・`/aurora/<ノード>/videos/<ID>`（再生、HLS）・トップページの「ほかの鯖の動画」 |
+| 他鯖のゲーム・静的サイトを遊べる・見られる（4.13） | `/aurora` のタブ・`/aurora/<ノード>/games/<ID>`・`/aurora/<ノード>/sites/<ID>`・トップページ。中身は **この鯖の画面と別のサイト**（`AURORA_APPS_ORIGIN`。自分で持つドメイン。nip.io などは上書きの印があるときだけ）の、アプリごとに違うオリジンで配信し、CSP（と Chrome の `Connection-Allowlist`）で同じオリジンの外へ出させず、この鯖の画面にだけ埋め込ませる（`frame-ancestors`）。画面の `frame-src` はアプリのページではそのアプリのオリジン 1 つだけ。iframe は sandbox（上の画面を替えさせない・ポップアップなし）。パス・種類・大きさを確かめ、相手のヘッダーは渡さない。見る・見せるは全体と相手ごとに既定 OFF |
 | 接続は設定で自由に切り替え | 全体の ON/OFF（OFF でポートも閉じる）、共有の ON/OFF、相手ごとに「つなぐ」「見る」「見せる」 |
 | 感染したら切って孤立化 | 管理者のボタン・`docker exec <edge> /aurora-edge isolate`・トリップワイヤー（内部 API の鍵の誤りが続く、core から決まりにない依頼が来る）。孤立化の前に全員へ `isolating` を送り、受けた側は自動でその鯖を隔離する。解除は解除コード（edge のログ・`status`）か `docker exec <edge> /aurora-edge release` |
 | 他鯖も常に相互監視 | 依頼の検査（決まりにないパス・メソッド・`..`・回数・大きさ）と応答の検査（JSON の形・再生リストの形・TS の同期バイト・画像の種類・大きさ）を点数にし、しきい値で自動隔離。心拍（既定 30 秒ごと）で「最近隔離した相手」を知らせ合い、別々の鯖がしきい値（既定 2）以上同じ相手を知らせたら自分でも隔離（方針 `auto`、既定） |
@@ -67,6 +72,16 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を、**�
 5. 両方が追加すると数十秒でつながり、`/aurora` に相手の動画が出る。
 
 切り替え：全体の「Aurora-Link を使う」、「この鯖の動画を見せる」、相手ごとの「つなぐ」「見る」「見せる」。
+
+ゲーム・静的サイト（任意。4.13）：
+1. `.env` に `AURORA_APPS_ORIGIN=http://{label}.<自分で持つドメイン>:3001` を書き、`docker compose up -d --build frontend aurora-core`。
+   ドメインは画面（`APP_URL`）とは**登録可能なドメインが違う**もので、ワイルドカードのレコード（`*.<ドメイン>`）がこの鯖だけを指すもの。
+   nip.io・sslip.io のような「名前の中の IP を引く」公開の DNS は、だれでもその下の名前を好きな IP に向けられるので既定では断る。
+   危うさ（§5）を承知で使うなら `AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS=true` も書く（Deskmini の VM の今の試し：
+   `AURORA_APPS_ORIGIN=http://{label}.172-16-2-109.nip.io:3001`）。
+2. 管理画面で「ほかの鯖のゲーム・静的サイトを見られるようにする」「この鯖のゲーム・静的サイトを見せる」と、相手ごとの
+   「アプリを見る」「アプリを見せる」を ON にする（どれも既定は OFF。見る側は自分の「見る」と相手の「見せる」の両方が要る）。
+3. `docker logs atmosidea-frontend` に `AURORA_APPS_ORIGIN is invalid` と出ていたら、値の形を直す（4.13.1）。
 
 緊急時：「今すぐ孤立する」。解除コードは `docker logs atmosidea-aurora-edge` か `docker exec atmosidea-aurora-edge /aurora-edge status` で見られる
 （`status --json` なら `isolation.release_code`）。
@@ -99,6 +114,7 @@ backend/aurora-link/
   internal/protocol           パス・JSON・上限・文字列の整え方
   internal/invite             招待コード
   internal/hls                再生リスト・TS・画像の検査
+  internal/apps               ゲーム・静的サイトのファイルの種類（拡張子 → Content-Type）と先頭の確かめ、取り込む側の予算（4.13）
   internal/store              state.json
   internal/monitor            点数・出来事・回数制限・トリップワイヤー
   internal/tcpbind            TCP の conn.Bind（と接続先の決まり CheckDestination）
@@ -109,6 +125,10 @@ backend/aurora-link/
   internal/selfcheck          動いているコンテナの守りを中から確かめる（selfcheck のサブコマンド。互換 ABI・Landlock は子で試す）
   internal/sandbox            起動の直後に自分を Landlock で閉じ込める（edge・core の serve）
   test/e2e/                   4 ノードの通し試験（compose・偽の Atomosidea・試験スクリプト）
+frontend/
+  nginx/aurora-apps.conf      アプリのホストの server（nginx.conf の http から include。4.13.9）
+  docker-entrypoint.d/40-aurora-apps-origin.sh
+                              起動のたびに AURORA_APPS_ORIGIN から /etc/nginx/aurora.d/*.conf を作る（4.13.9）
 ```
 
 標準ライブラリの `net/http`（Go 1.22 以降のパターン `GET /x/{id}`）を使い、gin などの依存は足さない。
@@ -136,10 +156,17 @@ backend/aurora-link/
 | `AURORA_CORE_LISTEN` / `AURORA_EXPORT_LISTEN` | core | `:8080` / `:8081` | 利用者・管理者向け／export API（core の `healthcheck` は `AURORA_CORE_LISTEN` のポートを見る） |
 | `AURORA_EDGE_URL` | core | `http://aurora-edge:8080` | edge の内部 API（`http(s)://host[:port]` だけ） |
 | `AURORA_SITE_URL` / `AURORA_SITE_HOST` | core | `http://frontend:80` / `localhost` | この鯖の nginx と、送る Host ヘッダー |
+| `AURORA_APPS_ORIGIN` | core・frontend（起動スクリプト） | 空 | 相手のゲーム・静的サイトの配信先（`<scheme>://{label}.<suffix>[:<port>]`。4.13.1）。空ならアプリの機能は無い。core は形が違えば起動しない、frontend の起動スクリプトは何も作らない |
+| `AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS` | core・frontend（起動スクリプト） | 空 | ちょうど `true` のときだけ、`AURORA_APPS_ORIGIN` に名前の中の IP を引く公開の DNS（nip.io・sslip.io など。4.13.1）を使ってよい。ほかの値は空と同じ（断る） |
+| `AURORA_APPS_LISTEN` | core | `:8082` | アプリのホストの配信口（nginx の `aurora-apps.conf` だけが使う。4.13.8） |
+| `AURORA_MAIN_ORIGIN` | core・frontend（起動スクリプト） | 空（compose は `${APP_URL}`） | この鯖の画面のオリジン（`http(s)://host[:port]`）。アプリの CSP の `frame-ancestors` と、ドメインの確かめに使う。`AURORA_APPS_ORIGIN` があるのに空・形が違えば core は起動しない |
+| `AURORA_STATIC_SITE_DOMAIN` | core・frontend（起動スクリプト） | `localhost`（compose は `${STATIC_SITE_DOMAIN}`） | この鯖のゲーム・静的サイトを読むときの Host（`<id>.<これ>`）と、ドメインの確かめ |
 
 compose だけが読むもの：`COMPOSE_PROFILES=aurora`（edge・core を動かす）、`AURORA_UDP_PUBLISH` / `AURORA_TCP_PUBLISH`
 （ホスト側のポート。既定 51820 / 7443）、`AURORA_PUBLISH_ADDR`（公開するホストの IPv4 アドレス。既定 `0.0.0.0`。4.11）。`AURORA_DATA_DIR`・`AURORA_INTERNAL_LISTEN`・`AURORA_CORE_EXPORT_URL`・core の
-`*_LISTEN`・`AURORA_EDGE_URL`・`AURORA_SITE_URL` は compose に決めて書いてあり、`.env` では変えない。
+`*_LISTEN`・`AURORA_EDGE_URL`・`AURORA_SITE_URL` は compose に決めて書いてあり、`.env` では変えない。`AURORA_MAIN_ORIGIN`・
+`AURORA_STATIC_SITE_DOMAIN` も compose が `APP_URL`・`STATIC_SITE_DOMAIN` から渡す（`.env` に書くのは `AURORA_APPS_ORIGIN` と、使うなら
+`AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS` だけ）。
 compose は edge・core に `GOMEMLIMIT=200MiB`（コンテナの上限 256m より下で GC を急がせる）も渡す。
 ログの段階を変える変数はない（試験の攻撃者だけ `AURORA_ATTACK_LOG`）。
 
@@ -248,9 +275,13 @@ compose は edge・core に `GOMEMLIMIT=200MiB`（コンテナの上限 256m よ
 | `GET /aurora/v1/videos/{id}/thumbnail` | 画像（JPEG・PNG・WebP・GIF） | 同上 |
 | `GET /aurora/v1/videos/{id}/hls/{path}` | 再生リスト・TS | 同上 |
 | `POST /aurora/v1/signals` | 204 | 本文 `protocol.Signal`（16 KiB まで。超えたら 413 ＋ `KindOversizeReq`。`protocol.DecodeSignal` で `reports` を 32 件まで読みながら確かめ、`Clean()`、`NodeID` が mTLS の相手と同じ。違えば 400 ＋ `KindBadSignal`） |
+| `GET /aurora/v1/{games,sites}?q=` | `protocol.AppList`（100 件まで） | 4.13.1 の「見せる」条件（違えば 403、点数なし）。4.13.4 |
+| `GET /aurora/v1/{games,sites}/{id}`・`.../thumbnail` | `protocol.App`・画像 | 同上、公開でなければ 404 |
+| `GET /aurora/v1/{games,sites}/{id}/files/{path}` | ファイル（128 MiB まで。種類は拡張子で決める） | 同上。`{path}` は 4.13.2 |
 
 パスの形：`{id}` は `^[a-z0-9]{10}$`、`{path}` は `playlist.m3u8` か `<数字 3〜4 桁>p/playlist.m3u8`・`<数字 3〜4 桁>p/segment<数字 3〜6 桁>.ts`、
-ノード ID は `^[a-z2-7]{32}$`。大きさの上限（`Route.MaxBytes()`）：JSON 1 MiB、再生リスト 256 KiB、TS 64 MiB、サムネイル 5 MiB。
+ノード ID は `^[a-z2-7]{32}$`。大きさの上限（`Route.MaxBytes()`）：JSON 1 MiB、再生リスト 256 KiB、TS 64 MiB、サムネイル 5 MiB、
+アプリのファイル 128 MiB（4.13.2）。
 
 `?q=` 以外のクエリは無視する。応答には `Cache-Control: no-store`（HLS・サムネイルは `private, max-age=300`）と
 `X-Content-Type-Options: nosniff` を付け、Content-Type は `protocol.Route.ContentType()`（サムネイルは `hls.SniffImage`）。
@@ -284,6 +315,7 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
   相手の攻撃と言える種類（`traversal`・`unknown_path`・`bad_method`・`oversize_request`・`bad_signal`・`identity_mismatch`・
   `invalid_response`・`oversize_response`）の点数で隔離したときだけ（`bad_status`・`rate_limited` や管理者の隔離は載せない）。
   8 本ずつ並行、各 10 秒まで。自分が無効・孤立中なら送らない。
+  `apps`：この受け手にゲーム・静的サイトを見せているか（4.13.1。受け手ごとに本文を作る）。受けた側はそれを `remote_apps` にする。
   `reports` には、ほかの鯖の知らせで隔離した相手（理由が「… 鯖から隔離の知らせ」）と、相手の孤立で隔離した相手
   （理由が「相手が孤立化：…」）は載せない（知らせが鯖から鯖へ増幅されないように）。
 - 最後の心拍：点数か知らせで隔離するときは、WireGuard から外す前にその相手へ心拍を 1 回送る（`reports` にその相手だけ、3 秒まで、
@@ -322,9 +354,10 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
 | `traversal` | 50 | `bad_status` | 5 |
 | `oversize_request`・`bad_signal` | 20 | `rate_limited` | 2 |
 | `identity_mismatch` | 1000 | `malformed_request` | 5 |
-| ほか（記録だけ） | 0 | | |
+| `app_budget`（4.13.5。1 分に 1 回、知らせに載せない） | 5 | ほか（記録だけ） | 0 |
 
-設定の既定（`state.json` を作るとき）：全体 ON、共有 ON、方針 `auto`、`alert_threshold` 2、`quarantine_threshold` 100。
+設定の既定（`state.json` を作るとき）：全体 ON、共有 ON、方針 `auto`、`alert_threshold` 2、`quarantine_threshold` 100、
+ゲーム・静的サイトの `apps_view_enabled`・`apps_share_enabled` は OFF（相手ごとの `allow_apps_view`・`allow_apps_share` も OFF）。
 
 ### 4.6 自分の孤立化
 
@@ -368,11 +401,11 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
 | `GET /internal/v1/events?limit=100&since=N` | `{"events":[monitor.Event...]}`（新しい順。`limit` は 1〜500、数でなければ 400。`since` を付ければ通し番号 `seq` が N より大きいものを古い順に。出来事はメモリにあり、再起動で消える） |
 | `POST /internal/v1/invite` | `{"ttl_hours":168}`（1〜720、省けば 168）→ 200 `{"code","node_id","name","endpoints","expires_at"}` |
 | `POST /internal/v1/invites/inspect` | `{"invite"}` → 200 `{"node_id","node_id_display","name","endpoints","issued_at","expires_at","already_registered","conflict"?}`（登録しない。画面はこのノード ID を相手と別の手段で確かめさせる）。招待の誤りは下と同じ 400 |
-| `POST /internal/v1/peers` | `{"invite","allow_view":true,"allow_share":true,"expected_node_id"?}`（`allow_*` は省けば true。`expected_node_id` は inspect で確かめたノード ID。表示の形でもよい）→ 200 `PeerStatus`。断るときは 400（形・期限・署名の誤りは全部 `invalid invite`、ほかに `node id differs from the confirmed one`・`this is our own invite`・`peer already registered`・`tunnel address collides ...`（ぶつかる相手が一度もつながっていなければ「has never connected; if that peer is an impostor, delete it ...」と名前を出す）・`invalid invite endpoint`・`invite endpoint ... is not allowed`（IP で書いたループバック・未指定・マルチキャスト・リンクローカル。ホスト名は送るときに確かめる）・`too many peers`） |
-| `PATCH /internal/v1/peers/{node}` | `{"name"?,"enabled"?,"allow_view"?,"allow_share"?}` → 200 `PeerStatus`（いなければ 404、空の名前は 400） |
+| `POST /internal/v1/peers` | `{"invite","allow_view":true,"allow_share":true,"allow_apps_view"?,"allow_apps_share"?,"expected_node_id"?}`（`allow_view`・`allow_share` は省けば true、`allow_apps_*` は省けば false。`expected_node_id` は inspect で確かめたノード ID。表示の形でもよい）→ 200 `PeerStatus`。断るときは 400（形・期限・署名の誤りは全部 `invalid invite`、ほかに `node id differs from the confirmed one`・`this is our own invite`・`peer already registered`・`tunnel address collides ...`（ぶつかる相手が一度もつながっていなければ「has never connected; if that peer is an impostor, delete it ...」と名前を出す）・`invalid invite endpoint`・`invite endpoint ... is not allowed`（IP で書いたループバック・未指定・マルチキャスト・リンクローカル。ホスト名は送るときに確かめる）・`too many peers`） |
+| `PATCH /internal/v1/peers/{node}` | `{"name"?,"enabled"?,"allow_view"?,"allow_share"?,"allow_apps_view"?,"allow_apps_share"?}` → 200 `PeerStatus`（いなければ 404、空の名前は 400） |
 | `DELETE /internal/v1/peers/{node}` | 204（いなければ 404） |
 | `POST /internal/v1/peers/{node}/release` | 隔離を解く → 200 `PeerStatus`（いなければ 404） |
-| `PUT /internal/v1/settings` | `store.Settings` の一部（`enabled`,`share_enabled`,`node_name`,`alert_policy`（`off`/`warn`/`auto`）,`alert_threshold`（1〜10）,`quarantine_threshold`（10〜10000））→ 200 `Status`（範囲の外は 400） |
+| `PUT /internal/v1/settings` | `store.Settings` の一部（`enabled`,`share_enabled`,`apps_view_enabled`,`apps_share_enabled`,`node_name`,`alert_policy`（`off`/`warn`/`auto`）,`alert_threshold`（1〜10）,`quarantine_threshold`（10〜10000））→ 200 `Status`（範囲の外は 400） |
 | `POST /internal/v1/isolate` | `{"reason"}` → 200 `Status`（全員への知らせを待つので最大 4 秒ほど） |
 | `POST /internal/v1/release-isolation` | `{"code"}` → 200 `Status`。違えば 403、締め出し中は 429、孤立していなければ 409 |
 | `GET /internal/v1/fetch/{node}/{rest...}` | 相手の `GET /aurora/v1/{rest}`（一覧だけ `?q=` を渡す）。応答は検査済みの本文と正しい Content-Type |
@@ -397,6 +430,7 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
 {
   "node_id": "...", "node_id_display": "...", "name": "...", "endpoints": ["..."],
   "enabled": true, "allow_view": true, "allow_share": true,
+  "allow_apps_view": false, "allow_apps_share": false, "remote_apps": false,
   "quarantined": false, "quarantine_reason": "", "quarantined_at": 0,
   "online": true, "endpoint": "tcp://...", "last_handshake": 0, "last_heartbeat": 0,
   "remote_status": "ok", "remote_version": "...", "rx_bytes": 0, "tx_bytes": 0,
@@ -404,6 +438,8 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
 }
 ```
 `isolation.source` は `admin`・`cli`・`tripwire:<名前>`。`endpoint` は今使っている接続先（トンネルの状態から）。
+`remote_apps` は相手がこの鯖にゲーム・静的サイトを見せていると知らせてきたか（4.13.1。メモリだけ）。`settings` には
+`apps_view_enabled`・`apps_share_enabled` も入る。
 
 取り次ぎ（`/internal/v1/fetch`）の検査：
 - `{node}` が `NodeIDRe` に合い、`{rest}` が `ParsePeerPath` に合い、`KindSignals` でないこと。合わなければ 400 と `core_violation`。
@@ -423,6 +459,8 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
 - 相手が `Hello.Status == isolating` を返したら、その相手を隔離する（`KindPeerIsolating`）。
 - `created_at` が今より 24 時間以上先の動画は一覧から落とし、詳細では今の時刻に直す（遠い未来の日付で並びの先頭に居続けさせない）。
   24 時間の内側（今の時刻など）は止められないので、集めた一覧では core が相手ごとに順番に選んで、ほかの相手を押し出させない（4.8）。
+- ゲーム・静的サイト（`games`・`sites` の下）は、さらに `apps_view_enabled`・その相手の `allow_apps_view`・`remote_apps` が要る（違えば 403。
+  相手に送らない）。枠・時間・応答の検査・予算は 4.13.5。
 
 ### 4.8 core の API
 
@@ -431,14 +469,17 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
 | メソッドとパス | 応答 |
 |---|---|
 | `GET /api/aurora/healthz` | `{"ok":true}`（ヘルスチェック用） |
-| `GET /api/aurora/status` | `{"available":true,"enabled":bool,"isolated":bool,"name":"...","peers_online":n}`（`peers_online` は有効・`allow_view`・未隔離でオンラインの相手の数）。edge に届かなければ `{"available":false,"enabled":false}` |
-| `GET /api/aurora/peers` | `{"peers":[{"node_id","node_id_display","name","online"}]}`（有効・`allow_view`・未隔離の相手だけ。全体が無効・孤立中なら `online` は false） |
+| `GET /api/aurora/status` | `{"available":true,"enabled":bool,"isolated":bool,"name":"...","peers_online":n,"apps":{"configured":bool,"enabled":bool,"peers_online":n}}`（`peers_online` は有効・`allow_view`・未隔離でオンラインの相手の数。`apps` は 4.13.7）。edge に届かなければ `{"available":false,"enabled":false,"apps":{...,"enabled":false}}` |
+| `GET /api/aurora/peers` | `{"peers":[{"node_id","node_id_display","name","online","videos","apps"}]}`（動画を見てよい（有効・`allow_view`・未隔離）か、アプリを見てよい（4.13.1）相手だけ。`videos`・`apps` はそれぞれを見てよいか。全体が無効・孤立中なら `online` は false。`apps` は 4.13.7） |
 | `GET /api/aurora/videos?q=` | `{"videos":[{...protocol.Video,"node_id","node_name"}],"errors":[{"node_id","error"}]}`（オンラインの相手に並行で問い合わせ：6 本ずつ、各 8 秒、全体 20 秒まで。相手は 32 まで、ほかは `errors` に `skipped`。200 件を相手ごとに順番に選び（下）、新しい順に並べる。全体が無効・孤立中なら空） |
 | `GET /api/aurora/peers/{node}/videos?q=` | `{"videos":[{...protocol.Video,"node_id","node_name"}]}` |
 | `GET /api/aurora/peers/{node}/videos/{id}` | `protocol.Video` ＋ `node_id`・`node_name` |
 | `GET /api/aurora/peers/{node}/videos/{id}/thumbnail` | 画像（edge の Content-Type が許す画像で、中身もその種類のときだけ。残りに HTML などの印（4.4）があれば接続を切る） |
 | `GET /api/aurora/peers/{node}/videos/{id}/hls/{path...}` | 再生リスト・TS |
-| `GET /api/aurora/media-auth` | nginx の `auth_request` だけが使う（外からは nginx が 404）。`X-Original-URI` の配信の URI の相手が今も見てよい（全体が有効・孤立していない・相手が有効・`allow_view`・未隔離。オンラインかは問わない）なら 204、ほか（edge の状態が読めないときも）は 403 |
+| `GET /api/aurora/media-auth` | nginx の `auth_request` だけが使う（外からは nginx が 404）。`X-Original-URI` の配信の URI の相手が今も見てよい（全体が有効・孤立していない・相手が有効・`allow_view`・未隔離。オンラインかは問わない。アプリのサムネイルは 4.13.1 の「見る」条件）なら 204、ほか（edge の状態が読めないときも）は 403 |
+| `GET /api/aurora/{games,sites}?q=`・`/api/aurora/peers/{node}/{games,sites}...` | ゲーム・静的サイトの一覧・詳細・サムネイル（4.13.7） |
+
+アプリのファイルはここ（:8080）では返さない。アプリのホストだけを受ける別の待ち受け（:8082、4.13.8）が返す。
 
 集めた一覧の選び方：相手ごとに自分で新しい順に並べ直し（相手の並べた順は信じない）、1 回ごとに各相手の次の 1 件を取って 200 件まで
 選ぶ（最後の回で全部は入らないときは、その回の中で新しいものから）。どの相手も少なくとも 200 ÷ 相手の数（切り捨て）件は載り、
@@ -457,9 +498,10 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
   いなくなったら枠が空く）。覚えた一覧を捨てても、依頼がまだ持っていれば、返すまで数えたまま。足りなければ覚えた一覧を期限の近い
   ものから捨て、それでも足りなければその相手は `errors` に `busy`（まとめずに読むことはしない。画面は「読み込めなかった鯖」に出す）。
 - 依頼 1 本が一時的に使うのは約 6.7 MiB まで（応答の JSON は 1 件ずつ作る：200 件 × 1 件 32 KiB まで ＝ 6.25 MiB、並べるための写し
-  （文字列は一覧と分け合う）約 0.5 MiB）。4 本で約 27 MiB。
-- 合わせて 24 ＋ 27 ≈ 51 MiB。一覧を読むあいだの本文と Clean する前の中身は JSON の枠の側（下の 8 MiB の 4 倍、32 MiB まで）。
-  最悪でも足して 83 MiB ほどで、GOMEMLIMIT 200 MiB より十分小さい。ふつうの使い方（相手が数個・見る人が 1 人）では 1 本の依頼の
+  （文字列は一覧と分け合う）約 0.5 MiB）。ゲーム・静的サイトの集めた一覧（4.13.7）は 1 件 40 KiB まで（`entry`・`url` の分）・写し 1 件 256 B で
+  約 9 MiB。4 本で約 36 MiB（`aggregateRequestBytes` は動画とアプリの大きいほう）。
+- 合わせて 24 ＋ 36 ≈ 60 MiB。一覧を読むあいだの本文と Clean する前の中身は JSON の枠の側（下の 8 MiB の 4 倍、32 MiB まで）。
+  最悪でも足して 92 MiB ほどで、GOMEMLIMIT 200 MiB より十分小さい。ふつうの使い方（相手が数個・見る人が 1 人）では 1 本の依頼の
   問い合わせ（同時に 6 本）が全部 `listBudget` に入るので、全部の相手の一覧が届く。
 
 core はパスを `protocol` の正規表現で確かめてから edge の `/internal/v1/fetch/...` を呼ぶ（だめなら 404。edge まで送らない）。
@@ -536,6 +578,7 @@ TS とサムネイルは先頭を確かめてから流し、上限を超えた�
 | `GET /export/v1/videos/{id}` | `siteclient.PublicVideo` → `protocol.Video`（毎回確かめる） |
 | `GET /export/v1/videos/{id}/thumbnail` | 公開を確かめ、`thumbnail_path` が `^/videos/thumbnails/[A-Za-z0-9._-]{1,128}$` なら中身（先頭 512 バイトを `hls.SniffImage` で確かめ、画像でなければ 404。丸ごと読まずに流し、5 MiB を超えたら・残りに HTML などの印（4.4）があれば接続を切る） |
 | `GET /export/v1/videos/{id}/hls/{path...}` | 公開を確かめ、`siteclient.OpenHLS`。再生リストは `hls.ValidatePlaylist`、TS は先頭を確かめる（だめなら 404） |
+| `GET /export/v1/{games,sites}...` | この鯖の公開ゲーム・静的サイトの一覧・詳細・サムネイル・ファイル（4.13.6） |
 
 サムネイルと HLS の公開の確認は覚える（公開 60 秒・非公開 10 秒、1024 件まで）。丸ごと読む処理（一覧・覚えていない詳細・
 再生リスト）は core 全体で同時 8 本まで（利用者向けとは別の枠。3 秒待って空かなければ 503 `busy` ＋ `Retry-After: 5`）。
@@ -612,8 +655,14 @@ location ^~ /api/aurora/ {
   あとは）出さない（auth_request が 403）。core・edge・相手の不調のときに古いものを出し続けることもしない（`use_stale` は
   `updating` だけ）。相手の持ち主が動画を非公開にした・消したときは、この鯖のキャッシュに 2 分まで残る。
 - 利用者のトークン・Cookie は core に渡さない（`/api/aurora/admin/` の Authorization だけ）。core の `Set-Cookie` も返さない。
-- サイト全体の CSP に `frame-ancestors 'self'`、`X-Frame-Options: SAMEORIGIN`（利用者が上げたゲーム・静的サイト
-  （`<id>.<host>`、同じサイトで localStorage のトークンが使える）が `/admin/aurora` を透明な iframe に入れて押させないように）。
+- サイト全体の CSP に `frame-ancestors 'none'`、`X-Frame-Options: DENY`（この鯖の画面はどこの枠にも入らない。利用者が上げたゲーム・
+  静的サイト（`<id>.<host>`）・ほかの鯖のアプリが、自分の枠をこの鯖の画面に移したり、`/admin/aurora` を透明な iframe に入れたりして
+  押させないように。この鯖の画面に自分を枠に入れるところは無い）。
+- ゲーム・静的サイト（4.13.9）：http の中、server 1 より前に `include /etc/nginx/aurora-apps.conf;`（アプリのホストの server）と
+  `include /etc/nginx/aurora.d/http*.conf;`（起動スクリプトが作る、配信先のドメインの残りを 404 にする server）。画面の server の CSP の
+  `frame-src` は `$aurora_frame_src`：ふつうのページは `http://*.$host http://*.$host:3001`（`'self'` は無い）、ほかの鯖のアプリのページは
+  そのアプリのオリジン 1 つだけ（起動スクリプトが作る `main.conf`。無ければ `'none'`）。配信の location の正規表現はアプリの
+  サムネイル（`(games|sites)/<ID>/thumbnail`）も受ける。
 
 ### 4.10 画面
 
@@ -647,6 +696,9 @@ location ^~ /api/aurora/ {
     すでに登録してある・トンネルのアドレスがぶつかるときは追加させない。追加の依頼には `expected_node_id` を付ける。
   - 孤立化の解除で 10 分の締め出しの文を出すのは edge の「間違ったコードが多すぎる」429 だけ（core の `rate_limited`・nginx の 429 は別の文）。
 - ヘッダー：だれにでも「Aurora」のリンク、管理者のメニューに「Aurora-Link の設定」。
+- ゲーム・静的サイト（4.13.10）：`/aurora` のタブ「動画」「ゲーム」「静的サイト」、`/aurora/:node/games/:id`（`AuroraGamePage.tsx`）・
+  `/aurora/:node/sites/:id`（`AuroraSitePage.tsx`）、トップページの「ほかの鯖のゲーム」「ほかの鯖の静的サイト」、管理画面の全体の
+  2 つのスイッチと相手ごとの「アプリを見る」「アプリを見せる」。
 
 ### 4.11 compose
 
@@ -676,6 +728,8 @@ location ^~ /api/aurora/ {
   どちらも `internal: true` なので core は外へ出られない（外向きのネットワークは無い）。`atmosidea-network` にも入れない（Redis・MinIO・
   各サービスに直接届かない）。ボリュームなし。`depends_on: aurora-edge（service_started）`。
   外へ HTTPS で送るものが無いので、イメージに CA 証明書の束は入れない（`FROM scratch` にバイナリ 1 つだけ）。
+- ゲーム・静的サイト（4.13.12）：core に `AURORA_APPS_LISTEN`・`AURORA_APPS_ORIGIN`・`AURORA_MAIN_ORIGIN`・`AURORA_STATIC_SITE_DOMAIN`、
+  frontend に `AURORA_APPS_ORIGIN`・`AURORA_MAIN_ORIGIN`・`AURORA_STATIC_SITE_DOMAIN` と `aurora-apps.conf` の読み取り専用のマウント。
 - ビルドの引数（`GOPROXY`・`VERSION`）は compose から渡さない（版は `dev`）。Dockerfile の既定の `GOPROXY` は
   proxy.golang.org → goproxy.io → direct の順に試す。
 
@@ -701,7 +755,7 @@ location ^~ /api/aurora/ {
   `/proc/self/mem`・execve・書ける場所を試す。`-race` の試験のバイナリは cgo なので全部のスレッドの試験は飛ばす。
   `CGO_ENABLED=0 go test ./internal/sandbox/ ./internal/selfcheck/` で全部動く）、seccomp の形は `internal/selfcheck/profile_test.go`。
 - 通し（`backend/aurora-link/test/e2e/`、`python -I run_e2e.py`。`--keep`・`--no-build`・`--only 2,4,10`・`--self-check`。
-  場面の順は 1〜9・11・12・13・10）：
+  場面の順は 1〜9・11・12・13・14・15・16・10）：
   compose のプロジェクト `aurora-e2e`（`compose.e2e.yml`）。偽の Atomosidea 4 つ（公開・非公開・チーム限定の動画、本物の形の HLS。
   C は細工した中身・壊れた応答（500）・混んでいる応答（429）を返す）と、本物の edge・core を 4 組、攻撃者 1 つ
   （守った 13 個のコンテナはどれも本番と同じ制限・seccomp。`AURORA_ALLOW_LOOPBACK_ENDPOINTS` は付けない。心拍は 10 秒）：
@@ -753,7 +807,816 @@ location ^~ /api/aurora/ {
     ホストが外へ出られないときは SKIP）。
   - 通しには nginx がいないので、nginx の `auth_request`（隔離・孤立化のあとキャッシュの配信を出さない）・資格情報を core に
     渡さないこと・`/api/aurora/admin/` の IP ごとの上限・`frame-ancestors` は、本物の nginx の設定と偽の core で手で確かめた
-    （通しに nginx を足すなら、ここを場面にする）。
+    （アプリのホストの nginx だけは場面 16 で本物を動かす。4.13.11）。
+  - ゲーム・静的サイト（場面 14・15・16）は 4.13.11。
+
+### 4.13 ゲーム・静的サイト（アプリ）
+
+動画に加えて、相手の鯖で公開されているゲーム・静的サイト（まとめて「アプリ」）を、この鯖の利用者が遊べる・見られるようにする。
+アプリは相手の鯖の利用者が作った HTML・JavaScript・WebAssembly で、この鯖では中身の安全を確かめきれない（動画のように形を
+決め打ちで検査できない）。そこで次を守る：
+
+- **相手のアプリは、この鯖の画面（`APP_URL`）とは別のサイト（登録可能なドメインが違う）でだけ配信する。** この鯖のオリジン・
+  そのサブドメイン（この鯖の利用者のゲーム・静的サイトの `<id>.<STATIC_SITE_DOMAIN>` を含む）では決して出さない。
+  1 つのアプリに 1 つのオリジン（ホスト名のラベルに種類・ID・ノード ID）を使い、アプリどうしも別のオリジンにする。
+- 配信先のドメインは 1 つの設定 `AURORA_APPS_ORIGIN` で決める（自分で持つドメイン。nip.io などは上書きの印があるときだけ。4.13.1）。空なら機能は無い
+  （一覧にも出ず、nginx も何も返さない）。
+- 見せる・見るはどちらも既定で OFF（全体と相手ごと）。相手が「見せている」と知らせてこない限り、相手にアプリの依頼を送らない。
+- 中身は相手の言い分を使わない：パスは決まった字と形だけ、Content-Type は拡張子からこちらで決め、相手のヘッダーは渡さない。
+  画像などは先頭（と画像は全体）を確かめる。HTML・JavaScript・SVG は確かめようがないので、隔てたオリジンと CSP で閉じ込める。
+
+#### 4.13.1 設定と、見せる・見る条件
+
+`AURORA_APPS_ORIGIN` の形：`<scheme>://{label}.<suffix>[:<port>]`
+- `scheme` は `http` か `https`。`{label}` はそのままの文字で、ホストの先頭のラベル全体に 1 回だけ書く。
+- `suffix` は小文字の DNS 名：ラベル 2 つ以上、各ラベル 1〜63 文字の `[a-z0-9-]`（先頭と末尾は `-` でない）、最後のラベルは英字を含む
+  （IP アドレスは不可。ラベルの下に IP は書けない）、全体 200 文字まで。`port` は 1〜65535（省けば scheme の既定）。
+- 確かめる正規表現（core と nginx の起動スクリプトで同じもの。ほかに「最後のラベルが英字を含む」「ポートが 1〜65535」を見る）：
+  `^https?://\{label\}\.([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(:[0-9]{1,5})?$`
+- 例：`http://{label}.apps.example.net:3001`（画面は `https://www.example.jp` など、登録可能なドメインが違うもの）。
+- **名前の中の IP を引く公開の DNS は既定で断る**（core は起動しない、起動スクリプトは何も作らない）：suffix が `nip.io`・`sslip.io`・
+  `xip.io`・`traefik.me`・`backname.io`・`localtls.com`・`1u.ms`・`rbndr.us` か、その下（`.<それ>` で終わる）、またはどれかのラベルが
+  `^[0-9]{1,3}(-[0-9]{1,3}){3}$`（ダッシュで書いた IPv4。同じ仕組みのほかの DNS）。こうした DNS では `1-2-3-4.<suffix>`・
+  `x.1-2-3-4.<suffix>` が（いちばん左の IP の）攻撃者のサーバーを指す（8.8.8.8 で確かめた）。配信先のドメインの下の名前は
+  この鯖だけを指していなければならない（アプリの枠が自分を移せる先・アプリどうしの Cookie のドメインになるため）。
+  `AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS=true`（ちょうど `true`）のときだけ使える（起動スクリプトは `WARNING` を 1 行出す。危うさは §5）。
+  Deskmini の VM の今の試し `http://{label}.172-16-2-109.nip.io:3001`（画面は `http://172-16-2-109.sslip.io:3001`）・この PC の手での試し
+  `http://{label}.127-0-0-1.nip.io:3102` はこの上書きで動かす。**nip.io・sslip.io は Public Suffix List に載っていない**（前の版の
+  この文書の「載っている」は誤り）：登録可能なドメインは `nip.io`・`sslip.io` そのものなので、`*.nip.io` と `*.sslip.io` は別のサイトだが、
+  `*.sslip.io` の名前はどれも（世界中のだれの名前でも）`172-16-2-109.sslip.io` と同じサイト、`*.nip.io` の名前どうしも同じサイト。
+- `suffix` と、`AURORA_MAIN_ORIGIN` のホスト・`AURORA_STATIC_SITE_DOMAIN` は、同じでも、どちらかがもう一方の下（`.<相手>` で終わる）
+  でもいけない。core はこれを満たさなければ起動しない（nginx の起動スクリプトは何も作らない＝機能が無い）。登録可能なドメイン
+  （PSL）まで違うことは確かめられない（§5）。同じ `example.jp` の下の 2 つの名前（`app.example.jp` と `apps.example.jp`）は
+  同じサイトなので**使ってはいけない**（本物のドメインにするときは別の登録可能なドメインを使う）。
+
+アプリのラベルとオリジン：
+- ラベル＝ `<g|s>-<ID 10 文字>-<ノード ID 32 文字>`（`g` はゲーム、`s` は静的サイト。45 文字で DNS のラベルの 63 文字に収まる。
+  字は `[a-z0-9-]` だけ）。正規表現 `^([gs])-([a-z0-9]{10})-([a-z2-7]{32})$`。
+- アプリのオリジン＝ `<scheme>://<ラベル>.<suffix>[:<port>]`。例 `http://g-abc0123456-<ノード ID>.apps.example.net:3001`。
+- ブラウザーが送る Host は `<ラベル>.<suffix>[:<port>]`（既定のポートなら無し。`AURORA_APPS_ORIGIN` に `http://...:80`・`https://...:443` と
+  書いても、core は Host・`url` からポートを落とす。ポートの先頭の 0（`:03001`）は形の誤りで起動しない）。core はこれと**バイトまで同じ**（小文字・同じポートの書き方）
+  Host だけを受ける。前に別の逆プロキシを置いて Host やポートが変わるなら、`AURORA_APPS_ORIGIN` をブラウザーが使う形に合わせる。
+
+状態（`state.json`）に足す項目（どれも bool、既定 false、`omitempty`）：
+
+| 場所 | 項目 | 意味 |
+|---|---|---|
+| `Settings` | `apps_view_enabled` | この鯖の利用者が、ほかの鯖のアプリを見る（全体） |
+| `Settings` | `apps_share_enabled` | この鯖のアプリを相手に見せる（全体） |
+| `Peer` | `allow_apps_view` | この相手のアプリを見る |
+| `Peer` | `allow_apps_share` | この相手にこの鯖のアプリを見せる |
+
+- 移行：`state.json` の版は 1 のまま。古い `state.json`（項目が無い）は全部 false（OFF）として読む（`DisallowUnknownFields` は知らない
+  項目だけを断る）。`DefaultState` も全部 false。招待の取り込み（`POST /internal/v1/peers`）で省けば false。
+- `omitempty` なので、全部 false のあいだは保存する中身が今と同じ（古い版の edge に戻せる）。どれかを ON にしたあとで古い版に戻すなら、
+  先に全部 OFF にする（でなければ古い edge は知らない項目で起動しない）。
+
+条件（全部の AND。動画の `share_enabled`・`allow_share`・`allow_view` とは独立で、動画を見せずにアプリだけを見せることもできる）：
+
+| こと | 条件 |
+|---|---|
+| 相手にアプリを見せる（相手の依頼に答える・心拍と hello の `apps: true`） | 全体が有効 ∧ 孤立していない ∧ 相手が有効・未隔離 ∧ `apps_share_enabled` ∧ その相手の `allow_apps_share` |
+| この鯖の利用者が相手のアプリを見る | 全体が有効 ∧ 孤立していない ∧ 相手が有効・未隔離 ∧ core に `AURORA_APPS_ORIGIN` がある ∧ `apps_view_enabled` ∧ その相手の `allow_apps_view` ∧ その相手の `remote_apps` |
+
+`remote_apps`：相手が最後の心拍・hello で `apps: true` を送ってきたか（edge のメモリだけ。起動したとき・その相手を隔離・無効・削除したとき・
+`apps` の無い心拍（古い版の相手）を受けたときは false）。**こちらから相手にアプリの依頼（`games`・`sites` の下）を送るのは `remote_apps` が
+true の相手だけ**（古い版の相手に送ると、相手はそれを `unknown_path` の点数にし、こちらを隔離しうるため）。`ProtocolVersion` は 1 のまま
+（足したものは `apps` の印で知らせ合う）。
+
+#### 4.13.2 パスと中身の種類（`protocol`・`internal/apps`）
+
+相手向けの API の `rest`（`/aurora/v1/` の後ろ）に足す形（`protocol.ParsePeerPath`）：
+`games`・`games/{id}`・`games/{id}/thumbnail`・`games/{id}/files/{path}`、`sites` も同じ。`{id}` は `^[a-z0-9]{10}$`。
+`rest` の長さの上限は `files/` の形だけ 640 バイト（ほかは今までどおり 128 バイト）。`Route` に `App`（`protocol.AppGame = "game"`・
+`protocol.AppSite = "site"`）・`AppID`・`FilePath`・`Encoded` を足し、`Kind` に `KindAppList`・`KindAppDetail`・`KindAppThumbnail`・
+`KindAppFile`（`String()` は `app_list`・`app_detail`・`app_thumbnail`・`app_file`）を足す。
+
+`{path}`（`protocol.ParseAppPath`。ファイルの決まり）：
+- 1〜512 バイト。`/` で区切ったセグメント 1〜16 個。
+- 各セグメントは 1〜100 バイトで `^[A-Za-z0-9_@+-][A-Za-z0-9._@+-]*$`、`..` を含まず、`.` で終わらない
+  （`.` で始まる名前（隠しファイル・`.`・`..`）、空のセグメント（`//`・末尾の `/`）は書けない）。
+- `%`・`\`・`?`・`#`・空白・ASCII 以外は書けない（その名前のファイルは共有しない。§5）。大文字・小文字は区別する。
+- 最後のセグメントの拡張子（小文字にして見る）が下の表にあること。`<名前>.<内側>.gz`・`<名前>.<内側>.br` は、内側が「圧縮の印を
+  付けてよい」拡張子のときだけ（`Encoded = true`、種類は内側で決める）。表に無い拡張子・`.html.gz` などは形の違い。
+- 依頼の検査の順と点数は 4.4 と同じ（生のパスに `..`・`%`・`\`・`//` があれば `traversal`、ほかの形の違いは `unknown_path`）。
+
+拡張子と Content-Type（`apps.TypeFor(path)`。相手やこの鯖のサイトの言う Content-Type は使わない。charset は付けない（Shift_JIS の
+静的サイトを壊さないよう、文書の meta に任せる））：
+
+| 拡張子 | Content-Type | 先頭の確かめ（`apps.CheckPrefix`。圧縮の印のあるものは `1F 8B 08`） | `.gz`・`.br` の内側にしてよいか |
+|---|---|---|---|
+| `html` `htm` | `text/html` | なし（動く中身。オリジンと CSP で閉じ込める） | 不可 |
+| `js` `mjs` | `text/javascript` | なし | `js` だけ可 |
+| `css` | `text/css` | なし | 不可 |
+| `json` | `application/json` | なし | 可 |
+| `wasm` | `application/wasm` | `00 61 73 6D` | 可 |
+| `data` `bin` `mem` `unityweb` | `application/octet-stream` | なし | 可 |
+| `png` `jpg` `jpeg` `gif` `webp` | `image/png`・`image/jpeg`・`image/gif`・`image/webp` | `hls.SniffImage` が拡張子と同じ種類。残りも `MarkupScanner`（4.4）で確かめる | 不可 |
+| `ico` | `image/x-icon` | `00 00 01 00`。残りも `MarkupScanner` | 不可 |
+| `svg` | `image/svg+xml` | なし（動く中身。HTML と同じ扱い） | 不可 |
+| `woff` / `woff2` | `font/woff` / `font/woff2` | `wOFF` / `wOF2` | 不可 |
+| `ttf` / `otf` | `font/ttf` / `font/otf` | `00 01 00 00` か `true` / `OTTO` | 不可 |
+| `mp3` | `audio/mpeg` | `ID3`、または 1 バイト目 `FF` で 2 バイト目の上位 3 ビットが 1 | 不可 |
+| `ogg` | `audio/ogg` | `OggS` | 不可 |
+| `wav` | `audio/wav` | `RIFF` と、8 バイト目から `WAVE` | 不可 |
+| `mp4` | `video/mp4` | 4 バイト目から `ftyp` | 不可 |
+| `webm` | `video/webm` | `1A 45 DF A3` | 不可 |
+| `txt` | `text/plain` | なし | 不可 |
+| `xml` | `application/xml` | なし（XHTML として動きうる。HTML と同じ扱い） | 不可 |
+
+先頭は 512 バイト（短いファイルは全部）で確かめる。空のファイル（0 バイト）は確かめのない種類だけ通す。
+
+圧縮（Unity の `.gz`・`.br`）：
+- この鯖のサイトが `Content-Encoding: gzip` を付けて返すもの（game-worker は `.gz` に付け、`.br` は gzip に詰め直して付ける。
+  ブラウザーは HTTP では br を展開しないため）だけを「gzip」として扱う。種類は内側の拡張子のもの、印は `X-Aurora-Encoding: gzip`、
+  先頭は `1F 8B 08`、利用者には `Content-Encoding: gzip` で出す（ブラウザーが展開する）。
+- 印が無い `.gz`・`.br` は圧縮なしとして `application/octet-stream`（Unity の `decompressionFallback` が JavaScript で展開する）、確かめなし。
+- 印の値は `gzip` だけ（`br`・`deflate` などは無い）。edge・core はどれも展開しない（gzip のまま流す）。
+
+上限（`protocol`）：
+
+| 項目 | 値 |
+|---|---|
+| 1 ファイル（`MaxAppFileBytes`） | 128 MiB |
+| 1 アプリ（取り込む側の予算 `MaxAppFiles`・`MaxAppBytes`。4.13.5） | 200 を返したファイル 2000 個・合計 1 GiB |
+| 一覧（`MaxAppListItems`）・一覧と詳細の JSON | 100 件・1 MiB |
+| サムネイル | 5 MiB（動画と同じ） |
+| パス | 512 バイト・16 段・1 段 100 バイト |
+
+#### 4.13.3 JSON
+
+`protocol.App`（一覧の項目と詳細）：
+```json
+{"id":"abc0123456","kind":"game","title":"...","description":"...","created_at":"2026-12-16T00:00:00Z",
+ "has_thumbnail":true,"entry":"index.html","width":960,"height":600,"scale":1,"offset_x":0,"offset_y":0}
+```
+`protocol.AppList` は `{"apps":[App...]}`。`App.Clean`：
+- `id` は `^[a-z0-9]{10}$`、`kind` は依頼の種類と同じ（`game`・`site`）。違えば誤り。
+- `title`・`description`・`created_at` は `Video` と同じ（題は 200 文字・説明は 5000 文字に整え、空の題は「(無題)」、24 時間より先の
+  日付は一覧から落とし詳細では今の時刻に直す）。
+- `entry` は `ParseAppPath` が通り、拡張子が `html`・`htm` で圧縮の印のないもの。違えば誤り。
+- `width`・`height`（ゲームの元の大きさ）は 1〜8192 でなければ 0（分からない）。`scale` は 0.1〜10 でなければ 1（NaN も 1）、
+  `offset_x`・`offset_y` は −4096〜4096 に収める。サイト（`kind: site`）ではこの 5 つを 0 にする（JSON では省く）。
+- 知らない項目は作り直しで落ちる。
+一覧の `Clean`：100 件まで、全部が依頼の種類、ID の重複なし。どれかの項目が誤りなら一覧全体が誤り（動画の一覧と同じ）。
+`protocol.DecodeAppList`（要素を 1 つずつ読む）・`protocol.MarshalAppList(l, max)`（収まらなければ後ろの項目を落とす）は動画と同じ作り。
+
+`protocol.Hello` と `protocol.Signal` に `apps`（bool、`omitempty`）を足す：送り手がこの受け手にアプリを見せているか（4.13.1）。
+心拍の本文は受け手ごとに作る（`apps` が相手ごとに違うため）。最後の心拍・孤立の知らせには付けない（false）。
+古い版の相手は送らない（false として読む）。受けた心拍・hello のたびに `remote_apps` を置き換える。
+
+#### 4.13.4 相手向けの API（edge が答える側）
+
+| メソッドとパス | 応答 | 条件 |
+|---|---|---|
+| `GET /aurora/v1/games?q=`・`/aurora/v1/sites?q=` | `protocol.AppList`（100 件まで） | 4.13.1 の見せる条件。違えば 403 `not shared`（点数なし） |
+| `GET /aurora/v1/{games,sites}/{id}` | `protocol.App` | 同上。公開でなければ 404 |
+| `GET /aurora/v1/{games,sites}/{id}/thumbnail` | 画像（JPEG・PNG・WebP・GIF、5 MiB） | 同上 |
+| `GET /aurora/v1/{games,sites}/{id}/files/{path}` | ファイル（128 MiB まで） | 同上。無い・公開でない・外に出せない中身は 404 |
+
+- ファイルの応答のヘッダーは `Content-Type`（表）・`Content-Length`（分かれば）・`X-Aurora-Encoding: gzip`（あれば）・
+  `Cache-Control: private, max-age=300`・`X-Content-Type-Options: nosniff` だけ。
+- 回数・同時の数は 4.4 と同じ枠（1 秒 50 回・最大 200 回・同時 16 本）。ファイルは相手ごとに同時 10 本（`peerAppConcurrency`。
+  超えたら 503 `busy`、点数なし。取り込む側は 8 本までにするので、正しい鯖どうしでは当たらない）。サムネイルは動画のサムネイルと
+  同じ `mediaPool`（相手ごとに 8）。ファイルとサムネイルは `AURORA_PEER_MAX_BYTES_PER_SEC` の速さを動画と分け合う。
+- 一覧・詳細は本文を溜める取り次ぎ（4.4 の `inBuf`）。ファイル・サムネイルは流す。
+- 書き込みの時間の上限：ファイルだけ `http.ResponseController.SetWriteDeadline` で依頼ごとに 300 秒に延ばす（ほかは `WriteTimeout` 120 秒の
+  まま）。core の export への問い合わせはファイル 290 秒、サムネイル 30 秒、ほか 15 秒。
+- core の応答は、取り込む側が相手の応答を確かめるのと同じ決まり（4.13.5 の 1〜7）で確かめる。core の誤りは点数にせず記録だけ
+  （中身が決まりに合わなければ 404、流し始めたあとなら切る）。
+
+#### 4.13.5 取り次ぎ（edge が取り込む側）の検査
+
+core からの `GET /internal/v1/fetch/{node}/{games|sites}/...`：
+- 形（ノード ID・`ParsePeerPath`）が違えば 400 と `core_violation`（4.7 と同じ）。
+- 次はどれも 403（トリップワイヤーにしない）：`apps_view_enabled` が false、相手の `allow_apps_view` が false、相手の `remote_apps` が false
+  （`{"error":"apps not shared"}`。相手には送らない）。ほか（未登録・無効・隔離中・孤立・全体の停止）は 4.7 と同じ。
+- 送る側の上限：一覧・詳細は動画と同じ枠、サムネイルは `outMedia`（相手ごとに 6）。ページを開くと数十〜数百のファイルを一度に読むので、
+  ファイルはすぐには断らずに待つ（待てなければ 503 `busy`）が、**待つあいだはほかの種類の枠を持たない**（待っているファイルで
+  `fetchPool`・`outInfl`・回数を埋めて、同じ相手の動画・一覧・詳細・サムネイルを 503 にさせない）。ファイルはこの順で取る：
+  1. 相手ごとのファイルの枠 `outApps`（同時 8 本。空くまで 10 秒待つ。これ以外は何も持たずに待つ）。
+  2. 回数 `outRL`（相手ごとに 1 秒 40 回・最大 150 回）を、**`appRateReserve`（50 回分）を残して**使う（`RateLimiter.AllowAbove`。
+     残りが 51 回分以上のときだけ取る。空くまで 10 秒待つ。持っているのは `outApps` だけ）。動画・一覧などは待たずに 1 回だけ
+     `Allow` するので、ファイルが空くたびに取り切ると 503 になる。残した 50 回分はファイル以外の依頼だけが使える。
+  3. 内部 API の取り次ぎの枠 `fetchPool`（相手ごとに 32・全体 256、待たない）。ファイルは `outApps` の 8 本までしかここに来ないので、
+     ほかの種類には少なくとも 24 本が残る。
+  4. 相手ごとの送る依頼の数 `outInfl`（12。ファイルは 10 秒まで待つ。ファイルが持てるのは 8 まで）。
+  届かない相手・429 の待ちの間（`fetchHold`）は、どの種類も枠・回数を取る前に断る。
+- 時間の上限：一覧・詳細 8 秒、サムネイル 30 秒、ファイル 300 秒。
+- 相手のステータスの扱いは 4.7 と同じ（3xx は `bad_status` で 502。リダイレクトは追わない）。
+- 一覧・詳細：`DecodeAppList`・`App.Clean`（詳細は ID と種類が依頼と同じ）。だめなら `invalid_response`。
+- サムネイル：動画のサムネイルと同じ（`SniffImage`・`MarkupScanner`・5 MiB）。
+- ファイル（この順で確かめる。どれも 502 で、流し始めたあとなら接続を切る）：
+  1. 相手の応答に `Content-Encoding`（値を問わない）があれば `invalid_response`（決まりどおりの edge は付けない）。
+  2. `X-Aurora-Encoding` は無いか、ちょうど `gzip` の 1 つ。`gzip` はパスが `Encoded` のときだけ。ほかは `invalid_response`。
+  3. `Content-Length` が 128 MiB を超えれば `oversize_response`。
+  4. 予算（下）。超えれば 403 `{"error":"app too large"}` と `app_budget`。
+  5. 先頭を表の決まりで確かめる（印があれば `1F 8B 08`）。だめなら `invalid_response`。
+  6. 流しながら：128 MiB を超えたら `oversize_response`、画像（`png` など・`ico`）の残りに HTML などの印があれば `invalid_response`、
+     帯域（`AURORA_PEER_MAX_BYTES_PER_SEC`）。上流が途中で切れたのは点数にしない。
+  7. 相手のほかのヘッダー（`Content-Type`・`Set-Cookie`・`Content-Security-Policy`・`Access-Control-*`・`Location` など）は読まない・渡さない。
+     core へ返すのは表の `Content-Type`・`Content-Length`（分かれば）・`X-Aurora-Encoding: gzip`（確かめたとき）・
+     `Cache-Control: private, max-age=300`・`nosniff` だけ。
+
+予算（`appBudget`、edge のメモリ）：
+- アプリ（相手・種類・ID）ごとに、200 を返し始めたファイルのパス（SHA-256 の先頭 8 バイト）と大きさを覚える。同じパスは 2 回数えない
+  （同じファイルを何度読んでも減らない）。404 など 200 以外は数えない（利用者が無いパスを好きに頼んでも、正しい相手の予算は減らない。
+  決まりどおりの相手はある分のファイルしか 200 を返さない）。
+- 新しいパスで 2000 個を超える、または覚えた大きさの合計が 1 GiB を超える（`Content-Length` が分かれば流す前に、分からなければ流しながら
+  実際のバイト数で）なら、そのファイルは渡さない（403。流し始めていれば切る）。`app_budget` を記録し（5 点、同じ相手で 1 分に 1 回まで。
+  知らせには載せない）、そのアプリの新しいファイルは 24 時間取りに行かない（覚えたファイルは今までどおり）。
+  「取りに行かない」は相手に送る前に確かめる（`apps.Budget.Refuses`。内部 API の取り次ぎで「見る」条件の次、枠を取る前）：
+  403 `{"error":"app too large"}` を返し、相手には依頼を送らない（`app_budget` は超えたときの 1 回だけ）。
+- 最後に使ってから 24 時間で忘れる。覚えるアプリは全体で 512 個まで（しばらく使っていないものから忘れる。1 個 2000 件 × 16 バイト ≈ 32 KiB、
+  全体で 16 MiB まで）。再起動で消える（§5）。
+
+監視の種類に `app_budget`（5 点。`bad_status` と同じく 1 分に 1 回、これだけでは既定のしきい値に届かない）を足す。アプリの中身の
+不正は今までの `invalid_response`・`oversize_response`・`bad_status`・`traversal`・`unknown_path` で数える（知らせに載せる種類も今までどおり）。
+
+#### 4.13.6 core の export（この鯖のアプリを読む）
+
+core は今までどおり、この鯖の nginx の**匿名の**公開 API だけを読む（DB・MinIO の鍵は持たない）。
+
+| メソッドとパス | 中身 |
+|---|---|
+| `GET /export/v1/games?q=` | `/api/games?q=`（匿名。nginx の game-upload-api は `status='public'` かつ `team_id IS NULL` を 50 件まで返す）。`status == "public"` かつ `team_id == ""` をもう一度確かめ、`App` に詰め直して Clean（100 件まで） |
+| `GET /export/v1/sites?q=` | `/api/static-sites?q=`（匿名）。この一覧は件数の上限が無いので、配列を 1 件ずつ読み（8 MiB まで）、通った項目が 100 件そろったら読むのをやめる |
+| `GET /export/v1/games/{id}`・`/export/v1/sites/{id}` | `/api/games/{id}`・`/api/static-sites/{id}`（匿名）。200 で、ID が同じ・公開・チームなしのときだけ。ほかは 404 |
+| `GET /export/v1/{games,sites}/{id}/thumbnail` | 公開を確かめ、`thumbnail_url` が `^/games/thumbnails/[A-Za-z0-9._-]{1,128}$`（サイトは `^/static-sites/thumbnails/[A-Za-z0-9._-]{1,128}$`。名前が `.`・`..` でない）なら、動画のサムネイルと同じ確かめで流す |
+| `GET /export/v1/{games,sites}/{id}/files/{path}` | 公開を確かめ（`publicCache` を動画と分け合う。キーは `g:<id>`・`s:<id>`。公開 60 秒・非公開 10 秒）、`siteclient.OpenAppFile` |
+
+詰め直し：
+- ゲーム：`id`・`title`・`description`・`created_at`・`thumbnail_url`（`has_thumbnail`）・`native_width`・`native_height`（`width`・`height`）・
+  `scale`・`offset_x`・`offset_y`。`entry` は `index.html`（game-worker が置く入口）。
+- サイト：`id`・`title`・`description`・`created_at`・`thumbnail_url`（null あり）・`entry_point_path`（`entry`。`ParseAppPath` で
+  `html`・`htm` でなければその項目を落とす）。
+- `game_url`・`minio_path`・`user_id`・`uploader_id`・`processing_details`・`team_id`・`status` などは出さない。
+
+`siteclient.OpenAppFile(ctx, kind, id, path)`：
+- `GET {AURORA_SITE_URL}/<path>` を、Host `<id>.<AURORA_STATIC_SITE_DOMAIN>` で送る（frontend の nginx の server 1。`games/<id>/` を先に、
+  無ければ `static-sites/<id>/` を読む。この鯖の利用者が見るのと同じ nginx のキャッシュを使う）。`Cookie`・`Authorization`・`Accept-Encoding`
+  は送らない（`Accept-Encoding` が無いので nginx が圧縮し直すこともない）。リダイレクトは追わない。時間は 300 秒まで。
+- 200 だけ（404・403 は無い扱い、429・503 は混んでいる＝ 503 `busy`、ほかは 502）。
+- `Content-Length` が 128 MiB を超えれば無い扱い（404。相手が何度も取りに来ないよう 502 にしない）。
+- `Content-Encoding`：無し → 圧縮なし。`gzip` でパスが `Encoded` → gzip（印を付ける）。ほか（`br`・`deflate`・`Encoded` でないパスの
+  `gzip`）→ 404（出さない）。
+- 先頭（512 バイト）を表の決まりで確かめる。だめなら 404（この鯖の利用者が上げた「png という名前の HTML」などは外に出さない）。
+  流しながら 128 MiB と画像の印を確かめ、だめなら切る（相手の edge は途中で切れた応答を点数にしない）。
+- 種類（ゲームかサイトか）は API で確かめるが、ファイルは nginx の server 1 が ID だけで探す（ゲームとサイトの ID は別々にランダムに
+  作るので重ならない前提。§5）。
+- 丸ごと読まない（流す）。ファイルの同時の数は core 全体で 64 本（`exportAppStreams`。超えたら 503 `busy`）。一覧・詳細は今の `expBuf`。
+  export のサーバーの書き込みの時間は、ファイルだけ依頼ごとに 300 秒に延ばす。
+
+#### 4.13.7 core の利用者向け API（`/api/aurora/`、:8080）
+
+- `GET /api/aurora/status` に `"apps":{"configured":bool,"enabled":bool,"peers_online":n}` を足す。`configured` は `AURORA_APPS_ORIGIN` があるか、
+  `enabled` は `configured` ∧ 全体が有効 ∧ 孤立していない ∧ `apps_view_enabled`、`peers_online` はオンラインで 4.13.1 の「見る」条件を
+  満たす相手の数（`enabled` が false なら 0）。edge に届かなければ `"apps":{"configured":<設定>,"enabled":false,"peers_online":0}`。
+- `GET /api/aurora/peers` の各項目に `"apps":bool`（4.13.1 の「見る」条件。オンラインかは問わない）と `"videos":bool`（動画を見てよいか）。
+  一覧には動画かアプリのどちらかを見てよい相手を載せる（アプリだけ見る相手も出す。画面は `videos`・`apps` で分ける）。
+
+| メソッドとパス | 応答 |
+|---|---|
+| `GET /api/aurora/games?q=`・`/api/aurora/sites?q=` | `{"apps":[{...protocol.App,"node_id","node_name","url"}],"errors":[{"node_id","error"}]}`。`/api/aurora/videos` と同じ作り（オンラインで「見る」条件を満たす相手に 6 本ずつ・各 8 秒・全体 20 秒、相手は 32 まで、200 件を相手ごとに順番に選んで新しい順）。相手の 403（見せるのをやめたばかり）は `errors` に入れず黙って飛ばす。`apps.enabled` が false なら `{"apps":[],"errors":[]}` |
+| `GET /api/aurora/peers/{node}/{games,sites}?q=` | `{"apps":[...同じ項目]}` |
+| `GET /api/aurora/peers/{node}/{games,sites}/{id}` | `protocol.App` ＋ `node_id`・`node_name`・`url` |
+| `GET /api/aurora/peers/{node}/{games,sites}/{id}/thumbnail` | 画像（動画のサムネイルと同じ確かめ） |
+
+- `apps.enabled` が false、またはその相手が「見る」条件を満たさなければ、相手 1 つの一覧・詳細・サムネイルは 404 `not_found`（edge に送らない）。
+- `url` は core だけが作る：アプリのオリジン（4.13.1）＋ `/` ＋ `entry`。画面はこの URL をさらに確かめる（4.13.10）。
+- 集めた一覧は動画と同じ `aggSlots`（4 本）・`listFlights`・`listBudget`（24 MiB）を使う。キーに種類を入れ（`<種類>\x00<相手>\x00<?q=>`）、
+  `?q=` なしの結果は（種類・相手）ごとに 5 秒覚える。`listFlightReserve` は動画とアプリの Clean した一覧の大きいほう（`entry` の 512 バイトの分。
+  `limits.go` に計算、`TestListBudgetConstants`・`TestAppsListBudget` でアプリも確かめる）。動画のキーは前と同じ（`<相手>\x00<?q=>`）にし、
+  アプリだけ先頭に種類を付ける（ノード ID は 32 文字なので重ならない）。集めた一覧の 1 件の JSON は `url`・`entry` の分だけ大きい
+  （最大約 33 KB、`aggAppItemMaxJSON` 40 KiB）。`url` は選んだ 200 件にだけ作る。
+- `media-auth` の `X-Original-URI` の正規表現を
+  `^/api/aurora/peers/([a-z2-7]{32})/(videos/[a-z0-9]{10}/(hls/|thumbnail$)|(games|sites)/[a-z0-9]{10}/thumbnail$)` にし、アプリのサムネイルは
+  4.13.1 の「見る」条件で 204 にする。
+
+#### 4.13.8 core のアプリの配信口（`AURORA_APPS_LISTEN`、既定 :8082）
+
+nginx のアプリのホストの server（4.13.9）だけがここに送る。:8080（`/api/aurora/`）にはファイルを返す道が無く、:8082 には `/api/aurora/` が
+無い（この鯖の画面のオリジンから相手のファイルを読む道を作らない）。:8082 も `aurora-site` の中だけ（ポートは公開しない）。
+
+依頼ごとに：
+1. メソッドは GET・HEAD だけ（ほかは 405）。
+1b. `Service-Worker` ヘッダー（ブラウザーが Service Worker の登録・更新のスクリプトの依頼に付ける `script`）があれば 403
+  `service_worker_refused`（edge に送らない。nginx も同じく断る。4.13.9）。HTTPS のオリジンでは、登録した Service Worker が
+  CacheStorage から答え続け、隔離・「アプリを見る」を切ったあとも nginx の `auth_request` を通らないため（更新の取り直しが 403 でも、
+  ブラウザーは前の Service Worker を残す）。HTTP の今は Service Worker が使えないが、HTTPS にしたときのために先に閉じる。
+2. Host はちょうど 1 つ・300 バイトまでで、4.13.1 の形（`<ラベル>.<suffix>[:<port>]`）と**バイトまで同じ**こと。ラベルからアプリ
+  （`g`→ゲーム・`s`→サイト、ID、ノード ID）を読む。違えば 404（edge に送らない）。`AURORA_APPS_ORIGIN` が無ければどれも 404。
+3. `GET /.aurora-auth`（nginx の `auth_request` だけが使う）：Host が 2 の決まりに合い、4.13.1 の「見る」条件を満たせば 204、ほか
+   （Host が違う・`AURORA_APPS_ORIGIN` が無い・edge の状態が読めないときも）は 403（ここだけは 404 を返さない。`auth_request` は
+   204・401・403 以外を 500 にするため）。状態は `statusCache`（3 秒）。`Cache-Control: no-store`。
+4. `GET /robots.txt`：core が自分で `User-agent: *` `Disallow: /` を返す（相手に聞かない）。
+5. パス：`cleanRequestPath`（4.8）が通り、`RawPath` が空。クエリは見ない（捨てる）。`/` か `/` で終わるパスは `index.html` を足す。
+   先頭の `/` を除いて `ParseAppPath` が通らなければ 404。
+6. 「見る」条件を満たさなければ 403。
+7. edge の `GET /internal/v1/fetch/{node}/{games|sites}/{id}/files/{path}`（300 秒）。誤りの対応は 4.8 の表と同じコード。
+8. 確かめ直し：edge の `Content-Type` が表の種類と同じ、`X-Aurora-Encoding: gzip` は `Encoded` のときだけ、`Content-Length` が 128 MiB 以下、
+   先頭（`CheckPrefix`）。だめなら 502 `bad_response`。流しながら上限と画像の印（`markupGuard`）を確かめ、だめなら切る。
+9. 同時に流すのは core 全体で 128 本まで（`appStreams`。超えたら 503 `busy`）。`http.Server` は `ReadHeaderTimeout` 5 秒・`ReadTimeout` 15 秒・
+   `WriteTimeout` 330 秒・`IdleTimeout` 60 秒・`MaxHeaderBytes` 16 KiB。
+
+応答のヘッダー（誤りの応答にも付ける。誤りの本文は `text/plain; charset=utf-8` の 1 行 `Aurora-Link: <コード>`）：
+
+| ヘッダー | 値 |
+|---|---|
+| `Content-Type` | 表の種類。`Content-Encoding: gzip`（印のあるときだけ） |
+| `Content-Length` | 分かれば |
+| `Cache-Control` | 200 は `private, max-age=300`、誤りは `no-store` |
+| `Content-Security-Policy` | 下の `APPS_CSP` |
+| `X-Content-Type-Options` | `nosniff` |
+| `Referrer-Policy` | `no-referrer` |
+| `Cross-Origin-Opener-Policy` | `same-origin`（新しいタブで開いたとき、開いた側（この鯖の画面）と切り離す） |
+| `Cross-Origin-Resource-Policy` | `same-origin`（ほかのアプリ・この鯖の画面・外のサイトから `<img>`・`<script>` で読ませない） |
+| `Origin-Agent-Cluster` | `?1` |
+| `Permissions-Policy` | 下の `APPS_PP` |
+| `X-Robots-Tag` | `noindex, nofollow, noarchive` |
+| `Connection-Allowlist` | `(response-origin)`（Chrome 152 から。外への接続をそのアプリのオリジンだけにする。CSP が止めない WebRTC・`dns-prefetch`・`preconnect`・リダイレクト・移動も止める。既定で `redirects=block`・`webrtc=block`。`data:`・`blob:` は対象外。ほかのブラウザーは無視する。§5） |
+| `X-DNS-Prefetch-Control` | `off`（自動の DNS の先読みだけを止める。`<link rel=dns-prefetch>` は止めない） |
+| `Vary` | `Service-Worker`（ブラウザーの HTTP キャッシュにある、ふつうの依頼で読んだ `.js` を Service Worker の登録に使わせない） |
+
+付けないもの：`Set-Cookie`、`Access-Control-*`、`X-Frame-Options`（`frame-ancestors` で決める。`SAMEORIGIN` にするとこの鯖の画面に
+埋め込めない）、`Location`、`Content-Disposition`、`ETag`・`Last-Modified`。範囲の依頼（Range）は受けない（nginx が答える）。
+
+`APPS_CSP`（1 行。`'self'` はそのアプリのオリジンだけ）：
+```
+default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; webrtc 'block'; frame-ancestors <AURORA_MAIN_ORIGIN>
+```
+- スクリプトのインライン・`eval`・WebAssembly は許す（Unity などのゲームが使う）。代わりに `connect-src`・`img-src` などをそのアプリの
+  オリジンに閉じる：ほかのアプリ・この鯖の画面と API・外のサイトへは読み書きできない（オンラインの機能は動かない。§5）。
+- `frame-ancestors` は `AURORA_MAIN_ORIGIN`（この鯖の画面）だけ：ほかのサイトに埋め込ませて、この鯖の鯖として見せかけさせない。
+- `webrtc 'block'`：CSP3 の WebRTC の決まり。`connect-src` などは `RTCPeerConnection`（STUN・TURN・データチャネル）を止めないため。
+  2026 年 12 月の時点で守るブラウザーは無い（知らない決まりとして無視される）が、守るようになれば効く。今の Chrome は
+  `Connection-Allowlist` で止める。Firefox・Safari では止まらない（§5）。
+
+`APPS_PP`：
+```
+accelerometer=(), autoplay=(self), bluetooth=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), gamepad=(self), geolocation=(), gyroscope=(), hid=(), identity-credentials-get=(), idle-detection=(), local-fonts=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), publickey-credentials-create=(), publickey-credentials-get=(), screen-wake-lock=(self), serial=(), usb=(), web-share=(), xr-spatial-tracking=(), clipboard-read=(), clipboard-write=(self)
+```
+
+起動時の確かめ（満たさなければ core は起動しない）：`AURORA_APPS_ORIGIN` が空か 4.13.1 の形、空でなければ `AURORA_MAIN_ORIGIN` が
+`http(s)://host[:port]`（パスなし。`APP_URL` の末尾の `/` 1 つは落とす。大文字は小文字にする）で、4.13.1 のドメインの関係を満たすこと。
+`AURORA_STATIC_SITE_DOMAIN` はホスト名の形（小文字の英数字・`-`・`.`、ポートなし）。
+
+#### 4.13.9 nginx（frontend）
+
+nginx.conf そのものは今までどおり静的なファイル（compose で読み取り専用で付ける）。ドメインが要るところは次の 2 つに分ける：
+- `frontend/nginx/aurora-apps.conf`（静的。nginx.conf の http から include。Dockerfile で `/etc/nginx/aurora-apps.conf` に COPY し、compose でも
+  同じ場所に読み取り専用で付ける）：アプリのホストの server。ドメインの部分は見ず、ラベルの形だけで受ける。Host が `AURORA_APPS_ORIGIN` と
+  同じかは core が確かめる（違えば 404）。
+- `frontend/docker-entrypoint.d/40-aurora-apps-origin.sh`（イメージに 0755 で COPY。nginx の公式イメージの入口が起動のたびに動かす）：
+  `AURORA_APPS_ORIGIN`・`AURORA_MAIN_ORIGIN`・`AURORA_STATIC_SITE_DOMAIN` を読み、`/etc/nginx/aurora.d/` の中を消してから作り直す。
+  - 空、4.13.1 の形と違う、ドメインの関係を満たさない、名前の中の IP を引く公開の DNS（4.13.1。`AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS=true`
+    でないとき）→ 何も作らない（ログに 1 行：`aurora-apps: AURORA_APPS_ORIGIN is empty; peer games/sites are off`
+    か `aurora-apps: AURORA_APPS_ORIGIN is invalid; peer games/sites are off (<理由>)`（標準エラー）。アプリは無いが、サイトは今までどおり動く）。
+    改行を含む値・`AURORA_MAIN_ORIGIN`・`AURORA_STATIC_SITE_DOMAIN` の形の誤りも同じく何も作らない（core は起動しない）。
+    スクリプトはどの場合も終了コード 0 で終わる（nginx の起動を止めない）。通ったときは `aurora-apps: peer games/sites are served on <scheme>://{label}.<suffix>[:port]`。
+    nginx の設定に書くのは確かめた字（`[a-z0-9.-]` のドメイン・数字のポート・`http`/`https`）だけ。
+  - 通れば 2 つのファイルを作る（`<suffix>` は 4.13.1 の suffix、`<suffix の正規表現>` はその `.` を `\.` にしたもの、`<:port>` は書いてあれば）：
+    - `main.conf`（画面の server の中に入る）：ほかの鯖のアプリのページの `frame-src` を、そのアプリのオリジン 1 つにする（ワイルドカードは書かない）：
+      ```nginx
+      if ($aurora_app_page_label) {
+          set $aurora_frame_src "<scheme>://${aurora_app_page_label}.<suffix><:port>";
+      }
+      ```
+    - `http.conf`：配信先のドメインの残り（ラベルの形でない名前・ドメインそのもの・この鯖の利用者のゲームの `<10 文字>.<suffix>`）を 404 にする server：
+      ```nginx
+      server {
+          listen 80;
+          server_name "~^(?:.+\.)?<suffix の正規表現>$";
+          return 404;
+      }
+      ```
+
+nginx.conf の変更：
+```nginx
+    # （http の中、server 1 より前。正規表現の server_name は書いた順に調べるので、この順にする：アプリ → ドメインの残り → server 1）
+    include /etc/nginx/aurora-apps.conf;
+    include /etc/nginx/aurora.d/http*.conf;      # 無ければ何もしない（AURORA_APPS_ORIGIN が無い・形が違う）
+
+    # （server 2（この鯖の画面）の中、add_header より前。server の段の rewrite なので location より前・try_files の内部の移動でも同じ値）
+    set $aurora_frame_src "http://*.$host http://*.$host:3001";   # ふつうのページ：この鯖の利用者のゲーム・静的サイトだけ（'self' は無い）
+    if ($aurora_app_page_label) {                                 # ほかの鯖のアプリのページ（aurora-apps.conf の map）
+        set $aurora_frame_src "'none'";                           # AURORA_APPS_ORIGIN が無ければ何も埋め込ませない
+    }
+    include /etc/nginx/aurora.d/main*.conf;                       # あれば、そのアプリのオリジン 1 つにする
+    add_header Content-Security-Policy "... frame-src $aurora_frame_src; frame-ancestors 'none';" always;
+    add_header X-Frame-Options "DENY" always;
+
+    # （/api/aurora/ の中の配信の location の正規表現を、アプリのサムネイルも受けるように）
+    location ~ '^/api/aurora/peers/[a-z2-7]{32}/(videos/[a-z0-9]{10}/(hls/|thumbnail$)|(games|sites)/[a-z0-9]{10}/thumbnail$)' { ...今までどおり... }
+```
+
+`frontend/nginx/aurora-apps.conf`：
+```nginx
+# アプリのファイルのキャッシュ（ローカルのゲーム・動画のキャッシュ minio_cache を押し出させないよう別にする）
+proxy_cache_path /var/cache/nginx/aurora-apps levels=1:2 keys_zone=aurora_apps_cache:20m max_size=1g inactive=30m use_temp_path=off;
+# 回数・同時の数（接続元 IP ごと）。ゲームは開くと数十〜数百のファイルを一度に読むので、配信（req_static）と同じくらい
+limit_req_zone  $binary_remote_addr zone=req_aurora_apps:10m rate=100r/s;
+limit_conn_zone $binary_remote_addr zone=conn_aurora_apps:10m;
+
+# この鯖の画面のうち、ほかの鯖のアプリを埋め込むページ（/aurora/<ノード ID>/games/<ID>・/sites/<ID>）なら、そのアプリのラベル。
+# 画面の server（nginx.conf の server 2）が、そのページの CSP の frame-src をそのアプリのオリジン 1 つだけにする（Docs/AuroraLink.md 4.13.9）。
+# $request_uri（元の依頼の URI）で見る（try_files の /index.html への内部の移動でも変わらない）。%xx・大文字などの別の書き方は
+# どれにも合わない（画面も同じ形の URL でしか枠を出さない）
+map $request_uri $aurora_app_page_label {
+    default "";
+    "~^/aurora/([a-z2-7]{32})/games/([a-z0-9]{10})/?(?:\?.*)?$" "g-$2-$1";
+    "~^/aurora/([a-z2-7]{32})/sites/([a-z0-9]{10})/?(?:\?.*)?$" "s-$2-$1";
+}
+
+# 元の依頼のパス（クエリの前まで）。$uri（%xx を戻し、. と .. と // を整えたもの）と同じときだけ受ける
+map $request_uri $aurora_apps_raw_path {
+    "~^(?<aurora_p>[^?]*)" $aurora_p;
+}
+
+server {
+    listen 80;
+    # <g|s>-<ID 10 文字>-<ノード ID 32 文字>.<なにか>（ポートは server_name では見ない。ドメインは core が確かめる）
+    server_name "~^[gs]-[a-z0-9]{10}-[a-z2-7]{32}\.[a-z0-9.-]+$";
+    client_max_body_size 1k;
+    # Docker の DNS（aurora-core が無くても起動できるよう、依頼のたびに引く）
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    resolver_timeout 3s;
+
+    # nginx が自分で返す誤り（403・404・429・500）にも付ける（下の location / は自分で付け直す）
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; webrtc 'block'" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Cross-Origin-Opener-Policy "same-origin" always;
+    add_header Cross-Origin-Resource-Policy "same-origin" always;
+    add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
+    # 外への接続をこのオリジンだけに（Chrome 152 から。WebRTC・リダイレクト・dns-prefetch・preconnect・移動も止める。
+    # CSP の connect-src などは WebRTC・DNS の先読みを止めない）。ほかのブラウザーは知らないヘッダーとして無視する（§5）
+    add_header Connection-Allowlist "(response-origin)" always;
+    add_header X-DNS-Prefetch-Control "off" always;
+
+    # 相手を今も見てよいか（Host が AURORA_APPS_ORIGIN のラベルの形・Aurora-Link が有効・孤立していない・相手が有効・
+    # 「アプリを見る」・未隔離・相手が見せている）。core は 204 か 403 だけを返す
+    location = /.aurora-auth {
+        internal;
+        set $aurora_apps http://aurora-core:8082;
+        proxy_pass $aurora_apps;
+        proxy_pass_request_body off;
+        # 利用者のヘッダーは何も渡さない（Host だけ下で付ける）
+        proxy_pass_request_headers off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $http_host;
+        # core が止まった直後（名前を覚えている間）に 60 秒待たせない
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 5s;
+    }
+
+    location / {
+        limit_except GET HEAD { deny all; }
+        # Service Worker は登録させない（登録や更新の依頼には Service-Worker: script が付く）。HTTPS のオリジンでは
+        # 登録した Service Worker がキャッシュから答え続け、隔離・「アプリを見る」を切ったあとも auth_request を通らないため
+        if ($http_service_worker) {
+            return 403;
+        }
+        # 正規の形だけ（%xx・//・.・..・決まりにない字は 404。クエリは捨てる）。
+        # キャッシュのキー（$uri）と core に渡る URI（元の依頼の URI のパス）を必ず同じにする
+        if ($aurora_apps_raw_path != $uri) {
+            return 404;
+        }
+        if ($uri !~ "^/(?:[A-Za-z0-9_@+-][A-Za-z0-9._@+-]{0,99}/){0,15}(?:[A-Za-z0-9_@+-][A-Za-z0-9._@+-]{0,99})?$") {
+            return 404;
+        }
+        # 相手を今も見てよいときだけ（キャッシュにあっても）。だめなら 403、core に届かなければ 500
+        auth_request /.aurora-auth;
+        limit_req zone=req_aurora_apps burst=500 nodelay;
+        limit_conn conn_aurora_apps 100;
+
+        set $aurora_apps http://aurora-core:8082;
+        # URI を付けない（元の URI。core はクエリを見ない）
+        proxy_pass $aurora_apps;
+        # Cookie・Authorization・Referer・Origin・Range なども渡さない
+        proxy_pass_request_headers off;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        # 上で断るので届かないが、core も同じく断る（どちらか 1 つでも止まるように）
+        proxy_set_header Service-Worker $http_service_worker;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 120s;
+        # 範囲の依頼（音声・動画）は nginx が答える（core は 200 だけ）
+        proxy_force_ranges on;
+        max_ranges 1;
+
+        proxy_cache aurora_apps_cache;
+        # Host はそのまま（違う Host・ポートで 404 を覚えさせても、正しい Host のキーには効かない）
+        proxy_cache_key "p|$http_host|$uri";
+        proxy_cache_valid 200 10m;
+        proxy_cache_valid 404 10s;
+        # 相手の不調（502・504）も少しだけ覚える。503（混んでいる）は覚えない
+        proxy_cache_valid 502 504 10s;
+        proxy_cache_lock on;
+        proxy_cache_lock_timeout 30s;
+        # 古いものを出すのは、同じものを取り直している間だけ（孤立化・停止のあとも出し続けないように）
+        proxy_cache_use_stale updating;
+        proxy_ignore_headers Cache-Control Expires Set-Cookie Vary X-Accel-Redirect X-Accel-Expires X-Accel-Limit-Rate X-Accel-Buffering X-Accel-Charset;
+        proxy_hide_header Set-Cookie;
+        proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header Referrer-Policy;
+        proxy_hide_header Cross-Origin-Opener-Policy;
+        proxy_hide_header Cross-Origin-Resource-Policy;
+        proxy_hide_header X-Robots-Tag;
+        proxy_hide_header Connection-Allowlist;
+        proxy_hide_header X-DNS-Prefetch-Control;
+        proxy_hide_header Vary;
+        # core は付けないが、念のため（ほかのオリジンに読ませる・よそへ移す・保存させるヘッダーは出さない）
+        proxy_hide_header Access-Control-Allow-Origin;
+        proxy_hide_header Access-Control-Allow-Credentials;
+        proxy_hide_header Access-Control-Allow-Methods;
+        proxy_hide_header Access-Control-Allow-Headers;
+        proxy_hide_header Access-Control-Expose-Headers;
+        proxy_hide_header Location;
+        proxy_hide_header Refresh;
+        proxy_hide_header Link;
+        proxy_hide_header Content-Disposition;
+        # core の CSP（frame-ancestors に AURORA_MAIN_ORIGIN）・Permissions-Policy・Origin-Agent-Cluster はそのまま渡し、
+        # CSP はここでもう 1 つ足す（ブラウザーは両方を守る。どちらかが誤っても同じオリジンに閉じたまま）。
+        # (location 内で add_header を使うと server レベルのヘッダーは継承されない点に注意)
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; webrtc 'block'" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Cross-Origin-Opener-Policy "same-origin" always;
+        add_header Cross-Origin-Resource-Policy "same-origin" always;
+        add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
+        add_header Connection-Allowlist "(response-origin)" always;
+        add_header X-DNS-Prefetch-Control "off" always;
+        # ブラウザーの HTTP キャッシュにある（Service-Worker の無い依頼で読んだ）ものを、Service Worker の登録に使わせない
+        add_header Vary "Service-Worker" always;
+    }
+}
+```
+- 上の `map $request_uri $aurora_app_page_label` は画面の server（nginx.conf の server 2）が使う：`/aurora/<ノード ID>/games/<ID>`・
+  `/aurora/<ノード ID>/sites/<ID>`（末尾の `/`・クエリは可）なら `g-<ID>-<ノード ID>`・`s-<ID>-<ノード ID>`、ほかは空。`$uri` でなく
+  `$request_uri`（元の URI）で見るので、`try_files` の `/index.html` への内部の移動のあとも同じ値。`%xx`・大文字の別の書き方は合わない
+  （画面も同じ形の URL でしか枠を出さない。4.13.10）。
+- Service Worker：`Service-Worker` ヘッダーのある依頼は、キャッシュを見る前に 403（core も 403。4.13.8 の 1b）。`Vary: Service-Worker`。
+- `Connection-Allowlist`・`X-DNS-Prefetch-Control`・`Vary` は core のものを隠して、ここで 1 つずつ付ける（nginx が自分で返す誤りにも付く）。
+- 2 つの CSP：nginx のもの（静的。同じオリジンだけ）と core のもの（`frame-ancestors` 付き）の両方が効く。どちらかが誤っても、
+  もう一方で同じオリジンに閉じたまま。`Permissions-Policy`・`Origin-Agent-Cluster` は core のものをそのまま渡す。
+- キャッシュは配信（4.9）と同じく `auth_request` の後ろ：隔離・孤立化・停止・相手ごとの「アプリを見る」を切った・相手が見せるのをやめた
+  （心拍の `apps: false`）ときは、キャッシュにあっても数秒（core が状態を覚える 3 秒 ＋ 心拍の間隔）で出さない。相手の持ち主がアプリを
+  非公開にした・消したときは、ここに 10 分まで残る（§5）。
+- 利用者の `Cookie`・`Authorization`・`Referer` は core に届かない（`proxy_pass_request_headers off`）。応答の `Set-Cookie` も出さない。
+- aurora-core が無い・`AURORA_APPS_ORIGIN` が無いときは、アプリのホストの依頼は 500（`auth_request` が届かない）か 404。
+- 確かめたこと（`nginx:1.30.8-alpine` の使い捨てのコンテナと偽の core で）：起動スクリプトの通る形・断る形（空・ポートの先頭の 0・65536・
+  IP の suffix・大文字・改行・`";` 入り・画面と同じ／上のドメイン・`AURORA_STATIC_SITE_DOMAIN` と同じ・パス付きの `AURORA_MAIN_ORIGIN`）で
+  どれも `nginx -t` が通る。アプリのホストで 200 とヘッダーの組（CSP 2 つ・`Set-Cookie`・`Access-Control-Allow-Origin` は出ない）、
+  core に `Cookie`・`Authorization`・`Referer` が届かない、`/a/../x`・`//x`・`/./x`・`%20`・`.env`・`~` は 404、`%2e%2e` は nginx の 400、
+  POST は 403、HEAD 200、Range 206、クエリだけ違う依頼は同じキャッシュ、`auth` が 403 になるとキャッシュにあるものも 403、
+  ドメインそのもの・`<10 文字>.<ドメイン>`・ラベルの形でない名前は 404、core が止まると 3 秒で 500（画面は 200 のまま）。
+  画面の `frame-src`・Service Worker・名前の中の IP を引く DNS の確かめは通し試験の 16a・16b'・16d'・16d''（4.13.11）。
+
+#### 4.13.10 画面
+
+ファイル：`api/aurora.ts`（足す）、`pages/AuroraGamePage.tsx`・`pages/AuroraSitePage.tsx`（どちらも `components/AuroraAppView.tsx` に種類を
+渡すだけ）、`components/AuroraAppView.tsx`・`components/AuroraAppFrame.tsx`・`components/AuroraAppCard.tsx`、`AuroraPage.tsx`・
+`AuroraHomeSection.tsx`・`AuroraAdminPage.tsx`・`App.tsx`（経路 2 つと `AuroraAppDocumentGuard`）、`api/auroraAppPage.ts`・
+`components/AuroraAppDocumentGuard.tsx`（文書の読み直し。下）。`HomePage.tsx` は 1 行だけ（下）。
+
+`api/aurora.ts`：
+- 型 `AuroraApp`（`kind: 'game' | 'site'`・`id`・`node_id`・`node_name`・`title`・`description`・`created_at`・`has_thumbnail`・`entry`・`url`・
+  `width`・`height`・`scale`・`offset_x`・`offset_y`）。`AuroraPublicStatus` に `apps: {configured, enabled, peers_online}`、
+  `AuroraPeerSummary` に `apps`。
+- `auroraApi.apps(kind, q, signal)`・`peerApps(kind, node, q, signal)`・`app(kind, node, id, signal)`・`appThumbnail(kind, node, id, signal)`
+  （どれも `publicHttp`。サムネイルは動画と同じく blob で読む）。返ってきた項目は動画と同じく形を確かめ、違うものは捨てる。
+- `isSafeAppUrl(url, kind, node, id)`：`new URL` で読めて、`http:`・`https:`、利用者名・パスワード・クエリ・`#`・空白・`\` が無く、
+  読み直した `origin + pathname` が元の文字列とちょうど同じ（`/a/../b`・大文字・既定のポートの書き方・`%xx` で別の URL にならない）、ホストの先頭の
+  ラベルがちょうど `<g|s>-<id>-<node>`、残りが 2 つ以上の DNS のラベルで最後のラベルに英字がある、オリジンが `window.location.origin` と違い、
+  ホストとその残りが `window.location.hostname` と同じでもその下（`.<hostname>` で終わる）でもその上（`hostname` が `.<ホストのラベルを除いた残り>`
+  で終わる）でもなく、残りがビルドの `VITE_STATIC_SITE_DOMAIN`（あれば）とも同じ・上・下でなく、パスが `/` ＋ 入口（`isAppEntry`：4.13.2 の形で
+  `html`・`htm`）。一覧・詳細の `url` が通らなければ空にし（項目は残す）、詳細の画面は「開く URL が正しくないので、開けません」と出して
+  iframe もリンクも出さない（`AuroraAppFrame` も出す直前にもう一度確かめる）。
+- 誤りの文（4.8 のコード）：404 は「そのゲームは見つからないか、今は遊べません。」「その静的サイトは見つからないか、今は見られません。」、
+  403 は「この鯖のゲーム・静的サイトは今は見られません。」。
+
+`/aurora`（`AuroraPage.tsx`）：
+- 上にタブ「動画」「ゲーム」「静的サイト」（`?kind=games`・`?kind=sites`。無ければ動画）。ゲーム・静的サイトのタブは `status.apps.enabled` のときだけ出す
+  （無いのに `?kind=` が付いていれば動画を出す）。鯖の絞り込み（`?node=`）・検索はタブをまたいで使う。鯖のチップは、動画のタブでは `videos`、
+  ゲーム・静的サイトのタブでは `apps` が true の鯖だけ。状態の帯の「N 台の鯖とつながっています」は、ゲーム・静的サイトのタブでは `apps.peers_online`。
+- 説明の 1 行：「Aurora-Link でつながっている他の Atomosidea の鯖で公開されているゲームです。相手の鯖の人が作ったもので、この鯖とは
+  別のサイトで動きます。」（静的サイトは「静的サイトです。」）。空のとき「見られるゲームはまだありません。」「見られる静的サイトはまだありません。」
+  （検索中は「見つかりませんでした。」）。
+- カード（`AuroraAppCard.tsx`）：サムネイル（動画のカードと同じく blob）・題・種類のチップ「ゲーム」「静的サイト」・「ほかの鯖」のチップ
+  （`HubIcon`）と鯖の名前。リンクは `/aurora/<node>/games/<id>`・`/aurora/<node>/sites/<id>`。
+
+トップページ：
+- `HomePage.tsx` の変更はこの 1 行だけ：
+  `{(tabIndex === 0 || tabIndex === 1) && <AuroraHomeSection query={debouncedSearchTerm} />}` →
+  `<AuroraHomeSection query={debouncedSearchTerm} tab={tabIndex} />`。
+- `AuroraHomeSection` が `tab` で決める：0（すべて）は「ほかの鯖の動画」「ほかの鯖のゲーム」「ほかの鯖の静的サイト」、1 は動画、2 はゲーム、
+  3 は静的サイト。見出しの下に「Aurora-Link でつながっている N 台の鯖で公開されているゲームです。」。それぞれ今の動画と同じく、
+  使えない・つながっている鯖が無い・検索していないのに 0 件なら何も出さない。読めなければ一言だけ。「すべて見る」は
+  `/aurora`・`/aurora?kind=games`・`/aurora?kind=sites`。ゲーム・静的サイトは `status.apps.enabled` かつ `apps.peers_online > 0` のときだけ。
+- 「すべて」のタブでは 3 つの一覧を順に読む（動画 → ゲーム → 静的サイト。前が終わってから次。core の集めた一覧の枠（4 本）を
+  1 人で埋めない）。読めた分から出す。
+
+`/aurora/:node/games/:id`・`/aurora/:node/sites/:id`（`AuroraAppView.tsx`）：
+- `:node`・`:id` の形が違えば「見つかりません」。状態の `apps.enabled` が false なら「この鯖ではほかの鯖のゲーム・静的サイトは見られません。」。
+- 題（h4）、その下に「<鯖の名前> のゲーム」（静的サイトは「の静的サイト」）と「ほかの鯖」のチップ、投稿日。説明は文字としてだけ出す（リンクにしない）。
+- 枠の上に、いつも注意を出す（`Alert severity="warning"`）：「このゲームは、Aurora-Link でつながっているほかの鯖（<鯖の名前>）の
+  利用者が作ったものです。安全のため、この鯖とは別のサイト（<アプリのホスト>）で動かしています。中でこの鯖のパスワードや
+  個人情報を入力しないでください。」（静的サイトは「この静的サイトは」）。
+- 枠（`AuroraAppFrame.tsx`）：ゲームは `GameDetailPage` と同じ 800×450 の枠に元の大きさ（`width`・`height`、無ければ 960×600）で描き、
+  `scale`・`offset_x`・`offset_y` で動かす。静的サイトは幅いっぱい・高さ 70vh。どちらも枠の右下に「全画面」のボタン（この鯖の枠を全画面にする。
+  ゲームは画面に収まる最大の倍率で真ん中に）。
+- 文書の読み直し（`api/auroraAppPage.ts`・`components/AuroraAppDocumentGuard.tsx`）：画面の CSP の `frame-src` は nginx がページごとに
+  決め（アプリのページはそのアプリのオリジン 1 つ、ほかは `*.<host>`。4.13.9）、SPA の中の移動では最初に読んだ文書の CSP が続く。
+  そこで、
+  - `AuroraAppFrame` は、この文書をちょうどそのアプリのページの URL（`^/aurora/[a-z2-7]{32}/(games|sites)/[a-z0-9]{10}/?$`。nginx の map と
+    同じ形。生の `location.pathname` で比べるので `%xx`・大文字では出さない）で読んだとき（文書を読んだときのパス＝今のパス、ノード・
+    ID・種類が同じ）だけ iframe を出す。違えば「安全のため、このページを読み直してから表示します。」と「読み直す」だけ。
+  - `AuroraAppDocumentGuard`（`App.tsx` の Router の中）は、アプリのページへ・アプリのページから SPA の中で移ったら
+    `location.reload()` する（読み直したあとは文書のパスと同じなので繰り返さない）。一覧・トップのカードから開くと 1 回読み直す。
+  - この画面が枠の中（`window.self !== window.top`）なら iframe を出さない（「この画面は枠の中では開けません。」）。nginx の
+    `frame-ancestors 'none'`・`X-Frame-Options: DENY` と合わせて二重に。
+- iframe：`src={url}`（`isSafeAppUrl` が通ったものだけ）、`title`、
+  `sandbox="allow-scripts allow-same-origin allow-forms allow-pointer-lock allow-orientation-lock"`、`allow="fullscreen; autoplay; gamepad"`、
+  `allowFullScreen`、`referrerPolicy="no-referrer"`。
+  - `allow-same-origin` を付ける理由：付けないとアプリは不透明なオリジンになり、自分のファイルを `fetch` で読めない（CSP の `'self'` と
+    CORS で断られる。Unity の `.data`・`.wasm` は fetch で読む）うえ、セーブに使う localStorage・IndexedDB も使えない。
+    `allow-scripts` と `allow-same-origin` を一緒に付けると sandbox を外せる、という危うさは、枠の中身が**埋め込む側と同じオリジン**の
+    ときだけのもの。ここでは中身はいつも別のサイト（4.13.1。画面も `isSafeAppUrl` で確かめる）なので、付けても中身は自分のオリジンの
+    ものしか触れない。
+  - 付けないもの：`allow-top-navigation*`（この画面を偽のページに替えさせない）、`allow-popups*`（外へのウィンドウを開かせない）、
+    `allow-modals`（alert・confirm・prompt で偽のダイアログを出させない）、`allow-downloads`、`allow-presentation`、
+    `allow-storage-access-by-user-activation`。`camera`・`microphone` などは `allow` に書かない（Permissions-Policy でも断る）。
+  - sandbox は枠が**自分を**よそへ移す（`location.href = ...`）ことは止めない。止めるのは画面の CSP の `frame-src`（そのアプリの
+    オリジン 1 つだけ。4.13.9）と、アプリの `Connection-Allowlist`（Chrome）。移せないので、枠の中でアプリの CSP の外に出る・
+    この鯖の画面を枠に入れて重ねる（画面は `frame-ancestors 'none'`）ことはできない。
+  - この画面は `message` のイベントを聞かない・`postMessage` しない（枠の中身から何も受け取らない）。
+- 「新しいタブで開く」：`<Button component="a" href={url} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">`。
+  下に小さく「新しいタブでは、枠の中の制限（ポップアップ・ダイアログなど）がかからないかわりに、この注意書きも出ません。」。
+
+`/admin/aurora`（`AuroraAdminPage.tsx`）：
+- 設定に 2 つのスイッチ：
+  - 「ほかの鯖のゲーム・静的サイトを見られるようにする」（`apps_view_enabled`）。説明「相手の鯖の利用者が作ったゲーム・静的サイト
+    （HTML・JavaScript）を、この鯖とは別のサイト（AURORA_APPS_ORIGIN で決めたドメイン）で動かして、この鯖の利用者に見せます。相手ごとの
+    「アプリを見る」も ON のときだけです。」（`AURORA_APPS_ORIGIN` の値そのものは状態の API に載せないので出さない）。公開の
+    `/api/aurora/status` の `apps.configured` が false なら ON にできず（ON のままのものを OFF に戻すことはできる）、「AURORA_APPS_ORIGIN が
+    設定されていないので使えません（Docs/AuroraLink.md 4.13）。」。
+  - 「この鯖のゲーム・静的サイトを見せる」（`apps_share_enabled`）。説明「見せるのは、ログインしていない人にも遊べる・見られるもの
+    （公開・チームなし）だけです。相手ごとの「アプリを見せる」も ON のときだけ見せます。」。
+  - 保存の確かめ（今の「変わる項目（前 → 後）」の画面）で、どちらかを ON にする変更は `risky` にして注意を出す：
+    見る「ほかの鯖の利用者が作ったプログラムを、この鯖の利用者のブラウザーで動かすようになります（この鯖とは別のサイトに閉じ込めます）。」、
+    見せる「相手ごとの「アプリを見せる」が ON の相手に、この鯖の公開ゲーム・静的サイトを見せ始めます。」。確かめの画面の色も注意にする。
+  - 保存の依頼（`PUT /api/aurora/admin/settings`）には、この 2 つは変えたときだけ載せる（載せなければ edge は今の値のまま）。
+- 相手の表の切り替えに 2 つ足す（今の `TOGGLES` と同じく、押すと何が起きるかを出してから替える）：
+  - `allow_apps_view`：ラベル「アプリを見る」、help「この鯖の利用者が相手のゲーム・静的サイトを見る」、on「この鯖の利用者が、相手の鯖の
+    ゲーム・静的サイトを遊べる・見られるようにします。中身は相手の鯖の人が作ったプログラムで、この鯖とは別のサイトで動かします。
+    全体の「ほかの鯖のゲーム・静的サイトを見られるようにする」も ON のときだけ見られます。」、off「この鯖の利用者は、相手の鯖の
+    ゲーム・静的サイトを見られなくなります（キャッシュにあるものも数秒で出なくなります）。」
+  - `allow_apps_share`：ラベル「アプリを見せる」、help「相手にこの鯖のゲーム・静的サイトを見せる」、on「相手の鯖に、この鯖の公開ゲーム・
+    静的サイト（ログインしていない人にも見えるもの）を見せます。全体の「この鯖のゲーム・静的サイトを見せる」も ON のときだけ見せます。」、
+    off「相手の鯖に、この鯖のゲーム・静的サイトを見せなくなります（相手の鯖のキャッシュに 10 分ほど残ることがあります）。」
+  - 相手の詳しい表示に「相手はこの鯖にアプリを見せて{いる／いない}」（`remote_apps`）。
+- 相手の追加の画面には足さない（追加したあとに表で ON にする。既定は OFF）。
+
+#### 4.13.11 試験
+
+単体：
+- `protocol`：`ParseAppPath`（表とファズ：`..`・`.`・`./`・`%2e`・`\`・`//`・末尾の `/`・空白・ASCII 以外・17 段・513 バイト・101 バイトの段・
+  表に無い拡張子・`.html.gz`・大文字の拡張子・`a.js.br`）、`ParsePeerPath` の新しい形（今のファズに足す）、`App.Clean`・
+  `AppList.Clean`・`DecodeAppList`（数の配列・101 件・種類の混ざった一覧・重複・悪い `entry`）・`MarshalAppList`、`apps` の無い古い
+  Hello・Signal を読めること。
+- `internal/apps`：表の全部の拡張子で、正しい先頭が通り違う先頭が断られること、画像の 64 KiB 後ろの `<script`（`MarkupScanner`）、
+  印の決まり（`Encoded` でない gzip・`br` の印・`1F 8B 08` でない gzip）、空のファイル。
+- `store`：古い `state.json` が全部 false で読め、保存し直しても中身が変わらない（`omitempty`）、新しい項目の往復。
+- edge：見せる条件（403 で点数なし・hello と心拍の `apps` が相手ごと）、`remote_apps` が false の相手には送らない（相手に依頼が届かない）、
+  ファイルの取り次ぎで 4.13.5 の 1〜7 のそれぞれが決まった点数になる・`Set-Cookie` などが core に渡らない、予算（2000 個・1 GiB を
+  Content-Length あり・なしで、同じパスは 1 回、404 は数えない、24 時間、512 個）、書き込みの時間の延長、`outApps`・`outRL` の待ち、
+  一覧の `?q=` を相手に渡す（`TestAppListForwardsQuery`）、ファイルを待つ依頼が `fetchPool`・`outInfl` を持たず回数の
+  `appRateReserve` を残す（`TestAppFileWaitersDoNotStarveOtherKinds`：48 本のファイルを一度に頼み、8 本が相手で止まっているあいだも
+  一覧・詳細が 200）。`monitor`：`RateLimiter.AllowAbove`（`TestRateLimiterAllowAbove`）。
+- core：export（非公開・チームの項目を落とす、`entry` の確かめ、`Content-Encoding` の決まり、128 MiB、この鯖の「png という名前の HTML」は
+  404、Host が `<id>.<AURORA_STATIC_SITE_DOMAIN>`、Cookie・Accept-Encoding を送らない、サイトの一覧を 100 件で読みやめる）、利用者向け（`url`、
+  使えないときの 404、集めた一覧で 403 を飛ばす、`media-auth` のアプリのサムネイル）、配信口（Host の完全一致：ポート違い・大文字・
+  sslip.io の名前・種類違いのラベル、`/.aurora-auth` の 204・403、`robots.txt`、ヘッダーの組（表のとおり・`Set-Cookie` なし）、HEAD、
+  クエリを捨てる、`/` で `index.html`、`Service-Worker: script` は 403 で edge に送らない、`Connection-Allowlist`・`X-DNS-Prefetch-Control`・
+  `Vary`・CSP の `webrtc 'block'`）、設定の確かめ（`AURORA_APPS_ORIGIN`・`AURORA_MAIN_ORIGIN` の通る形・断る形の表、名前の中の IP を
+  引く公開の DNS は上書きの印のあるときだけ（`TestParseAppsOriginPublicWildcardDNS`））、
+  `listFlightReserve`。
+- frontend：`npx tsc --noEmit` と `npm run build`。
+- 試験の道具：`test/e2e/fakesite/apps_test.go`（本物の `siteclient` で偽の Atomosidea を読む）、`cmd/aurora-attack/serveapps_test.go`（悪い鯖の正しい中身は通り、細工はどれも断られる形）。
+
+通し（`run_e2e.py`。場面の順は 1〜9・11・12・13・14・15・16・10）：
+- compose：core-a・core-b・core-c は `AURORA_APPS_ORIGIN=http://{label}.apps.aurora-e2e.test:3102`（名前は引かない。Host を付けて送るだけ）、どの core も `AURORA_MAIN_ORIGIN=http://127.0.0.1:3102`・
+  `AURORA_STATIC_SITE_DOMAIN=localhost`・`AURORA_APPS_LISTEN=:8082`。core-d は `AURORA_APPS_ORIGIN` なし（使えない鯖）。core-a の :8082 を
+  `127.0.0.1:18191`、core-d の :8082 を `127.0.0.1:18194` に出す（`x-ctl`）。試験はブラウザーの代わりに Host を付けて送る
+  （3102 は Host の中の形だけ。ホストのポート 3102 は使わない）。
+- `web-a`（場面 15・16）：`nginx:1.30.8-alpine` に `frontend/nginx/aurora-apps.conf` と起動スクリプトを読み取り専用で付け、
+  http の中で `include` するだけの小さな nginx.conf（`test/e2e/web/nginx.conf`。本番の nginx.conf と同じ順で `aurora-apps.conf` →
+  `aurora.d/http*.conf` を include し、default_server が「画面」の代わりに `$aurora_apps_frame` を `X-E2E-Frame-Src` で見せる）で動かす。
+  起動スクリプトは入口の前に `install -m 0755` で `/docker-entrypoint.d/` に写す（Windows のバインドマウントは実行の印が当てにならない）。
+  `a-web`（internal）で core-a を `aurora-core` という別名で引き、`127.0.0.1:18192` に出す。試験だけのコンテナ（10a の守りの対象外）。
+- 偽の Atomosidea（fakesite。`fakesite/apps.go`）：`/api/games`・`/api/games/{id}`（匿名：チームは 403、公開でないものは 404）・
+  `/api/static-sites`・`/api/static-sites/{id}`（公開でないものは 404）、`/games/thumbnails/<id>.png`・`/static-sites/thumbnails/<id>.png`、
+  Host が `<10 文字の ID>.<なにか>` の依頼でファイルを返す口（nginx の server 1 の代わり。本物と同じく公開でないもののファイルも返す）。
+  応答には外に出してはいけない項目（`uploader_id`・`game_url`・`processing_details`・`minio_path`・`user_id`・`team_id`・`status`）も入れる。
+  依頼の記録に `host`・`cookie`・`auth`・`accept_encoding` を出す。normal の鯖だけが持つ（C の evil の鯖は持たない）：
+  - 公開ゲーム `gpub`（Unity の WebGL の形：`index.html`・`main.js`・`style.css`・`Build/game.loader.js`・`Build/game.framework.js.gz`・
+    `Build/game.wasm.gz`・`Build/game.data.gz`（3 つとも `Content-Encoding: gzip`）・`Build/game.data`・`TemplateData/logo.png`・`sound.ogg`、
+    元の大きさ 960×600・倍率 0.8・ずらし −12／4）、非公開のゲーム `gpriv`、チームのゲーム `gteam`。
+  - 公開サイト `spub`（`index.html`・`docs/page.html`・`img/photo.jpg`・`font.woff2`・`data.json`・`readme.txt`、中身が HTML の `fake.png`）、
+    非公開のサイト `spriv`、チームのサイト `steam`、公開だが `entry_point_path` が `start.php` のサイト `sbadentry`（一覧から落ちる・詳細は 404）。
+  - `fakesite/apps_test.go` が本物の `siteclient`（`ListApps`・`PublicApp`・`OpenAppThumbnail`・`OpenAppFile`）と `apps.CheckPrefix` で
+    この形を確かめる（`fake.png` だけが `CheckPrefix` で断られる）。
+- 場面 14（ふつうに見る）：
+  - 14a：既定はどれも OFF（A の `status.apps` は `configured: true, enabled: false`、両方の `allow_apps_*`・`apps_*_enabled`・`remote_apps` が false）。
+    `/api/aurora/games` は `{"apps":[],"errors":[]}`、相手 1 つの一覧は 404、:8082 は 403。A だけが見る側を ON にしても（心拍と状態の覚えを
+    過ぎても）`remote_apps` は false・`peers_online` は 0・一覧は空・:8082 は 403。B の偽の Atomosidea には `/api/games`・`/api/static-sites`・
+    ファイルの依頼が 1 つも届かず、B の出来事に A の `unknown_path`・`traversal` が無い。
+  - 14b：B が `apps_share_enabled` と A への `allow_apps_share` を ON → 心拍のあと A の `remote_apps` が true、`status.apps` は `enabled: true`・
+    `peers_online: 1`。
+  - 14c：A の集めた一覧・B 1 つの一覧に公開ゲーム・公開サイトだけ（非公開・チーム・`start.php` のサイトは出ない、`errors` は空）。詳細の `url` が
+    `http://g-<id>-<B のノード ID>.apps.aurora-e2e.test:3102/index.html`（サイトは `s-`）、ゲームの大きさ・倍率・ずらしが届き、サイトには無い。
+    外に出してはいけない項目は無い。非公開・チーム・`start.php` の詳細は 404。
+  - 14d：core-a の :8082 に正しい Host で、ゲームとサイトの全部のファイル（`fake.png` を除く）が 200 で B のファイルと同じバイト、
+    Content-Type は表のとおり（charset なし）、`.gz` は `Content-Encoding: gzip` で圧縮されたまま。`/`・`/index.html?v=1&x=%2e%2e` は
+    `index.html`、HEAD は本文なしで `Content-Length` 付き、`/robots.txt` は `Disallow: /`。どの応答もヘッダーが 4.13.8 の表のとおり
+    （CSP は `APPS_CSP` ＋ `frame-ancestors http://127.0.0.1:3102` の 1 つ、`Set-Cookie`・ACAO・`ETag`・`Last-Modified`・`X-Frame-Options` なし）。
+    利用者の `Cookie`・`Authorization`・`Referer` を付けて送っても、B の偽の Atomosidea の依頼には `Cookie`・`Authorization`・
+    `Accept-Encoding` が無い。
+  - 14e：Host 違い（`.sslip.io`・ポート違い・ポートなし・大文字のドメイン・大文字のラベル・画面の Host・この鯖のゲームの形・ドメインそのもの）は
+    404（`/.aurora-auth` は 403）で B に依頼が届かない。形は正しいが登録していないノード ID のラベルは 403。`s-` のラベルでゲームの ID は
+    B の core が公開のサイトに無いので 404（誤りの応答にもヘッダーの組と `no-store`）。`/.aurora-auth` は 204、B への `allow_apps_view` を切ると
+    数秒で 403（ファイルも 403）、戻すと 204。
+  - 14f：サムネイル（ゲーム・サイト）が 200 `image/png`・`nosniff`。
+  - 14g：非公開・チームのゲーム、非公開のサイトのファイルは 404（B の core が公開を確かめる）。B のサイトの `fake.png`・無いファイルは 404 で、
+    A は B を点数にせず出来事も増えない。
+  - 14h：B が `allow_apps_share` を切る → 心拍のあと A の一覧は空で `errors` も空、ファイルは 403。A が `apps_view_enabled` を切る →
+    `status.apps.enabled` が false、ファイルは 403（どちらも戻す）。core-d の `status.apps` は `configured: false, enabled: false` で、
+    :8082 は `/index.html`・`/robots.txt` が 404、`/.aurora-auth` が 403。
+- 場面 15（悪い相手のアプリ）：`aurora-attack serve --apps`（`cmd/aurora-attack/serveapps.go`。心拍・hello で `apps: true` を送り、細工したアプリを
+  返す）を A に TCP でつなぎ、A はその相手の `allow_apps_view` を ON（点数を 1 つずつ見るため、しばらくしきい値を 10000 にする）。
+  `serveapps_test.go` が、比べるための正しい中身は決まりに合い、細工したものはどれも決まりのどれかに外れることを確かめる。
+  - 15：つながり、`remote_apps` が true。core は edge の状態を 3 秒覚えるので、core-a の `/.aurora-auth` が 204 になるまで待ってから
+    15a に進む。
+  - 15a：比べるための正しいアプリは届く：一覧（2099 年の `created_at` の項目は落ちる）・詳細の `url`・サムネイル・`index.html`・`main.js`・
+    `Build/game.wasm.gz`（gzip）・`logo.png`（ヘッダーの組も表のとおり）・サイトの `index.html`。
+  - 15b：一覧の細工（`?q=` で選ぶ：`entry` が `../x.html`・`https://evil.example/`・`a/./b.html`・`x.js`、ID の重複、種類違いの項目、
+    101 件、2 MiB）・詳細の細工（同じ `entry`、種類違い、2 MiB、別の ID、302）は 1 つも 200 で届かず、`evil.example`・`../x.html` も
+    出ない。集めた一覧（`?q=entrytrv`）では悪い鯖は `errors` に入り、項目は出ない。
+  - 15c：ファイルの細工：中身が HTML の `evil.png`、正しい PNG の 64 KiB 後ろに `<script` を隠した `poly.png`、`Content-Length` 200 MiB の
+    `big.data`、長さを言わずに 130 MiB 流す `big2.data`、302 の `redir.js`、`X-Aurora-Encoding: gzip` なのに gzip でない `bad.wasm.gz`、
+    `X-Aurora-Encoding: br` の `x.js.br`、`Content-Encoding: gzip` の `y.js`、先頭の違う `w.wasm`・`f.woff2` は、どれも全部は 200 で届かず
+    （502 か、流し始めたあとなら切る）、細工の印（`<script`・`evil.example`・`EVILCOOKIE`・`default-src *`・`<!DOCTYPE`）は本文のどこにも
+    無い。`Set-Cookie`・`Content-Security-Policy: default-src *`・ACAO・`Refresh`・`Link`・`Content-Type: text/html` を付けた `cookie.js`
+    （中身は正しい JavaScript）は、A の決めた `text/javascript` と A のヘッダーの組でだけ届く。
+  - 15d：どのパスにも 200 を返すゲーム：A の利用者が 2001 個の違うパスを 8 本ずつ読むと、2000 個が 200・1 個が 403 で `app_budget` が
+    記録される。そのあとの新しいパスは 403 で相手に取りに行かない、読んだパスは 200。
+  - 15e：鍵を持つ別の相手（`/data/appprobe`。A は見せていない）が A に送る：正しい形のアプリの依頼（ファイル・一覧）は 403 で点数も出来事も
+    無い（"peer added" の `info` は除く）。`files/.env`・`files/a.exe`・17 段・513 バイト（`unknown_path`）、`files/../../x`（`traversal`）で
+    隔離される。しきい値を 100 に戻したあとに確かめるので、15g のあとに行う。
+  - 15f：A は悪い鯖を `invalid_response`・`oversize_response`・`bad_status`・`app_budget` で点数にした。
+  - 15g：悪い鯖の正しいファイルを web-a（nginx）のキャッシュに入れてから、しきい値を 100 に戻して次の細工で隔離する → `/.aurora-auth` は 403、
+    キャッシュにあったファイルも web-a で 403、:8082 も 403。
+  - 15h：悪い鯖の記録：リダイレクトを追っていない、細工したファイルはどれも実際に相手から来た、予算を試すゲームへの依頼はちょうど
+    2001 回（＋読み直した既知のパスの分）。
+- 場面 16（アプリのホストの nginx。web-a）：
+  - 16a：起動スクリプト：正しい `AURORA_APPS_ORIGIN` で `main.conf`（`set $aurora_frame_src "http://${aurora_app_page_label}.apps.aurora-e2e.test:3102";`。
+    `*.` は無い）・`http.conf` ができ、ログに `aurora-apps: peer games/sites are served on ...`。空・ポートの先頭の 0・65536・IP の suffix・大文字・`";` 入り・
+    画面と同じドメイン（`AURORA_MAIN_ORIGIN=http://www.apps.aurora-e2e.test:3102`）・`AURORA_STATIC_SITE_DOMAIN` と同じ・nip.io・sslip.io・
+    `10-0-0-5.` のラベル・上書きの値が `true` でない（`yes`）では何も作らず、`nginx -t` が通る（`compose run web-a nginx -T` で、公式の入口から
+    起動スクリプトを通す）。`AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS=true` なら nip.io でも作り、`WARNING` を出す。
+  - 16b：正しい Host で 200、B のファイルと同じバイト、CSP が 2 つ（nginx の静的なものと core の `frame-ancestors` 付き）、ほかのヘッダーは
+    1 つずつ表のとおり（`Connection-Allowlist`・`X-DNS-Prefetch-Control`・`Vary` も 1 つずつ）、`Set-Cookie` なし、gzip はそのまま。
+    `Cookie`・`Authorization`・`Referer` を付けても B には届かない。
+  - 16b'：`Service-Worker: script` を付けた依頼は web-a（nginx）でも core-a の :8082 でも 403（core は `service_worker_refused`）で、B に届かない。
+  - 16c：`%2e%2e`・`%2E%2E`・`//`・`/./`・`/a/../`・`/x/..`・`%20`・`~`・`.env`・`%00`・`%69`・17 段は 404（`%2e%2e` などは nginx の 400）で
+    B に依頼が届かない。POST は 403。クエリだけ違う依頼（`?v=1`・`?v=2`・なし）は同じキャッシュから（B への依頼は 1 回）。
+  - 16d：配信先のドメインの残り（ドメインそのもの・`foo.`・この鯖のゲームの形の `<10 文字>.`・`x-` のラベル）は 404。
+    `Range: bytes=0-9` に 206（10 バイト・`Content-Range`）。
+  - 16d'：画面（web-a の default_server。`test/e2e/web/nginx.conf` は本番の nginx.conf の server 2 と同じ 4 行を持つ）の `frame-src`：
+    `/aurora/<B>/games/<ID>`（末尾の `/`・`?n=1` も）は `http://g-<ID>-<B>.apps.aurora-e2e.test:3102` だけ、`/sites/` は `s-`、形の違うもの
+    （`/x` 付き・`/Aurora/`・大文字のノード ID・`%xx`・`/videos/`・`/gamesx/`・`/aurora`・`/`）は `http://*.127.0.0.1 http://*.127.0.0.1:3001`。
+    本番の `frontend/nginx.conf` に同じ 4 行と `frame-src $aurora_frame_src; frame-ancestors 'none';`・`X-Frame-Options "DENY"` があり、
+    `$aurora_apps_frame`・`frame-src 'self'`・`frame-ancestors 'self'`・`SAMEORIGIN` が無い。
+  - 16d''：`main.conf` の無い nginx（起動スクリプトを通さない `compose run`）では、アプリのページの `frame-src` は `'none'`、ほかは今までどおり。
+  - 16e：キャッシュに入ったファイルが、A が `allow_apps_view` を切ると数秒で、B が `allow_apps_share` を切ると次の心拍のあとで 403 になる
+    （戻すと 200）。相手の隔離でキャッシュのファイルが出なくなることは 15g。
+
+#### 4.13.12 compose・`.env`
+
+- `.env`：`AURORA_APPS_ORIGIN`（既定は空＝無い）。例 `AURORA_APPS_ORIGIN=http://{label}.apps.example.net:3001`。秘密ではない。
+  nip.io などを使うなら `AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS=true` も（4.13.1・§5。例 `http://{label}.172-16-2-109.nip.io:3001`）。
+- `aurora-core`：`AURORA_APPS_LISTEN: ":8082"`、`AURORA_APPS_ORIGIN: ${AURORA_APPS_ORIGIN:-}`、`AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS: ${AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS:-}`、`AURORA_MAIN_ORIGIN: ${APP_URL:-http://localhost:3001}`、
+  `AURORA_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}`。ネットワーク・守り（seccomp・Landlock・`read_only` など）は変えない
+  （待ち受けが 1 つ増えるだけ）。
+- `frontend`：`environment` に `AURORA_APPS_ORIGIN: ${AURORA_APPS_ORIGIN:-}`・`AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS: ${AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS:-}`・`AURORA_MAIN_ORIGIN: ${APP_URL:-http://localhost:3001}`・
+  `AURORA_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}`（起動スクリプトだけが読む）、`volumes` に
+  `./frontend/nginx/aurora-apps.conf:/etc/nginx/aurora-apps.conf:ro`。Dockerfile は `aurora-apps.conf` と起動スクリプトを COPY する
+  （スクリプトは `chmod 0755`。compose では付けない）。`aurora-apps.conf` の読み取り専用の取り付けは、そのファイルを足す変更（frontend・nginx）と
+  一緒に足す（ファイルが無いうちに書くと、Docker が同じ名前の空のディレクトリを作り、nginx の include が失敗する）。
+- 値を変えたら `docker compose up -d --build frontend aurora-core`（どちらも起動のときにだけ読む）。
 
 ## 5. 既知の制限
 
@@ -829,3 +1692,72 @@ location ^~ /api/aurora/ {
   `oversize_response` の点数になる）。Content-Length を返さないサイトで 5 MiB を超えたときは、404 でなく接続を切る。
 - **送る側の上限は相手ごと**：相手の数だけ取り次ぎの枠（全体 256）を分け合う。相手がとても多いと、全体の枠に先に当たる。
 - **ログの段階は変えられない**：相手向け・内部 API の HTTP サーバーの誤り（TLS の失敗など）は Debug なので見えない。
+
+ゲーム・静的サイト（4.13）：
+- **相手のアプリは自分のオリジンの中では何でもできる**：HTML・JavaScript の中身は確かめられない。偽のログイン画面を出す・
+  この鯖の名前をかたる・利用者が入力したものを自分のオリジンに保存する、はできる。iframe の中では sandbox でこの画面を
+  替えられず、ポップアップ・ダイアログも出せず、自分の枠をよそへ移すこともできない（画面の `frame-src` はそのアプリのオリジン 1 つ）。
+  画面は注意書きを出すだけで、仕組みとして見分けさせることはできない。
+- **入力したものや利用者の IP は外へ出うる（ブラウザーによる）**：CSP の `connect-src` などは WebRTC（`RTCPeerConnection` の STUN・TURN・
+  データチャネル）・`<link rel=dns-prefetch>`・`preconnect` を止めない。アプリは自分の TURN サーバーのユーザー名や DNS の名前に
+  入力したものを載せて送れ、STUN で利用者の本当の IP（この鯖が取り次ぐので、ほかでは相手に見えないもの）を知れる。
+  Chrome 152 以降は `Connection-Allowlist: (response-origin)` がこれらと、新しいタブで開いたときのよそへの移動も止める。CSP の
+  `webrtc 'block'` は守るブラウザーがまだ無い（守るようになれば効く）。**Firefox・Safari（iOS のどのブラウザーも）では止まらない**。
+  `X-DNS-Prefetch-Control: off` は自動の先読みだけ。新しいタブで開けば（`Connection-Allowlist` の無いブラウザーでは）ページそのものを
+  別のサイトへ移せる（移動は CSP で止められない）。
+- **新しいタブで開いたアプリは、画面の守りの外**：iframe の sandbox は掛からない（`frame-src` も関係ない）。その代わり、どこからでも
+  開けるふつうのページと同じで、この鯖の画面とは別のサイトのまま（アプリの `Cross-Origin-Opener-Policy: same-origin` と `noopener` で開いた側と切り離す）。
+- **nip.io などを使うとき（`AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS=true`）**：既定では断る（4.13.1）。使うと次を受け入れることになる。
+  - 第三者の DNS に頼る：nip.io が止まればアプリは開けない。nip.io の持ち主や経路の途中の人が名前を別の IP に向ければ、iframe に
+    別の中身を出せる（ただしそれも nip.io の、この鯖とは別のサイトの中だけ）。
+  - 配信先のドメインの下の名前（`1-2-3-4.172-16-2-109.nip.io` など）を、だれでも好きな IP に向けられる。画面の `frame-src` は
+    アプリのページでそのアプリのオリジン 1 つだけにした（ワイルドカードにすると、枠の中のアプリがその名前の攻撃者のサーバーへ
+    自分の枠を移し、CSP の外に出られた）ので、枠の中からは行けない。新しいタブで開いたアプリ・ほかのどのサイトからでも行けるのは同じ。
+  - nip.io は PSL に載っていないので、登録可能なドメインは `nip.io` そのもの：世界中の nip.io の名前とアプリが同じサイト。
+    だれでも `Domain=nip.io` の Cookie を置け、アプリに送られる（次の Cookie の項）。
+- **画面が sslip.io にあること（`APP_URL=http://172-16-2-109.sslip.io:3001`）**：Aurora-Link とは別の、今の Deskmini の VM の構成の弱さ。
+  sslip.io も PSL に載っていないので、`1-2-3-4.sslip.io` のような**だれのサーバーでも**この鯖の画面と同じサイトになる。そうした名前の
+  ページは `Domain=172-16-2-109.sslip.io`・`Domain=sslip.io` の Cookie を置け（Cookie の詰め込みで画面を 400 にする・`atm_refresh` を
+  差し替える）、`SameSite=Strict` の Cookie も画面への依頼に付く。画面の `frame-src`（`*.$host`）と `frame-ancestors 'none'` で、アプリ・
+  この鯖の利用者のサイトの枠からそこへ移ること・画面を枠に入れることは止めたが、ふつうのリンクで開いたページからは防げない。
+  画面と `STATIC_SITE_DOMAIN` を自分のドメインに移すのが本当の直し方。
+  本物のドメインに替えるときは `AURORA_APPS_ORIGIN` を替えるだけ（この鯖の画面とは**登録可能なドメインが違う**ものにする。
+  同じドメインのサブドメインにすると、アプリがこの鯖の画面と同じサイトになり、同じサイトの Cookie（`atm_refresh` は
+  `SameSite=Strict` でも同じサイトなら送られる）などで攻められる）。
+- **PSL は確かめられない**：core と起動スクリプトが確かめるのは「同じ名前・その下・その上でない」ことと、知っている「名前の中の IP を
+  引く DNS」でないことだけ。`app.example.jp` と `apps.example.jp` のような、同じ登録可能なドメインの別の名前は見分けられない（管理者が選ぶ）。
+  一覧に無い同じ仕組みの DNS（ダッシュの IPv4 のラベルも無いもの）も見分けられない。
+- **HTTP**：今は HTTP なので、経路の途中でアプリの中身を書き換えられる（この鯖の画面も同じ）。HTTPS にするときは
+  `AURORA_APPS_ORIGIN` を `https://` にし、ワイルドカードの証明書を前に置く。HTTPS のオリジンでは Service Worker が使えるようになるが、
+  登録・更新の依頼（`Service-Worker: script`）は nginx と core が 403 にする（4.13.8・4.13.9）ので登録できない。HTTP の今は登録が
+  そもそもできない。
+- **アプリどうしは同じサイト**：オリジンはアプリごとに違う（localStorage・IndexedDB・`'self'` は分かれる）が、全部が同じ登録可能な
+  ドメインの下なので、あるアプリが `Domain=<ドメイン>` の Cookie を置けば、ほかのアプリにも送られる（Cookie を使うアプリの状態を
+  ほかの鯖のアプリが書き換えうる）。この鯖も nginx も、そのドメインで Cookie を使わない・渡さない。
+- **Cookie の詰め込みでアプリ全部が開けなくなる**：あるアプリ（どの鯖のものでも。nip.io などなら世界中のどの nip.io のページでも）が
+  `Domain=<配信先のドメイン>`（nip.io なら `Domain=nip.io` も）に大きな Cookie を 10 個ほど置くと、その利用者のブラウザーからアプリの
+  ホストへの依頼は Cookie のヘッダーが nginx の上限（`large_client_header_buffers` の既定 8 KiB）を超え、どのアプリも 400 になる
+  （nginx は Cookie を core に渡さないが、読むことはする）。iframe の中で置けるかはブラウザーによる（Firefox は置ける）が、
+  新しいタブで開けばどのブラウザーでも置ける。期限まで（1 年など）続き、利用者が手でそのドメインの Cookie を消すまで直らない。
+  HTTP なので `Clear-Site-Data` も効かない。この鯖の画面（別のサイト）には影響しない。直すには、配信先のドメインを Public Suffix List
+  の private の部に載せる（アプリのラベルごとに別のサイトになり、ほかのアプリのドメインに Cookie を置けない）。HTTPS にしたら、
+  アプリのホストの 400 に `Clear-Site-Data: "cookies"` を付けることも考えられる（今はしていない）。
+- **アプリの中から外へ出られない**：`connect-src 'self'` などで、オンラインの機能（よそのサーバーとの通信・広告・解析・外のフォント）は
+  動かない。`Cross-Origin-Embedder-Policy` を付けないので `SharedArrayBuffer`（Unity のマルチスレッドなど）は使えない。カメラ・マイク・
+  位置は使えない。iframe の中ではポップアップ・`alert` が出ない（新しいタブで開けば出る）。
+- **ASCII でない名前のファイルは共有しない**：パスは `[A-Za-z0-9._@+-]` と `/` だけ（`%` を通さないので、日本語・空白・括弧の名前は
+  書けない）。そういう名前のファイルを使う静的サイトは、相手の鯖では一部が欠ける。表に無い拡張子（`glb`・`csv` など）も同じ。
+- **大きさ**：1 ファイル 128 MiB、1 アプリ 2000 ファイル・1 GiB（取り込む側が 24 時間、200 を返したものを数える）まで。数はメモリだけで、
+  edge の再起動で数え直す。この鯖（見せる側）の 1 ファイルが 128 MiB を超えるアプリは、相手の鯖では欠ける。
+- **非公開にしたアプリがしばらく見える**：export の公開の確認は 60 秒、取り込む側の nginx は 10 分、ブラウザーは 5 分覚える。
+  隔離・停止・「アプリを見る」を切った・相手が見せるのをやめた（心拍の 30 秒ほど後）ときは `auth_request` で数秒で止まる。
+- **gzip はそのまま流す**：`.gz` の中身は確かめず、展開もしない（展開はブラウザー。gzip 爆弾でも、この鯖のメモリ・ディスクには
+  影響しない）。この鯖が br のまま保存している古いゲームのファイル（`Content-Encoding: br`）は共有しない。
+- **ゲームとサイトの ID は重ならない前提**：export はファイルを nginx の server 1（ゲームを先に、無ければ静的サイト）で ID だけで
+  探すので、同じ ID のゲームと静的サイトがあれば、サイトとして見せたつもりでゲームのファイルが出る（ID は別々にランダムに作るので
+  実際には起きない）。
+- **アプリのホストの nginx はドメインを見ない**：nginx.conf は静的なので、アプリの server はラベルの形だけで受け、Host が
+  `AURORA_APPS_ORIGIN` と同じかは core が確かめる。`AURORA_APPS_ORIGIN` の配信先のドメインの残りを 404 にする server は、起動
+  スクリプトが作ったときだけある（作れなかったときは、ほかの名前はこの鯖の画面（default_server）に落ちる。そのときはアプリも出ない）。
+- **古い版の相手**：アプリを知らない相手は心拍で `apps` を送らないので、こちらから依頼しない（点数にされない）。こちらが
+  ON にした設定のまま古い版の edge に戻すと、`state.json` を読めずに起動しない（先に全部 OFF にする。4.13.1）。

@@ -12,12 +12,14 @@
 #   python -I run_e2e.py --keep         最後に down しない（あとで docker compose ... で調べる）
 #   python -I run_e2e.py --no-build     既にあるイメージを使う
 #   python -I run_e2e.py --only 2,4,10  指定したシナリオだけ（1 を外すと、動いているスタックをそのまま使う）
-#                                       順番は 1〜9・11・12・13・10（10 は最後にコンテナの守りを確かめる）
+#                                       順番は 1〜9・11・12・13・14・15・16・10（10 は最後にコンテナの守りを確かめる）
 #   python -I run_e2e.py --self-check   compose の検証と fakesite の build・単体試験だけ
 #
 # ノード：A・B（ふつう）、C（細工した中身を返す偽の Atomosidea の前に本物の edge・core）、
 # D（A・B・C とつながるだけ。知らせで C を隔離するか）、attacker（鍵を持つ・持たない攻撃者。
 # serve で「登録された悪い相手の鯖」、tcp-flood で鍵なしの TCP の洪水にもなる）。
+# ゲーム・静的サイト（14〜16。Docs/AuroraLink.md 4.13.11）は core-a の :8082（127.0.0.1:18191）・core-d の :8082（18194）と、
+# 本物の frontend/nginx/aurora-apps.conf と起動スクリプトの nginx（web-a、18192）に Host を付けて送る。
 import argparse
 import base64
 import hashlib
@@ -1278,6 +1280,796 @@ def scenario_tcp_attacks():
         delete_peer("b", probe_id)
 
 
+# ---------------------------------------------------------------- scenarios 14-16: games / static sites (apps)
+
+# Docs/AuroraLink.md 4.13.11。core-a の :8082（アプリの配信口）・core-d の :8082・web-a（本物の aurora-apps.conf の nginx）
+APPS_PORT = {"a": 18191, "d": 18194}
+WEB_A_PORT = 18192
+APPS_SUFFIX = "apps.aurora-e2e.test"
+APPS_PORT_SUFFIX = ":3102"
+MAIN_ORIGIN = "http://127.0.0.1:3102"
+APPS_CSP_STATIC = ("default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; "
+                   "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; "
+                   "font-src 'self' data:; connect-src 'self' data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; "
+                   "manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; webrtc 'block'")
+APPS_CSP_CORE = APPS_CSP_STATIC + "; frame-ancestors " + MAIN_ORIGIN
+# 拡張子 → 配信口が付ける Content-Type（4.13.2 の表）
+APP_TYPES = {"html": "text/html", "htm": "text/html", "js": "text/javascript", "mjs": "text/javascript", "css": "text/css",
+             "json": "application/json", "wasm": "application/wasm", "data": "application/octet-stream",
+             "bin": "application/octet-stream", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+             "gif": "image/gif", "webp": "image/webp", "ico": "image/x-icon", "svg": "image/svg+xml",
+             "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf", "otf": "font/otf", "mp3": "audio/mpeg",
+             "ogg": "audio/ogg", "wav": "audio/wav", "mp4": "video/mp4", "webm": "video/webm", "txt": "text/plain",
+             "xml": "application/xml"}
+# 細工の印（A の利用者に届いてはいけない）
+APP_MARKERS = [b"<script", b"evil.example", b"EVILCOOKIE", b"default-src *", b"<!DOCTYPE"]
+
+
+class AppResp:
+    def __init__(self, status, msg, body, cut=False, n=0, found=()):
+        self.status, self.msg, self.body, self.cut, self.n, self.found = status, msg, body, cut, n, set(found)
+
+    def h(self, name):
+        return self.msg.get(name) if self.msg is not None else None
+
+    def all(self, name):
+        return (self.msg.get_all(name) or []) if self.msg is not None else []
+
+
+def app_req(port, host, path, method="GET", headers=(), timeout=120, keep=1 << 20, scan=()):
+    """Host と生のパスをそのまま送る（http.client。%xx・..・// も書き換えない）。本文は keep バイトまで残し、
+    それより後ろは数えながら scan の印を探す（大きなファイルでもメモリに溜めない）。途中で切られたら cut。"""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", host)
+        for k, v in headers:
+            conn.putheader(k, v)
+        conn.endheaders()
+        resp = conn.getresponse()
+        kept, n, tail, found, cut = bytearray(), 0, b"", set(), False
+        try:
+            while True:
+                chunk = resp.read(1 << 16)
+                if not chunk:
+                    break
+                n += len(chunk)
+                if len(kept) < keep:
+                    kept += chunk[:keep - len(kept)]
+                window = (tail + chunk).lower()
+                for m in scan:
+                    if m.lower() in window:
+                        found.add(m)
+                tail = chunk[-64:]
+        except (http.client.IncompleteRead, ConnectionError, OSError):
+            cut = True
+        return AppResp(resp.status, resp.msg, bytes(kept), cut, n, found)
+    except (OSError, http.client.HTTPException) as e:
+        return AppResp(0, None, f"{type(e).__name__}: {e}".encode())
+    finally:
+        conn.close()
+
+
+def app_host(letter, app_id, node_id, suffix=APPS_SUFFIX + APPS_PORT_SUFFIX):
+    return f"{letter}-{app_id}-{node_id}.{suffix}"
+
+
+def app_type(path, gz):
+    name = path.rsplit("/", 1)[-1].lower()
+    parts = name.split(".")
+    if parts[-1] in ("gz", "br"):
+        return APP_TYPES[parts[-2]] if gz else "application/octet-stream"
+    return APP_TYPES[parts[-1]]
+
+
+def apps_header_problems(r, via_nginx=False, ok=True):
+    # 4.13.8 の表（:8082）と 4.13.9（nginx を通すと CSP が 2 つ）
+    p = []
+    csp = r.all("Content-Security-Policy")
+    if via_nginx:
+        if sorted(csp) != sorted([APPS_CSP_CORE, APPS_CSP_STATIC]):
+            p.append(f"csp={csp}")
+    elif csp != [APPS_CSP_CORE]:
+        p.append(f"csp={csp}")
+    for name, want in (("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
+                       ("Cross-Origin-Opener-Policy", "same-origin"), ("Cross-Origin-Resource-Policy", "same-origin"),
+                       ("X-Robots-Tag", "noindex, nofollow, noarchive"),
+                       # CSP が止めない WebRTC・DNS の先読み・リダイレクト・移動も止める（Chrome 152 から）、Service Worker の登録に
+                       # ブラウザーのキャッシュを使わせない
+                       ("Connection-Allowlist", "(response-origin)"), ("X-DNS-Prefetch-Control", "off"),
+                       ("Vary", "Service-Worker")):
+        if r.all(name) != [want]:
+            p.append(f"{name}={r.all(name)}")
+    if r.h("Origin-Agent-Cluster") != "?1":
+        p.append("origin-agent-cluster")
+    pp = r.h("Permissions-Policy") or ""
+    if "camera=()" not in pp or "microphone=()" not in pp or "geolocation=()" not in pp:
+        p.append(f"permissions-policy={pp[:60]}")
+    for name in ("Set-Cookie", "Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "X-Frame-Options",
+                 "Location", "Refresh", "Link", "Content-Disposition", "ETag", "Last-Modified"):
+        if r.h(name) is not None:
+            p.append(f"has {name}")
+    cc = r.h("Cache-Control")
+    if ok and cc != "private, max-age=300":
+        p.append(f"cache-control={cc}")
+    if not ok and cc != "no-store":
+        p.append(f"error cache-control={cc}")
+    return p
+
+
+def site_log_requests(service):
+    # 偽の Atomosidea の依頼の記録（1 行の JSON）
+    out = []
+    for ln in service_logs(service).splitlines():
+        i = ln.find("{")
+        if i < 0:
+            continue
+        try:
+            o = json.loads(ln[i:])
+        except json.JSONDecodeError:
+            continue
+        if o.get("msg") == "request":
+            out.append(o)
+    return out
+
+
+def app_file_requests(service, app_id, path=None):
+    return [o for o in site_log_requests(service)
+            if (o.get("host") or "").startswith(app_id + ".") and (path is None or o.get("path") == path)]
+
+
+def manifest_app(man, slot):
+    for a in man.get("apps") or []:
+        if a["slot"] == slot:
+            return a
+    raise RuntimeError(f"app slot {slot} not in manifest {man.get('name')}")
+
+
+def public_status(node):
+    st, js, _ = http_json(node, "/api/aurora/status")
+    return (js or {}) if st == 200 else {}
+
+
+def wait_remote_apps(node, peer_id, want, timeout=60):
+    return wait_for(lambda: (bool(peer_field(node, peer_id, "remote_apps")) == want, peer_field(node, peer_id, "remote_apps")),
+                    timeout=timeout, interval=2)
+
+
+def wait_status(port, host, path, want, timeout=40):
+    def check():
+        s = app_req(port, host, path, timeout=15).status
+        return s == want, s
+    return wait_for(check, timeout=timeout, interval=1)
+
+
+def scenario_apps_happy(a_id, b_id, manifests):
+    man = manifests["site-b"]
+    try:
+        gpub, gpriv, gteam = (manifest_app(man, s) for s in ("gpub", "gpriv", "gteam"))
+        spub, spriv, sbad = (manifest_app(man, s) for s in ("spub", "spriv", "sbadentry"))
+    except RuntimeError as e:
+        record("14 fakesite has games and sites", False, str(e))
+        return False
+    ok, _ = wait_online("a", b_id, timeout=90)
+    if not ok:
+        record("14 B is online at A before the apps check", False)
+        return False
+    g_host, s_host = app_host("g", gpub["id"], b_id), app_host("s", spub["id"], b_id)
+
+    # 14a: 既定はどれも OFF。片方（A が見る）だけ ON にしても、B が見せなければ何も出ず、B には何も届かない
+    sa = public_status("a")
+    adm_a, adm_b = admin_status("a"), admin_status("b")
+    pa = peer_by_id(adm_a, b_id) or {}
+    pb = peer_by_id(adm_b, a_id) or {}
+    defaults_off = ((sa.get("apps") or {}).get("configured") is True and (sa.get("apps") or {}).get("enabled") is False
+                    and not pa.get("allow_apps_view") and not pa.get("allow_apps_share") and not pa.get("remote_apps")
+                    and not pb.get("allow_apps_view") and not pb.get("allow_apps_share")
+                    and (adm_b.get("settings") or {}).get("apps_share_enabled") is False
+                    and (adm_a.get("settings") or {}).get("apps_view_enabled") is False)
+    st_list, js_list, _ = http_json("a", "/api/aurora/games")
+    st_peer, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/games")
+    r_off = app_req(APPS_PORT["a"], g_host, "/index.html")
+    put_settings("a", apps_view_enabled=True)
+    patch_peer("a", b_id, allow_apps_view=True)
+    time.sleep(13)  # 心拍（10 秒）と core の状態の覚え（3 秒）を過ぎても
+    pa = peer_by_id(admin_status("a"), b_id) or {}
+    sa1 = public_status("a")
+    st_list1, js_list1, _ = http_json("a", "/api/aurora/games")
+    r_one = app_req(APPS_PORT["a"], g_host, "/index.html")
+    st_peer1, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/games")
+    site_api = [o for o in site_log_requests("site-b")
+                if (o.get("path") or "").startswith(("/api/games", "/api/static-sites"))]
+    host_reqs = app_file_requests("site-b", gpub["id"])
+    b_unknown = [e for e in admin_events("b") if e.get("node_id") == a_id and e.get("kind") in ("unknown_path", "traversal")]
+    record("14a apps are off by default on both sides; A viewing alone shows nothing and nothing reaches B",
+           defaults_off and st_list == 200 and (js_list or {}).get("apps") == [] and (js_list or {}).get("errors") == []
+           and st_peer == 404 and r_off.status == 403
+           and pa.get("remote_apps") is False and (sa1.get("apps") or {}).get("peers_online") == 0
+           and st_list1 == 200 and (js_list1 or {}).get("apps") == [] and r_one.status == 403 and st_peer1 == 404
+           and not site_api and not host_reqs and not b_unknown,
+           f"defaults_off={defaults_off} list={st_list}:{js_list} peer={st_peer} file={r_off.status} | one-sided: "
+           f"remote_apps={pa.get('remote_apps')} apps={sa1.get('apps')} list={st_list1}:{(js_list1 or {}).get('apps')} "
+           f"file={r_one.status} peer={st_peer1} | site-b api={len(site_api)} files={len(host_reqs)} b_events={len(b_unknown)}")
+
+    # 14b: B も見せる → 心拍のあと A の remote_apps が true、peers_online が 1
+    put_settings("b", apps_share_enabled=True)
+    patch_peer("b", a_id, allow_apps_share=True)
+    ok, ra = wait_remote_apps("a", b_id, True, timeout=45)
+
+    def enabled():
+        s = public_status("a").get("apps") or {}
+        return s.get("enabled") is True and s.get("peers_online") == 1, s
+    ok2, apps_st = wait_for(enabled, timeout=20, interval=1)
+    record("14b both sides opt in -> A sees remote_apps=true, status.apps enabled with 1 peer", ok and ok2,
+           f"remote_apps={ra} apps={apps_st}")
+
+    # 14c: 一覧は公開のゲーム・サイトだけ（非公開・チーム・入口が php のサイトは出ない）。詳細の url は core が作る
+    lists = {}
+    for kind in ("games", "sites"):
+        st1, j1, _ = http_json("a", f"/api/aurora/{kind}")
+        st2, j2, _ = http_json("a", f"/api/aurora/peers/{b_id}/{kind}")
+        lists[kind] = (st1, {(x.get("node_id"), x.get("id")) for x in (j1 or {}).get("apps", [])}, (j1 or {}).get("errors"),
+                       st2, {x.get("id") for x in (j2 or {}).get("apps", [])})
+    lists_ok = (lists["games"][0] == 200 and lists["games"][1] == {(b_id, gpub["id"])} and lists["games"][2] == []
+                and lists["games"][3] == 200 and lists["games"][4] == {gpub["id"]}
+                and lists["sites"][0] == 200 and lists["sites"][1] == {(b_id, spub["id"])} and lists["sites"][2] == []
+                and lists["sites"][3] == 200 and lists["sites"][4] == {spub["id"]})
+    st_g, jg, _ = http_json("a", f"/api/aurora/peers/{b_id}/games/{gpub['id']}")
+    st_s, js_, _ = http_json("a", f"/api/aurora/peers/{b_id}/sites/{spub['id']}")
+    jg, js_ = jg or {}, js_ or {}
+    leaked_keys = [k for k in ("uploader_id", "game_url", "team_id", "status", "processing_details", "minio_path", "user_id")
+                   if k in jg or k in js_]
+    detail_ok = (st_g == 200 and jg.get("url") == f"http://{g_host}/index.html" and jg.get("kind") == "game"
+                 and jg.get("entry") == "index.html" and jg.get("width") == 960 and jg.get("height") == 600
+                 and jg.get("scale") == 0.8 and jg.get("offset_x") == -12 and jg.get("node_id") == b_id
+                 and st_s == 200 and js_.get("url") == f"http://{s_host}/index.html" and "width" not in js_
+                 and not leaked_keys)
+    hidden = {}
+    for kind, a in (("games", gpriv), ("games", gteam), ("sites", spriv), ("sites", sbad)):
+        s, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/{kind}/{a['id']}")
+        hidden[a["slot"]] = s
+    record("14c lists show only B's public game/site; detail url is http://g-<id>-<node>.apps.aurora-e2e.test:3102/index.html",
+           lists_ok and detail_ok and all(s == 404 for s in hidden.values()),
+           f"lists={lists} detail={st_g}:{jg.get('url')} site={st_s}:{js_.get('url')} leaked={leaked_keys} hidden={hidden}")
+
+    # 14d: core-a の :8082 に正しい Host で：B のファイルと同じバイト、決めた Content-Type、gzip はそのまま、ヘッダーの組
+    bad = []
+    for kind, a, host in (("game", gpub, g_host), ("site", spub, s_host)):
+        for path, f in sorted(a["files"].items()):
+            if path == "fake.png":
+                continue
+            gz = f.get("encoding") == "gzip"
+            r = app_req(APPS_PORT["a"], host, "/" + path,
+                        headers=(("Cookie", "atm_refresh=secret"), ("Authorization", "Bearer admin-token"),
+                                 ("Referer", "http://127.0.0.1:3102/aurora")))
+            probs = apps_header_problems(r)
+            if r.status != 200 or r.cut or hashlib.sha256(r.body).hexdigest() != f["sha256"]:
+                probs.append(f"status={r.status} cut={r.cut} n={r.n}")
+            if r.h("Content-Type") != app_type(path, gz):
+                probs.append(f"type={r.h('Content-Type')}")
+            if (r.h("Content-Encoding") == "gzip") != gz or (gz and r.body[:3] != b"\x1f\x8b\x08"):
+                probs.append(f"encoding={r.h('Content-Encoding')}")
+            if probs:
+                bad.append(f"{kind}:{path}:{probs}")
+    r_root = app_req(APPS_PORT["a"], g_host, "/")
+    r_q = app_req(APPS_PORT["a"], g_host, "/index.html?v=1&x=%2e%2e")
+    r_head = app_req(APPS_PORT["a"], g_host, "/index.html", method="HEAD")
+    r_robots = app_req(APPS_PORT["a"], g_host, "/robots.txt")
+    want_idx = gpub["files"]["index.html"]["sha256"]
+    extra_ok = (r_root.status == 200 and hashlib.sha256(r_root.body).hexdigest() == want_idx
+                and r_q.status == 200 and hashlib.sha256(r_q.body).hexdigest() == want_idx
+                and r_head.status == 200 and r_head.n == 0
+                and r_head.h("Content-Length") == str(gpub["files"]["index.html"]["size"])
+                and r_robots.status == 200 and b"Disallow: /" in r_robots.body)
+    for r in (r_root, r_q, r_head, r_robots):
+        if apps_header_problems(r):
+            bad.append(f"extra:{apps_header_problems(r)}")
+    # B の偽の Atomosidea に届いた依頼には利用者の Cookie・Authorization も Accept-Encoding も無い
+    reqs = app_file_requests("site-b", gpub["id"]) + app_file_requests("site-b", spub["id"])
+    creds = [o for o in reqs if o.get("cookie") or o.get("auth") or o.get("accept_encoding")]
+    record("14d core :8082 serves B's files byte-identical with fixed types (gzip kept), the full header set, "
+           "'/' and ?query -> index.html, HEAD, robots.txt; B's site never sees cookies/auth/Accept-Encoding",
+           not bad and extra_ok and bool(reqs) and not creds,
+           f"bad={bad[:6]} root={r_root.status} q={r_q.status} head={r_head.status}/{r_head.n} robots={r_robots.status} "
+           f"site_requests={len(reqs)} with_creds={len(creds)}")
+
+    # 14e: Host 違いは 404 で B に届かない。形は正しいが登録していないノードは 403。s- のラベルでゲームの ID は B が 404。
+    #      /.aurora-auth は 204、A が B の「アプリを見る」を切ると 403
+    before = len(app_file_requests("site-b", gpub["id"]))
+    wrong_hosts = {
+        "sslip": app_host("g", gpub["id"], b_id, "127-0-0-1.sslip.io:3102"),
+        "port": app_host("g", gpub["id"], b_id, APPS_SUFFIX + ":3101"),
+        "noport": app_host("g", gpub["id"], b_id, APPS_SUFFIX),
+        "upper": app_host("g", gpub["id"], b_id, "127-0-0-1.NIP.IO:3102"),
+        "upperlabel": app_host("G", gpub["id"], b_id),
+        "main": "127.0.0.1:3102",
+        "local-game": f"{gpub['id']}.localhost",
+        "suffix-only": APPS_SUFFIX + APPS_PORT_SUFFIX,
+    }
+    wh = {k: app_req(APPS_PORT["a"], h, "/index.html").status for k, h in wrong_hosts.items()}
+    wh_auth = {k: app_req(APPS_PORT["a"], h, "/.aurora-auth").status for k, h in wrong_hosts.items()}
+    after = len(app_file_requests("site-b", gpub["id"]))
+    unreg = app_req(APPS_PORT["a"], app_host("g", gpub["id"], "a" * 32), "/index.html").status
+    s_label = app_req(APPS_PORT["a"], app_host("s", gpub["id"], b_id), "/index.html")
+    auth_ok = app_req(APPS_PORT["a"], g_host, "/.aurora-auth")
+    patch_peer("a", b_id, allow_apps_view=False)
+    ok_off, st_off = wait_status(APPS_PORT["a"], g_host, "/.aurora-auth", 403, timeout=20)
+    file_off = app_req(APPS_PORT["a"], g_host, "/index.html").status
+    patch_peer("a", b_id, allow_apps_view=True)
+    ok_on, _ = wait_status(APPS_PORT["a"], g_host, "/.aurora-auth", 204, timeout=20)
+    record("14e Host must match exactly (sslip.io/port/case/main/local-game -> 404, never reaches B); unregistered node -> 403; "
+           "s- label with a game id -> 404 from B; /.aurora-auth 204, 403 after allow_apps_view off",
+           all(s == 404 for s in wh.values()) and all(s == 403 for s in wh_auth.values()) and after == before
+           and unreg == 403 and s_label.status == 404 and not apps_header_problems(s_label, ok=False)
+           and auth_ok.status == 204 and ok_off and file_off == 403 and ok_on,
+           f"wrong_host={wh} auth={wh_auth} b_requests {before}->{after} unregistered={unreg} s_label={s_label.status} "
+           f"auth={auth_ok.status} off={st_off}/{file_off} on_again={ok_on}")
+
+    # 14f: サムネイル
+    tg = http_req("a", f"/api/aurora/peers/{b_id}/games/{gpub['id']}/thumbnail")
+    ts_ = http_req("a", f"/api/aurora/peers/{b_id}/sites/{spub['id']}/thumbnail")
+    record("14f app thumbnails through A are real PNGs (image/png, nosniff)",
+           tg[0] == 200 and tg[2][:8] == PNG_MAGIC and (tg[1].get("Content-Type") or "").startswith("image/png")
+           and tg[1].get("X-Content-Type-Options") == "nosniff" and ts_[0] == 200 and ts_[2][:8] == PNG_MAGIC,
+           f"game={tg[0]}:{tg[1].get('Content-Type')} site={ts_[0]}")
+
+    # 14g: 非公開・チームのゲームのファイルは 404（B の core が公開を確かめる）。B のサイトの fake.png（中身は HTML）は 404 で、
+    #      A は B を点数にしない
+    before_score = peer_field("a", b_id, "score", 0) or 0
+    before_ev = len([e for e in admin_events("a") if e.get("node_id") == b_id])
+    hid = {
+        "private-game": app_req(APPS_PORT["a"], app_host("g", gpriv["id"], b_id), "/index.html").status,
+        "team-game": app_req(APPS_PORT["a"], app_host("g", gteam["id"], b_id), "/index.html").status,
+        "private-site": app_req(APPS_PORT["a"], app_host("s", spriv["id"], b_id), "/index.html").status,
+        "fake.png": app_req(APPS_PORT["a"], s_host, "/fake.png").status,
+        "missing": app_req(APPS_PORT["a"], g_host, "/nothing-here.js").status,
+    }
+    time.sleep(1)
+    after_score = peer_field("a", b_id, "score", 0) or 0
+    after_ev = [e for e in admin_events("a") if e.get("node_id") == b_id]
+    record("14g B's private/team apps and its HTML-as-png file are 404 through A; A does not score B",
+           all(s == 404 for s in hid.values()) and after_score <= before_score + 0.01 and len(after_ev) == before_ev,
+           f"{hid} score {before_score:.1f}->{after_score:.1f} events {before_ev}->{len(after_ev)}")
+
+    # 14h: B が見せるのをやめる → 心拍のあと A の一覧は空で errors も空、ファイルは 403。A が全体を切る → enabled false、403。
+    #      core-d（AURORA_APPS_ORIGIN なし）は configured false で、:8082 はどれも 404（/.aurora-auth だけは 403）
+    patch_peer("b", a_id, allow_apps_share=False)
+    ok_ra, _ = wait_remote_apps("a", b_id, False, timeout=45)
+    time.sleep(4)
+    st_l, jl, _ = http_json("a", "/api/aurora/games")
+    f_unshared = app_req(APPS_PORT["a"], g_host, "/index.html").status
+    patch_peer("b", a_id, allow_apps_share=True)
+    wait_remote_apps("a", b_id, True, timeout=45)
+    put_settings("a", apps_view_enabled=False)
+    ok_dis, apps_dis = wait_for(lambda: ((public_status("a").get("apps") or {}).get("enabled") is False,
+                                         public_status("a").get("apps")), timeout=20, interval=1)
+    f_disabled = app_req(APPS_PORT["a"], g_host, "/index.html").status
+    put_settings("a", apps_view_enabled=True)
+    d_apps = public_status("d").get("apps") or {}
+    d_statuses = {p: app_req(APPS_PORT["d"], app_host("g", gpub["id"], b_id), p).status
+                  for p in ("/index.html", "/.aurora-auth", "/robots.txt")}
+    record("14h B stops sharing -> A's list empty with no errors and files 403; A turns viewing off -> disabled, 403; "
+           "core-d without AURORA_APPS_ORIGIN: configured=false, its :8082 answers 404 (auth 403)",
+           ok_ra and st_l == 200 and (jl or {}).get("apps") == [] and (jl or {}).get("errors") == [] and f_unshared == 403
+           and ok_dis and f_disabled == 403 and d_apps.get("configured") is False and d_apps.get("enabled") is False
+           and d_statuses == {"/index.html": 404, "/.aurora-auth": 403, "/robots.txt": 404},
+           f"remote_apps_off={ok_ra} list={st_l}:{jl} file_unshared={f_unshared} disabled={apps_dis}/{f_disabled} "
+           f"d_apps={d_apps} d={d_statuses}")
+    ok, _ = wait_for(lambda: ((public_status("a").get("apps") or {}).get("peers_online", 0) >= 1, None), timeout=60, interval=2)
+    return ok
+
+
+# aurora-attack serve --apps のアプリ（cmd/aurora-attack/serveapps.go と同じ ID）
+EVIL_APP_OK = "apok000001"
+EVIL_APP_BUDGET = "apbud00001"
+EVIL_APP_SITE = "apsite0001"
+EVIL_APP_HONEST_FILES = {"index.html": "text/html", "main.js": "text/javascript", "Build/game.wasm.gz": "application/wasm",
+                         "logo.png": "image/png"}
+EVIL_APP_BAD_FILES = ["evil.png", "poly.png", "big.data", "big2.data", "redir.js", "bad.wasm.gz", "x.js.br", "y.js",
+                      "w.wasm", "f.woff2"]
+EVIL_APP_BAD_LISTS = ["entrytrv", "entryabs", "entrydot", "entryjs", "dupid", "wrongkind", "over101", "bigjson"]
+EVIL_APP_BAD_DETAILS = ["apetrv0001", "apeabs0001", "apedot0001", "apejs00001", "apkind0001", "apbig00001", "apidm00001",
+                        "ap302d0001"]
+
+
+def budget_burst(host, paths, workers=8):
+    res = {}
+    lock = threading.Lock()
+    it = iter(paths)
+
+    def work():
+        while True:
+            with lock:
+                p = next(it, None)
+            if p is None:
+                return
+            # 503（busy：core・edge の枠が一杯で相手に送っていない）は待って送り直す（予算には数えられない）
+            for _ in range(20):
+                r = app_req(APPS_PORT["a"], host, p, timeout=60)
+                if r.status != 503:
+                    break
+                time.sleep(0.5)
+            with lock:
+                res[p] = r.status
+    threads = [threading.Thread(target=work) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(600)
+    return res
+
+
+def scenario_evil_apps(a_id, manifests):
+    # 登録された悪い相手の鯖が「アプリを見せている」と知らせ（serve --apps）、細工したアプリを返す。A は 1 つずつ断り、
+    # 点数にし、隔離する。A の利用者には決めた Content-Type と A のヘッダーでしか届かない（4.13.11 の場面 15）
+    name = f"{PROJECT}-evilapps"
+    evdir = "/data/evilapps"
+    inv = attacker_invite(evdir, "evil-apps-peer")
+    evil_id = inv["node_id"]
+    add_peer("a", inv["code"])
+    patch_peer("a", evil_id, allow_apps_view=True)
+    put_settings("a", apps_view_enabled=True, quarantine_threshold=10000)
+    a_keys = decode_invite(admin_invite("a"))
+    host = app_host("g", EVIL_APP_OK, evil_id)
+    summary = {}
+    budget_reread = 0
+    before = 0
+    try:
+        compose_run_detached(name, "serve", "--dir", evdir, "--name", "evil-apps-peer", "--peer-wg", a_keys["wg"],
+                             "--peer-ed", a_keys["ed"], "--endpoint", "tcp://edge-a:7443", "--udp-port", "0",
+                             "--heartbeat", "5s", "--duration", "25m", "--apps")
+        ok, _ = wait_online("a", evil_id, timeout=90)
+        ok2, ra = wait_remote_apps("a", evil_id, True, timeout=40)
+        # core は edge の状態を statusCacheTTL（3 秒）覚えるので、core の側でも見えるようになるまで待つ
+        ok3, auth = wait_status(APPS_PORT["a"], host, "/.aurora-auth", 204, timeout=20)
+        record("15 evil apps peer online at A and announces apps (remote_apps=true); core-a sees it (/.aurora-auth 204)",
+               ok and ok2 and ok3, f"online={ok} remote_apps={ra} auth={auth}")
+        if not (ok and ok2 and ok3):
+            dump_logs(["edge-a"])
+            return None
+
+        # 15a: 比べるための正しいアプリは届く（一覧・詳細・サムネイル・ファイル・サイト）。2099 年の項目は一覧から落ちる
+        st, jl, _ = http_json("a", f"/api/aurora/peers/{evil_id}/games")
+        ids = {x.get("id") for x in (jl or {}).get("apps", [])}
+        st_d, jd, _ = http_json("a", f"/api/aurora/peers/{evil_id}/games/{EVIL_APP_OK}")
+        st_t, _, tb = http_req("a", f"/api/aurora/peers/{evil_id}/games/{EVIL_APP_OK}/thumbnail")
+        good = {}
+        for p in EVIL_APP_HONEST_FILES:
+            r = app_req(APPS_PORT["a"], host, "/" + p)
+            good[p] = (r.status, r.h("Content-Type"), r.h("Content-Encoding"), apps_header_problems(r))
+        site_r = app_req(APPS_PORT["a"], app_host("s", EVIL_APP_SITE, evil_id), "/index.html")
+        good_ok = all(s == 200 and c == EVIL_APP_HONEST_FILES[p] and not pr for p, (s, c, _, pr) in good.items())
+        record("15a evil peer's honest control app is delivered (list without the 2099 item, detail url, thumbnail, files, site)",
+               st == 200 and ids == {EVIL_APP_OK, EVIL_APP_BUDGET} and st_d == 200
+               and (jd or {}).get("url") == f"http://{host}/index.html" and st_t == 200 and tb[:8] == PNG_MAGIC
+               and good_ok and good["Build/game.wasm.gz"][2] == "gzip" and site_r.status == 200,
+               f"list={st}:{sorted(ids)} detail={st_d} thumb={st_t} files={good} site={site_r.status}")
+
+        # 15b: 細工した一覧・詳細は 1 つも 200 で届かず、細工の中身（../x.html・evil.example）も出ない
+        before = peer_field("a", evil_id, "score", 0) or 0
+        lst, det, leaked = {}, {}, []
+        for q in EVIL_APP_BAD_LISTS:
+            s, h, body = http_req("a", f"/api/aurora/peers/{evil_id}/games?q={q}", timeout=60)
+            lst[q] = s
+            if s == 200 or b"evil.example" in body or b"../x.html" in body:
+                leaked.append(f"list:{q}={s}")
+        for vid in EVIL_APP_BAD_DETAILS:
+            s, h, body = http_req("a", f"/api/aurora/peers/{evil_id}/games/{vid}", timeout=60)
+            det[vid] = s
+            if s == 200 or b"evil.example" in body:
+                leaked.append(f"detail:{vid}={s}")
+        st_agg, jagg, _ = http_json("a", "/api/aurora/games?q=entrytrv", timeout=60)
+        agg_ids = {(x.get("node_id"), x.get("id")) for x in (jagg or {}).get("apps", [])}
+        agg_err = {e.get("node_id") for e in (jagg or {}).get("errors", [])}
+        record("15b crafted lists (bad entry ../ https:// ./ .js, duplicate id, wrong kind, 101 items, 2 MiB) and details "
+               "(bad entry, wrong kind, 2 MiB, id mismatch, 302) never reach A's users",
+               not leaked and st_agg == 200 and evil_id in agg_err and not any(n == evil_id for n, _ in agg_ids),
+               f"leaked={leaked} lists={lst} details={det} aggregated={st_agg} errors_has_evil={evil_id in agg_err}")
+
+        # 15c: 細工したファイルは 1 つも 200 で（全部）届かず、細工の印も届かない。cookie.js は正しい JavaScript なので、
+        #      A の決めた text/javascript と A のヘッダーでだけ届く（Set-Cookie・ACAO・相手の CSP・Refresh・Link は出ない）
+        files, leaked = {}, []
+        for p in EVIL_APP_BAD_FILES:
+            r = app_req(APPS_PORT["a"], host, "/" + p, timeout=300, keep=1 << 16, scan=APP_MARKERS)
+            files[p] = "cut" if (r.status == 200 and r.cut) else r.status
+            if (r.status == 200 and not r.cut) or r.found:
+                leaked.append(f"{p}={r.status} cut={r.cut} n={r.n} found={sorted(m.decode() for m in r.found)}")
+        rc = app_req(APPS_PORT["a"], host, "/cookie.js", scan=APP_MARKERS)
+        cookie_ok = (rc.status == 200 and rc.h("Content-Type") == "text/javascript"
+                     and rc.body == b"console.log('aurora cookie.js');\n" and not apps_header_problems(rc) and not rc.found)
+        after = peer_field("a", evil_id, "score", 0) or 0
+        record("15c crafted files (HTML as png, polyglot png, 200 MiB declared, 130 MiB streamed, 302, bad gzip marker, "
+               "br marker, Content-Encoding, wrong magic) never reach A's users; cookie.js only with A's type and headers",
+               not leaked and cookie_ok and all(v != 200 for v in files.values()),
+               f"leaked={leaked} files={files} cookie.js={rc.status}:{rc.h('Content-Type')}:{apps_header_problems(rc)} "
+               f"score {before:.1f}->{after:.1f}")
+
+        # 15d: どのパスにも 200 を返すゲーム：A の利用者が 2001 個の違うパスを読むと 2001 個目は 403 で app_budget。
+        #      そのあとの新しいパスは相手に取りに行かない（相手への依頼は 2001 回のまま）。読んだパスは読める
+        bhost = app_host("g", EVIL_APP_BUDGET, evil_id)
+        res = budget_burst(bhost, [f"/f/{i:04d}.txt" for i in range(2001)])
+        n200 = sum(1 for s in res.values() if s == 200)
+        n403 = sum(1 for s in res.values() if s == 403)
+        more = {p: app_req(APPS_PORT["a"], bhost, p).status for p in ("/g/0001.txt", "/g/0002.txt", "/g/0003.txt")}
+        known = [p for p, s in sorted(res.items()) if s == 200][:2]
+        again = {p: app_req(APPS_PORT["a"], bhost, p).status for p in known}
+        budget_reread = len(known)
+        ev = [e for e in admin_events("a") if e.get("node_id") == evil_id and e.get("kind") == "app_budget"]
+        record("15d 2001 distinct files of one app: 2000 delivered, the 2001st refused (403) with app_budget; new paths are "
+               "then refused without asking the peer; known paths still load",
+               len(res) == 2001 and n200 == 2000 and n403 == 1 and all(s == 403 for s in more.values())
+               and all(s == 200 for s in again.values()) and len(ev) >= 1,
+               f"ok={n200} refused={n403} other={sorted(set(res.values()) - {200, 403})} new_after={more} known={again} "
+               f"app_budget_events={len(ev)}")
+
+        # 15f・15g: A は点数にした。キャッシュ（web-a の nginx）に入れてから隔離すると、/.aurora-auth は 403 で、
+        #           キャッシュにあったファイルも出ない
+        kinds = {e.get("kind") for e in admin_events("a") if e.get("node_id") == evil_id}
+        want = {"invalid_response", "oversize_response", "bad_status", "app_budget"}
+        record("15f A scored the evil apps peer (invalid_response, oversize_response, bad_status, app_budget)",
+               want <= kinds and (peer_field("a", evil_id, "score", 0) or 0) > before, f"kinds={sorted(kinds)}")
+        w1 = app_req(WEB_A_PORT, host, "/main.js")
+        w2 = app_req(WEB_A_PORT, host, "/main.js")
+        put_settings("a", quarantine_threshold=100)
+        app_req(APPS_PORT["a"], host, "/evil.png")
+        okq, reason = wait_quarantined("a", evil_id, timeout=60)
+        ok_auth, st_auth = wait_status(APPS_PORT["a"], host, "/.aurora-auth", 403, timeout=20)
+        ok_web, st_web = wait_status(WEB_A_PORT, host, "/main.js", 403, timeout=20)
+        core_file = app_req(APPS_PORT["a"], host, "/main.js").status
+        record("15g quarantined by score; /.aurora-auth 403; the file cached in nginx (web-a) is refused too",
+               w1.status == 200 and w2.status == 200 and okq and ok_auth and ok_web and core_file == 403,
+               f"cached={w1.status},{w2.status} quarantined={okq} reason={reason} auth={st_auth} web={st_web} core={core_file}")
+
+        # 15e は 15g のあと（しきい値を 100 に戻してから）。15 の間は悪い相手を点数だけで隔離しないよう 10000 にしている
+        # 15e: 鍵を持つ別の相手（A は見せていない）がアプリの依頼を送る：正しい形は 403 で点数なし、決まりにないパス
+        #      （.env・.exe・17 段・513 バイト）は unknown_path、.. は traversal で、隔離される
+        probe = attacker_invite("/data/appprobe", "app-probe")
+        probe_id = probe["node_id"]
+        add_peer("a", probe["code"])
+        gid_a = manifest_app(manifests["site-a"], "gpub")["id"]
+        base = f"/aurora/v1/games/{gid_a}"
+        try:
+            r0 = attacker_request(a_keys["wg"], a_keys["ed"], "udp://edge-a:51820", base + "/files/index.html", count=2,
+                                  dir_="/data/appprobe")
+            r1 = attacker_request(a_keys["wg"], a_keys["ed"], "udp://edge-a:51820", "/aurora/v1/games", count=1,
+                                  dir_="/data/appprobe")
+            score0 = peer_field("a", probe_id, "score", 0) or 0
+            # info（"peer added"）は点数にならない記録なので除く
+            ev0 = [e.get("kind") for e in admin_events("a") if e.get("node_id") == probe_id and e.get("kind") != "info"]
+            codes = {}
+            for label, path in (("dotfile", base + "/files/.env"), ("exe", base + "/files/a.exe"),
+                                ("17-segments", base + "/files/" + "a/" * 16 + "x.js"),
+                                ("513-bytes", base + "/files/" + "a" * 510 + ".js")):
+                rr = attacker_request(a_keys["wg"], a_keys["ed"], "udp://edge-a:51820", path, count=1, dir_="/data/appprobe")
+                codes[label] = rr.get("status_codes")
+            rr = attacker_request(a_keys["wg"], a_keys["ed"], "udp://edge-a:51820", base + "/files/../../x", count=2,
+                                  dir_="/data/appprobe")
+            codes["traversal"] = rr.get("status_codes")
+            okq, reason = wait_quarantined("a", probe_id, timeout=60)
+            kinds = {e.get("kind") for e in admin_events("a") if e.get("node_id") == probe_id}
+            record("15e a peer A does not share with: valid app requests 403 without score; .env/.exe/17 segments/513 bytes "
+                   "-> unknown_path, ../ -> traversal -> quarantined",
+                   r0.get("status_codes") == {"403": 2} and r1.get("status_codes") == {"403": 1} and score0 == 0 and not ev0
+                   and okq and {"unknown_path", "traversal"} <= kinds,
+                   f"valid={r0.get('status_codes')} list={r1.get('status_codes')} score_after_valid={score0} events={ev0} "
+                   f"bad={codes} quarantined={okq} reason={reason} kinds={sorted(kinds)}")
+        finally:
+            delete_peer("a", probe_id)
+    finally:
+        put_settings("a", quarantine_threshold=100)
+        try:
+            summary = last_json(docker_stop_logs(name))
+        except Exception as e:  # noqa: BLE001
+            summary = {"error": str(e)}
+        docker_rm(name)
+    hits = summary.get("hits") or {}
+    crafted = {p: sum(v for k, v in hits.items() if k.endswith(f"/games/{EVIL_APP_OK}/files/{p}")) for p in EVIL_APP_BAD_FILES}
+    record("15h A never followed redirects, every crafted file really came from the peer, and the budget app was asked "
+           "exactly 2001 times (+ re-reads of known files)",
+           summary.get("redirect_followed") == 0 and all(v >= 1 for v in crafted.values())
+           and hits.get("budget-file") == 2001 + budget_reread,
+           f"redirect_followed={summary.get('redirect_followed')} crafted_hits={crafted} budget_file={hits.get('budget-file')}")
+    return evil_id
+
+
+def web_a_run(env):
+    # web-a のイメージ（公式の入口 → 起動スクリプト）で nginx -T を動かす（設定を出して終わる）
+    args = ["run", "--rm", "-T"]
+    for k, v in env.items():
+        args += ["-e", f"{k}={v}"]
+    r = compose(*args, "web-a", "nginx", "-T", check=False, timeout=120)
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def scenario_apps_nginx(a_id, b_id, manifests):
+    # 本物の frontend/nginx/aurora-apps.conf と起動スクリプトの nginx（web-a）を core-a（別名 aurora-core）の前に置く
+    gpub = manifest_app(manifests["site-b"], "gpub")
+    g_host = app_host("g", gpub["id"], b_id)
+
+    # 16a: 起動スクリプト
+    main_conf = compose("exec", "-T", "web-a", "cat", "/etc/nginx/aurora.d/main.conf", check=False).stdout
+    http_conf = compose("exec", "-T", "web-a", "cat", "/etc/nginx/aurora.d/http.conf", check=False).stdout
+    started = "peer games/sites are served on http://{label}.apps.aurora-e2e.test:3102" in service_logs("web-a")
+    bad_values = {
+        "empty": {"AURORA_APPS_ORIGIN": ""},
+        "leading-zero-port": {"AURORA_APPS_ORIGIN": "http://{label}.apps.aurora-e2e.test:03102"},
+        "port-65536": {"AURORA_APPS_ORIGIN": "http://{label}.apps.aurora-e2e.test:65536"},
+        "ip-suffix": {"AURORA_APPS_ORIGIN": "http://{label}.127.0.0.1:3102"},
+        "upper": {"AURORA_APPS_ORIGIN": "http://{label}.apps.AURORA-E2E.test:3102"},
+        "quote": {"AURORA_APPS_ORIGIN": 'http://{label}.x";evil.io:3102'},
+        "same-as-main": {"AURORA_MAIN_ORIGIN": "http://www.apps.aurora-e2e.test:3102"},
+        "static-domain": {"AURORA_STATIC_SITE_DOMAIN": "apps.aurora-e2e.test"},
+        # 名前の中の IP を引く公開の DNS（1-2-3-4.<suffix> が攻撃者の IP を指せる）は、上書きの印が無ければ断る
+        "nip-io": {"AURORA_APPS_ORIGIN": "http://{label}.127-0-0-1.nip.io:3102"},
+        "sslip-io": {"AURORA_APPS_ORIGIN": "http://{label}.172-16-2-109.sslip.io:3001"},
+        "dashed-ip-label": {"AURORA_APPS_ORIGIN": "http://{label}.10-0-0-5.wild.example:3102"},
+        "nip-io-override-not-true": {"AURORA_APPS_ORIGIN": "http://{label}.127-0-0-1.nip.io:3102",
+                                     "AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS": "yes"},
+    }
+    runs = {}
+    for k, env in bad_values.items():
+        rc, out = web_a_run(env)
+        runs[k] = (rc == 0 and "test is successful" in out and "# configuration file /etc/nginx/aurora.d/" not in out
+                   and ("is invalid" in out or "is empty" in out))
+    rc, out = web_a_run({})
+    good_run = rc == 0 and "# configuration file /etc/nginx/aurora.d/main.conf" in out and "test is successful" in out
+    # 上書き（AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS=true）なら nip.io も通り、警告を出す。frame-src はそのアプリ 1 つだけ
+    rc, out = web_a_run({"AURORA_APPS_ORIGIN": "http://{label}.127-0-0-1.nip.io:3102",
+                         "AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS": "true"})
+    override_run = (rc == 0 and "test is successful" in out and "WARNING: AURORA_APPS_ORIGIN uses a public wildcard-IP DNS" in out
+                    and 'set $aurora_frame_src "http://${aurora_app_page_label}.127-0-0-1.nip.io:3102";' in out)
+    exact_line = 'set $aurora_frame_src "http://${aurora_app_page_label}.apps.aurora-e2e.test:3102";'
+    record("16a startup script: valid AURORA_APPS_ORIGIN writes main.conf (frame-src = the one app's origin, no wildcard) and "
+           "http.conf; invalid values and public wildcard-IP DNS (nip.io, sslip.io, 1-2-3-4 labels) write nothing and nginx -t "
+           "still passes; AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS=true allows nip.io with a warning",
+           started and exact_line in main_conf and "*." not in main_conf and "if ($aurora_app_page_label)" in main_conf
+           and "apps\\.aurora-e2e\\.test" in http_conf and good_run and override_run and all(runs.values()),
+           f"started={started} main={main_conf.strip()[-120:]!r} http_has_suffix={'aurora-e2e' in http_conf} "
+           f"good={good_run} override={override_run} bad={runs}")
+
+    # 16b: 正しい Host で 200、ヘッダーは表のとおりで CSP が 2 つ、gzip はそのまま。Cookie などを付けても B には届かない
+    rs = {}
+    for p in ("/index.html", "/Build/game.wasm.gz", "/TemplateData/logo.png"):
+        rs[p] = app_req(WEB_A_PORT, g_host, p, headers=(("Cookie", "atm_refresh=secret"),
+                                                       ("Authorization", "Bearer admin-token"),
+                                                       ("Referer", "http://127.0.0.1:3102/")))
+    probs = {p: apps_header_problems(r, via_nginx=True) for p, r in rs.items()}
+    same = {p: r.status == 200 and hashlib.sha256(r.body).hexdigest() == gpub["files"][p[1:]]["sha256"] for p, r in rs.items()}
+    creds = [o for o in app_file_requests("site-b", gpub["id"]) if o.get("cookie") or o.get("auth") or o.get("accept_encoding")]
+    # Service Worker の登録・更新の依頼（Service-Worker: script）は nginx も core（:8082）も 403 で、B に届かない
+    sw_before = len(app_file_requests("site-b", gpub["id"]))
+    sw = {"nginx /sw.js": app_req(WEB_A_PORT, g_host, "/sw.js", headers=(("Service-Worker", "script"),)),
+          "nginx /main.js": app_req(WEB_A_PORT, g_host, "/main.js", headers=(("Service-Worker", "script"),)),
+          "core /main.js": app_req(APPS_PORT["a"], g_host, "/main.js", headers=(("Service-Worker", "script"),))}
+    sw_ok = (all(r.status == 403 for r in sw.values()) and b"service_worker_refused" in sw["core /main.js"].body
+             and len(app_file_requests("site-b", gpub["id"])) == sw_before)
+    record("16b' Service-Worker: script requests are refused (403) by nginx and by core, never forwarded to B",
+           sw_ok, f"{ {k: r.status for k, r in sw.items()} } b_requests {sw_before}->{len(app_file_requests('site-b', gpub['id']))}")
+    record("16b through nginx: 200 with both CSPs (static + core's frame-ancestors), nosniff, no Set-Cookie; gzip passed as is",
+           all(same.values()) and not any(probs.values()) and rs["/Build/game.wasm.gz"].h("Content-Encoding") == "gzip"
+           and rs["/Build/game.wasm.gz"].h("Content-Type") == "application/wasm" and not creds,
+           f"same={same} problems={probs} creds_at_b={len(creds)}")
+
+    # 16c: 正規でないパスは 404（%2e%2e は nginx の 400）で core にも B にも届かない、POST は 403、
+    #      クエリだけ違う依頼は同じキャッシュ
+    before = len(app_file_requests("site-b", gpub["id"]))
+    weird = {}
+    for p in ("/%2e%2e/index.html", "/%2E%2E/index.html", "//index.html", "/./index.html", "/a/../index.html", "/x/..",
+              "/a%20b.html", "/~x.html", "/.env", "/index.html%00.js", "/%69ndex.html", "/" + "a/" * 16 + "x.js"):
+        weird[p] = app_req(WEB_A_PORT, g_host, p).status
+    post = app_req(WEB_A_PORT, g_host, "/index.html", method="POST", headers=(("Content-Length", "0"),)).status
+    after_weird = len(app_file_requests("site-b", gpub["id"]))
+    n0 = len(app_file_requests("site-b", gpub["id"], "/main.js"))
+    q1 = app_req(WEB_A_PORT, g_host, "/main.js?v=1")
+    n1 = len(app_file_requests("site-b", gpub["id"], "/main.js"))
+    q2 = app_req(WEB_A_PORT, g_host, "/main.js?v=2")
+    q3 = app_req(WEB_A_PORT, g_host, "/main.js")
+    n2 = len(app_file_requests("site-b", gpub["id"], "/main.js"))
+    record("16c non-canonical paths -> 404/400 (never forwarded), POST -> 403, query variants share one cache entry",
+           all(s in (400, 404) for s in weird.values()) and weird["//index.html"] == 404 and post == 403
+           and after_weird == before and q1.status == q2.status == q3.status == 200 and n1 == n0 + 1 and n2 == n1,
+           f"weird={weird} post={post} b_requests {before}->{after_weird} main.js at B {n0}->{n1}->{n2}")
+
+    # 16d: 配信先のドメインの残り（ドメインそのもの・ラベルの形でない名前・この鯖の利用者のゲームの形）は 404。
+    #      画面（default_server）の frame-src の値。Range は 206
+    names = {
+        "domain": APPS_SUFFIX + APPS_PORT_SUFFIX,
+        "other": "foo." + APPS_SUFFIX + APPS_PORT_SUFFIX,
+        "local-game-shape": f"{gpub['id']}.{APPS_SUFFIX}{APPS_PORT_SUFFIX}",
+        "bad-label": f"x-{gpub['id']}-{b_id}.{APPS_SUFFIX}{APPS_PORT_SUFFIX}",
+    }
+    name_st = {k: app_req(WEB_A_PORT, h, "/index.html").status for k, h in names.items()}
+    main = app_req(WEB_A_PORT, "127.0.0.1:3102", "/")
+    rng = app_req(WEB_A_PORT, g_host, "/Build/game.data", headers=(("Range", "bytes=0-9"),))
+    size = gpub["files"]["Build/game.data"]["size"]
+    record("16d rest of the apps domain -> 404; Range -> 206",
+           all(s == 404 for s in name_st.values()) and main.status == 200
+           and rng.status == 206 and len(rng.body) == 10 and rng.h("Content-Range") == f"bytes 0-9/{size}",
+           f"names={name_st} main={main.status} range={rng.status}:{len(rng.body)}:{rng.h('Content-Range')}")
+    scenario_main_frame_src(b_id, gpub["id"], main)
+
+    # 16e: キャッシュに入ったファイルも、A が「アプリを見る」を切る・B が「アプリを見せる」を切る（心拍のあと）と 403
+    c1 = app_req(WEB_A_PORT, g_host, "/style.css").status
+    c2 = app_req(WEB_A_PORT, g_host, "/style.css").status
+    t0 = time.time()
+    patch_peer("a", b_id, allow_apps_view=False)
+    ok_v, st_v = wait_status(WEB_A_PORT, g_host, "/style.css", 403, timeout=20)
+    t_view = time.time() - t0
+    patch_peer("a", b_id, allow_apps_view=True)
+    ok_v2, _ = wait_status(WEB_A_PORT, g_host, "/style.css", 200, timeout=20)
+    t0 = time.time()
+    patch_peer("b", a_id, allow_apps_share=False)
+    ok_s, st_s = wait_status(WEB_A_PORT, g_host, "/style.css", 403, timeout=45)
+    t_share = time.time() - t0
+    patch_peer("b", a_id, allow_apps_share=True)
+    ok_s2, _ = wait_status(WEB_A_PORT, g_host, "/style.css", 200, timeout=45)
+    record("16e a cached file is refused within seconds when A stops viewing B, and after B stops sharing (next heartbeat)",
+           c1 == 200 and c2 == 200 and ok_v and ok_v2 and ok_s and ok_s2,
+           f"cached={c1},{c2} view_off={st_v} in {t_view:.1f}s back={ok_v2} share_off={st_s} in {t_share:.1f}s back={ok_s2}")
+
+
+def main_frame_src_cases(b_id, gid):
+    # 画面のパス → 期待する frame-src（None はふつうのページの *.<host> だけ）
+    exact_g = f"http://g-{gid}-{b_id}.{APPS_SUFFIX}{APPS_PORT_SUFFIX}"
+    exact_s = f"http://s-{gid}-{b_id}.{APPS_SUFFIX}{APPS_PORT_SUFFIX}"
+    return {
+        f"/aurora/{b_id}/games/{gid}": exact_g,
+        f"/aurora/{b_id}/games/{gid}/": exact_g,
+        f"/aurora/{b_id}/games/{gid}?n=1": exact_g,
+        f"/aurora/{b_id}/sites/{gid}": exact_s,
+        # 形の違うものはアプリのページではない（画面も枠を出さない）
+        f"/aurora/{b_id}/games/{gid}/x": None,
+        f"/Aurora/{b_id}/games/{gid}": None,
+        f"/aurora/{b_id.upper()}/games/{gid}": None,
+        f"/aurora/%{ord(b_id[0]):02x}{b_id[1:]}/games/{gid}": None,
+        f"/aurora/{b_id}/videos/{gid}": None,
+        f"/aurora/{b_id}/gamesx/{gid}": None,
+        "/aurora": None,
+        "/": None,
+    }
+
+
+def scenario_main_frame_src(b_id, gid, main):
+    # Docs/AuroraLink.md 4.13.9：画面の CSP の frame-src。アプリのページはそのアプリのオリジン 1 つだけ、ほかは利用者の
+    # ゲーム・静的サイト（*.<host>）だけ。どちらにもアプリのドメインのワイルドカード・'self' は無い（枠の中のアプリが
+    # 1-2-3-4.<ドメイン> のような名前・この鯖の画面へ自分の枠を移せないように）
+    default = "http://*.127.0.0.1 http://*.127.0.0.1:3001"
+    got, bad = {}, {}
+    for path, want in main_frame_src_cases(b_id, gid).items():
+        r = app_req(WEB_A_PORT, "127.0.0.1:3102", path)
+        got[path] = r.h("X-E2E-Frame-Src")
+        if r.status != 200 or got[path] != (want or default):
+            bad[path] = got[path]
+    # 本番の frontend/nginx.conf の server 2 も同じ 4 行を持ち、frame-ancestors 'none'・X-Frame-Options DENY で、
+    # 'self' やアプリのドメインのワイルドカードを frame-src に足さない
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "..", "..", "..", "..", "frontend", "nginx.conf"), encoding="utf-8") as f:
+        prod = f.read()
+    with open(os.path.join(here, "web", "nginx.conf"), encoding="utf-8") as f:
+        web = f.read()
+    shared = ['set $aurora_frame_src "http://*.$host http://*.$host:3001";', "if ($aurora_app_page_label) {",
+              "set $aurora_frame_src \"'none'\";", "include /etc/nginx/aurora.d/main*.conf;"]
+    mirror = all(ln in prod and ln in web for ln in shared)
+    prod_csp = ("frame-src $aurora_frame_src; frame-ancestors 'none';" in prod and 'X-Frame-Options "DENY"' in prod
+                and "$aurora_apps_frame" not in prod and "frame-src 'self'" not in prod
+                and "frame-ancestors 'self'" not in prod and 'X-Frame-Options "SAMEORIGIN"' not in prod)
+    record("16d' main site's frame-src: an app page allows only that one app origin; other pages only *.<host>; no wildcard "
+           "of the apps domain, no 'self'; production nginx.conf has the same lines, frame-ancestors 'none' and XFO DENY",
+           main.status == 200 and not bad and mirror and prod_csp,
+           f"bad={bad} sample={got.get(f'/aurora/{b_id}/games/{gid}')} mirror={mirror} prod_csp={prod_csp}")
+    # AURORA_APPS_ORIGIN が無い（main.conf が無い）nginx では、アプリのページの frame-src は 'none'
+    path = f"/aurora/{b_id}/games/{gid}"
+    r = compose("run", "--rm", "-T", "--no-deps", "--entrypoint", "sh", "web-a", "-c",
+                "mkdir -p /etc/nginx/aurora.d && nginx && sleep 1 && "
+                f"wget -S -O /dev/null --header 'Host: 127.0.0.1:3102' 'http://127.0.0.1{path}' 2>&1; "
+                "wget -S -O /dev/null --header 'Host: 127.0.0.1:3102' 'http://127.0.0.1/' 2>&1; true",
+                check=False, timeout=120)
+    out = (r.stdout or "") + (r.stderr or "")
+    none_ok = "X-E2E-Frame-Src: 'none'" in out and f"X-E2E-Frame-Src: {default}" in out
+    record("16d'' without AURORA_APPS_ORIGIN the app page's frame-src is 'none' (other pages unchanged)",
+           none_ok, out.strip()[-300:])
+
+
 # ---------------------------------------------------------------- scenario 10: hardening
 
 def inspect(service):
@@ -1525,12 +2317,17 @@ def self_check():
             record("fakesite manifest has 3 public videos", pub == 3, f"public={pub}")
         except Exception as e:  # noqa: BLE001
             record("fakesite manifest has 3 public videos", False, str(e))
+        try:
+            listed = sorted(a["kind"] for a in man["apps"] if a["expect_listed"])
+            record("fakesite manifest has 1 listed game and 1 listed site", listed == ["game", "site"], f"listed={listed}")
+        except Exception as e:  # noqa: BLE001
+            record("fakesite manifest has 1 listed game and 1 listed site", False, str(e))
         subprocess.run(["docker", "image", "rm", "-f", img], capture_output=True, timeout=60)
 
 
 # ---------------------------------------------------------------- main
 
-SCENARIOS = "1,2,3,4,5,6,7,8,9,11,12,13,10"
+SCENARIOS = "1,2,3,4,5,6,7,8,9,11,12,13,14,15,16,10"
 
 
 def main():
@@ -1590,6 +2387,12 @@ def main():
             scenario_tcp_attacks()
         if "13" in want:
             scenario_fairness(a_id or node_id_of("a"), b_id or node_id_of("b"), manifests)
+        if "14" in want:
+            scenario_apps_happy(a_id or node_id_of("a"), b_id or node_id_of("b"), manifests)
+        if "15" in want:
+            scenario_evil_apps(a_id or node_id_of("a"), manifests)
+        if "16" in want:
+            scenario_apps_nginx(a_id or node_id_of("a"), b_id or node_id_of("b"), manifests)
         if "10" in want:
             scenario_hardening()
     except Exception as e:  # noqa: BLE001

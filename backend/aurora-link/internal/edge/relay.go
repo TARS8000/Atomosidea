@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"aurora-link/internal/apps"
 	"aurora-link/internal/hls"
 	"aurora-link/internal/monitor"
 	"aurora-link/internal/protocol"
@@ -38,6 +39,10 @@ type expect struct {
 	maxBytes int64
 	// pace は動画（TS・サムネイル）を書く前に呼ぶ帯域の上限（nil なら制限なし。false なら打ち切る）
 	pace func(n int) bool
+	// budget はアプリのファイルの予算を取る（取り込む側だけ。size は Content-Length、分からなければ負）。
+	// 誤り（apps.ErrBudget）なら 403 "app too large" を返して overBudget を呼ぶ。nil なら予算を見ない（core の応答）
+	budget     func(size int64) (*apps.Ticket, error)
+	overBudget func(detail string)
 }
 
 // reportFunc は中身の誤りを知らせる（相手なら点数、core なら記録だけ）。
@@ -45,7 +50,7 @@ type reportFunc func(kind monitor.Kind, detail string)
 
 func cacheControlFor(k protocol.Kind) string {
 	switch k {
-	case protocol.KindThumbnail, protocol.KindPlaylist, protocol.KindSegment:
+	case protocol.KindThumbnail, protocol.KindPlaylist, protocol.KindSegment, protocol.KindAppThumbnail, protocol.KindAppFile:
 		return "private, max-age=300"
 	}
 	return "no-store"
@@ -73,12 +78,13 @@ func (n *Node) relay(w http.ResponseWriter, resp *http.Response, route protocol.
 	if max <= 0 {
 		return nil, false
 	}
-	if resp.ContentLength > max {
+	// アプリのファイルは streamAppFile が決まった順（4.13.5）で確かめる
+	if route.Kind != protocol.KindAppFile && resp.ContentLength > max {
 		report(monitor.KindOversizeResp, fmt.Sprintf("%s: content-length %d > %d", route.Kind, resp.ContentLength, max))
 		return nil, false
 	}
 	switch route.Kind {
-	case protocol.KindHello, protocol.KindVideoList, protocol.KindVideoDetail:
+	case protocol.KindHello, protocol.KindVideoList, protocol.KindVideoDetail, protocol.KindAppList, protocol.KindAppDetail:
 		body, ok := readCapped(resp.Body, max, route, report)
 		if !ok {
 			return nil, false
@@ -104,8 +110,10 @@ func (n *Node) relay(w http.ResponseWriter, resp *http.Response, route protocol.
 		return nil, true
 	case protocol.KindSegment:
 		return nil, n.streamSegment(w, resp, route, report, exp.pace)
-	case protocol.KindThumbnail:
+	case protocol.KindThumbnail, protocol.KindAppThumbnail:
 		return nil, n.streamThumbnail(w, resp, route, report, exp.pace)
+	case protocol.KindAppFile:
+		return nil, n.streamAppFile(w, resp, route, report, exp)
 	}
 	return nil, false
 }
@@ -163,6 +171,29 @@ func cleanJSON(route protocol.Route, body []byte, exp expect) ([]byte, *protocol
 			return nil, nil, errors.New("video: id differs from request")
 		}
 		out, err := json.Marshal(v)
+		return out, nil, err
+	case protocol.KindAppList:
+		l, err := protocol.DecodeAppList(body)
+		if err != nil {
+			return nil, nil, fmt.Errorf("app list: %w", err)
+		}
+		if err := l.Clean(route.App); err != nil {
+			return nil, nil, fmt.Errorf("app list: %w", err)
+		}
+		out, _, err := protocol.MarshalAppList(l, protocol.MaxJSONBytes)
+		return out, nil, err
+	case protocol.KindAppDetail:
+		var a protocol.App
+		if err := json.Unmarshal(body, &a); err != nil {
+			return nil, nil, errors.New("app: bad json")
+		}
+		if err := a.Clean(route.App); err != nil {
+			return nil, nil, fmt.Errorf("app: %w", err)
+		}
+		if a.ID != route.AppID {
+			return nil, nil, errors.New("app: id differs from request")
+		}
+		out, err := json.Marshal(a)
 		return out, nil, err
 	}
 	return nil, nil, errors.New("not json")
@@ -345,5 +376,124 @@ func newCoreClient() *http.Client {
 			TLSNextProto:           map[string]func(string, *tls.Conn) http.RoundTripper{},
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+// streamAppFile はゲーム・静的サイトのファイルを、決まった順（Docs/AuroraLink.md 4.13.5）で確かめてから流す。
+//  1. Content-Encoding（値を問わない）があれば invalid_response（決まりどおりの edge・core は付けない）
+//  2. X-Aurora-Encoding は無いか、ちょうど "gzip" の 1 つで、パスが Encoded のときだけ。ほかは invalid_response
+//  3. Content-Length が MaxAppFileBytes を超えれば oversize_response
+//  4. 予算（exp.budget。取り込む側だけ）。超えれば 403 "app too large" と exp.overBudget
+//  5. 先頭（apps.CheckPrefix）。だめなら invalid_response
+//  6. 流しながら：上限（oversize_response）・画像の残りの印（invalid_response）・予算・帯域。上流が途中で切れたのは点数にしない
+//  7. 相手のほかのヘッダーは読まない・渡さない。返すのは決めた Content-Type・Content-Length・X-Aurora-Encoding・
+//     Cache-Control・nosniff だけ
+//
+// 戻り値は w に何か書いたか（false なら呼び出し側が 502 などを書く）。流し始めたあとの誤りは接続を切る。
+func (n *Node) streamAppFile(w http.ResponseWriter, resp *http.Response, route protocol.Route, report reportFunc, exp expect) bool {
+	ap, ok := route.AppPath()
+	if !ok {
+		return false
+	}
+	if len(resp.Header.Values("Content-Encoding")) > 0 {
+		report(monitor.KindInvalidResponse, "app file: content-encoding")
+		return false
+	}
+	gzipped := false
+	switch vals := resp.Header.Values(protocol.HeaderAppEncoding); {
+	case len(vals) == 0:
+	case len(vals) == 1 && vals[0] == protocol.AppEncodingGzip && ap.Encoded:
+		gzipped = true
+	default:
+		report(monitor.KindInvalidResponse, "app file: bad "+protocol.HeaderAppEncoding)
+		return false
+	}
+	max := route.MaxBytes()
+	cl := resp.ContentLength
+	if cl > max {
+		report(monitor.KindOversizeResp, fmt.Sprintf("app file: content-length %d > %d", cl, max))
+		return false
+	}
+	var ticket *apps.Ticket
+	overBudget := func(detail string) {
+		if exp.overBudget != nil {
+			exp.overBudget(detail)
+		}
+	}
+	if exp.budget != nil {
+		t, err := exp.budget(cl)
+		if err != nil {
+			overBudget("app file: budget exceeded")
+			writeError(w, http.StatusForbidden, "app too large")
+			return true
+		}
+		ticket = t
+	}
+	prefix, complete, ok := readPrefix(resp.Body, apps.PrefixLen, cl)
+	if !ok {
+		return false
+	}
+	if apps.CheckPrefix(ap, gzipped, prefix) != nil {
+		report(monitor.KindInvalidResponse, "app file: content does not match ."+ap.Ext)
+		return false
+	}
+	if ticket.Add(int64(len(prefix))) != nil {
+		overBudget("app file: budget exceeded")
+		writeError(w, http.StatusForbidden, "app too large")
+		return true
+	}
+	scan := apps.ScanMarkup(ap, gzipped)
+	var markup hls.MarkupScanner
+	if scan {
+		markup.Scan(prefix)
+	}
+	h := w.Header()
+	h.Set("Content-Type", ap.ContentType(gzipped))
+	h.Set("Cache-Control", cacheControlFor(route.Kind))
+	h.Set("X-Content-Type-Options", "nosniff")
+	if gzipped {
+		h.Set(protocol.HeaderAppEncoding, protocol.AppEncodingGzip)
+	}
+	if cl >= 0 {
+		h.Set("Content-Length", strconv.FormatInt(cl, 10))
+	}
+	w.WriteHeader(http.StatusOK)
+	if exp.pace != nil && !exp.pace(len(prefix)) {
+		abort()
+	}
+	if _, err := w.Write(prefix); err != nil || complete {
+		return true
+	}
+	total := int64(len(prefix))
+	buf := make([]byte, copyChunk)
+	for {
+		m, err := resp.Body.Read(buf)
+		if m > 0 {
+			if total+int64(m) > max {
+				report(monitor.KindOversizeResp, fmt.Sprintf("app file: body > %d", max))
+				abort()
+			}
+			if scan && markup.Scan(buf[:m]) {
+				report(monitor.KindInvalidResponse, "app file: markup in image")
+				abort()
+			}
+			if ticket.Add(int64(m)) != nil {
+				overBudget("app file: budget exceeded while streaming")
+				abort()
+			}
+			if exp.pace != nil && !exp.pace(m) {
+				abort()
+			}
+			if _, werr := w.Write(buf[:m]); werr != nil {
+				return true // 受け手が切った
+			}
+			total += int64(m)
+		}
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+		if err != nil {
+			abort() // 上流が途中で切れた（点数にしない）
+		}
 	}
 }

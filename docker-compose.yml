@@ -484,8 +484,16 @@ services:
     deploy: *limits-small
     ports:
       - "3001:80"
+    environment:
+      # Aurora-Link のほかの鯖のゲーム・静的サイト（Docs/AuroraLink.md 4.13.9）。起動スクリプトだけが読む
+      AURORA_APPS_ORIGIN: ${AURORA_APPS_ORIGIN:-}
+      AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS: ${AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS:-}
+      AURORA_MAIN_ORIGIN: ${APP_URL:-http://localhost:3001}
+      AURORA_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}
     volumes:
       - ./frontend/nginx.conf:/etc/nginx/nginx.conf:ro
+      # Aurora-Link のアプリのホストの server（nginx.conf が include する。Docs/AuroraLink.md 4.13.9）
+      - ./frontend/nginx/aurora-apps.conf:/etc/nginx/aurora-apps.conf:ro
     depends_on:
       auth-service:
         condition: service_started
@@ -1230,6 +1238,13 @@ services:
       # この鯖の nginx（公開 API を匿名で読む。管理者の確認は利用者のトークンで /api/auth/me）
       AURORA_SITE_URL: http://frontend:80
       AURORA_SITE_HOST: ${AURORA_SITE_HOST:-localhost}
+      # ほかの鯖のゲーム・静的サイト（Docs/AuroraLink.md 4.13）。:8082 は nginx のアプリのホストからだけ。
+      # AURORA_APPS_ORIGIN が空なら機能は無い（:8082 は 404・auth は 403 で答える）
+      AURORA_APPS_LISTEN: ":8082"
+      AURORA_APPS_ORIGIN: ${AURORA_APPS_ORIGIN:-}
+      AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS: ${AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS:-}
+      AURORA_MAIN_ORIGIN: ${APP_URL:-http://localhost:3001}
+      AURORA_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}
       GOMEMLIMIT: 200MiB
       # 起動の直後に自分を Landlock で閉じ込める（どこにも書けない・何も実行できない）
       AURORA_LANDLOCK: ${AURORA_LANDLOCK:-required}

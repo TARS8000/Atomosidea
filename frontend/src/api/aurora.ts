@@ -8,6 +8,8 @@ import axios, { AxiosHeaders } from 'axios';
 // 相手の鯖から来た文字列（名前・題・説明・理由など）は、画面では文字としてだけ表示する（HTML にしない・リンクにしない）。
 // 念のため、ここでも制御文字・書字方向の上書き文字を消し、長さを切ってから画面に渡す。
 // URL は、形を確かめたノード ID・動画 ID からこのサイトの /api/aurora/... だけを組み立てる。
+// ほかの鯖のゲーム・静的サイト（4.13）は、一覧・詳細・サムネイルだけをここで読む。中身（HTML・JavaScript）はこの鯖の画面からは
+// 読まず、core が作った別のサイトの URL（isSafeAppUrl で確かめたもの）を sandbox の iframe・新しいタブで開くだけにする。
 
 // --- 形の確認 ---
 
@@ -18,6 +20,85 @@ export const HLS_PATH_RE = /^(playlist\.m3u8|[0-9]{3,4}p\/(playlist\.m3u8|segmen
 
 export const isNodeId = (v: unknown): v is string => typeof v === 'string' && NODE_ID_RE.test(v);
 export const isVideoId = (v: unknown): v is string => typeof v === 'string' && VIDEO_ID_RE.test(v);
+
+// --- ゲーム・静的サイト（アプリ。Docs/AuroraLink.md 4.13） ---
+
+/** アプリの種類（protocol.AppGame・AppSite）。 */
+export type AuroraAppKind = 'game' | 'site';
+export const APP_ID_RE = /^[a-z0-9]{10}$/;
+export const isAppId = (v: unknown): v is string => typeof v === 'string' && APP_ID_RE.test(v);
+export const isAppKind = (v: unknown): v is AuroraAppKind => v === 'game' || v === 'site';
+/** API のパスの種類（game → games、site → sites）。 */
+export const appKindPath = (kind: AuroraAppKind): 'games' | 'sites' => (kind === 'game' ? 'games' : 'sites');
+
+// アプリのファイルのパスの 1 段（protocol.ParseAppPath と同じ。"." で始まる名前・空の段・%・\・空白・ASCII 以外は書けない）
+const APP_SEGMENT_RE = /^[A-Za-z0-9_@+-][A-Za-z0-9._@+-]*$/;
+
+/**
+ * アプリの入口（entry）の形か（protocol.ValidAppEntry と同じ）：512 バイトまで・16 段まで・1 段 100 バイトまで、
+ * 各段が決まった字だけで ".." を含まず "." で終わらない、最後の段の拡張子が html か htm（圧縮の印 .gz・.br は付かない）。
+ */
+export const isAppEntry = (v: unknown): v is string => {
+  if (typeof v !== 'string' || v.length < 1 || v.length > 512) return false;
+  const segs = v.split('/');
+  if (segs.length > 16) return false;
+  for (const seg of segs) {
+    if (seg.length < 1 || seg.length > 100 || !APP_SEGMENT_RE.test(seg) || seg.includes('..') || seg.endsWith('.')) return false;
+  }
+  const last = segs[segs.length - 1];
+  const dot = last.lastIndexOf('.');
+  if (dot <= 0) return false;
+  const ext = last.slice(dot + 1).toLowerCase();
+  return ext === 'html' || ext === 'htm';
+};
+
+/** アプリのホストの先頭のラベル（<g|s>-<ID>-<ノード ID>。protocol.AppLabel と同じ）。形が違えば空。 */
+export const appLabel = (kind: AuroraAppKind, node: string, id: string): string =>
+  isAppKind(kind) && isNodeId(node) && isAppId(id) ? `${kind === 'game' ? 'g' : 's'}-${id}-${node}` : '';
+
+// DNS のラベル 1 つ（小文字の英数字と "-"。先頭と末尾は "-" でない）
+const DNS_LABEL_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+
+// a と b が同じか、どちらかがもう一方の下か（core の dnsRelated と同じ）
+const dnsRelated = (a: string, b: string): boolean => !!a && !!b && (a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`));
+
+/**
+ * core が作ったアプリの URL（4.13.1・4.13.7）を、iframe・リンクに使ってよいか（Docs/AuroraLink.md 4.13.10）。
+ * - 絶対 URL で、http: か https:、利用者名・パスワード・クエリ・"#" が無く、URL を読み直しても同じ文字列になる（正規の形）。
+ * - ホストの先頭のラベルがちょうどこのアプリの <g|s>-<id>-<node>、残り（配信先のドメイン）は 2 つ以上の DNS のラベルで、
+ *   最後のラベルに英字がある（IP アドレスは不可）。
+ * - この鯖の画面と別のオリジンで、ホストがこの画面のホスト・この鯖の利用者のゲーム・静的サイトのドメインと同じでも、
+ *   その下でも上でもない（同じサイトの名前に相手の HTML を出さない）。
+ * - パスが "/" ＋ 入口（html・htm）。
+ * 通らなければ、画面は iframe もリンクも出さない。
+ */
+export const isSafeAppUrl = (url: unknown, kind: AuroraAppKind, node: string, id: string): boolean => {
+  const label = appLabel(kind, node, id);
+  if (!label || typeof url !== 'string' || url.length > 1200 || /[\s\\]/.test(url)) return false;
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  if (u.username || u.password || u.search || u.hash) return false;
+  // 読み直しても同じ文字列（"/a/../b"・大文字・既定のポートの書き方などで別の URL にならない）
+  if (url !== `${u.origin}${u.pathname}`) return false;
+  const host = u.hostname;
+  if (!host.startsWith(`${label}.`)) return false;
+  const suffix = host.slice(label.length + 1);
+  const labels = suffix.split('.');
+  if (labels.length < 2 || suffix.length > 200 || !labels.every((l) => DNS_LABEL_RE.test(l))) return false;
+  if (!/[a-z]/.test(labels[labels.length - 1])) return false;
+  // この鯖の画面・利用者のゲーム・静的サイトのドメインとは別のサイトにする
+  if (u.origin === window.location.origin) return false;
+  const here = window.location.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (dnsRelated(host, here) || dnsRelated(suffix, here)) return false;
+  const staticDomain = String(import.meta.env.VITE_STATIC_SITE_DOMAIN || '').toLowerCase();
+  if (staticDomain && dnsRelated(suffix, staticDomain)) return false;
+  return isAppEntry(u.pathname.slice(1));
+};
 
 // --- ログインの情報を送らない口（利用者向け） ---
 
@@ -236,6 +317,8 @@ const ERROR_TEXTS: [RegExp, ErrorText][] = [
   [/^edge_unavailable$/i, 'aurora-edge に届きません。コンテナが動いているか確かめてください。'],
   [/^edge_error$|failed$/i, 'aurora-edge で処理に失敗しました。edge のログを確かめてください。'],
   [/^unauthorized$/i, 'ログインし直してください。'],
+  [/^apps not shared$/i, '相手の鯖がゲーム・静的サイトを見せていません。'],
+  [/^app too large$/i, 'このゲーム・静的サイトは大きすぎるので、この鯖では開けません。'],
   [/^(forbidden by peer|not shared|peer not available)$/i, '相手の鯖が見せていません。'],
   [/^forbidden$/i, 'この操作は管理者だけができます。'],
   [/^peer unreachable$/i, '相手の鯖に届きませんでした。'],
@@ -314,13 +397,48 @@ export interface AuroraPublicStatus {
   isolated: boolean;
   name: string;
   peers_online: number;
+  /**
+   * ほかの鯖のゲーム・静的サイト（4.13.7）。configured は AURORA_APPS_ORIGIN があるか、enabled はこの鯖の利用者が今見られるか
+   * （configured・全体が有効・孤立していない・「ほかの鯖のゲーム・静的サイトを見られるようにする」）、peers_online は見られる鯖の数。
+   */
+  apps: { configured: boolean; enabled: boolean; peers_online: number };
 }
 
-/** GET /api/aurora/peers の 1 件。 */
+/** GET /api/aurora/peers の 1 件。videos・apps は、その鯖の動画・ゲームと静的サイトを見てよいか。 */
 export interface AuroraPeerSummary {
   node_id: string;
   name: string;
   online: boolean;
+  videos: boolean;
+  apps: boolean;
+}
+
+/**
+ * 相手の鯖のゲーム・静的サイト（protocol.App ＋ どの鯖のものか ＋ 開く URL）。
+ * url は core が作ったもので、isSafeAppUrl が通ったものだけを入れる（通らなければ空。画面は開かせない）。
+ * width・height（0 は分からない）・scale・offset_x・offset_y はゲームの表示の大きさと位置（サイトでは 0・1・0・0）。
+ */
+export interface AuroraApp {
+  kind: AuroraAppKind;
+  id: string;
+  node_id: string;
+  node_name: string;
+  title: string;
+  description: string;
+  created_at: string;
+  has_thumbnail: boolean;
+  entry: string;
+  url: string;
+  width: number;
+  height: number;
+  scale: number;
+  offset_x: number;
+  offset_y: number;
+}
+
+export interface AuroraAppList {
+  apps: AuroraApp[];
+  errors: AuroraPeerError[];
 }
 
 /** 相手の鯖の動画（protocol.Video ＋ どの鯖のものか）。 */
@@ -345,7 +463,15 @@ export interface AuroraVideoList {
   errors: AuroraPeerError[];
 }
 
-const UNAVAILABLE: AuroraPublicStatus = { installed: false, available: false, enabled: false, isolated: false, name: '', peers_online: 0 };
+const UNAVAILABLE: AuroraPublicStatus = {
+  installed: false,
+  available: false,
+  enabled: false,
+  isolated: false,
+  name: '',
+  peers_online: 0,
+  apps: { configured: false, enabled: false, peers_online: 0 },
+};
 
 const toVideo = (v: unknown, fallbackNode?: string): AuroraVideo | null => {
   const o = obj(v);
@@ -379,6 +505,67 @@ const toVideoList = (data: unknown, fallbackNode?: string): AuroraVideoList => {
     .map((e) => ({ node_id: e.node_id as string, error: cleanText(e.error, 200) }));
   return { videos, errors };
 };
+
+// 数を範囲に収める（範囲の外・数でないものは def。clamp なら端に寄せる）
+const inRange = (v: unknown, min: number, max: number, def: number, clamp = false): number => {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return def;
+  if (v >= min && v <= max) return v;
+  return clamp ? Math.min(max, Math.max(min, v)) : def;
+};
+
+const toApp = (v: unknown, kind: AuroraAppKind, fallbackNode?: string): AuroraApp | null => {
+  const o = obj(v);
+  // 種類は頼んだものと同じ、ID・入口は決まった形（違えば捨てる）
+  if (!isAppId(o.id) || o.kind !== kind || !isAppEntry(o.entry)) return null;
+  const node = isNodeId(o.node_id) ? o.node_id : fallbackNode;
+  if (!isNodeId(node)) return null;
+  const game = kind === 'game';
+  return {
+    kind,
+    id: o.id,
+    node_id: node,
+    node_name: cleanText(o.node_name, MAX_NAME_LEN),
+    title: cleanText(o.title, MAX_TITLE_LEN) || '(無題)',
+    description: cleanText(o.description, MAX_DESC_LEN, true),
+    created_at: cleanText(o.created_at, 64),
+    has_thumbnail: bool(o.has_thumbnail),
+    entry: o.entry,
+    url: typeof o.url === 'string' && isSafeAppUrl(o.url, kind, node, o.id) ? o.url : '',
+    width: game ? Math.floor(inRange(o.width, 1, 8192, 0)) : 0,
+    height: game ? Math.floor(inRange(o.height, 1, 8192, 0)) : 0,
+    scale: game ? inRange(o.scale, 0.1, 10, 1) : 1,
+    offset_x: game ? inRange(o.offset_x, -4096, 4096, 0, true) : 0,
+    offset_y: game ? inRange(o.offset_y, -4096, 4096, 0, true) : 0,
+  };
+};
+
+const toAppList = (data: unknown, kind: AuroraAppKind, fallbackNode?: string): AuroraAppList => {
+  const o = ensureObject(data);
+  const seen = new Set<string>();
+  const apps: AuroraApp[] = [];
+  for (const item of list(o.apps, 2000)) {
+    const a = toApp(item, kind, fallbackNode);
+    if (!a || seen.has(`${a.node_id}/${a.id}`)) continue;
+    seen.add(`${a.node_id}/${a.id}`);
+    apps.push(a);
+  }
+  const errors = list(o.errors, 100)
+    .map((e) => obj(e))
+    .filter((e) => isNodeId(e.node_id))
+    .map((e) => ({ node_id: e.node_id as string, error: cleanText(e.error, 200) }));
+  return { apps, errors };
+};
+
+/** 相手のアプリの API の基点（形が違えば null）。 */
+export const auroraAppPath = (kind: AuroraAppKind, node: string, id: string): string | null =>
+  isAppKind(kind) && isNodeId(node) && isAppId(id) ? `/api/aurora/peers/${node}/${appKindPath(kind)}/${id}` : null;
+
+/** アプリの誤りの文（4.13.10）。 */
+export const auroraAppErrorText = (err: unknown, kind: AuroraAppKind): string =>
+  auroraErrorText(err, kind === 'game' ? 'ゲームを読み込めませんでした。' : '静的サイトを読み込めませんでした。', {
+    403: 'この鯖のゲーム・静的サイトは今は見られません。',
+    404: kind === 'game' ? 'そのゲームは見つからないか、今は遊べません。' : 'その静的サイトは見つからないか、今は見られません。',
+  });
 
 // 検索語を整える（空なら送らない）
 const queryParams = (q: string): Record<string, string> | undefined => {
@@ -450,6 +637,25 @@ const THUMBNAIL_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 // core は 5 MiB を超えるサムネイルを返さない
 const MAX_THUMBNAIL_BYTES = 5 * 1024 * 1024;
 
+/**
+ * サムネイルの画像（Blob）を、ログインの情報を送らない口で読む。決まった画像の種類・大きさでなければ投げる。
+ */
+const fetchThumbnail = async (url: string, signal?: AbortSignal): Promise<Blob> => {
+  const res = await publicHttp.get<Blob>(url, {
+    signal,
+    timeout: 20000,
+    responseType: 'blob',
+    maxContentLength: MAX_THUMBNAIL_BYTES,
+  });
+  const blob = res.data;
+  const ct = String(res.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+  if (!(blob instanceof Blob) || !THUMBNAIL_TYPES.includes(ct) || blob.size === 0 || blob.size > MAX_THUMBNAIL_BYTES) {
+    throw new AuroraUnavailableError();
+  }
+  // Blob の種類は、サーバーが付けた（確かめた）種類にそろえる
+  return blob.type === ct ? blob : new Blob([blob], { type: ct });
+};
+
 export const auroraApi = {
   /** 状態。aurora-core がいない・応答の形が違うときは available=false を返す（投げない）。 */
   status: async (): Promise<AuroraPublicStatus> => {
@@ -464,6 +670,15 @@ export const auroraApi = {
         isolated: bool(d.isolated),
         name: cleanText(d.name, MAX_NAME_LEN),
         peers_online: Math.max(0, Math.floor(num(d.peers_online))),
+        apps: (() => {
+          const a = obj(d.apps);
+          const enabled = bool(a.enabled);
+          return {
+            configured: bool(a.configured),
+            enabled,
+            peers_online: enabled ? Math.max(0, Math.floor(num(a.peers_online))) : 0,
+          };
+        })(),
       };
     } catch (err) {
       if (isCoreMissing(err)) return UNAVAILABLE;
@@ -481,7 +696,14 @@ export const auroraApi = {
       const p = obj(item);
       if (!isNodeId(p.node_id) || seen.has(p.node_id)) continue;
       seen.add(p.node_id);
-      out.push({ node_id: p.node_id, name: cleanText(p.name, MAX_NAME_LEN), online: bool(p.online) });
+      out.push({
+        node_id: p.node_id,
+        name: cleanText(p.name, MAX_NAME_LEN),
+        online: bool(p.online),
+        // 古い core（videos を返さない）の一覧は、動画を見てよい鯖だけだった
+        videos: p.videos !== false,
+        apps: bool(p.apps),
+      });
     }
     return out;
   },
@@ -516,19 +738,45 @@ export const auroraApi = {
   thumbnail: async (node: string, id: string, signal?: AbortSignal): Promise<Blob> => {
     const url = auroraThumbnailUrl(node, id);
     if (!url) throw new Error('bad id');
-    const res = await publicHttp.get<Blob>(url, {
+    return fetchThumbnail(url, signal);
+  },
+
+  // --- ゲーム・静的サイト（4.13.7。status().apps.enabled のときだけ呼ぶ） ---
+
+  /** つながっている鯖すべてのゲーム・静的サイト（新しい順）。使えないときは空。 */
+  apps: async (kind: AuroraAppKind, q: string, signal?: AbortSignal): Promise<AuroraAppList> => {
+    if (!isAppKind(kind)) throw new Error('bad kind');
+    const res = await publicHttp.get(`/api/aurora/${appKindPath(kind)}`, { params: queryParams(q), signal, timeout: 30000 });
+    return toAppList(res.data, kind);
+  },
+
+  /** 1 つの鯖のゲーム・静的サイト。 */
+  peerApps: async (kind: AuroraAppKind, node: string, q: string, signal?: AbortSignal): Promise<AuroraAppList> => {
+    if (!isAppKind(kind)) throw new Error('bad kind');
+    const res = await publicHttp.get(`/api/aurora/peers/${needNode(node)}/${appKindPath(kind)}`, {
+      params: queryParams(q),
       signal,
       timeout: 20000,
-      responseType: 'blob',
-      maxContentLength: MAX_THUMBNAIL_BYTES,
     });
-    const blob = res.data;
-    const ct = String(res.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
-    if (!(blob instanceof Blob) || !THUMBNAIL_TYPES.includes(ct) || blob.size === 0 || blob.size > MAX_THUMBNAIL_BYTES) {
-      throw new AuroraUnavailableError();
-    }
-    // Blob の種類は、サーバーが付けた（確かめた）種類にそろえる
-    return blob.type === ct ? blob : new Blob([blob], { type: ct });
+    return toAppList(res.data, kind, node);
+  },
+
+  /** ゲーム・静的サイト 1 件。 */
+  app: async (kind: AuroraAppKind, node: string, id: string, signal?: AbortSignal): Promise<AuroraApp> => {
+    const base = auroraAppPath(kind, node, id);
+    if (!base) throw new Error('bad id');
+    const res = await publicHttp.get(base, { signal, timeout: 20000 });
+    const a = toApp(ensureObject(res.data), kind, node);
+    // 別のアプリ・別の鯖のアプリが返ってきたら使わない
+    if (!a || a.id !== id || a.node_id !== node) throw new AuroraUnavailableError();
+    return a;
+  },
+
+  /** ゲーム・静的サイトのサムネイル（動画のサムネイルと同じ決まり）。 */
+  appThumbnail: async (kind: AuroraAppKind, node: string, id: string, signal?: AbortSignal): Promise<Blob> => {
+    const base = auroraAppPath(kind, node, id);
+    if (!base) throw new Error('bad id');
+    return fetchThumbnail(`${base}/thumbnail`, signal);
   },
 };
 
@@ -540,6 +788,10 @@ export type AlertPolicy = 'off' | 'warn' | 'auto';
 export interface AuroraSettings {
   enabled: boolean;
   share_enabled: boolean;
+  /** この鯖の利用者が、ほかの鯖のゲーム・静的サイトを見る（全体。4.13.1） */
+  apps_view_enabled: boolean;
+  /** この鯖のゲーム・静的サイトを相手に見せる（全体） */
+  apps_share_enabled: boolean;
   node_name: string;
   alert_policy: AlertPolicy;
   alert_threshold: number;
@@ -568,6 +820,12 @@ export interface AuroraPeerStatus {
   enabled: boolean;
   allow_view: boolean;
   allow_share: boolean;
+  /** この相手のゲーム・静的サイトを見る */
+  allow_apps_view: boolean;
+  /** この相手にこの鯖のゲーム・静的サイトを見せる */
+  allow_apps_share: boolean;
+  /** 相手が最後の心拍・hello で「この鯖にアプリを見せている」と知らせてきたか */
+  remote_apps: boolean;
   quarantined: boolean;
   quarantine_reason: string;
   quarantined_at: number;
@@ -633,6 +891,8 @@ export interface AuroraPeerPatch {
   enabled?: boolean;
   allow_view?: boolean;
   allow_share?: boolean;
+  allow_apps_view?: boolean;
+  allow_apps_share?: boolean;
 }
 
 const toReport = (v: unknown): AuroraReport | null => {
@@ -650,6 +910,8 @@ const toSettings = (v: unknown): AuroraSettings => {
   return {
     enabled: bool(o.enabled),
     share_enabled: bool(o.share_enabled),
+    apps_view_enabled: bool(o.apps_view_enabled),
+    apps_share_enabled: bool(o.apps_share_enabled),
     node_name: cleanText(o.node_name, MAX_NAME_LEN),
     alert_policy: p === 'off' || p === 'warn' || p === 'auto' ? p : 'auto',
     alert_threshold: num(o.alert_threshold, 2),
@@ -667,6 +929,9 @@ const toPeerStatus = (v: unknown): AuroraPeerStatus | null => {
     enabled: bool(o.enabled),
     allow_view: bool(o.allow_view),
     allow_share: bool(o.allow_share),
+    allow_apps_view: bool(o.allow_apps_view),
+    allow_apps_share: bool(o.allow_apps_share),
+    remote_apps: bool(o.remote_apps),
     quarantined: bool(o.quarantined),
     quarantine_reason: cleanText(o.quarantine_reason, MAX_REASON_LEN),
     quarantined_at: num(o.quarantined_at),

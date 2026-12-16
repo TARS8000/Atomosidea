@@ -44,6 +44,16 @@ func (s *Server) PublicHandler() http.Handler {
 	mux.HandleFunc("GET /api/aurora/peers/{node}/videos/{id}/hls/{path...}", func(w http.ResponseWriter, r *http.Request) {
 		s.handleMedia(w, r, true)
 	})
+	// ゲーム・静的サイト（Docs/AuroraLink.md 4.13.7）
+	for _, kind := range []string{protocol.AppGame, protocol.AppSite} {
+		plural := protocol.AppPlural(kind)
+		mux.HandleFunc("GET /api/aurora/"+plural, func(w http.ResponseWriter, r *http.Request) { s.handleAllApps(w, r, kind) })
+		mux.HandleFunc("GET /api/aurora/peers/{node}/"+plural, func(w http.ResponseWriter, r *http.Request) { s.handlePeerApps(w, r, kind) })
+		mux.HandleFunc("GET /api/aurora/peers/{node}/"+plural+"/{id}", func(w http.ResponseWriter, r *http.Request) { s.handlePeerApp(w, r, kind) })
+		mux.HandleFunc("GET /api/aurora/peers/{node}/"+plural+"/{id}/thumbnail", func(w http.ResponseWriter, r *http.Request) {
+			s.handleAppThumbnail(w, r, kind)
+		})
+	}
 	// {path...} があると ServeMux は末尾の / の無い形をリダイレクトするので、404 にしておく
 	mux.HandleFunc("/api/aurora/peers/{node}/videos/{id}/hls", notFound)
 	s.registerAdmin(mux)
@@ -66,22 +76,38 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	st, err := s.status.get(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]bool{"enabled": false, "available": false})
+		writeJSON(w, http.StatusOK, struct {
+			Available bool         `json:"available"`
+			Enabled   bool         `json:"enabled"`
+			Apps      appsStatusJS `json:"apps"`
+		}{Apps: appsStatusJS{Configured: s.apps != nil}})
 		return
 	}
-	online := 0
+	online, appsOnline := 0, 0
 	for _, p := range st.Peers {
 		if p.Online && p.viewable() {
 			online++
 		}
+		if p.Online && s.appsViewable(st, p) {
+			appsOnline++
+		}
 	}
 	writeJSON(w, http.StatusOK, struct {
-		Available   bool   `json:"available"`
-		Enabled     bool   `json:"enabled"`
-		Isolated    bool   `json:"isolated"`
-		Name        string `json:"name"`
-		PeersOnline int    `json:"peers_online"`
-	}{true, st.Settings.Enabled, st.Isolation.Isolated, st.Name, online})
+		Available   bool         `json:"available"`
+		Enabled     bool         `json:"enabled"`
+		Isolated    bool         `json:"isolated"`
+		Name        string       `json:"name"`
+		PeersOnline int          `json:"peers_online"`
+		Apps        appsStatusJS `json:"apps"`
+	}{true, st.Settings.Enabled, st.Isolation.Isolated, st.Name, online,
+		appsStatusJS{Configured: s.apps != nil, Enabled: s.appsEnabled(st), PeersOnline: appsOnline}})
+}
+
+// appsStatusJS は GET /api/aurora/status の apps（4.13.7）。
+type appsStatusJS struct {
+	Configured  bool `json:"configured"`
+	Enabled     bool `json:"enabled"`
+	PeersOnline int  `json:"peers_online"`
 }
 
 type publicPeer struct {
@@ -89,6 +115,9 @@ type publicPeer struct {
 	NodeIDDisplay string `json:"node_id_display"`
 	Name          string `json:"name"`
 	Online        bool   `json:"online"`
+	// Videos はこの相手の動画を見てよいか、Apps はゲーム・静的サイトを見てよいか（4.13.1。オンラインかは問わない）
+	Videos bool `json:"videos"`
+	Apps   bool `json:"apps"`
 }
 
 // GET /api/aurora/peers
@@ -101,10 +130,12 @@ func (s *Server) handlePeers(w http.ResponseWriter, r *http.Request) {
 	}
 	peers := make([]publicPeer, 0, len(st.Peers))
 	for _, p := range st.Peers {
-		if !p.viewable() {
+		videos, apps := p.viewable(), s.appsViewable(st, p)
+		if !videos && !apps {
 			continue
 		}
-		peers = append(peers, publicPeer{p.NodeID, identity.FormatNodeID(p.NodeID), p.Name, p.Online && st.Settings.Enabled && !st.Isolation.Isolated})
+		peers = append(peers, publicPeer{p.NodeID, identity.FormatNodeID(p.NodeID), p.Name,
+			p.Online && st.Settings.Enabled && !st.Isolation.Isolated, videos, apps})
 	}
 	writeJSON(w, http.StatusOK, map[string][]publicPeer{"peers": peers})
 }
@@ -248,46 +279,10 @@ func (s *Server) handleAllVideos(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	type result struct {
-		list *listData // 持っている一覧（応答を書き終えたら返す）
-		err  string
-	}
-	results := make([]result, len(targets))
+	results := s.gatherLists(r.Context(), "", targets, q)
 	// 一覧は応答を書き終えるまで持つ（nodeVideo は一覧の文字列を分け合う）。defer は後に書いたものから動くので、
 	// これは上の release（同時の数の枠）より先に動く
-	defer func() {
-		for i := range results {
-			if results[i].list != nil {
-				s.lists.release(results[i].list)
-			}
-		}
-	}()
-	ctx, cancel := context.WithTimeout(r.Context(), aggregateTimeout)
-	defer cancel()
-	sem := make(chan struct{}, aggregateConcurrency)
-	var wg sync.WaitGroup
-	for i, p := range targets {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			// 帰った（か時間切れの）依頼のために、相手への問い合わせを新しく始めない
-			// （下の select は両方が用意できていればどちらかを選ぶので、先に見る）
-			if ctx.Err() != nil {
-				results[i].err = "timeout"
-				return
-			}
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				results[i].err = "timeout"
-				return
-			}
-			defer func() { <-sem }()
-			d, msg := s.sharedList(ctx, p.NodeID, q)
-			results[i] = result{list: d, err: msg}
-		}()
-	}
-	wg.Wait()
+	defer s.releaseResults(results)
 
 	per := make([][]aggItem, 0, len(targets))
 	for i, p := range targets {
@@ -310,14 +305,68 @@ func (s *Server) handleAllVideos(w http.ResponseWriter, r *http.Request) {
 	writeAggregate(w, fairMerge(per, aggregateMaxVideos), errs)
 }
 
+// listResult は集めた一覧の相手 1 つの結果。
+type listResult struct {
+	list *listData // 持っている一覧（応答を書き終えたら releaseResults で返す）
+	err  string
+}
+
+// gatherLists は相手ごとの一覧を、同時に aggregateConcurrency 本ずつ、全体で aggregateTimeout まで集める
+// （kind は "" ＝動画、protocol.AppGame・protocol.AppSite）。
+func (s *Server) gatherLists(parent context.Context, kind string, targets []edgePeer, q string) []listResult {
+	results := make([]listResult, len(targets))
+	ctx, cancel := context.WithTimeout(parent, aggregateTimeout)
+	defer cancel()
+	sem := make(chan struct{}, aggregateConcurrency)
+	var wg sync.WaitGroup
+	for i, p := range targets {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// 帰った（か時間切れの）依頼のために、相手への問い合わせを新しく始めない
+			// （下の select は両方が用意できていればどちらかを選ぶので、先に見る）
+			if ctx.Err() != nil {
+				results[i].err = "timeout"
+				return
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				results[i].err = "timeout"
+				return
+			}
+			defer func() { <-sem }()
+			d, msg := s.sharedListOf(ctx, kind, p.NodeID, q)
+			results[i] = listResult{list: d, err: msg}
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+// releaseResults は gatherLists の一覧を返す。
+func (s *Server) releaseResults(results []listResult) {
+	for i := range results {
+		if results[i].list != nil {
+			s.lists.release(results[i].list)
+		}
+	}
+}
+
 // writeAggregate は集めた一覧の応答 {"videos":[...],"errors":[...]} を書く。1 件ずつ JSON にして続けて書く
 // （全体を 1 度に json.Marshal すると、伸ばしていく途中の配列と仕上げの写しで、応答の 3 倍近くを一度に使う）。
 // 1 件は aggItemMaxJSON まで（limits.go）。
 func writeAggregate(w http.ResponseWriter, items []aggItem, errs []peerError) {
+	writeAggregateOf(w, "videos", items, func(it *aggItem) any { return &it.v }, errs)
+}
+
+// writeAggregateOf は writeAggregate の一覧の名前（field）と 1 件の値（val）を選べるもの。
+func writeAggregateOf[T any](w http.ResponseWriter, field string, items []T, val func(*T) any, errs []peerError) {
 	parts := make([][]byte, 0, len(items))
-	n := len(`{"videos":[],"errors":}`)
+	head := `{"` + field + `":[`
+	n := len(head) + len(`],"errors":}`)
 	for i := range items {
-		b, err := json.Marshal(&items[i].v)
+		b, err := json.Marshal(val(&items[i]))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal")
 			return
@@ -336,7 +385,7 @@ func writeAggregate(w http.ResponseWriter, items []aggItem, errs []peerError) {
 	n += len(tail)
 	setJSONHeaders(w.Header(), n)
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, `{"videos":[`)
+	_, _ = io.WriteString(w, head)
 	for i, b := range parts {
 		if i > 0 {
 			_, _ = io.WriteString(w, ",")
@@ -369,15 +418,18 @@ func newerItem(a, b aggItem) bool {
 // 選んだものを新しい順に並べる。created_at は相手が書くので、全部をまとめて新しい順に切ると、今の時刻を書いた
 // 相手がほかの相手の動画を一覧から押し出せる。順番に取れば、どの相手も少なくとも max/相手の数（切り捨て）件は
 // 載り、使われなかった分はほかの相手に回る。最後の回で全部は入らないときは、その回の中で新しいものから入れる。
-func fairMerge(per [][]aggItem, max int) []aggItem {
+func fairMerge(per [][]aggItem, max int) []aggItem { return fairMergeBy(per, max, newerItem) }
+
+// fairMergeBy は fairMerge の並べ方（newer）を選べるもの。
+func fairMergeBy[T any](per [][]T, max int, newerItem func(a, b T) bool) []T {
 	total := 0
 	for _, l := range per {
 		sort.SliceStable(l, func(a, b int) bool { return newerItem(l[a], l[b]) })
 		total += len(l)
 	}
-	out := make([]aggItem, 0, min(total, max))
+	out := make([]T, 0, min(total, max))
 	for round := 0; len(out) < max; round++ {
-		var cand []aggItem
+		var cand []T
 		for _, l := range per {
 			if round < len(l) {
 				cand = append(cand, l[round])
@@ -401,6 +453,7 @@ func fairMerge(per [][]aggItem, max int) []aggItem {
 // 中身は書き換えない（分け合う）。
 type listData struct {
 	videos []protocol.Video
+	apps   []protocol.App // ゲーム・静的サイトの一覧のとき（videos は nil）
 	size   int64
 	refs   int // listFlights.mu で守る
 }
@@ -535,15 +588,25 @@ func (c *listFlights) storeLocked(node string, d *listData, msg string) {
 // 全員帰ったら止める。帰った（ctx の終わった）利用者のためには問い合わせを始めない。枠（listBudget）が取れなければ busy。
 // 一覧を返したら、呼んだ側は応答を書き終えてから c.release で返すこと（誤りのときは nil）。
 func (s *Server) sharedList(ctx context.Context, node, q string) (*listData, string) {
+	return s.sharedListOf(ctx, "", node, q)
+}
+
+// sharedListOf は sharedList の種類付き（kind は ""＝動画、protocol.AppGame・protocol.AppSite）。問い合わせと
+// 覚える結果のキーに種類を入れる（動画は前と同じ キー 相手 + "\x00" + ?q=・相手。アプリは先頭に 種類 + "\x00"）。
+func (s *Server) sharedListOf(ctx context.Context, kind, node, q string) (*listData, string) {
 	if err := ctx.Err(); err != nil {
 		_, msg := mapEdgeError(err)
 		return nil, msg
 	}
 	c := s.lists
-	key := node + "\x00" + q
+	cacheKey := node
+	if kind != "" {
+		cacheKey = kind + "\x00" + node
+	}
+	key := cacheKey + "\x00" + q
 	c.mu.Lock()
 	if q == "" {
-		if e := c.cache[node]; e != nil {
+		if e := c.cache[cacheKey]; e != nil {
 			if c.now().Before(e.expires) {
 				if e.list != nil {
 					e.list.refs++ // cache が持っているので、枠は増えない
@@ -551,7 +614,7 @@ func (s *Server) sharedList(ctx context.Context, node, q string) (*listData, str
 				c.mu.Unlock()
 				return e.list, e.msg
 			}
-			c.dropLocked(node, e)
+			c.dropLocked(cacheKey, e)
 		}
 	}
 	f := c.flights[key]
@@ -564,7 +627,7 @@ func (s *Server) sharedList(ctx context.Context, node, q string) (*listData, str
 		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), aggregatePeerTimeout)
 		f = &listFlight{done: make(chan struct{}), cancel: cancel}
 		c.flights[key] = f
-		go s.runListFlight(fctx, f, key, node, q)
+		go s.runListFlight(fctx, f, key, cacheKey, kind, node, q)
 	}
 	f.waiters++
 	c.mu.Unlock()
@@ -595,8 +658,18 @@ func (s *Server) sharedList(ctx context.Context, node, q string) (*listData, str
 
 // runListFlight は問い合わせ 1 本を行い、待っている利用者に返す（?q= なしなら覚える）。始める前に取った
 // listFlightReserve は、終わったら一覧の実際の大きさ（待っている利用者がいれば）に替える。
-func (s *Server) runListFlight(ctx context.Context, f *listFlight, key, node, q string) {
-	vs, release, _, msg := s.fetchList(ctx, node, q)
+func (s *Server) runListFlight(ctx context.Context, f *listFlight, key, cacheKey, kind, node, q string) {
+	var (
+		vs      []protocol.Video
+		as      []protocol.App
+		release func()
+		msg     string
+	)
+	if kind == "" {
+		vs, release, _, msg = s.fetchList(ctx, node, q)
+	} else {
+		as, release, _, msg = s.fetchAppList(ctx, kind, node, q)
+	}
 	if release != nil {
 		release() // 読んだ本文の枠（jsonBuf）。読んだ一覧は listFlightReserve が数えている
 	}
@@ -610,7 +683,11 @@ func (s *Server) runListFlight(ctx context.Context, f *listFlight, key, node, q 
 	}
 	var d *listData
 	if msg == "" && f.waiters > 0 {
-		d = &listData{videos: vs, size: videosBytes(vs), refs: f.waiters}
+		if kind == "" {
+			d = &listData{videos: vs, size: videosBytes(vs), refs: f.waiters}
+		} else {
+			d = &listData{apps: as, size: appsBytes(as), refs: f.waiters}
+		}
 		// size は listFlightReserve を超えない（Clean した一覧の最大。listflights_test の TestListBudgetConstants で確かめる）ので、今返した分で足りる。
 		// 超えるときも枠を超えて持たない
 		if !c.reserveLocked(d.size) {
@@ -620,7 +697,7 @@ func (s *Server) runListFlight(ctx context.Context, f *listFlight, key, node, q 
 	f.list, f.msg = d, msg
 	close(f.done)
 	if q == "" && !f.abandoned && msg != "busy" {
-		c.storeLocked(node, d, msg)
+		c.storeLocked(cacheKey, d, msg)
 	}
 }
 
@@ -714,7 +791,8 @@ func mediaTimeout(route protocol.Route) time.Duration {
 }
 
 // mediaURIRe は nginx が X-Original-URI で渡す配信の URI（相手のノード ID を取り出す）。
-var mediaURIRe = regexp.MustCompile(`^/api/aurora/peers/([a-z2-7]{32})/videos/[a-z0-9]{10}/(hls/|thumbnail$)`)
+// アプリ（ゲーム・静的サイト）のサムネイルも受ける（4.13.7。m[4] が games・sites）。
+var mediaURIRe = regexp.MustCompile(`^/api/aurora/peers/([a-z2-7]{32})/(videos/[a-z0-9]{10}/(hls/|thumbnail$)|(games|sites)/[a-z0-9]{10}/thumbnail$)`)
 
 // GET /api/aurora/media-auth（nginx の auth_request だけが使う。外からは nginx が 404）
 //
@@ -739,7 +817,18 @@ func (s *Server) handleMediaAuth(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
-	if p, ok := st.peer(m[1]); !ok || !p.viewable() {
+	p, ok := st.peer(m[1])
+	if !ok {
+		deny()
+		return
+	}
+	if m[4] != "" {
+		// アプリのサムネイルは「アプリを見る」条件（4.13.1）
+		if !s.appsViewable(st, p) {
+			deny()
+			return
+		}
+	} else if !p.viewable() {
 		deny()
 		return
 	}

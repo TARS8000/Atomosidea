@@ -38,8 +38,11 @@ func upstreamTimeout(k protocol.Kind) time.Duration {
 	switch k {
 	case protocol.KindSegment:
 		return 110 * time.Second
-	case protocol.KindThumbnail:
+	case protocol.KindThumbnail, protocol.KindAppThumbnail:
 		return 30 * time.Second
+	case protocol.KindAppFile:
+		// 相手向けの書き込みの上限（appFileWriteTimeout 300 秒）より少し短く
+		return 290 * time.Second
 	}
 	return 15 * time.Second
 }
@@ -296,12 +299,18 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 	case protocol.KindSignals:
 		n.serveSignals(w, r, peer)
 	default:
-		if !snap.Settings.ShareEnabled || !peer.AllowShare {
+		if route.Kind.IsApp() {
+			// ゲーム・静的サイトは動画の「見せる」とは別の条件（4.13.1）。見せていなければ 403（点数なし）
+			if !n.appsShared(snap, peer) {
+				writeError(w, http.StatusForbidden, "not shared")
+				return
+			}
+		} else if !snap.Settings.ShareEnabled || !peer.AllowShare {
 			writeError(w, http.StatusForbidden, "not shared")
 			return
 		}
 		q := ""
-		if route.Kind == protocol.KindVideoList {
+		if route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList {
 			vals, err := url.ParseQuery(r.URL.RawQuery)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "bad query")
@@ -314,7 +323,7 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail {
+		if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail || route.Kind == protocol.KindAppThumbnail {
 			rel, ok := n.mediaPool.acquire(r.Context(), id, 0)
 			if !ok {
 				// 動画は相手ごとに同時 peerMediaConcurrency 本まで（帯域を 1 つの相手に取らせない）。点数にしない
@@ -323,6 +332,18 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			defer rel()
+		}
+		if route.Kind == protocol.KindAppFile {
+			// アプリのファイルは相手ごとに同時 peerAppConcurrency 本まで（点数にしない）
+			rel, ok := n.appPool.acquire(r.Context(), id, 0)
+			if !ok {
+				w.Header().Set("Retry-After", "2")
+				writeError(w, http.StatusServiceUnavailable, "busy")
+				return
+			}
+			defer rel()
+			// 128 MiB まで流すので、書き込みの時間の上限をこの依頼だけ延ばす
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(appFileWriteTimeout))
 		}
 		n.proxyToCore(w, r, peer, route, q)
 	}
@@ -367,6 +388,7 @@ func (n *Node) serveHello(w http.ResponseWriter, peer store.Peer, snap store.Sta
 		Sharing:  snap.Settings.ShareEnabled && peer.AllowShare,
 		Status:   status,
 		Time:     n.now().Unix(),
+		Apps:     n.appsShared(snap, peer),
 	})
 }
 
@@ -417,7 +439,8 @@ func (n *Node) serveSignals(w http.ResponseWriter, r *http.Request, peer store.P
 // 503 unavailable（中身が外に出せないものなら 404）で返す。相手の edge は 502 を返されても点数にしないが、
 // 正しい鯖の不調を「不正」に見せる応答は返さない。
 func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Peer, route protocol.Route, q string) {
-	buffered := route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist
+	buffered := route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist ||
+		route.Kind == protocol.KindAppList || route.Kind == protocol.KindAppDetail
 	if buffered {
 		rel, ok := n.inBuf.acquire(r.Context(), peer.NodeID, bufWait)
 		if !ok {
@@ -431,7 +454,7 @@ func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Pe
 	defer cancel()
 	u := *n.coreURL
 	u.Path = "/export/v1/" + route.Rest()
-	if route.Kind == protocol.KindVideoList && q != "" {
+	if (route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList) && q != "" {
 		u.RawQuery = "q=" + url.QueryEscape(q)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -476,10 +499,12 @@ func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Pe
 		n.log.Warn("core export response rejected", "kind", route.Kind.String(), "problem", string(kind), "detail", detail)
 	}
 	exp := expect{videoID: route.VideoID}
-	if route.Kind == protocol.KindVideoList {
+	if route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList {
 		exp.maxBytes = coreListMaxBytes // 収まらなければ cleanJSON が後ろの項目を落とす
 	}
-	if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail {
+	if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail ||
+		route.Kind == protocol.KindAppThumbnail || route.Kind == protocol.KindAppFile {
+		// ファイル・サムネイルも動画と同じ AURORA_PEER_MAX_BYTES_PER_SEC の速さを分け合う
 		exp.pace = n.pacerFor(r.Context(), peer.NodeID)
 	}
 	if _, ok := n.relay(w, resp, route, exp, report); !ok {

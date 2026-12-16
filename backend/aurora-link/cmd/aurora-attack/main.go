@@ -15,7 +15,7 @@
 //	            [--method M] [--path P] [--body-size N] [--count N] [--concurrency N]
 //	            [--header "K: V"]... [--wrong-tls-key] [--udp-port P] [--tcp-port P]
 //	            [--dial-timeout D] [--req-timeout D] [--settle D]
-//	serve       --dir D --peer-wg K --peer-ed K --endpoint E [--udp-port P] [--heartbeat D] [--duration D]
+//	serve       --dir D --peer-wg K --peer-ed K --endpoint E [--udp-port P] [--heartbeat D] [--duration D] [--apps]
 //	            [--list-flood N] [--list-delay D]
 //	            登録された悪い相手の鯖になり、細工した応答を返す（serve.go）
 //	tcp-garbage --addr host:port [--send-bytes N] [--frame-len N] [--timeout D]

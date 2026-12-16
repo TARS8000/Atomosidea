@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"aurora-link/internal/apps"
 	"aurora-link/internal/identity"
 	"aurora-link/internal/monitor"
 	"aurora-link/internal/store"
@@ -98,19 +99,22 @@ type Node struct {
 	forceIsolated atomic.Bool // 状態を保存できなくても孤立を続けるための印（閉じる側に倒す）
 
 	// 同時の数・回数（limits.go）
-	inBuf      *slotPool     // 相手から受けた依頼の、本文を溜める取り次ぎ（JSON・再生リスト）
-	outBuf     *slotPool     // 相手へ送る依頼の、本文を溜める取り次ぎ
-	fetchPool  *slotPool     // 内部 API の取り次ぎ（相手ごと・全体）
-	ctrlSem    chan struct{} // 内部 API の管理の依頼
-	outInfl    *slotPool     // 相手ごとの送っている依頼（全体の枠は fetchPool が持つ）
-	outRL      limiter       // 相手ごとの送る回数
-	sigRL      limiter       // 相手ごとの知らせの回数
-	mediaPool  *slotPool     // 相手から受けた動画の依頼（相手ごと）
-	outMedia   *slotPool     // 相手へ送る動画の依頼（相手ごと）
-	clients4in *clientGuard  // 内部 API の接続元
-	connRL     limiter       // トンネルの中の接続の作り方（相手のアドレスごと）
-	conns      sync.Map      // net.Conn → *connTrack（読めない依頼を数える）
-	quarMu     sync.Mutex    // 隔離と解除を順に（解除の直後に古い点数で隔離し直さない）
+	inBuf      *slotPool            // 相手から受けた依頼の、本文を溜める取り次ぎ（JSON・再生リスト）
+	outBuf     *slotPool            // 相手へ送る依頼の、本文を溜める取り次ぎ
+	fetchPool  *slotPool            // 内部 API の取り次ぎ（相手ごと・全体）
+	ctrlSem    chan struct{}        // 内部 API の管理の依頼
+	outInfl    *slotPool            // 相手ごとの送っている依頼（全体の枠は fetchPool が持つ）
+	outRL      *monitor.RateLimiter // 相手ごとの送る回数（アプリのファイルは appRateReserve 回分を残して使う）
+	sigRL      limiter              // 相手ごとの知らせの回数
+	mediaPool  *slotPool            // 相手から受けた動画の依頼（相手ごと）
+	outMedia   *slotPool            // 相手へ送る動画の依頼（相手ごと）
+	appPool    *slotPool            // 相手から受けたアプリのファイルの依頼（相手ごと）
+	outApps    *slotPool            // 相手へ送るアプリのファイルの依頼（相手ごと）
+	budget     *apps.Budget         // 取り込む側の 1 アプリの予算（4.13.5）
+	clients4in *clientGuard         // 内部 API の接続元
+	connRL     limiter              // トンネルの中の接続の作り方（相手のアドレスごと）
+	conns      sync.Map             // net.Conn → *connTrack（読めない依頼を数える）
+	quarMu     sync.Mutex           // 隔離と解除を順に（解除の直後に古い点数で隔離し直さない）
 
 	mu          sync.Mutex
 	rt          map[string]*peerRuntime
@@ -137,8 +141,10 @@ type peerRuntime struct {
 	lastHBRecv    time.Time
 	remoteStatus  string
 	remoteVersion string
-	epIdx         int
-	epSince       time.Time
+	// remoteApps は相手が最後の心拍・hello で「この鯖にアプリを見せている」と知らせてきたか（4.13.1。メモリだけ）
+	remoteApps bool
+	epIdx      int
+	epSince    time.Time
 }
 
 // reportedUs は「この鯖を隔離した」と知らせてきた相手の知らせ。
@@ -204,6 +210,9 @@ func newNode(ctx context.Context, o nodeOptions) (*Node, error) {
 		sigRL:       o.SignalLimiter,
 		mediaPool:   newSlotPool(maxInternalInflight, peerMediaConcurrency),
 		outMedia:    newSlotPool(maxInternalInflight, outMediaInflight),
+		appPool:     newSlotPool(maxInternalInflight, peerAppConcurrency),
+		outApps:     newSlotPool(maxInternalInflight, outAppsInflight),
+		budget:      apps.NewBudget(apps.BudgetOptions{Now: now}),
 		clients4in:  newClientGuard(o.Config.InternalClients),
 		connRL:      monitor.NewRateLimiter(connRate, connBurst),
 		rt:          map[string]*peerRuntime{},
@@ -436,6 +445,38 @@ func (n *Node) peerActive(p store.Peer) bool {
 	return !q
 }
 
+// appsShared は相手 p にこの鯖のゲーム・静的サイトを見せるか（4.13.1）：全体が有効・孤立していない・相手が有効で未隔離・
+// 全体の「見せる」（apps_share_enabled）・その相手の「アプリを見せる」（allow_apps_share）。
+func (n *Node) appsShared(snap store.State, p store.Peer) bool {
+	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(p) &&
+		snap.Settings.AppsShareEnabled && p.AllowAppsShare
+}
+
+// appsViewable はこの鯖の利用者が相手 p のゲーム・静的サイトを見てよいか（edge の側の条件。4.13.1）：全体が有効・
+// 孤立していない・相手が有効で未隔離・全体の「見る」（apps_view_enabled）・その相手の「アプリを見る」（allow_apps_view）・
+// 相手が見せていると知らせてきた（remote_apps）。AURORA_APPS_ORIGIN があることは core が見る。
+func (n *Node) appsViewable(snap store.State, p store.Peer) bool {
+	if !snap.Settings.Enabled || n.isIsolated(snap) || !n.peerActive(p) || !snap.Settings.AppsViewEnabled || !p.AllowAppsView {
+		return false
+	}
+	return n.remoteApps(p.NodeID)
+}
+
+// remoteApps は相手が最後に「この鯖にアプリを見せている」と知らせてきたか。
+func (n *Node) remoteApps(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteApps
+}
+
+// setRemoteApps は相手の remote_apps を置き換える（心拍・hello を受けたとき、隔離・無効にしたとき）。
+func (n *Node) setRemoteApps(nodeID string, v bool) {
+	n.mu.Lock()
+	n.rtLocked(nodeID).remoteApps = v
+	n.mu.Unlock()
+}
+
 func (n *Node) peerQuarantined(p store.Peer) bool {
 	if p.Quarantined {
 		return true
@@ -541,9 +582,10 @@ func (n *Node) forgetPeer(nodeID string) {
 	delete(n.downAt, nodeID)
 	delete(n.pacers, nodeID)
 	n.mu.Unlock()
-	for _, p := range []*slotPool{n.inBuf, n.outBuf, n.fetchPool, n.outInfl, n.mediaPool, n.outMedia} {
+	for _, p := range []*slotPool{n.inBuf, n.outBuf, n.fetchPool, n.outInfl, n.mediaPool, n.outMedia, n.appPool, n.outApps} {
 		p.forget(nodeID)
 	}
+	n.budget.ForgetPrefix(nodeID + "/")
 	for _, l := range []limiter{n.outRL, n.sigRL} {
 		if f, ok := l.(interface{ Forget(string) }); ok {
 			f.Forget(nodeID)
