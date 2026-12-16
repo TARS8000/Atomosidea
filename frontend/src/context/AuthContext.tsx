@@ -2,7 +2,7 @@ import { createContext, useState, useContext, useEffect, useRef, ReactNode, useC
 import { Alert, Snackbar } from '@mui/material';
 import { jwtDecode } from 'jwt-decode';
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from '../next/router';
 import {
   MUST_CHANGE_EVENT,
   SESSION_EXPIRED_EVENT,
@@ -373,7 +373,6 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 };
 
 // 認証コンテキストを取得するフック。AuthProvider の外で呼ぶと例外を投げる。
-// eslint-disable-next-line react-refresh/only-export-components
 export const useAuth = () => {
   const context = useContext(AuthContext);
   if (context === undefined) {

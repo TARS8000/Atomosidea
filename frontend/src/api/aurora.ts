@@ -95,7 +95,7 @@ export const isSafeAppUrl = (url: unknown, kind: AuroraAppKind, node: string, id
   if (u.origin === window.location.origin) return false;
   const here = window.location.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (dnsRelated(host, here) || dnsRelated(suffix, here)) return false;
-  const staticDomain = String(import.meta.env.VITE_STATIC_SITE_DOMAIN || '').toLowerCase();
+  const staticDomain = String(process.env.NEXT_PUBLIC_STATIC_SITE_DOMAIN || '').toLowerCase();
   if (staticDomain && dnsRelated(suffix, staticDomain)) return false;
   return isAppEntry(u.pathname.slice(1));
 };

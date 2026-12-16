@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link as RouterLink } from 'react-router-dom';
+import { Link as RouterLink } from '../next/router';
 import { Box, Card, CardContent, CardMedia, Stack, Typography } from '@mui/material';
 import HubIcon from '@mui/icons-material/Hub';
 import VideocamIcon from '@mui/icons-material/Videocam';

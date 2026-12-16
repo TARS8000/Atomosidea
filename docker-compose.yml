@@ -473,12 +473,50 @@ services:
   # ==========================================
   # Application Services & Microservices
   # ==========================================
-  frontend:
+  # 画面（Next.js のサーバー）。外へのポートは無く、前に立つ frontend（nginx）からだけ届く（frontend-web-net）。
+  # 本文はブラウザで描き、サーバーが作るのは <head>（OGP）だけ。OGP のために公開 API を nginx 経由で匿名で読む
+  frontend-web:
     build:
       context: ./frontend
+      target: web
       args:
         CACHE_BUSTER: ${CACHE_BUSTER}
         VITE_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN}
+    container_name: atmosidea-frontend-web
+    restart: always
+    read_only: true
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ipc: none
+    # Next.js が書くのはキャッシュ（.next/cache）だけ。メモリの上の一時領域にする
+    tmpfs:
+      - /app/.next/cache:size=64m,uid=1000,gid=1000,mode=0700
+      - /tmp:size=16m,mode=1777
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 384m
+          pids: 128
+    environment:
+      # og:url・og:image を絶対 URL にする元
+      APP_URL: ${APP_URL:-http://localhost:3001}
+      # OGP のために公開 API を読む先（この鯖の nginx。匿名で読む）
+      OGP_API_ORIGIN: http://frontend:80
+      NODE_OPTIONS: --max-old-space-size=256
+    networks:
+      # nginx（frontend）とだけ。internal なので外へは出られない
+      - frontend-web-net
+
+  frontend:
+    build:
+      context: ./frontend
+      target: nginx
+      args:
+        CACHE_BUSTER: ${CACHE_BUSTER}
     container_name: atmosidea-frontend
     restart: always
     deploy: *limits-small
@@ -514,10 +552,15 @@ services:
         condition: service_started
       minio:
         condition: service_healthy
+      # nginx.conf の upstream frontend_web（画面の Next.js）
+      frontend-web:
+        condition: service_started
     networks:
       - atmosidea-network
       # Aurora-Link：aurora-core とだけ（/api/aurora/ の転送先。core が公開 API を読む先）
       - aurora-site
+      # 画面の Next.js（frontend-web）とだけ
+      - frontend-web-net
 
   auth-service:
     build:
@@ -1310,6 +1353,11 @@ networks:
   aurora-site:
     driver: bridge
     name: aurora-site
+    internal: true
+  # 画面の Next.js（frontend-web）と nginx（frontend）だけ。frontend-web は外へ出られず、ほかのサービスにも届かない
+  frontend-web-net:
+    driver: bridge
+    name: frontend-web-net
     internal: true
 
 volumes:

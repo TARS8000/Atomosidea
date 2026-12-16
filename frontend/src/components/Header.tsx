@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { AppBar, Toolbar, Typography, Button, Box, Avatar, Menu, MenuItem, ListItemText, useTheme } from '@mui/material';
-import { Link as RouterLink, useNavigate } from 'react-router-dom';
+import { Link as RouterLink, useNavigate } from '../next/router';
 import { useAuth } from '../context/AuthContext';
 import UploadIcon from '@mui/icons-material/Upload';
 import GroupIcon from '@mui/icons-material/Group';
