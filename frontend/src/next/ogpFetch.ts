@@ -1,17 +1,16 @@
 /**
  * 作品ページ（動画・ゲーム・静的サイト）の OGP に使う作品の情報を、公開 API から読む。サーバー（Next.js）だけで使う。
  *
- * - 読む先は環境変数 OGP_API_ORIGIN（この鯖の nginx。例 http://frontend:80）だけ。ほかへは依頼しない（SSRF にしない）。
+ * - 読む先は環境変数 OGP_API_ORIGIN（この鯖の nginx の OGP 用の口。例 http://frontend:8081）だけ。ほかへは依頼しない（SSRF にしない）。
  *   URL の ID は種類ごとの形（10 文字の英小文字・数字）を確かめ、encodeURIComponent してから入れる。リダイレクトはたどらない。
  * - 匿名で読む（Authorization も Cookie も付けない）。backend の詳細 API は匿名には
  *   status = 'public' のもの（チーム限定は can_view のとき）だけを返し、ほかは 404（ゲームのチーム限定は 403）。
- *   さらにここでは、status が 'public' で team_id が空（全体公開）のものだけを使う。公開チームの作品は匿名でも読めるが、
- *   一覧（GET /api/videos など）にも出さない扱いなので、OGP にも出さない。
+ *   さらにここでは、status が 'public' のものだけを使う。チームの作品は、匿名で読めたとき（公開チーム）だけ OGP を出す
+ *   （非公開チームの作品は匿名では 404 になるので、ここまで来ない。2026-12-17 にオーナーが「出す」と決めた）。
  * - 読めない・形が違う・遅い（1 秒）・大きすぎる（256 KiB）ときは null を返す（呼ぶ側はサイト全体の既定に任せる）。
  * - 同じ作品への依頼が続いても API を叩きすぎないよう、結果をメモリに覚える。はっきりした結果（公開の作品・200 だが公開でない・
  *   404・403）は 60 秒、一時的な失敗（429・5xx・時間切れ・つながらない）は 5 秒だけ。一時的な失敗を長く覚えると、
- *   存在しない ID を大量に送って API の回数制限（nginx の req_api。OGP の読み込みはすべて frontend-web の 1 つの IP から出る）に
- *   当てるだけで、本物の作品の OGP を消し続けられるため。
+ *   本物の作品の OGP が長く消えたままになるため（OGP 用の口には nginx の回数制限をかけていない。量はここで抑える）。
  * - HTML は generateMetadata が終わるまで返らないので、API が遅い・止まっているときに Node の接続を握り続けないよう、
  *   読み込み中は同時に 8 本まで（超えたら読まずに null）、一時的な失敗が 5 回続いたら 15 秒は読まずに null にする。
  */
@@ -131,14 +130,13 @@ const readLimited = async (res: Response): Promise<string | null> => {
   return new TextDecoder('utf-8', { fatal: true }).decode(buf);
 };
 
-/** 応答の JSON から、全体公開の作品だけを取り出す。形が違えば null。 */
+/** 応答の JSON から、公開の作品だけを取り出す。形が違えば null。 */
 const toPublicWork = (kind: WorkKind, id: string, data: unknown): PublicWork | null => {
   if (typeof data !== 'object' || data === null || Array.isArray(data)) return null;
   const o = data as Record<string, unknown>;
-  // 聞いた作品の応答か・公開か・全体公開（チーム限定でない）か
+  // 聞いた作品の応答か・公開か（チームの作品は、匿名で読めた＝公開チームのものだけがここへ来る）
   if (o.id !== id) return null;
   if (o.status !== 'public') return null;
-  if (o.team_id !== undefined && o.team_id !== null && o.team_id !== '') return null;
   if (typeof o.title !== 'string') return null;
   const description = typeof o.description === 'string' ? o.description : '';
   const thumb = o[KINDS[kind].thumbField];
@@ -216,7 +214,7 @@ interface CacheEntry {
 const cache = new Map<string, CacheEntry>();
 
 /**
- * 全体公開の作品の情報を返す。ID の形が違う・公開でない・読めないときは null。
+ * 公開の作品の情報を返す。ID の形が違う・公開でない・読めないときは null。
  * 結果は 60 秒（一時的な失敗は 5 秒）覚える（null も覚える。存在しない ID を続けて送られても API を叩きすぎない）。
  */
 export const fetchPublicWork = (kind: WorkKind, id: unknown): Promise<PublicWork | null> => {
@@ -248,7 +246,7 @@ export const fetchPublicWork = (kind: WorkKind, id: unknown): Promise<PublicWork
 };
 
 /**
- * 作品ページの page.tsx の generateMetadata から呼ぶ。全体公開の作品なら作品の OGP を返し、
+ * 作品ページの page.tsx の generateMetadata から呼ぶ。公開の作品なら作品の OGP を返し、
  * そうでなければ {}（layout のサイト全体の既定 siteMetadata のまま）を返す。
  */
 export const workPageMetadata = async (kind: WorkKind, id: unknown): Promise<Metadata> => {

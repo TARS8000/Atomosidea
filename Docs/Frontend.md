@@ -50,16 +50,17 @@ Next.js の公式の「Vite からの移行」と同じ形にしてある：
 `app/[[...slug]]/page.tsx` の `generateMetadata` が、`/videos/<id>`・`/games/<id>`・`/static-sites/<id>`（種類の部分は大文字・小文字を区別しない）
 だけ作品の OGP を作る（中身は `src/next/ogpFetch.ts`・`src/next/ogp.ts`）。`<title>` は変えない（タブは今までどおり `Atmosidea`）。
 
-- 読む先は環境変数 `OGP_API_ORIGIN`（この鯖の nginx、`http://frontend:80`）の詳細 API（`GET /api/videos/:id`・`/api/games/:id`・
+- 読む先は環境変数 `OGP_API_ORIGIN`（この鯖の nginx の OGP 用の口、`http://frontend:8081`。compose で公開していない）の詳細 API（`GET /api/videos/:id`・`/api/games/:id`・
   `/api/static-sites/:id`）だけで、**匿名で**読む（Authorization・Cookie なし、リダイレクトはたどらない、1 秒で打ち切り、256 KiB まで）。
-- 使うのは `status = 'public'` で `team_id` が空（全体公開）のものだけ。公開チームの作品は匿名でも読めるが、一覧に出さない扱いに合わせて出さない。
-  限定公開・非公開・読めない・形が違うときは、サイト全体の既定（`og:title` = `Atmosidea`）。
+- 使うのは `status = 'public'` のものだけ。チームの作品は、匿名で読める公開チームのものだけ出す（非公開チームの作品は匿名では 404・403 に
+  なるので出ない。2026-12-17 にオーナーが決めた）。限定公開・非公開・読めない・形が違うときは、サイト全体の既定（`og:title` = `Atmosidea`）。
 - ID は `[a-z0-9]{10}` に合うときだけ API を読む。結果は 500 件までメモリに覚える：はっきりした結果（公開・公開でない・404・403）は 60 秒
   （公開した直後の 60 秒は既定のことがある）、一時的な失敗（429・5xx・時間切れ）は 5 秒。
 - HTML は `generateMetadata` が終わるまで返らないので、API が遅い・止まっているときのために、読み込み中は同時に 8 本まで
   （超えたら読まずに既定）、一時的な失敗が 5 回続いたら 15 秒は読まずに既定にする（作品の OGP が出ないだけで、画面は変わらない）。
-- OGP の読み込みは frontend-web の 1 つの IP から nginx を通るので、`req_api` の枠（30r/s）を利用者と分け合う。枠が埋まっているあいだ
-  （と、その後 5 秒）は作品の OGP が既定になる。
+- OGP 用の口（nginx の `listen 8081`）は 3 種類の詳細 API の GET だけを通し、回数制限をかけない（利用者向けの `/api/` の `req_api` だと、
+  OGP の読み込みはすべて frontend-web の 1 つの IP から出るので、作品のページを大量に開かれると枠が埋まり、本物の作品の OGP まで出なくなる）。
+  量は上の同時 8 本・1 秒・覚える・休む、で抑える。
 - 作品のページを開いてから画面の中で移っても、`<head>` の OGP は最初の文書のまま（クローラーは最初の文書しか見ないので害は無い）。
 - `og:url`・`og:image` は `APP_URL` を元にした絶対 URL。画像はサムネイル（`/videos/thumbnails/<id>` など）。
 - 実際に SNS でプレビューが出るのは、外から届くようになってから（今の VM は Tailscale からしか届かない）。

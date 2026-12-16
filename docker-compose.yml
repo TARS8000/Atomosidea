@@ -504,8 +504,8 @@ services:
     environment:
       # og:url・og:image を絶対 URL にする元
       APP_URL: ${APP_URL:-http://localhost:3001}
-      # OGP のために公開 API を読む先（この鯖の nginx。匿名で読む）
-      OGP_API_ORIGIN: http://frontend:80
+      # OGP のために公開 API を読む先（この鯖の nginx の OGP 用の口 8081。公開していない。匿名で読む）
+      OGP_API_ORIGIN: http://frontend:8081
       NODE_OPTIONS: --max-old-space-size=256
     # Node のエラーの記録（呼び出し履歴つき）でディスクを埋めさせない
     logging:
