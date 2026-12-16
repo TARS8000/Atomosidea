@@ -46,7 +46,7 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を、**�
 | 目標 | 手段 |
 |---|---|
 | ポートは Atomosidea 同士だけ | WireGuard は鍵を知らない相手のパケットに一切答えない（UDP はスキャンしても閉じて見える）。TCP は接続してから 10 秒のあいだに正しいハンドシェイクが通らなければ、何も返さずに切る（それまでに device へ渡すのは 16 件までで、WireGuard の形でないフレームはその場で切る。未認証の接続の枠が埋まれば古いものから追い出すので、鍵を知らない相手は CPU も接続の枠も奪えない）。外した・隔離した相手の TCP の接続はすぐ切る。登録した相手の公開鍵だけが通る。さらにトンネルの中で mTLS（相手の Ed25519 鍵のピン留め、トンネルのアドレスと鍵の両方が一致すること） |
-| 他鯖の動画を見られる | `/aurora`（一覧）・`/aurora/<ノード>/videos/<ID>`（再生、HLS） |
+| 他鯖の動画を見られる | `/aurora`（一覧）・`/aurora/<ノード>/videos/<ID>`（再生、HLS）・トップページの「ほかの鯖の動画」 |
 | 接続は設定で自由に切り替え | 全体の ON/OFF（OFF でポートも閉じる）、共有の ON/OFF、相手ごとに「つなぐ」「見る」「見せる」 |
 | 感染したら切って孤立化 | 管理者のボタン・`docker exec <edge> /aurora-edge isolate`・トリップワイヤー（内部 API の鍵の誤りが続く、core から決まりにない依頼が来る）。孤立化の前に全員へ `isolating` を送り、受けた側は自動でその鯖を隔離する。解除は解除コード（edge のログ・`status`）か `docker exec <edge> /aurora-edge release` |
 | 他鯖も常に相互監視 | 依頼の検査（決まりにないパス・メソッド・`..`・回数・大きさ）と応答の検査（JSON の形・再生リストの形・TS の同期バイト・画像の種類・大きさ）を点数にし、しきい値で自動隔離。心拍（既定 30 秒ごと）で「最近隔離した相手」を知らせ合い、別々の鯖がしきい値（既定 2）以上同じ相手を知らせたら自分でも隔離（方針 `auto`、既定） |
@@ -626,6 +626,9 @@ location ^~ /api/aurora/ {
     interceptor がトークンを付ける）を使う。
   `/api/aurora/status` が JSON でない・502 なら「この鯖では使われていない」、`available: false` なら「edge に届かない」。
 - `/aurora`（`AuroraPage.tsx`）：状態の帯（無効・孤立中・オンラインの鯖の数）、鯖の絞り込み、検索、動画カード（サムネイル・題・鯖の名前）。
+- トップページ（`HomePage.tsx` の「すべて」「動画」のタブ）：`AuroraHomeSection.tsx` が「ほかの鯖の動画」を新しい順に 8 本まで出す
+  （トップページの検索語でほかの鯖も探す、続きは「すべて見る」で `/aurora`）。Aurora-Link が無い・止まっている・孤立中・
+  つながっている鯖が無いときは何も出さない。読めない（混雑の 503 など）ときは一言だけ出す。カードは `AuroraVideoCard.tsx` を `/aurora` と共有する。
   サムネイルは `<img src>` にしない（Cookie が付く）：見えそうになったら `publicHttp` で読み、JPEG・PNG・WebP・GIF の 5 MiB までだけを
   blob: の URL で出し、使い終わったら解放する（サイトの CSP は `img-src blob:` を許している）。
 - `/aurora/:node/videos/:id`（`AuroraVideoPage.tsx`）：hls.js の再生（fetch のローダー。`auroraHlsFetchSetup` が URL の形を確かめ、

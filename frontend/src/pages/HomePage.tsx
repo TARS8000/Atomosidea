@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import VideocamIcon from '@mui/icons-material/Videocam';
 import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';
+import AuroraHomeSection from '../components/AuroraHomeSection';
 
 // 一覧に表示するコンテンツ 1 件（動画・ゲーム・静的サイトを共通の形にそろえたもの）。
 interface Content {
@@ -189,6 +190,8 @@ const HomePage = () => {
             {tabIndex === 3 && renderContentGrid(staticSites)}
           </>
         )}
+        {/* Aurora-Link でつながっている鯖の動画（「すべて」と「動画」のタブだけ。使われていなければ何も出ない） */}
+        {(tabIndex === 0 || tabIndex === 1) && <AuroraHomeSection query={debouncedSearchTerm} />}
       </Box>
     </Container>
   );
