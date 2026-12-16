@@ -78,7 +78,7 @@
 
 | 分類 | 技術 | 用途 |
 |---|---|---|
-| フロントエンド | React, Vite, TypeScript | SPA |
+| フロントエンド | Next.js 16（App Router）, React 19, TypeScript | 本文はブラウザで描く（旧 SPA と同じ）。サーバーは `<head>`・OGP だけ。[Docs/Frontend.md](Docs/Frontend.md) |
 | | MUI (`@mui/material`, `@mui/icons-material`) | UI コンポーネント |
 | | Axios | HTTP。`AuthContext.tsx` のインターセプターが `Authorization` を付与 |
 | | React Router DOM | ルーティング |
@@ -178,7 +178,8 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 
 | サービス | コンテナ名 | 内部ポート | 実装（`main.go` の場所） | 責務 |
 |---|---|---|---|---|
-| `frontend` | atmosidea-frontend | 80（ホスト 3001） | `frontend/`（`nginx.conf` はイメージの `/etc/nginx/nginx.conf` にコピーされ、compose が同じパスに読み取り専用でマウントして上書きする） | React 配信、API ゲートウェイ、MinIO へのプロキシ |
+| `frontend` | atmosidea-frontend | 80（ホスト 3001） | `frontend/`（Dockerfile の target `nginx`。`nginx.conf` はイメージの `/etc/nginx/nginx.conf` にコピーされ、compose が同じパスに読み取り専用でマウントして上書きする） | 入口。画面は frontend-web へ中継、API ゲートウェイ、MinIO へのプロキシ |
+| `frontend-web` | atmosidea-frontend-web | 3000（公開しない） | `frontend/`（Dockerfile の target `web`、Next.js の standalone） | 画面（Next.js）。`frontend-web-net`（internal）だけ |
 | `auth-service` | atmosidea-auth-service | 8080 | `backend/auth/auth-worker/` | 登録・ログイン・Google OAuth・JWT とセッション（更新用 Cookie）・二段階認証・パスワード変更・仮パスワード・ログアウト・アカウント削除（[`Docs/Auth.md`](Docs/Auth.md)） |
 | `profile-service` | atmosidea-profile-service | 8084 | `backend/profile-service/profile-worker/` | プロフィール CRUD、画像のスキャン依頼、`sfsp:completed:profile` の処理 |
 | `mypage-service` | atmosidea-mypage-service | 8083 | `backend/profile-service/mypage-worker/` | 自分の投稿一覧 |
@@ -773,7 +774,7 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 
 | location | 転送先 | 備考 |
 |---|---|---|
-| `/` | `/usr/share/nginx/html`（`try_files ... /index.html`） | SPA |
+| `/` | `frontend-web:3000`（Next.js） | 画面。GET/HEAD だけ、`Next-Action` は 404、回数制限 `req_page`。`^~ /_next/static/` は nginx でキャッシュ |
 | `^~ /api/profile/internal/`、`~ ^/api/.*/internal(/｜$)` | `return 404` | 内部 API を外部に出さない（表の都合で全角の `｜` と表記。実際の `nginx.conf` では半角のパイプ記号） |
 | `/api/auth`, `/api/profile`, `/api/my`, `/api/games`, `/api/static-sites`, `/api/teams` | 各サービス | プレフィックス一致 |
 | `/api/videos/upload` | video-upload-api | タイムアウト 300 秒、`client_max_body_size 1100m`、`proxy_request_buffering off` |

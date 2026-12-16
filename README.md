@@ -239,13 +239,14 @@ graph LR
 | `aurora-edge-net` | aurora-edge のみ（Aurora-Link を使うときだけ） | ほかの鯖とのトンネル。ほかの Atomosidea のサービスはつながない |
 | `aurora-internal`（`internal: true`） | aurora-edge、aurora-core のみ（同上） | edge と core の間だけの通信 |
 | `aurora-site`（`internal: true`） | frontend、aurora-core のみ（同上） | core が nginx の公開 API を読み、nginx が `/api/aurora/` を core に送る。core はこれと `aurora-internal` だけなので外へは出られない |
+| `frontend-web-net`（`internal: true`） | frontend、frontend-web のみ | nginx が画面の依頼を Next.js へ送り、Next.js が OGP のために nginx の公開 API を匿名で読む。frontend-web はこれだけなので外へもほかのサービスへも届かない |
 
 `internal: true` のネットワークは外部に出られません。ネットワーク定義を変えた後は `docker compose down` → `up -d` で作り直してください（そのままだと「network needs to be recreated」で失敗します）。
 ### 技術スタック
 
 | 分類 | 技術 |
 |---|---|
-| フロントエンド | React、Vite、TypeScript、MUI、Axios、React Router、hls.js、jwt-decode、react-image-crop |
+| フロントエンド | Next.js 16（App Router）、React 19、TypeScript、MUI、Axios、hls.js、jwt-decode、react-image-crop（[Docs/Frontend.md](Docs/Frontend.md)） |
 | バックエンド | Go 1.27、Gin（監視サービスは gorilla/mux）、pgx/v5、minio-go/v7、go-redis/v8、golang-jwt/v5 |
 | データ | PostgreSQL 16、Redis 7、MinIO（S3 互換） |
 | セキュリティ | ClamAV、YARA（Docker サンドボックスで実行） |
@@ -258,7 +259,8 @@ graph LR
 
 | サービス | ポート（内部） | 役割 | 実装 |
 |---|---|---|---|
-| `frontend` | 80（ホスト 3001） | React の配信と API ゲートウェイ（Nginx） | `frontend/` |
+| `frontend` | 80（ホスト 3001） | 入口の Nginx（画面は frontend-web へ中継、API ゲートウェイ） | `frontend/`（`Dockerfile` の target `nginx`） |
+| `frontend-web` | 3000（公開しない） | 画面（Next.js のサーバー。本文はブラウザで描き、サーバーは `<head>`・OGP だけ作る） | `frontend/`（`Dockerfile` の target `web`） |
 | `auth-service` | 8080 | 登録・ログイン、Google OAuth（ワンタイムコードの交換）、JWT とセッション（更新用 Cookie）、二段階認証、パスワード変更、ログアウト、アカウント削除 | `backend/auth/auth-worker/` |
 | `profile-service` | 8084 | プロフィール管理、アイコン・背景画像のスキャン依頼と反映 | `backend/profile-service/profile-worker/` |
 | `mypage-service` | 8083 | 自分の投稿一覧 | `backend/profile-service/mypage-worker/` |

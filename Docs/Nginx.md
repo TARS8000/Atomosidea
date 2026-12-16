@@ -22,7 +22,7 @@
 
 Nginxは`frontend`コンテナ内に組み込まれ、すべてのHTTPリクエストを受け付ける唯一のエントリポイントです。主な役割は次の2つです。
 
-- **静的コンテンツの配信:** `/` などのAPI以外のパスには、ビルド済みのReactアプリ（`index.html`）を返します。
+- **画面の中継:** `/` などのAPI以外のパスは、画面の Next.js（`frontend-web:3000`、[Frontend.md](Frontend.md)）へ中継します。GET/HEAD だけを通し（Server Actions は使わない）、`Next-Action` ヘッダーは 404、`x-middleware-subrequest` は消して渡します。`/_next/static/`（ハッシュ付きの JS・CSS）は nginx でキャッシュします。
 - **動的コンテンツの振り分け:** `/api/...` へのリクエストを、パスに応じて適切なバックエンドサービスにプロキシします。
 
 また、MinIOストレージに保存された動画（HLS）、サムネイル、プロフィール画像も直接配信します。ゲームと静的サイトの本体は、アプリとは別オリジンのサブドメイン用 Server Block から配信します（メインオリジンでは配信しません）。
@@ -43,9 +43,10 @@ NginxはDocker Composeにより`frontend`サービスとして定義され、`ht
 
 ### ビルドフロー（`frontend/Dockerfile`）
 
-1. **ビルドステージ:** `node:24.22.3-alpine` で `npm ci --legacy-peer-deps`（`package-lock.json` どおりに依存を入れる）→ `npm run build` を実行し、`dist` を生成。`VITE_STATIC_SITE_DOMAIN` などのビルド引数を取り込みます。
-2. **プロダクションステージ:** `nginx:stable-alpine` にビルド成果物を `/usr/share/nginx/html` へ、`nginx.conf` を `/etc/nginx/nginx.conf` へコピーします。
-3. コンテナ起動時は `nginx -g "daemon off;"` でフォアグラウンド起動します。
+1. **ビルドステージ:** `node:24.22.3-alpine` で `npm ci --legacy-peer-deps`（`package-lock.json` どおりに依存を入れる）→ `npm run build`（`next build`、standalone）。ビルド引数 `VITE_STATIC_SITE_DOMAIN`（名前は Vite のころのまま）を `NEXT_PUBLIC_STATIC_SITE_DOMAIN` として取り込みます。
+2. **target `web`（サービス `frontend-web`）:** `node:24.22.3-alpine` に `.next/standalone` と `.next/static` を置き、利用者 `node` で `node server.js`（:3000）。
+3. **target `nginx`（サービス `frontend`、既定の target）:** `nginx:1.30.8-alpine` に `nginx.conf`・Aurora のアプリのホストの設定と起動スクリプトをコピーします（画面のファイルは持たない）。
+4. コンテナ起動時は `nginx -g "daemon off;"` でフォアグラウンド起動します。
 
 > **補足:** `Dockerfile` がイメージにコピーする先（`/etc/nginx/nginx.conf`）と、`docker-compose.yml` が `frontend/nginx.conf` を読み取り専用でマウントする先は同じパスです。compose で起動したときはマウントしたホストのファイルが使われるので、設定を変えたら再ビルドせずに `docker compose restart frontend` で反映できます（イメージ単体で起動した場合もビルド時の `nginx.conf` がそのまま使われます）。以前の `Dockerfile` は `/etc/nginx/conf.d/default.conf` にコピーしていました。
 >
