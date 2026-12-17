@@ -1225,7 +1225,7 @@ services:
       target: edge
     container_name: atmosidea-aurora-edge
     environment:
-      # 内部 API の鍵（32 文字以上。setup.bat がランダムに作る）。空・短いと edge・core は起動しない
+      # 内部 API の鍵（32 文字以上。setup.sh / setup.bat がランダムに作る）。空・短いと edge・core は起動しない
       AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
       # 最初の状態のノード名（あとで画面の「Aurora-Link の設定」から変えられる）
       AURORA_NODE_NAME: ${AURORA_NODE_NAME:-Atomosidea}
