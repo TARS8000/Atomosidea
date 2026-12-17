@@ -557,10 +557,11 @@ SFSP（`backend/security/sfsp/`）も shared を使う（`go.mod` に `replace g
    - 上限は `MAX_VIDEO_UPLOAD_BYTES`（既定 1 GiB、超過は 413）。sfsp-api へは io.Pipe でストリーミング送信する。
 2. **video-upload-api 内の goroutine**（`videoWorker`）が `sfsp:completed:stream` を `DequeueReliable` で取り出す → `clean` なら `processVideoAsync` を goroutine で実行:
    - `clean-files` から `UPLOAD_DIR`（`./backend/video-service/upload_workdir` を `/storage` にマウント）の `job-<id>-*` 一時ディレクトリへダウンロード（ユーザーのファイル名は使わない）。
-   - FFmpeg で 360p / 480p / 720p / 1080p のうち元の動画の高さ以下の画質（360p は必ず）の HLS とマスタープレイリストを作成し（ffprobe で高さを調べ、縦向きは回転を考える。ffmpeg 1 回で元を 1 回だけ読んで全画質を出す。x264 は preset veryfast）、サムネイルを生成（最初のセグメント、無ければ元動画から。生成に失敗したら ERROR ログを出し、サムネイル無しで公開を続ける）。同時実行数は `FFMPEG_MAX_CONCURRENCY`（既定 2）、ffmpeg 1 回ごとのタイムアウトは `FFMPEG_TIMEOUT`（既定 2h）。
-   - 処理中に動画が削除されると、削除ハンドラーがジョブをキャンセルし、ジョブ側も行の存在を再確認して `videos/<id>/` と `thumbnails/<id>` を消す。
-   - `videos/<id>/...` と `videos/thumbnails/<id>` にアップロード（失敗時は最大 5 回までバックオフしてリトライ）。
-   - `filename = /videos/<id>/playlist.m3u8`、`status = 'public'` に更新し、ローカルの一時ファイルを削除。
+   - 作る画質は 360p / 480p / 720p / 1080p のうち元の動画の高さ以下（360p は必ず。ffprobe で高さを調べ、縦向きは回転を考える）。x264 は preset veryfast。同時実行数は `FFMPEG_MAX_CONCURRENCY`（既定 2）、ffmpeg 1 回ごとのタイムアウトは `FFMPEG_TIMEOUT`（既定 2h）。コンテナの CPU 上限は 3（4 vCPU の VM で 1 を残す）。
+   - **先に 360p だけで公開する**：まず FFmpeg で 360p だけを作り、360p だけのマスタープレイリストとサムネイル（最初のセグメント、無ければ元動画から。失敗したら ERROR ログを出し、サムネイル無しで続ける）を `videos/<id>/...` と `videos/thumbnails/<id>` に上げ（失敗時は最大 5 回までバックオフしてリトライ。マスターは最後）、`filename = /videos/<id>/playlist.m3u8`、`status = 'public'` にする。
+   - そのあと残りの画質を ffmpeg 1 回（元を 1 回だけ読む）で作って上げ、最後にマスタープレイリストを全画質のものに差し替える。ここで失敗しても `error` にはせず、360p のまま公開を続ける（ログだけ）。この間にサービスが止まった場合も 360p のまま残る（イベントは公開後なので再処理しない）。マスタープレイリストは nginx が 5 秒しか覚えないので（`Docs/Nginx.md`）、差し替えはすぐ見える。
+   - 処理中（高い画質を足している間も含む）に動画が削除されると、削除ハンドラーがジョブをキャンセルし、ジョブ側も行の存在を再確認して `videos/<id>/` と `thumbnails/<id>` を消す。
+   - 終わったらローカルの一時ファイルを削除。
 3. 再生: `VideoDetailPage` → `/api/videos/<id>/stream/playlist.m3u8` → Nginx が MinIO の `videos/<id>/playlist.m3u8` にプロキシ。
 4. サムネイル差し替え: `PUT /api/videos/:id`（video-worker、投稿者 / 管理者のみ）→ `video-thumbnail` でスキャン → video-worker が `clean-files`（バケット名は `SFSP_CLEAN_BUCKET_NAME`、既定 `clean-files`）から取得し、画像形式を確認して保存。video-worker はローカルのディスク（`upload_workdir`・`THUMBNAIL_DIR`）を使わない。
 

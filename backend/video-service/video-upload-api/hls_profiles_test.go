@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -78,5 +80,39 @@ func TestDisplayHeightFromProbe(t *testing.T) {
 		if got := displayHeightFromProbe([]byte(c.json)); got != c.want {
 			t.Errorf("%s: got %d want %d", c.name, got, c.want)
 		}
+	}
+}
+
+// 先に 360p だけで公開するときのマスタープレイリストは 360p だけを指し、あとで全画質のものに書き換わる。
+func TestWriteMasterPlaylist(t *testing.T) {
+	dir := t.TempDir()
+	profiles := selectHLSProfiles(720)
+	read := func() string {
+		b, err := os.ReadFile(filepath.Join(dir, "playlist.m3u8"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	if err := writeMasterPlaylist(dir, profiles[:1]); err != nil {
+		t.Fatal(err)
+	}
+	first := read()
+	if !strings.HasPrefix(first, "#EXTM3U\n") || strings.Count(first, "#EXT-X-STREAM-INF") != 1 ||
+		!strings.Contains(first, "BANDWIDTH=896000,RESOLUTION=640x360\n360p/playlist.m3u8\n") {
+		t.Fatalf("first master playlist:\n%s", first)
+	}
+
+	if err := writeMasterPlaylist(dir, profiles); err != nil {
+		t.Fatal(err)
+	}
+	all := read()
+	if strings.Count(all, "#EXT-X-STREAM-INF") != 3 ||
+		strings.Index(all, "360p/") > strings.Index(all, "480p/") || strings.Index(all, "480p/") > strings.Index(all, "720p/") {
+		t.Fatalf("full master playlist:\n%s", all)
+	}
+	if got := profileNames(profiles); got != "360p / 480p / 720p" {
+		t.Fatalf("profileNames = %q", got)
 	}
 }
