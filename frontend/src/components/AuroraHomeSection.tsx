@@ -2,6 +2,7 @@ import { ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import axios from 'axios';
 import { Box, Button, CircularProgress, Stack, Typography } from '@mui/material';
+import { CARD_GRID_SX } from './cardGrid';
 import HubIcon from '@mui/icons-material/Hub';
 import {
   AuroraApp,
@@ -19,13 +20,6 @@ import AuroraAppCard from './AuroraAppCard';
 
 // トップページに出す件数（続きは /aurora で見る）
 const HOME_LIMIT = 8;
-
-// カードの並べ方：1 枚 240px 以上を保ちながら、入るだけ列を増やす（スマホ 1 列〜PC 4 列）
-const GRID_SX = {
-  display: 'grid',
-  gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 240px), 1fr))',
-  gap: 3,
-} as const;
 
 type HomeKind = 'videos' | AuroraAppKind;
 
@@ -188,7 +182,7 @@ const AuroraHomeSection = ({ query, tab }: { query: string; tab: number }) => {
       } else {
         body = (
           <>
-            <Box sx={GRID_SX}>
+            <Box sx={CARD_GRID_SX}>
               {r.videos.slice(0, HOME_LIMIT).map((v) => (
                 <Box key={`${v.node_id}/${v.id}`}>
                   <AuroraVideoCard video={v} peerName={peerName(v)} />

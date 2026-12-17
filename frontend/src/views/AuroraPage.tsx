@@ -8,13 +8,13 @@ import {
   Chip,
   CircularProgress,
   Container,
-  Grid,
   Stack,
   Tab,
   Tabs,
   TextField,
   Typography,
 } from '@mui/material';
+import { CARD_GRID_SX } from '../components/cardGrid';
 import HubIcon from '@mui/icons-material/Hub';
 import { useAuth } from '../context/AuthContext';
 import AuroraVideoCard from '../components/AuroraVideoCard';
@@ -335,19 +335,19 @@ const AuroraPage = () => {
             ) : (kind === 'videos' ? videos.length : apps.length) === 0 ? (
               <Typography color="text.secondary">{query ? '見つかりませんでした。' : LIST_TEXT[kind].empty}</Typography>
             ) : (
-              <Grid container spacing={3}>
+              <Box sx={CARD_GRID_SX}>
                 {kind === 'videos'
                   ? videos.map((v) => (
-                      <Grid item key={`${v.node_id}/${v.id}`} xs={12} sm={6} md={4} lg={3}>
+                      <Box key={`${v.node_id}/${v.id}`}>
                         <AuroraVideoCard video={v} peerName={displayNames.get(v.node_id) || v.node_name || peerName(v.node_id)} />
-                      </Grid>
+                      </Box>
                     ))
                   : apps.map((a) => (
-                      <Grid item key={`${a.node_id}/${a.id}`} xs={12} sm={6} md={4} lg={3}>
+                      <Box key={`${a.node_id}/${a.id}`}>
                         <AuroraAppCard app={a} peerName={displayNames.get(a.node_id) || a.node_name || peerName(a.node_id)} />
-                      </Grid>
+                      </Box>
                     ))}
-              </Grid>
+              </Box>
             )}
           </>
         )}
