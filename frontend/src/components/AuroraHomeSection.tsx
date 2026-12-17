@@ -2,7 +2,6 @@ import { ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import axios from 'axios';
 import { Box, Button, CircularProgress, Stack, Typography } from '@mui/material';
-import { CARD_GRID_SX } from './cardGrid';
 import HubIcon from '@mui/icons-material/Hub';
 import {
   AuroraApp,
@@ -15,11 +14,11 @@ import {
   peerDisplayNames,
   shortNodeId,
 } from '../api/aurora';
-import AuroraVideoCard from './AuroraVideoCard';
-import AuroraAppCard from './AuroraAppCard';
+import AuroraTimeline, { mergeTimeline } from './AuroraTimeline';
 
-// トップページに出す件数（続きは /aurora で見る）
+// トップページに出す件数（続きは /aurora で見る）。「すべて」は種類を混ぜて新しい順にこの件数まで
 const HOME_LIMIT = 8;
+const HOME_MIXED_LIMIT = 12;
 
 type HomeKind = 'videos' | AuroraAppKind;
 
@@ -36,7 +35,7 @@ const KIND_TEXT: Record<HomeKind, { title: string; noun: string; to: string; fai
   videos: {
     title: 'ほかの鯖の動画',
     noun: '動画',
-    to: '/aurora',
+    to: '/aurora?kind=videos',
     failed: 'いまはほかの鯖の動画を読み込めませんでした。少し待ってから開き直すか、「すべて見る」から見てください。',
     empty: 'ほかの鯖には見つかりませんでした。',
   },
@@ -68,7 +67,8 @@ const byNewest = <T extends { created_at: string }>(xs: T[]): T[] =>
 /**
  * トップページの「Aurora-Link でつながっている鯖の動画・ゲーム・静的サイト」（Docs/AuroraLink.md 4.10・4.13.10）。
  * tab はトップページのタブ（0 すべて・1 動画・2 ゲーム・3 静的サイト）。「すべて」では 3 つの一覧を動画 → ゲーム → 静的サイトの順に、
- * 前が終わってから次を読む（core の集めた一覧の枠を 1 人で埋めない）。読めた分から出す。
+ * 前が終わってから次を読み（core の集めた一覧の枠を 1 人で埋めない）、この鯖の一覧と同じく種類を混ぜて新しい順に 1 つに並べる
+ * （読めた分から混ぜて出す）。ほかのタブでは、その種類の一覧を 1 つ出す。
  * Aurora-Link が無い・止まっている・孤立中・つながっている鯖が無い（ゲーム・静的サイトはほかの鯖のアプリを見られない）ときは
  * その一覧を出さない（トップページを邪魔しない）。query はトップページの検索語（確定したもの）。同じ語でほかの鯖も探す。
  */
@@ -151,6 +151,60 @@ const AuroraHomeSection = ({ query, tab }: { query: string; tab: number }) => {
 
   if (!status || kinds.length === 0) return null;
 
+  // 「すべて」：動画・ゲーム・静的サイトを混ぜて 1 つの一覧にする
+  if (tab === 0) {
+    const done = kinds.map((k) => results[k]).filter((r): r is Extract<Result, { state: 'done' }> => r?.state === 'done');
+    const loading = kinds.some((k) => !results[k] || results[k]?.state === 'loading');
+    const failedKinds = kinds.filter((k) => results[k]?.state === 'failed');
+    const items = mergeTimeline(
+      done.flatMap((r) => r.videos),
+      done.flatMap((r) => r.apps),
+    ).slice(0, HOME_MIXED_LIMIT);
+    // 読み終わって 1 件も無く、検索もしていないなら場所を取らない（読めなかったときは小さく知らせる）
+    if (!loading && items.length === 0 && !q && failedKinds.length === 0) return null;
+    const peersOnline = Math.max(videosUsable ? status.peers_online : 0, appsUsable ? status.apps.peers_online : 0);
+    return (
+      <Box component="section" sx={{ mt: 5 }} aria-label="Aurora-Link でつながっている鯖の新着">
+        <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={2} sx={{ mb: 2 }}>
+          <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0 }}>
+            <HubIcon color="primary" />
+            <Typography variant="h5" component="h2" noWrap>
+              ほかの鯖の新着
+            </Typography>
+          </Stack>
+          <Button component={RouterLink} to="/aurora" size="small">
+            すべて見る
+          </Button>
+        </Stack>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          Aurora-Link でつながっている {peersOnline} 台の鯖で公開されている動画{appsUsable && '・ゲーム・静的サイト'}です。
+          {appsUsable && 'ゲーム・静的サイトは相手の鯖の人が作ったもので、この鯖とは別のサイトで動きます。'}
+        </Typography>
+        {items.length > 0 ? (
+          <AuroraTimeline items={items} peerName={peerName} />
+        ) : loading ? null : (
+          <Typography variant="body2" color="text.secondary">
+            {failedKinds.length > 0
+              ? 'いまはほかの鯖の一覧を読み込めませんでした。少し待ってから開き直すか、「すべて見る」から見てください。'
+              : 'ほかの鯖には見つかりませんでした。'}
+          </Typography>
+        )}
+        {loading && (
+          <Box sx={{ display: 'flex', justifyContent: 'center', my: 3 }}>
+            <CircularProgress size={24} />
+          </Box>
+        )}
+        {(failedKinds.length > 0 && items.length > 0) || done.some((r) => r.partial) ? (
+          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
+            {failedKinds.length > 0
+              ? `いまは${failedKinds.map((k) => KIND_TEXT[k].noun).join('・')}を読み込めませんでした。`
+              : '読み込めなかった鯖があります。'}
+          </Typography>
+        ) : null}
+      </Box>
+    );
+  }
+
   const blocks = kinds
     .map((k) => {
       const r = results[k];
@@ -182,18 +236,7 @@ const AuroraHomeSection = ({ query, tab }: { query: string; tab: number }) => {
       } else {
         body = (
           <>
-            <Box sx={CARD_GRID_SX}>
-              {r.videos.slice(0, HOME_LIMIT).map((v) => (
-                <Box key={`${v.node_id}/${v.id}`}>
-                  <AuroraVideoCard video={v} peerName={peerName(v)} />
-                </Box>
-              ))}
-              {r.apps.slice(0, HOME_LIMIT).map((a) => (
-                <Box key={`${a.node_id}/${a.id}`}>
-                  <AuroraAppCard app={a} peerName={peerName(a)} />
-                </Box>
-              ))}
-            </Box>
+            <AuroraTimeline items={mergeTimeline(r.videos.slice(0, HOME_LIMIT), r.apps.slice(0, HOME_LIMIT))} peerName={peerName} />
             {r.partial && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
                 読み込めなかった鯖があります。
