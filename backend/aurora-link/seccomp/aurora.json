@@ -1,0 +1,230 @@
+{
+  "defaultAction": "SCMP_ACT_ERRNO",
+  "defaultErrnoRet": 1,
+  "archMap": [
+    {
+      "architecture": "SCMP_ARCH_X86_64",
+      "subArchitectures": []
+    },
+    {
+      "architecture": "SCMP_ARCH_AARCH64",
+      "subArchitectures": []
+    }
+  ],
+  "syscalls": [
+    {
+      "comment": "Go runtime: threads, scheduler, timers, signals, memory, randomness. execve is needed by runc to start the binary (and by docker exec for the healthcheck).",
+      "names": [
+        "execve",
+        "exit",
+        "exit_group",
+        "futex",
+        "nanosleep",
+        "clock_nanosleep",
+        "clock_gettime",
+        "restart_syscall",
+        "sched_yield",
+        "sched_getaffinity",
+        "getpid",
+        "gettid",
+        "tgkill",
+        "getuid",
+        "geteuid",
+        "getgid",
+        "getegid",
+        "rt_sigaction",
+        "rt_sigprocmask",
+        "rt_sigreturn",
+        "sigaltstack",
+        "munmap",
+        "madvise",
+        "getrandom",
+        "uname",
+        "epoll_create1",
+        "epoll_ctl",
+        "epoll_pwait",
+        "eventfd2",
+        "pipe2"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "Landlock: the binaries sandbox themselves at start (no execve anywhere, writes only under /data; internal/sandbox). wait4: selfcheck reaps the child processes it uses for the compat-ABI and Landlock probes.",
+      "names": [
+        "landlock_create_ruleset",
+        "landlock_add_rule",
+        "landlock_restrict_self",
+        "wait4"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "prctl(PR_SET_NO_NEW_PRIVS=38, 1) only: required by landlock_restrict_self (compose already sets no-new-privileges; this only ever adds a restriction).",
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        { "index": 0, "value": 38, "op": "SCMP_CMP_EQ" },
+        { "index": 1, "value": 1, "op": "SCMP_CMP_EQ" }
+      ]
+    },
+    {
+      "comment": "Files (only /data is writable; the root filesystem is read-only). fstatfs and openat2 are used by runc 1.3 between loading this filter and execve (it re-opens the exec fifo through a checked /proc handle).",
+      "names": [
+        "openat",
+        "openat2",
+        "close",
+        "read",
+        "write",
+        "pread64",
+        "pwrite64",
+        "lseek",
+        "fstat",
+        "fstatfs",
+        "newfstatat",
+        "statx",
+        "fcntl",
+        "fsync",
+        "fdatasync",
+        "ftruncate",
+        "fchmod",
+        "fchmodat",
+        "renameat",
+        "renameat2",
+        "unlinkat",
+        "mkdirat",
+        "getdents64",
+        "readlinkat",
+        "getcwd"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "Network (TCP/UDP; wireguard-go uses sendmmsg/recvmmsg and IP_PKTINFO control messages; tcpbind writes batches with writev via net.Buffers).",
+      "names": [
+        "bind",
+        "listen",
+        "accept4",
+        "connect",
+        "getsockname",
+        "getpeername",
+        "setsockopt",
+        "getsockopt",
+        "sendto",
+        "recvfrom",
+        "sendmsg",
+        "recvmsg",
+        "sendmmsg",
+        "writev",
+        "recvmmsg",
+        "shutdown"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "socket: AF_INET (2) / AF_INET6 (10) with protocol 0, IPPROTO_TCP (6) or IPPROTO_UDP (17) only. No AF_UNIX, AF_NETLINK, AF_PACKET, AF_ALG, AF_VSOCK.",
+      "names": ["socket"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        { "index": 0, "value": 2, "op": "SCMP_CMP_EQ" },
+        { "index": 2, "value": 0, "op": "SCMP_CMP_EQ" }
+      ]
+    },
+    {
+      "names": ["socket"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        { "index": 0, "value": 2, "op": "SCMP_CMP_EQ" },
+        { "index": 2, "value": 6, "op": "SCMP_CMP_EQ" }
+      ]
+    },
+    {
+      "names": ["socket"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        { "index": 0, "value": 2, "op": "SCMP_CMP_EQ" },
+        { "index": 2, "value": 17, "op": "SCMP_CMP_EQ" }
+      ]
+    },
+    {
+      "names": ["socket"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        { "index": 0, "value": 10, "op": "SCMP_CMP_EQ" },
+        { "index": 2, "value": 0, "op": "SCMP_CMP_EQ" }
+      ]
+    },
+    {
+      "names": ["socket"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        { "index": 0, "value": 10, "op": "SCMP_CMP_EQ" },
+        { "index": 2, "value": 6, "op": "SCMP_CMP_EQ" }
+      ]
+    },
+    {
+      "names": ["socket"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        { "index": 0, "value": 10, "op": "SCMP_CMP_EQ" },
+        { "index": 2, "value": 17, "op": "SCMP_CMP_EQ" }
+      ]
+    },
+    {
+      "comment": "socket(..., IPPROTO_MPTCP=262): answer EPROTONOSUPPORT (93) so Go treats MPTCP as unsupported and uses plain TCP.",
+      "names": ["socket"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 93,
+      "args": [{ "index": 2, "value": 262, "op": "SCMP_CMP_EQ" }]
+    },
+    {
+      "comment": "clone: threads only. Namespace flags (CLONE_NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET = 0x7E020000) are refused, as in Docker's default profile.",
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{ "index": 0, "value": 2114060288, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ" }]
+    },
+    {
+      "comment": "clone3: ENOSYS (38) so that callers fall back to clone (its flags are in memory and cannot be filtered). Go does not use clone3 for threads.",
+      "names": ["clone3"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 38
+    },
+    {
+      "comment": "mmap / mprotect without PROT_EXEC (4). A static Go binary never maps executable memory itself. This alone does not stop injected code (/proc/self/mem, execve of a dropped file): Landlock (internal/sandbox) closes those. The archMap has no 32-bit sub-architectures, so int $0x80 (where these argument checks would test the wrong registers) is killed.",
+      "names": ["mmap", "mprotect"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{ "index": 2, "value": 4, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ" }]
+    },
+    {
+      "comment": "arch_prctl(ARCH_SET_FS=0x1002) only: Go sets the TLS base of the main thread (x86_64 only; ignored on aarch64).",
+      "names": ["arch_prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{ "index": 0, "value": 4098, "op": "SCMP_CMP_EQ" }]
+    },
+    {
+      "comment": "prctl(PR_SET_VMA=0x53564d41, PR_SET_VMA_ANON_NAME=0) only: Go 1.25+ names its anonymous mappings.",
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        { "index": 0, "value": 1398164801, "op": "SCMP_CMP_EQ" },
+        { "index": 1, "value": 0, "op": "SCMP_CMP_EQ" }
+      ]
+    },
+    {
+      "comment": "prlimit64 on this process only (pid 0): Go raises the RLIMIT_NOFILE soft limit at start.",
+      "names": ["prlimit64"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{ "index": 0, "value": 0, "op": "SCMP_CMP_EQ" }]
+    },
+    {
+      "comment": "Zero-copy paths of io.Copy are refused with the errno that makes Go fall back to read/write: splice -> EINVAL (22), sendfile / copy_file_range -> ENOSYS (38).",
+      "names": ["splice"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 22
+    },
+    {
+      "names": ["sendfile", "copy_file_range"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 38
+    }
+  ]
+}

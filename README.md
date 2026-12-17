@@ -37,15 +37,16 @@
 
 | 機能 | 内容 |
 |---|---|
-| **動画** | アップロードした動画を 360p / 480p / 720p / 1080p の HLS に変換して配信（hls.js で再生） |
+| **動画** | アップロードした動画を 360p / 480p / 720p / 1080p（元の動画の画質まで）の HLS に変換して配信（hls.js で再生） |
 | **ゲーム** | Unity WebGL ビルドの zip を展開し、ゲームごとのサブドメイン（`<id>.localhost`）で配信。表示倍率・位置の調整も可能 |
 | **静的サイト** | HTML/CSS/JS の zip を展開し、サイトごとのサブドメインで配信 |
-| **プロフィール** | ユーザー名・自己紹介・アイコン・背景画像（画像もスキャンしてから反映） |
+| **プロフィール** | 表示名・自己紹介・アイコン・背景画像（画像もスキャンしてから反映） |
 | **マイページ** | 自分が投稿した動画・ゲーム・静的サイトの一覧と編集・削除 |
 | **チーム** | Discord の招待リンクのような、URL（トークン）ベースのグループ。チーム限定公開のコンテンツや投稿を共有 |
-| **認証** | Google OAuth2（一般ユーザー）と、管理者コードによるローカル管理者アカウント |
+| **認証** | Google OAuth2、ユーザー名＋パスワード（一般ユーザーは `LOCAL_REGISTRATION_ENABLED=true` のときだけ。メールアドレスは使いません）、管理者コードによる管理者アカウント。二段階認証（認証アプリ）とログイン中の端末の管理。詳細は [`Docs/Auth.md`](Docs/Auth.md) |
 | **マルウェアスキャン** | すべてのアップロードを ClamAV と YARA で検査（隔離されたサンドボックスで実行） |
 | **監視ダッシュボード（開発者用）** | コンテナの状態・リソース・ログ・MinIO の中身をブラウザで確認（HTTP Basic 認証あり） |
+| **Aurora-Link（任意）** | ほかの Atomosidea の鯖と専用の暗号化トンネル（WireGuard）でつなぎ、相手の公開動画を見られる。詳細は [`Docs/AuroraLink.md`](Docs/AuroraLink.md) |
 
 ---
 
@@ -80,6 +81,11 @@ esac; printf '%s\n' "$l"; done < .env.example > .env)
 | `MINIO_ROOT_*`、`*_MINIO_*`、`SFSP_*_ACCESS_KEY` / `SFSP_*_SECRET_KEY` | MinIO の root とサービスごとのアクセスキー（`minio-init` が自動でユーザーを作成） |
 | `MAX_VIDEO_UPLOAD_BYTES`、`MAX_GAME_UPLOAD_BYTES`、`MAX_SITE_UPLOAD_BYTES`、`MAX_IMAGE_UPLOAD_BYTES` | アップロードサイズの上限（バイト）。超えると 413 |
 | `MONITOR_USERNAME` / `MONITOR_PASSWORD` | 監視ダッシュボードのログイン（HTTP Basic）。未設定だとダッシュボードは全リクエストを拒否します |
+| `MFA_ENCRYPTION_KEY` | 二段階認証の鍵の暗号化と予備コードの HMAC に使う鍵（32 文字以上のランダムな値）。空なら二段階認証は使えません。**一度入れたら替えない**（替えると今の二段階認証の設定と予備コードが全部使えなくなる。[`Docs/Auth.md`](Docs/Auth.md)） |
+| `LOCAL_REGISTRATION_ENABLED` | `true` で一般ユーザーのユーザー名＋パスワードの登録を受け付けます（既定 `false`。メールアドレスは聞きません） |
+| （任意）`REGISTER_LIMIT_PER_HOUR` / `REGISTER_GLOBAL_LIMIT_PER_HOUR` | 1 時間あたりの登録数の上限。接続元 IP ごと（既定 10。Tailscale のあいだは全員が同じ IP なので、これもサイト全体の上限）とサイト全体（既定 50） |
+| （任意）`ACCESS_TOKEN_TTL_MINUTES`、`REFRESH_TOKEN_TTL_DAYS`、`SESSION_MAX_DAYS` | ログイン状態の長さ。アクセストークン 15 分・更新用 Cookie は最後に使ってから 30 日・ログインから最長 90 日（既定） |
+| （任意）`LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_MINUTES` | 同じアカウントへのログイン（二段階認証のコードを含む）の失敗がこの回数続いたら、この分だけロック（既定 10 回・15 分） |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google ログインを使う場合のみ。未設定なら Google ログインの API は無効になります |
 | （任意）`SFSP_MAX_UPLOAD_BYTES`、`SFSP_CLAMAV_*`、`SFSP_MAX_EXTRACTED_BYTES` / `SFSP_MAX_ZIP_*` | SFSP のスキャン・zip 展開の上限。`.env.example` にコメントアウトで既定値を載せています（書かなければ既定値） |
 
@@ -94,7 +100,8 @@ esac; printf '%s\n' "$l"; done < .env.example > .env)
 #    （POSTGRES_PASSWORD は最初の起動でしか効かない。*_DB_PASSWORD は db-role-init が自動で合わせる）
 docker compose up -d auth-db app-db profile-db team-db sfsp-db
 sh backend/db-init/sync-superuser-password.sh
-# 2. 残りを起動し直す（JWT_SECRET を替えると、全員がログインし直しになる）
+# 2. 残りを起動し直す（JWT_SECRET を替えると、全員がログインし直しになる。MFA_ENCRYPTION_KEY は替えない。Docs/Auth.md を参照）
+#    自前のログインを入れるリリース（2026-12）では、古い 7 日のトークンを止めるため JWT_SECRET を替えるとよい
 docker compose up -d
 docker exec atmosidea-frontend nginx -s reload   # 作り直したコンテナの IP を読み直す
 # 3. MinIO のサービス用のキー名を替えたときは、古いユーザーが残るので消す（minio-init は足すだけ）
@@ -129,8 +136,13 @@ docker compose up -d --build
 初期データの管理者アカウントはありません。次の手順で管理者アカウントを作ってください（以前のバージョンで作った DB に `admin@internal.local` が残っている場合は、`EditAI.md` 5.1 の SQL で削除してください）。
 
 1. 「新規登録」→「管理者として登録」を開く
-2. メールアドレス・パスワード（8 文字以上）・`ADMIN_REGISTRATION_CODE` を入力して登録
-3. 作成したアカウントでログイン
+2. ユーザー名（ログイン用。半角の英字・数字・`_` で 3〜20 文字。あとで変えられない）・パスワード（8 文字以上）・`ADMIN_REGISTRATION_CODE` を入力して登録
+   - `admin` などの予約された名前は、管理者コードを付けた登録でだけ使えます
+3. 登録するとそのままログインした状態になる
+
+一般ユーザーにユーザー名で登録してもらうなら、`.env` に `LOCAL_REGISTRATION_ENABLED=true` を書いて `docker compose up -d` します。メールアドレスは聞きません。
+
+**パスワードを忘れた人を戻す方法は、管理者の仮パスワードだけです。** メールアドレスを持っていないので、メールでの再設定も、本人が自分で戻す手段もありません。管理者が本人を確かめてから、`/settings/security` で仮パスワードを出します（[`Docs/Auth.md`](Docs/Auth.md) の「パスワードを忘れた」と言われたとき）。2026-12 より前にメールアドレスで登録した人は、ユーザー名の欄にそのメールアドレスを入れてログインします。
 
 ### 5. （任意）監視ダッシュボードを起動する
 
@@ -140,6 +152,16 @@ docker compose --env-file ../.env -f docker-compose.monitoring.yml up -d --build
 ```
 
 <http://localhost:8090> で開き、`.env` の `MONITOR_USERNAME` / `MONITOR_PASSWORD` でログインします（HTTP Basic 認証。`--env-file ../.env` を付けないと資格情報が渡らず 503 になります。Windows では `monitoring-service\scripts\start.bat` が自動で付けます）。Docker ソケットを読み、MinIO の操作（アップロード・削除）ができる強い権限を持つため、Basic 認証に加えて**ホストのループバック（127.0.0.1）にのみ公開**しています。
+
+### 6. （任意）Aurora-Link でほかの鯖とつなぐ
+
+Aurora-Link は、Atomosidea をセルフホストしている鯖同士を専用の暗号化トンネルでつなぎ、相手の鯖の公開動画を `/aurora` で見られるようにする機能です。既定では動きません。
+
+1. `.env` の `# COMPOSE_PROFILES=aurora` の `#` を外し、`AURORA_LINK_KEY`（`setup.bat` か上のコマンドでランダムに入る）と、`AURORA_NODE_NAME`・`AURORA_PUBLIC_ENDPOINTS`（相手がつなぎに来る先。ループバック・リンクローカルのアドレスは相手の edge が送らないので書かない）を書く
+2. `docker compose up -d --build`（`aurora-edge`・`aurora-core` が増える）。ルーター・クラウドのファイアウォールで UDP 51820（だめなら TCP 7443）を開ける
+3. 管理者でログインし、ヘッダーのメニューの「Aurora-Link の設定」（`/admin/aurora`）で招待コードを作って相手と交換する（表示されたノード ID を相手と確かめる）
+
+外に開くのは `aurora-edge` だけで、Atomosidea のほかのサービスには届きません。どちらのコンテナも FROM scratch・uid 65532・読み取り専用・capability なし・`ipc: none`・専用の seccomp（[`backend/aurora-link/seccomp/README.md`](backend/aurora-link/seccomp/README.md)）で動き、`docker exec atmosidea-aurora-edge /aurora-edge selfcheck`（core は `atmosidea-aurora-core /aurora-core selfcheck`）で守りが効いているかを中から確かめられます。仕組み・緊急時の孤立化と解除・環境変数・既知の制限は [`Docs/AuroraLink.md`](Docs/AuroraLink.md) を見てください。
 
 ---
 
@@ -208,19 +230,23 @@ graph LR
 
 | ネットワーク | 主な参加者 | 役割 |
 |---|---|---|
-| `atmosidea-network` | frontend、各 API / ワーカー、Redis、MinIO、minio-init | アプリ全体の通信。**外向き通信ができる唯一のネットワーク**（Google OAuth など） |
+| `atmosidea-network` | frontend、各 API / ワーカー、Redis、MinIO、minio-init | アプリ全体の通信。**外向き通信ができる唯一のネットワーク**（Google OAuth など。Aurora-Link の `aurora-edge-net` は別） |
 | `backend-db-network`（`internal: true`） | auth-db、app-db、profile-db、team-db、db-role-init と、それを使うサービス（sfsp-worker は app-db の読み取り用） | アプリ用 DB 接続 |
 | `sfsp-isolated-net`（`internal: true`） | sfsp-api、sfsp-worker、Redis、MinIO、minio-init、各アップロード API / ワーカー、profile-service | SFSP 関連の通信 |
 | `sfsp-db-network`（`internal: true`） | sfsp-db、sfsp-api、sfsp-worker のみ | sfsp-db 専用 |
 | `sfsp-docker-guard-net`（`internal: true`） | sfsp-docker-guard、sfsp-worker のみ | sfsp-worker から Docker API の検査プロキシ（sfsp-docker-guard）への接続専用 |
 | `sfsp-docker-net`（`internal: true`） | sfsp-docker-proxy、sfsp-docker-guard のみ | スキャナー起動用の Docker API プロキシ専用（sfsp-worker は直接つながない） |
+| `aurora-edge-net` | aurora-edge のみ（Aurora-Link を使うときだけ） | ほかの鯖とのトンネル。ほかの Atomosidea のサービスはつながない |
+| `aurora-internal`（`internal: true`） | aurora-edge、aurora-core のみ（同上） | edge と core の間だけの通信 |
+| `aurora-site`（`internal: true`） | frontend、aurora-core のみ（同上） | core が nginx の公開 API を読み、nginx が `/api/aurora/` を core に送る。core はこれと `aurora-internal` だけなので外へは出られない |
+| `frontend-web-net`（`internal: true`） | frontend、frontend-web のみ | nginx が画面の依頼を Next.js へ送り、Next.js が OGP のために nginx の公開 API を匿名で読む。frontend-web はこれだけなので外へもほかのサービスへも届かない |
 
 `internal: true` のネットワークは外部に出られません。ネットワーク定義を変えた後は `docker compose down` → `up -d` で作り直してください（そのままだと「network needs to be recreated」で失敗します）。
 ### 技術スタック
 
 | 分類 | 技術 |
 |---|---|
-| フロントエンド | React、Vite、TypeScript、MUI、Axios、React Router、hls.js、jwt-decode、react-image-crop |
+| フロントエンド | Next.js 16（App Router。サーバーは `<head>`・OGP だけ）、React 19、TypeScript、MUI、Axios、React Router（画面の中のルーティング）、hls.js、jwt-decode、react-image-crop（[Docs/Frontend.md](Docs/Frontend.md)） |
 | バックエンド | Go 1.27、Gin（監視サービスは gorilla/mux）、pgx/v5、minio-go/v7、go-redis/v8、golang-jwt/v5 |
 | データ | PostgreSQL 16、Redis 7、MinIO（S3 互換） |
 | セキュリティ | ClamAV、YARA（Docker サンドボックスで実行） |
@@ -233,8 +259,9 @@ graph LR
 
 | サービス | ポート（内部） | 役割 | 実装 |
 |---|---|---|---|
-| `frontend` | 80（ホスト 3001） | React の配信と API ゲートウェイ（Nginx） | `frontend/` |
-| `auth-service` | 8080 | ログイン、Google OAuth（ワンタイムコードの交換）、JWT 発行、ログアウト、アカウント削除 | `backend/auth/auth-worker/` |
+| `frontend` | 80（ホスト 3001） | 入口の Nginx（画面は frontend-web へ中継、API ゲートウェイ） | `frontend/`（`Dockerfile` の target `nginx`） |
+| `frontend-web` | 3000（公開しない） | 画面（Next.js のサーバー。本文はブラウザで描き、サーバーは `<head>`・OGP だけ作る） | `frontend/`（`Dockerfile` の target `web`） |
+| `auth-service` | 8080 | 登録・ログイン、Google OAuth（ワンタイムコードの交換）、JWT とセッション（更新用 Cookie）、二段階認証、パスワード変更、ログアウト、アカウント削除 | `backend/auth/auth-worker/` |
 | `profile-service` | 8084 | プロフィール管理、アイコン・背景画像のスキャン依頼と反映 | `backend/profile-service/profile-worker/` |
 | `mypage-service` | 8083 | 自分の投稿一覧 | `backend/profile-service/mypage-worker/` |
 | `team-service` | 8080 | チーム・メンバー・加入申請・チーム内投稿 | `backend/team-service/team-worker/` |
@@ -252,8 +279,10 @@ graph LR
 | `auth-db` / `app-db` / `profile-db` / `team-db` / `sfsp-db` | 5432 | PostgreSQL | 各 `init.sql` |
 | `secret-check` | — | 起動のたびに 1 回だけ動き、`.env` の秘密値が空・短すぎ・見本のままなら失敗する（DB・redis・minio が成功を待つので、何も起動しない） | `backend/secret-check/check-secrets.sh` |
 | `db-role-init` | — | 起動のたびに 1 回だけ動き、`.env` の値で DB ロールのパスワードを設定 | `backend/db-init/sync-role-passwords.sh` |
-| `redis` | 6379 | ジョブキュー、JWT ブロックリスト、OAuth ワンタイムコード（パスワード必須） | — |
+| `redis` | 6379 | ジョブキュー、JWT ブロックリスト、OAuth ワンタイムコード、ログイン・登録の回数（パスワード必須） | — |
 | `minio` / `minio-init` | 9000 | オブジェクトストレージ／バケット・ユーザー・ポリシーの初期化 | `backend/minio-init/` |
+| `aurora-edge`（任意） | 51820/udp・7443/tcp（ホストに公開）、8080（内部） | Aurora-Link のトンネル・相手の検査と隔離・自分の孤立化。外に開く唯一のコンテナで、`aurora-core` にしか届かない（`COMPOSE_PROFILES=aurora` のときだけ） | `backend/aurora-link/` |
+| `aurora-core`（任意） | 8080・8081 | Aurora-Link の利用者・管理者向け API（nginx の `/api/aurora/`）と、相手に見せる公開動画の用意。DB などの鍵は持たない | `backend/aurora-link/` |
 
 監視ダッシュボード（`mon-nginx` / `mon-backend` / `mon-frontend`）は別の compose ファイル（`monitoring-service/docker-compose.monitoring.yml`）で起動します（`mon-nginx` はホストの `127.0.0.1:8090` に公開）。
 
@@ -323,7 +352,7 @@ sequenceDiagram
 
 | DB | 主なテーブル | 初期化スクリプト |
 |---|---|---|
-| `auth-db` | `users`（ログイン情報・プロバイダー・管理者フラグ） | `backend/auth/auth-datebase/auth-db/init.sql` |
+| `auth-db` | `users`（ログイン情報・プロバイダー・管理者フラグ。ローカルのアカウントの `email` の列にはユーザー名が入る）。`auth_sessions`・`auth_mfa`・`auth_recovery_codes`・`auth_password_state` は auth-service が起動時に作る（[`Docs/Auth.md`](Docs/Auth.md)） | `backend/auth/auth-datebase/auth-db/init.sql` |
 | `profile-db` | `users`（ユーザー名・自己紹介・画像 URL） | `backend/profile-service/profile-db/init.sql` |
 | `app-db` | `videos`、`games`、`static_sites` | `backend/datebase/app-db/init.sql` |
 | `team-db` | `teams`、`team_members`、`team_join_requests`、`team_posts` | `backend/team-service/team-db/init.sql` |
@@ -355,8 +384,10 @@ MinIO は 1 台で、バケットとサービスごとのユーザーで権限�
 | `sfsp:completed:*` | スキャン結果イベント（上の表を参照） |
 | `<キュー名>:processing` | 取り出し済み・処理中のメッセージ（`Ack` で削除、起動時に元のキューへ戻す） |
 | `sfsp:scan_queue:dead` | 5 回失敗したスキャンジョブ（手動確認用） |
-| `blocklist:<jti>` | ログアウト済み JWT（有効期限まで保持。JWT を検証する全サービスが確認） |
+| `blocklist:<jti>` | 使えなくした JWT（ログアウト・セッションの削除・アカウント削除。有効期限まで保持。JWT を検証する全サービスが確認） |
 | `oauth_code:<code>` | Google ログイン後のワンタイムコード（60 秒・1 回限り） |
+| `login_fail:*`、`register_rate:*` | ログインの失敗の数（アカウントごと）、登録の数（IP ごと・1 時間） |
+| `mfa_setup:*`、`mfa_challenge:*` | 有効にする前の二段階認証の鍵（10 分）、ログインの 2 段目の引換券（5 分） |
 
 Redis は `REDIS_PASSWORD` によるパスワード必須の設定で、ホストには公開していません。
 
@@ -370,14 +401,23 @@ Redis は `REDIS_PASSWORD` によるパスワード必須の設定で、ホス�
 
 | メソッド | パス | 認証 | 説明 |
 |---|---|---|---|
-| POST | `/register` | 管理者コード | 管理者アカウントを作成。`{"email", "password", "adminCode"}`（パスワードは 8 文字以上、同じメールは 409） |
-| POST | `/login` | — | ローカルログイン。`{"email", "password"}` → `{"token"}` |
+| GET | `/config` | — | 画面の出し分け用。`{"local_registration", "google_login", "mfa_available"}` |
+| POST | `/register` | —（管理者は管理者コード） | `{"username", "password", "display_name"?, "adminCode"?}`。`username` はログイン用（半角の英字・数字・`_`、3〜20 文字、大文字・小文字を区別しない）、`display_name` は画面に出す名前（省略するとユーザー名）。`adminCode` 付きは管理者アカウント（`admin` などの予約名もこのときだけ使える）。付けない登録は `LOCAL_REGISTRATION_ENABLED=true` のときだけ（それ以外は 403）。成功するとそのままログイン（201 `{"token", ...}` + Cookie）。同じユーザー名は 409、IP ごと・サイト全体の上限を超えると 429、Redis に届かなければ 503 |
+| POST | `/login` | — | ローカルログイン。`{"username", "password"}`（古いアカウントは `username` にメールアドレス。`"email"` のキーでも受け付ける）→ `{"token", "must_change_password"}` + Cookie。二段階認証があれば `{"mfa_required": true, "mfa_token"}` |
+| POST | `/login/mfa` | — | ログインの 2 段目。`{"mfa_token", "code"}`（6 桁か予備コード）→ `{"token", ...}` + Cookie。間違いの 401 には `retryable`（もう一度入れられるか）が付く |
+| POST | `/refresh` | Cookie | 更新用 Cookie（`atm_refresh`）で新しいアクセストークンを出す（Cookie も作り直す）。401 はログインし直し、409 は同じセッションの更新が同時に来たので少し待って送り直す |
 | GET | `/google/login` | — | Google ログイン開始（Google の認証情報が設定されている場合のみ有効） |
 | GET | `/google/callback` | — | Google からのコールバック。成功すると `/login/success?code=...` にリダイレクト（コードは 60 秒・1 回限り。JWT は URL に載せない） |
-| POST | `/oauth/exchange` | — | ワンタイムコードを JWT に交換。`{"code"}` → `{"token"}`（無効・期限切れは 401） |
-| POST | `/logout` | JWT | トークンを無効化 |
-| GET | `/me` | JWT | 自分のアカウント情報 `{"id", "email", "username", "provider", "isAdmin", "status"}`（`provider` は `local` / `google`） |
+| POST | `/oauth/exchange` | — | ワンタイムコードを JWT に交換。`{"code"}` → `{"token"}` + Cookie（無効・期限切れは 401） |
+| POST | `/logout` | Cookie（あれば JWT も） | セッションとトークンを無効化（トークンが切れていてもできる） |
+| GET | `/me` | JWT | 自分のアカウント情報 `{"id", "email", "login_id", "username", "provider", "isAdmin", "status"}`（`provider` は `local` / `google`。`login_id` はローカルのアカウントのログイン ID。`email` は Google と古いアカウントだけで、新しいローカルのアカウントは `""`。`username` は表示名） |
 | DELETE | `/me` | JWT | アカウントと投稿コンテンツを削除 |
+| POST | `/password` | JWT | パスワード変更。`{"current_password", "new_password"}`。ほかの端末のログインは全部切れる。今のパスワードが違えば 400 |
+| GET / POST | `/mfa`、`/mfa/setup`、`/mfa/enable`、`/mfa/disable`、`/mfa/recovery-codes` | JWT | 二段階認証の状態・設定・解除・予備コードの作り直し（有効にするとほかの端末のログインは切れる） |
+| GET / DELETE / POST | `/sessions`、`/sessions/:id`、`/sessions/revoke-others` | JWT | ログイン中の端末の一覧・1 つをログアウト・この端末以外をログアウト |
+| POST | `/admin/temp-password` | JWT（管理者） | 仮パスワードを出す（パスワードを忘れた人を戻すただ 1 つの方法）。`{"username", "reset_mfa", "admin_password", "admin_code"?}`（`username` は相手のユーザー名。古いアカウントはメールアドレス。`"email"` のキーでも受け付ける）→ `{"temp_password", "mfa_reset"}`。管理者本人の確認し直しが要る（Google の管理者は 10 分以内にログインし直す）。管理者のアカウントには出せない（403） |
+
+リクエストの本文は 64KiB までです。リクエストとレスポンスの詳細は [`Docs/Auth.md`](Docs/Auth.md) にあります。
 
 ### プロフィール — `/api/profile`（profile-service）
 
@@ -386,7 +426,7 @@ Redis は `REDIS_PASSWORD` によるパスワード必須の設定で、ホス�
 | GET | `/me` | JWT | 自分のプロフィール（無ければ自動作成） |
 | GET | `/status` | JWT | 自分のアカウント状態 |
 | GET | `/:userId` | — | 指定ユーザーの公開プロフィール |
-| PUT | （ベースパス） | JWT | ユーザー名・自己紹介の更新。`{"username", "bio"}` |
+| PUT | （ベースパス） | JWT | 表示名・自己紹介の更新。`{"username", "bio"}`（この `username` は表示名。ログイン用のユーザー名は変えられない） |
 | PUT | `/icon` | JWT | アイコン更新（multipart `icon`、スキャン後に反映） |
 | PUT | `/background` | JWT | 背景画像更新（multipart `background`、スキャン後に反映） |
 
@@ -574,10 +614,12 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 | サンドボックス | スキャナーはネットワーク遮断・全 capability 削除・`no-new-privileges`・メモリ / CPU / プロセス数の上限・30 分のタイムアウト付きのコンテナで実行 |
 | オリジン分離 | ゲームと静的サイトは `<id>.localhost` で配信。メインオリジンでユーザーの HTML を配信しない |
 | ユーザーのファイルの配信 | サムネイル・プロフィール画像・HLS には `Content-Security-Policy: sandbox` と `X-Content-Type-Options: nosniff` を付与。サムネイル等は画像形式のみ保存 |
-| 認証・認可 | JWT（HS256 固定、`jti` 必須）。編集・削除は投稿者本人か管理者のみ。ログアウトしたトークンは Redis のブロックリストで無効化し、JWT を検証する全サービスが確認（Redis エラー時は拒否） |
+| 認証・認可 | JWT（HS256 固定、`jti` 必須、15 分）。編集・削除は投稿者本人か管理者のみ。ログアウトしたトークンは Redis のブロックリストで無効化し、JWT を検証する全サービスが確認（Redis エラー時は拒否） |
+| ログイン状態 | 更新用トークンは HttpOnly・`SameSite=Strict` の Cookie（`Path=/api/auth`）。使うたびに作り直し、1 つ前のものが 60 秒より後に使われたら盗用とみなしてセッションを消す。ログイン中の端末を一覧・ログアウトできる |
+| ログイン | パスワードは bcrypt。同じアカウントへの失敗が続くとロック。登録は IP ごと・サイト全体で回数を制限（Redis に届かなければ登録・ログインとも断る）。認証アプリの二段階認証（鍵は `MFA_ENCRYPTION_KEY` で暗号化）。ログインはユーザー名（半角の英字・数字・`_` だけにして、見た目の似た文字でのなりすましを防ぐ。`admin` などは予約名）。メールアドレスは集めない（[`Docs/Auth.md`](Docs/Auth.md)） |
 | Google ログイン | state を Cookie と定数時間で照合。JWT は URL に載せず、60 秒・1 回限りのコードを `POST /api/auth/oauth/exchange` で交換 |
 | ストレージの権限 | MinIO はサービスごとのユーザーで、各自のバケットのみ操作可能 |
-| ネットワーク分離 | `atmosidea-network` 以外は `internal: true`。sfsp-db は専用ネットワーク。DB・Redis・MinIO はホストに公開しない |
+| ネットワーク分離 | `atmosidea-network` と Aurora-Link の `aurora-edge-net`（aurora-edge だけ）以外は `internal: true`。sfsp-db は専用ネットワーク。DB・Redis・MinIO はホストに公開しない |
 | Redis | `requirepass`（`REDIS_PASSWORD`）で保護 |
 | サービス間通信の認証 | sfsp-api は `X-SFSP-API-Key`、内部 API（`/internal/...`）は `X-Internal-Key` が必須。Nginx は `/internal` を 404 にする |
 | Docker ソケットの扱い | sfsp-worker は Docker ソケットを直接マウントせず、`sfsp-docker-guard`（リクエスト本文まで検査）→ `sfsp-docker-proxy` 経由でサンドボックスに必要な API だけを使う。監視ダッシュボードの `mon-backend` も読み取り専用の `mon-docker-proxy`（GET/HEAD だけ）経由 |
@@ -599,7 +641,7 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 | アップロードが `scanning` のまま | `sfsp-worker` のログ。ジョブが `Finished processing job` まで進んでいるか |
 | 正常なファイルが `malicious` / `failed` になる | `sfsp-db` の `scan_results.raw_output` で ClamAV の出力を確認 |
 | ウイルス定義が古いと警告される | `docker compose build --pull sfsp-clamav-client` でスキャナーのイメージを作り直す（ビルド時に `freshclam` で更新） |
-| ログイン直後にログアウトされる | ブラウザの開発者ツールで `/api/profile/me` の応答を確認（401 のときだけログアウトされる） |
+| ログイン直後にログアウトされる | ブラウザの開発者ツールで `/api/profile/me` と `/api/auth/refresh` の応答を確認（ログアウトされるのは、401 のあと更新もできなかったときだけ）。`atm_refresh` の Cookie が届いているか |
 | ゲーム・サイトが表示されない | `http://<id>.localhost:3001/` で直接開けるか。`static-sites` / `games` バケットにファイルがあるか（監視ダッシュボードのストレージブラウザで確認可能） |
 | Go のビルドで `exit status 128` | `go.mod` に `replace github.com/atmosidea/shared => ../../shared` があるか |
 | Go のビルドで `missing go.sum entry` | Dockerfile は `go mod tidy` を実行しません。依存を変えたらローカルで `go mod tidy` して `go.mod` / `go.sum` をコミットする |
@@ -653,6 +695,8 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 | [`AI_PROJECT_GUIDE.md`](AI_PROJECT_GUIDE.md) | AI 向けの入門ガイド（考え方と注意点） |
 | [`SECURITY_EXPLANATION.md`](SECURITY_EXPLANATION.md) | セキュリティ設計の説明 |
 | [`Docs/api_list.md`](Docs/api_list.md) | API の補足資料 |
+| [`Docs/Auth.md`](Docs/Auth.md) | ログイン・セッション・二段階認証・仮パスワードの仕組みと運用 |
+| [`Docs/AuroraLink.md`](Docs/AuroraLink.md) | Aurora-Link（鯖同士をつなぐ暗号化トンネル）の設計・使い方・実装の約束 |
 | [`Docs/Nginx.md`](Docs/Nginx.md) | Nginx 設定の補足資料 |
 | [`Docs/MinIO_DB.md`](Docs/MinIO_DB.md) | MinIO と DB の補足資料 |
 | [`monitoring-service/README.md`](monitoring-service/README.md) | 監視ダッシュボード |

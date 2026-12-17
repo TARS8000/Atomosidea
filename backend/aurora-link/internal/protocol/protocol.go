@@ -1,0 +1,628 @@
+// Package protocol は Aurora-Link のノード同士の約束事（パス・JSON の形・上限・検証）をまとめる。
+//
+// ノード同士の API はトンネルの中の https://[相手のトンネル IP]:443/aurora/v1/... だけで、
+// ここに無いパス・メソッドはすべて拒否する（edge が数えて、繰り返す相手は隔離する）。
+package protocol
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	// ProtocolVersion はノード同士の API の版。
+	ProtocolVersion = 1
+	// TunnelHTTPSPort はトンネルの中で mTLS の HTTP を待ち受けるポート。
+	TunnelHTTPSPort = 443
+	// PathPrefix はノード同士の API の接頭辞。
+	PathPrefix = "/aurora/v1/"
+
+	// HeaderInternalKey は edge と core のあいだの内部 API の鍵のヘッダー。
+	HeaderInternalKey = "X-Aurora-Key"
+	// HeaderPeer は edge が core の export API に「どの相手からの依頼か」を伝えるヘッダー（ノード ID）。
+	HeaderPeer = "X-Aurora-Peer"
+
+	MaxJSONBytes      = 1 << 20  // 一覧・詳細・hello の JSON
+	MaxSignalBytes    = 16 << 10 // signals の本文
+	MaxPlaylistBytes  = 256 << 10
+	MaxSegmentBytes   = 64 << 20
+	MaxThumbnailBytes = 5 << 20 // これより大きいサムネイルは共有しない（export は 404）
+	MaxListItems      = 100
+	MaxTitleRunes     = 200
+	MaxDescRunes      = 5000
+	MaxNameRunes      = 64
+	MaxQueryRunes     = 100
+	MaxReasonRunes    = 200
+	MaxReports        = 32
+	MaxVersionRunes   = 64
+
+	// MaxFutureSkew は動画の created_at が今より先でもよい幅。これより先の日付の項目は一覧から落とし
+	// （「すべての鯖」の並びの先頭を取らせない）、詳細では今の時刻に直す。
+	MaxFutureSkew = 24 * time.Hour
+
+	StatusOK        = "ok"
+	StatusIsolating = "isolating"
+
+	SignalHeartbeat = "heartbeat"
+	SignalIsolating = "isolating"
+)
+
+var (
+	// VideoIDRe は Atomosidea の動画 ID。
+	VideoIDRe = regexp.MustCompile(`^[a-z0-9]{10}$`)
+	// HLSPathRe は動画 ID の下の HLS のファイル（video-upload-api が作る形だけ）。
+	HLSPathRe = regexp.MustCompile(`^(playlist\.m3u8|[0-9]{3,4}p/(playlist\.m3u8|segment[0-9]{3,6}\.ts))$`)
+	// NodeIDRe はノード ID（identity.NodeIDFromEdPub）。
+	NodeIDRe = regexp.MustCompile(`^[a-z2-7]{32}$`)
+)
+
+// Kind はノード同士の API の種類。
+type Kind int
+
+const (
+	KindInvalid Kind = iota
+	KindHello
+	KindVideoList
+	KindVideoDetail
+	KindThumbnail
+	KindPlaylist
+	KindSegment
+	KindSignals
+	// ゲーム・静的サイト（アプリ。Docs/AuroraLink.md 4.13）
+	KindAppList
+	KindAppDetail
+	KindAppThumbnail
+	KindAppFile
+)
+
+func (k Kind) String() string {
+	switch k {
+	case KindHello:
+		return "hello"
+	case KindVideoList:
+		return "video_list"
+	case KindVideoDetail:
+		return "video_detail"
+	case KindThumbnail:
+		return "thumbnail"
+	case KindPlaylist:
+		return "playlist"
+	case KindSegment:
+		return "segment"
+	case KindSignals:
+		return "signals"
+	case KindAppList:
+		return "app_list"
+	case KindAppDetail:
+		return "app_detail"
+	case KindAppThumbnail:
+		return "app_thumbnail"
+	case KindAppFile:
+		return "app_file"
+	}
+	return "invalid"
+}
+
+// IsApp はゲーム・静的サイト（アプリ）の種類か。
+func (k Kind) IsApp() bool {
+	return k == KindAppList || k == KindAppDetail || k == KindAppThumbnail || k == KindAppFile
+}
+
+// Route は検証済みのノード同士の API の 1 つの依頼先。
+type Route struct {
+	Kind    Kind
+	VideoID string // KindVideoDetail / KindThumbnail / KindPlaylist / KindSegment
+	HLSPath string // KindPlaylist / KindSegment（例 "playlist.m3u8", "360p/segment001.ts"）
+	// App は AppGame か AppSite（KindApp* のとき）
+	App string
+	// AppID はアプリの ID（KindAppDetail / KindAppThumbnail / KindAppFile）
+	AppID string
+	// FilePath はアプリのファイルのパス（KindAppFile。ParseAppPath を通ったもの、例 "Build/game.wasm.gz"）
+	FilePath string
+	// Encoded は FilePath が "<名前>.<内側>.gz|br" で、内側が圧縮の印を付けてよい種類（KindAppFile）
+	Encoded bool
+}
+
+// ParsePeerPath は "/aurora/v1/" より後ろ（例 "videos/abc0123456/hls/360p/playlist.m3u8"）を読む。
+// 形が少しでも違えば ok=false。"..", "//", "%", "\\", 大文字の ID などはすべて正規表現で落ちる。
+func ParsePeerPath(rest string) (Route, bool) {
+	if len(rest) > maxAppRestBytes || strings.ContainsAny(rest, "%\\?#") {
+		return Route{}, false
+	}
+	switch rest {
+	case "hello":
+		return Route{Kind: KindHello}, true
+	case "videos":
+		return Route{Kind: KindVideoList}, true
+	case "signals":
+		return Route{Kind: KindSignals}, true
+	case "games":
+		return Route{Kind: KindAppList, App: AppGame}, true
+	case "sites":
+		return Route{Kind: KindAppList, App: AppSite}, true
+	}
+	if r, ok, isApp := parseAppRoute(rest); isApp {
+		return r, ok
+	}
+	// files/ の形（parseAppRoute）のほかは今までどおり 128 バイトまで
+	if len(rest) > 128 {
+		return Route{}, false
+	}
+	const vp = "videos/"
+	if !strings.HasPrefix(rest, vp) {
+		return Route{}, false
+	}
+	tail := rest[len(vp):]
+	if len(tail) < 10 {
+		return Route{}, false
+	}
+	id := tail[:10]
+	if !VideoIDRe.MatchString(id) {
+		return Route{}, false
+	}
+	tail = tail[10:]
+	switch {
+	case tail == "":
+		return Route{Kind: KindVideoDetail, VideoID: id}, true
+	case tail == "/thumbnail":
+		return Route{Kind: KindThumbnail, VideoID: id}, true
+	case strings.HasPrefix(tail, "/hls/"):
+		p := tail[len("/hls/"):]
+		if !HLSPathRe.MatchString(p) {
+			return Route{}, false
+		}
+		if strings.HasSuffix(p, ".m3u8") {
+			return Route{Kind: KindPlaylist, VideoID: id, HLSPath: p}, true
+		}
+		return Route{Kind: KindSegment, VideoID: id, HLSPath: p}, true
+	}
+	return Route{}, false
+}
+
+// Method はその依頼に使う HTTP メソッド（signals だけ POST、ほかは GET）。
+func (r Route) Method() string {
+	if r.Kind == KindSignals {
+		return "POST"
+	}
+	return "GET"
+}
+
+// Rest は "/aurora/v1/" より後ろの正規の形（ParsePeerPath の逆）。
+func (r Route) Rest() string {
+	switch r.Kind {
+	case KindHello:
+		return "hello"
+	case KindVideoList:
+		return "videos"
+	case KindSignals:
+		return "signals"
+	case KindVideoDetail:
+		return "videos/" + r.VideoID
+	case KindThumbnail:
+		return "videos/" + r.VideoID + "/thumbnail"
+	case KindPlaylist, KindSegment:
+		return "videos/" + r.VideoID + "/hls/" + r.HLSPath
+	case KindAppList:
+		return AppPlural(r.App)
+	case KindAppDetail:
+		return AppPlural(r.App) + "/" + r.AppID
+	case KindAppThumbnail:
+		return AppPlural(r.App) + "/" + r.AppID + "/thumbnail"
+	case KindAppFile:
+		return AppPlural(r.App) + "/" + r.AppID + "/files/" + r.FilePath
+	}
+	return ""
+}
+
+// Path は正規の絶対パス（"/aurora/v1/..."）。
+func (r Route) Path() string { return PathPrefix + r.Rest() }
+
+// MaxBytes はその種類の応答の大きさの上限。
+func (r Route) MaxBytes() int64 {
+	switch r.Kind {
+	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail:
+		return MaxJSONBytes
+	case KindThumbnail, KindAppThumbnail:
+		return MaxThumbnailBytes
+	case KindAppFile:
+		return MaxAppFileBytes
+	case KindPlaylist:
+		return MaxPlaylistBytes
+	case KindSegment:
+		return MaxSegmentBytes
+	}
+	return 0
+}
+
+// ContentType はその種類の応答に付ける Content-Type（相手の言い分は使わない）。
+// サムネイルは中身を見て決めるので空を返す（hls.SniffImage）。アプリのファイルは gzip の印が無いときの種類
+// （印のあるときは AppFileType(path, true)）。
+func (r Route) ContentType() string {
+	switch r.Kind {
+	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail:
+		return "application/json; charset=utf-8"
+	case KindAppFile:
+		return AppFileType(r.FilePath, false)
+	case KindPlaylist:
+		return "application/vnd.apple.mpegurl"
+	case KindSegment:
+		return "video/mp2t"
+	}
+	return ""
+}
+
+// Hello は GET /aurora/v1/hello の応答。
+type Hello struct {
+	Protocol int    `json:"protocol"`
+	NodeID   string `json:"node_id"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Sharing  bool   `json:"sharing"` // いま呼び出し元に動画を見せているか
+	Status   string `json:"status"`  // "ok" | "isolating"
+	Time     int64  `json:"time"`
+	// Apps はいま呼び出し元にゲーム・静的サイトを見せているか（4.13.1。古い版の相手は送らない＝false）
+	Apps bool `json:"apps,omitempty"`
+}
+
+// Video は外に見せてよい動画の項目だけ（投稿者 ID・チーム・ファイル名・処理の詳細は出さない）。
+type Video struct {
+	ID           string `json:"id"`
+	Title        string `json:"title"`
+	Description  string `json:"description"`
+	CreatedAt    string `json:"created_at"` // RFC3339
+	HasThumbnail bool   `json:"has_thumbnail"`
+}
+
+// VideoList は GET /aurora/v1/videos の応答。
+type VideoList struct {
+	Videos []Video `json:"videos"`
+}
+
+// Signal は POST /aurora/v1/signals の本文（心拍・自分の隔離の知らせ）。
+type Signal struct {
+	Type    string   `json:"type"` // "heartbeat" | "isolating"
+	NodeID  string   `json:"node_id"`
+	Status  string   `json:"status"` // "ok" | "isolating"
+	Reason  string   `json:"reason,omitempty"`
+	Version string   `json:"version"`
+	Time    int64    `json:"time"`
+	Reports []Report `json:"reports,omitempty"` // 送り手が最近隔離した相手
+	// Apps は送り手がこの受け手にゲーム・静的サイトを見せているか（心拍。4.13.1。古い版の相手は送らない＝false）
+	Apps bool `json:"apps,omitempty"`
+}
+
+// reportTagEncoding はノード ID と同じ字（小文字 base32、パディングなし）。
+var reportTagEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
+// ReportTag は心拍の reports に載せる対象の印：HMAC-SHA256(鍵 = 対象のノード ID, "aurora-link/report/v1\n" + 送り手のノード ID)
+// の先頭 20 バイトを小文字 base32 にした 32 文字（ノード ID と同じ形）。受け手は自分と自分の相手について
+// 同じ印を計算して照らし合わせるので、送り手の相手のうち受け手が知らないノードの ID は伝わらない。
+func ReportTag(target, sender string) string {
+	mac := hmac.New(sha256.New, []byte(target))
+	mac.Write([]byte("aurora-link/report/v1\n" + sender))
+	return reportTagEncoding.EncodeToString(mac.Sum(nil)[:20])
+}
+
+// Report は「送り手がこのノードを隔離した」という知らせ。NodeID は対象のノード ID か ReportTag の印。
+type Report struct {
+	NodeID string `json:"node_id"`
+	Reason string `json:"reason"`
+	At     int64  `json:"at"`
+}
+
+// SanitizeText は相手から来た文字列を表示用に整える：不正な UTF-8 を置き換え、制御文字
+// （description の改行・タブは残す）と書字方向の上書き文字を消し、前後の空白を落とし、maxRunes で切る。
+func SanitizeText(s string, maxRunes int, keepNewlines bool) string {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "�")
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n >= maxRunes {
+			break
+		}
+		switch {
+		case r == '\n' || r == '\t':
+			if !keepNewlines {
+				r = ' '
+			}
+		case r == '\r':
+			continue
+		case unicode.IsControl(r):
+			continue
+		case isBidiControl(r):
+			continue
+		case r == 0xFEFF || r == 0x200B:
+			continue
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func isBidiControl(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F || r == 0x061C
+}
+
+// nowFunc は今の時刻（試験で替える）。
+var nowFunc = time.Now
+
+// Clean は Video を整え（文字列を SanitizeText）、形を確かめる。created_at が MaxFutureSkew より先なら今の時刻に直す。
+func (v *Video) Clean() error {
+	_, err := v.clean(nowFunc())
+	return err
+}
+
+// clean は Clean の中身。future は created_at が now + MaxFutureSkew より先だった（今の時刻に直した）とき true。
+func (v *Video) clean(now time.Time) (future bool, err error) {
+	if !VideoIDRe.MatchString(v.ID) {
+		return false, errors.New("protocol: bad video id")
+	}
+	v.Title = SanitizeText(v.Title, MaxTitleRunes, false)
+	v.Description = SanitizeText(v.Description, MaxDescRunes, true)
+	if v.Title == "" {
+		v.Title = "(無題)"
+	}
+	t, err := time.Parse(time.RFC3339Nano, v.CreatedAt)
+	if err != nil {
+		return false, fmt.Errorf("protocol: bad created_at: %w", err)
+	}
+	if t.After(now.Add(MaxFutureSkew)) {
+		t, future = now, true
+	}
+	v.CreatedAt = t.UTC().Format(time.RFC3339)
+	return future, nil
+}
+
+// Clean は一覧の各項目を Clean し、件数の上限と ID の重複を確かめる。
+// created_at が MaxFutureSkew より先の項目は落とす（相手が自分の動画を並びの先頭に居座らせないように）。
+func (l *VideoList) Clean() error {
+	if len(l.Videos) > MaxListItems {
+		return errors.New("protocol: too many videos")
+	}
+	now := nowFunc()
+	seen := make(map[string]bool, len(l.Videos))
+	out := l.Videos[:0]
+	for i := range l.Videos {
+		v := l.Videos[i]
+		future, err := v.clean(now)
+		if err != nil {
+			return err
+		}
+		if seen[v.ID] {
+			return errors.New("protocol: duplicate video id")
+		}
+		seen[v.ID] = true
+		if future {
+			continue
+		}
+		out = append(out, v)
+	}
+	// 落とした分の後ろには Clean する前の文字列が残る（配列は使い回す）：消して、整えた中身だけを持つ
+	clear(l.Videos[len(out):])
+	l.Videos = out
+	if l.Videos == nil {
+		l.Videos = []Video{}
+	}
+	return nil
+}
+
+// DecodeVideoList は一覧の JSON を、配列の要素を 1 つずつ読みながら VideoList にする（Clean はしない）。
+// 要素がオブジェクトでないもの・MaxListItems を超えるものはその場で誤りにする（{"videos":[0,0,...]} の
+// ような本文で、検査の前に大量のメモリを確保させない）。"videos" 以外の項目は読み飛ばす。
+func DecodeVideoList(body []byte) (VideoList, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return VideoList{}, errors.New("protocol: video list is not an object")
+	}
+	var l VideoList
+	found := false
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return VideoList{}, errors.New("protocol: bad json")
+		}
+		k, _ := t.(string)
+		if k != "videos" {
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return VideoList{}, errors.New("protocol: bad json")
+			}
+			continue
+		}
+		if found {
+			return VideoList{}, errors.New("protocol: duplicate videos")
+		}
+		found = true
+		vs, err := decodeObjects[Video](dec, MaxListItems, "videos")
+		if err != nil {
+			return VideoList{}, err
+		}
+		l.Videos = vs
+	}
+	if err := endObject(dec); err != nil {
+		return VideoList{}, err
+	}
+	if l.Videos == nil {
+		l.Videos = []Video{}
+	}
+	return l, nil
+}
+
+// DecodeSignal は signals の本文を読む（reports は 1 つずつ読み、MaxReports を超えたらその場で誤り）。
+func DecodeSignal(body []byte) (Signal, error) {
+	var raw struct {
+		Type    string          `json:"type"`
+		NodeID  string          `json:"node_id"`
+		Status  string          `json:"status"`
+		Reason  string          `json:"reason"`
+		Version string          `json:"version"`
+		Time    int64           `json:"time"`
+		Reports json.RawMessage `json:"reports"`
+		Apps    bool            `json:"apps"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return Signal{}, errors.New("protocol: bad json")
+	}
+	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps}
+	if r := bytes.TrimSpace(raw.Reports); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
+		dec := json.NewDecoder(bytes.NewReader(r))
+		reps, err := decodeObjects[Report](dec, MaxReports, "reports")
+		if err != nil {
+			return Signal{}, err
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			return Signal{}, errors.New("protocol: bad json")
+		}
+		s.Reports = reps
+	}
+	return s, nil
+}
+
+// decodeObjects は dec の次の値（オブジェクトの配列）を 1 つずつ読む。max を超えるか、オブジェクトでない
+// 要素があればその場で誤り。
+func decodeObjects[T any](dec *json.Decoder, max int, what string) ([]T, error) {
+	t, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("protocol: bad json")
+	}
+	if t == nil {
+		return nil, nil
+	}
+	if t != json.Delim('[') {
+		return nil, fmt.Errorf("protocol: %s is not an array", what)
+	}
+	out := []T{}
+	for dec.More() {
+		if len(out) >= max {
+			return nil, fmt.Errorf("protocol: too many %s", what)
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, errors.New("protocol: bad json")
+		}
+		if len(raw) == 0 || raw[0] != '{' {
+			return nil, fmt.Errorf("protocol: %s item is not an object", what)
+		}
+		var v T
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, errors.New("protocol: bad json")
+		}
+		out = append(out, v)
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim(']') {
+		return nil, errors.New("protocol: bad json")
+	}
+	return out, nil
+}
+
+// endObject はオブジェクトの終わりと、その後ろに何もないことを確かめる。
+func endObject(dec *json.Decoder) error {
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return errors.New("protocol: bad json")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("protocol: trailing data")
+	}
+	return nil
+}
+
+// MarshalVideoList は一覧を JSON にし、max バイトを超えるなら後ろの項目から落として収める
+// （json.Marshal と同じ形。説明に "&" "<" ">" が多いと 1 文字が 6 バイトになり、100 件で 1 MiB を超えうる）。
+// dropped は落とした件数。
+func MarshalVideoList(l VideoList, max int) (out []byte, dropped int, err error) {
+	const head, tail = `{"videos":[`, `]}`
+	items := make([][]byte, 0, len(l.Videos))
+	size := len(head) + len(tail)
+	for i := range l.Videos {
+		b, err := json.Marshal(l.Videos[i])
+		if err != nil {
+			return nil, 0, err
+		}
+		add := len(b)
+		if len(items) > 0 {
+			add++ // ","
+		}
+		if size+add > max {
+			dropped = len(l.Videos) - i
+			break
+		}
+		size += add
+		items = append(items, b)
+	}
+	buf := make([]byte, 0, size)
+	buf = append(buf, head...)
+	for i, b := range items {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, b...)
+	}
+	buf = append(buf, tail...)
+	return buf, dropped, nil
+}
+
+// Clean は Hello を整え、形を確かめる。
+func (h *Hello) Clean() error {
+	if h.Protocol != ProtocolVersion {
+		return fmt.Errorf("protocol: unsupported protocol %d", h.Protocol)
+	}
+	if !NodeIDRe.MatchString(h.NodeID) {
+		return errors.New("protocol: bad node id")
+	}
+	if h.Status != StatusOK && h.Status != StatusIsolating {
+		return errors.New("protocol: bad status")
+	}
+	h.Name = SanitizeText(h.Name, MaxNameRunes, false)
+	h.Version = SanitizeText(h.Version, MaxVersionRunes, false)
+	return nil
+}
+
+// Clean は Signal を整え、形を確かめる（送り手の確認は edge が mTLS の相手と NodeID を比べて行う）。
+func (s *Signal) Clean() error {
+	if s.Type != SignalHeartbeat && s.Type != SignalIsolating {
+		return errors.New("protocol: bad signal type")
+	}
+	if !NodeIDRe.MatchString(s.NodeID) {
+		return errors.New("protocol: bad node id")
+	}
+	if s.Status != StatusOK && s.Status != StatusIsolating {
+		return errors.New("protocol: bad status")
+	}
+	if s.Type == SignalIsolating && s.Status != StatusIsolating {
+		return errors.New("protocol: isolating signal must have isolating status")
+	}
+	if len(s.Reports) > MaxReports {
+		return errors.New("protocol: too many reports")
+	}
+	s.Reason = SanitizeText(s.Reason, MaxReasonRunes, false)
+	s.Version = SanitizeText(s.Version, MaxVersionRunes, false)
+	for i := range s.Reports {
+		if !NodeIDRe.MatchString(s.Reports[i].NodeID) {
+			return errors.New("protocol: bad report node id")
+		}
+		s.Reports[i].Reason = SanitizeText(s.Reports[i].Reason, MaxReasonRunes, false)
+	}
+	return nil
+}
+
+// CleanQuery は一覧の検索語（?q=）を整える。長すぎれば ok=false。
+func CleanQuery(q string) (string, bool) {
+	if utf8.RuneCountInString(q) > MaxQueryRunes || len(q) > MaxQueryRunes*4 {
+		return "", false
+	}
+	return SanitizeText(q, MaxQueryRunes, false), true
+}

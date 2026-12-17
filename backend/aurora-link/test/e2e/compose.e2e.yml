@@ -1,0 +1,327 @@
+# Aurora-Link の通し試験（Docs/AuroraLink.md §4.12）。run_e2e.py が使う。プロジェクト名は aurora-e2e。
+#
+#   ノード A・B：ふつうの鯖（site-a・site-b は偽の Atomosidea）
+#   ノード C  ：悪い鯖（site-c は細工した中身を返す偽の Atomosidea。edge-c・core-c は本物）
+#   ノード D  ：A・B・C とつながるだけの鯖（C とは心拍だけ。A・B の心拍の「隔離した相手」の知らせで C を隔離するかを試す）
+#
+# ネットワーク：
+#   wan       edge-a/b/c/d（と attacker）だけ。インターネットの代わり（internal なので外へは出ない）
+#   x-int     edge-x と core-x（本番の aurora-internal と同じ）
+#   x-site    core-x と site-x（本番の aurora-site の代わり：frontend（nginx）と aurora-core だけのネットワーク。site-x が frontend の役）
+#   x-ctl     core-x の 8080 を 127.0.0.1 に出すためだけ（internal のネットワークだけのコンテナは
+#             ポートを公開できない。Docker Desktop 29 で確かめた）
+#   a-web     web-a（本物の frontend/nginx/aurora-apps.conf と起動スクリプトの nginx）と core-a（別名 aurora-core）。
+#             本番の aurora-site の代わり（場面 16。Docs/AuroraLink.md 4.13.11）
+#
+# ゲーム・静的サイト（4.13）：core-a/b/c は AURORA_APPS_ORIGIN=http://{label}.apps.aurora-e2e.test:3102（画面は
+# http://127.0.0.1:3102 という形だけ。試験は Host を付けて 127.0.0.1:18191（core-a の :8082）・18192（web-a）へ送る）。
+# core-d は AURORA_APPS_ORIGIN なし（使えない鯖。:8082 は 127.0.0.1:18194）。
+#
+# 接続先：A は udp://edge-a:51820、B は tcp://edge-b:7443、C は両方を招待に載せる（UDP と TCP の両方を通す）。
+# D は udp://edge-d:51820。接続先はすべて Docker のプライベートのアドレスに解決される（ループバック・リンクローカルは
+# edge が断るが、AURORA_ALLOW_LOOPBACK_ENDPOINTS は付けない＝本番と同じ決まりで通ることを確かめる）。
+# 鍵（AURORA_LINK_KEY）は試験だけの決まった値。本番では使わないこと。
+#
+# 制限は本番（docker-compose.yml の aurora-edge・aurora-core）と同じ。seccomp のパスはこのファイルからの相対。
+# 使い方：python -I run_e2e.py（手で動かすなら docker compose -f compose.e2e.yml up -d --build）
+name: aurora-e2e
+
+x-hardening: &hardening
+  read_only: true
+  user: "65532:65532"
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+    - seccomp=../../seccomp/aurora.json
+  pids_limit: 64
+  mem_limit: 256m
+  cpus: 1
+  # IPC の名前空間を分け、/dev/shm を作らない（private だと /dev/shm に書ける）。/dev/mqueue は読み取り専用の
+  # 空の tmpfs で覆う（メッセージキューもファイルとして作れてしまうので）。書けるのは /data だけ
+  ipc: none
+  tmpfs:
+    - /dev/mqueue:ro,size=4k,mode=0555
+  restart: "no"
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "2" }
+
+x-health: &health
+  interval: 5s
+  timeout: 3s
+  retries: 12
+  start_period: 10s
+
+x-build-args: &build-args
+  GOPROXY: https://goproxy.cn,direct
+
+x-build-edge: &build-edge
+  context: ../..
+  dockerfile: Dockerfile
+  target: edge
+  args: *build-args
+
+x-build-core: &build-core
+  context: ../..
+  dockerfile: Dockerfile
+  target: core
+  args: *build-args
+
+x-build-fakesite: &build-fakesite
+  context: ../..
+  dockerfile: Dockerfile
+  target: fakesite
+  args: *build-args
+
+x-build-attack: &build-attack
+  context: ../..
+  dockerfile: Dockerfile
+  target: attack
+  args: *build-args
+
+x-edge-env: &edge-env
+  AURORA_UDP_PORT: "51820"
+  AURORA_TCP_PORT: "7443"
+  AURORA_DATA_DIR: /data
+  AURORA_INTERNAL_LISTEN: ":8080"
+  AURORA_HEARTBEAT: 10s
+  AURORA_TRIPWIRES: internal_auth,core_violation,file
+  AURORA_MTU: "1280"
+
+x-core-env: &core-env
+  AURORA_CORE_LISTEN: ":8080"
+  AURORA_EXPORT_LISTEN: ":8081"
+  AURORA_APPS_LISTEN: ":8082"
+  AURORA_SITE_HOST: localhost
+  AURORA_STATIC_SITE_DOMAIN: localhost
+  AURORA_MAIN_ORIGIN: http://127.0.0.1:3102
+
+x-apps-origin: &apps-origin "http://{label}.apps.aurora-e2e.test:3102"
+
+services:
+  # ---- 偽の Atomosidea ----
+  site-a:
+    <<: *hardening
+    image: aurora-e2e-fakesite
+    build: *build-fakesite
+    environment: { FAKESITE_NAME: site-a, FAKESITE_MODE: normal, FAKESITE_LISTEN: ":8080" }
+    networks: [a-site]
+    healthcheck: { <<: *health, test: ["CMD", "/fakesite", "healthcheck"] }
+
+  site-b:
+    <<: *hardening
+    image: aurora-e2e-fakesite
+    build: *build-fakesite
+    environment: { FAKESITE_NAME: site-b, FAKESITE_MODE: normal, FAKESITE_LISTEN: ":8080" }
+    networks: [b-site]
+    healthcheck: { <<: *health, test: ["CMD", "/fakesite", "healthcheck"] }
+
+  site-c:
+    <<: *hardening
+    image: aurora-e2e-fakesite
+    build: *build-fakesite
+    environment: { FAKESITE_NAME: site-c, FAKESITE_MODE: evil, FAKESITE_LISTEN: ":8080" }
+    networks: [c-site]
+    healthcheck: { <<: *health, test: ["CMD", "/fakesite", "healthcheck"] }
+
+  # ---- ノード A ----
+  edge-a:
+    <<: *hardening
+    image: aurora-e2e-edge
+    build: *build-edge
+    environment:
+      <<: *edge-env
+      AURORA_LINK_KEY: 6a1f0c3e9b27d4858e0f6b1d2c3a4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f
+      AURORA_NODE_NAME: Node A
+      AURORA_PUBLIC_ENDPOINTS: udp://edge-a:51820
+      AURORA_CORE_EXPORT_URL: http://core-a:8081
+    volumes: [edge-a-data:/data]
+    networks: [wan, a-int]
+    healthcheck: { <<: *health, test: ["CMD", "/aurora-edge", "healthcheck"] }
+
+  core-a:
+    <<: *hardening
+    image: aurora-e2e-core
+    build: *build-core
+    environment:
+      <<: *core-env
+      AURORA_LINK_KEY: 6a1f0c3e9b27d4858e0f6b1d2c3a4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f
+      AURORA_EDGE_URL: http://edge-a:8080
+      AURORA_SITE_URL: http://site-a:8080
+      AURORA_APPS_ORIGIN: *apps-origin
+    networks:
+      a-int: {}
+      a-site: {}
+      a-ctl: {}
+      a-web: { aliases: [aurora-core] }
+    ports: ["127.0.0.1:18181:8080", "127.0.0.1:18191:8082"]
+    depends_on:
+      edge-a: { condition: service_started }
+      site-a: { condition: service_healthy }
+    healthcheck: { <<: *health, test: ["CMD", "/aurora-core", "healthcheck"] }
+
+  # ---- ノード B ----
+  edge-b:
+    <<: *hardening
+    image: aurora-e2e-edge
+    build: *build-edge
+    environment:
+      <<: *edge-env
+      AURORA_LINK_KEY: 0b9e8d7c6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c
+      AURORA_NODE_NAME: Node B
+      AURORA_PUBLIC_ENDPOINTS: tcp://edge-b:7443
+      AURORA_CORE_EXPORT_URL: http://core-b:8081
+    volumes: [edge-b-data:/data]
+    networks: [wan, b-int]
+    healthcheck: { <<: *health, test: ["CMD", "/aurora-edge", "healthcheck"] }
+
+  core-b:
+    <<: *hardening
+    image: aurora-e2e-core
+    build: *build-core
+    environment:
+      <<: *core-env
+      AURORA_LINK_KEY: 0b9e8d7c6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c
+      AURORA_EDGE_URL: http://edge-b:8080
+      AURORA_SITE_URL: http://site-b:8080
+      AURORA_APPS_ORIGIN: *apps-origin
+    networks: [b-int, b-site, b-ctl]
+    ports: ["127.0.0.1:18182:8080"]
+    depends_on:
+      edge-b: { condition: service_started }
+      site-b: { condition: service_healthy }
+    healthcheck: { <<: *health, test: ["CMD", "/aurora-core", "healthcheck"] }
+
+  # ---- ノード C（悪い鯖） ----
+  edge-c:
+    <<: *hardening
+    image: aurora-e2e-edge
+    build: *build-edge
+    environment:
+      <<: *edge-env
+      AURORA_LINK_KEY: c4d1e8f2a7b3960d5e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f
+      AURORA_NODE_NAME: Node C
+      AURORA_PUBLIC_ENDPOINTS: tcp://edge-c:7443,udp://edge-c:51820
+      AURORA_CORE_EXPORT_URL: http://core-c:8081
+    volumes: [edge-c-data:/data]
+    networks: [wan, c-int]
+    healthcheck: { <<: *health, test: ["CMD", "/aurora-edge", "healthcheck"] }
+
+  core-c:
+    <<: *hardening
+    image: aurora-e2e-core
+    build: *build-core
+    environment:
+      <<: *core-env
+      AURORA_LINK_KEY: c4d1e8f2a7b3960d5e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f
+      AURORA_EDGE_URL: http://edge-c:8080
+      AURORA_SITE_URL: http://site-c:8080
+      AURORA_APPS_ORIGIN: *apps-origin
+    networks: [c-int, c-site, c-ctl]
+    ports: ["127.0.0.1:18183:8080"]
+    depends_on:
+      edge-c: { condition: service_started }
+      site-c: { condition: service_healthy }
+    healthcheck: { <<: *health, test: ["CMD", "/aurora-core", "healthcheck"] }
+
+  site-d:
+    <<: *hardening
+    image: aurora-e2e-fakesite
+    build: *build-fakesite
+    environment: { FAKESITE_NAME: site-d, FAKESITE_MODE: normal, FAKESITE_LISTEN: ":8080" }
+    networks: [d-site]
+    healthcheck: { <<: *health, test: ["CMD", "/fakesite", "healthcheck"] }
+
+  # ---- ノード D（知らせだけで C を隔離する鯖） ----
+  edge-d:
+    <<: *hardening
+    image: aurora-e2e-edge
+    build: *build-edge
+    environment:
+      <<: *edge-env
+      AURORA_LINK_KEY: 9d3c5e7f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d
+      AURORA_NODE_NAME: Node D
+      AURORA_PUBLIC_ENDPOINTS: udp://edge-d:51820
+      AURORA_CORE_EXPORT_URL: http://core-d:8081
+    volumes: [edge-d-data:/data]
+    networks: [wan, d-int]
+    healthcheck: { <<: *health, test: ["CMD", "/aurora-edge", "healthcheck"] }
+
+  core-d:
+    <<: *hardening
+    image: aurora-e2e-core
+    build: *build-core
+    environment:
+      <<: *core-env
+      AURORA_LINK_KEY: 9d3c5e7f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d
+      AURORA_EDGE_URL: http://edge-d:8080
+      AURORA_SITE_URL: http://site-d:8080
+    networks: [d-int, d-site, d-ctl]
+    ports: ["127.0.0.1:18184:8080", "127.0.0.1:18194:8082"]
+    depends_on:
+      edge-d: { condition: service_started }
+      site-d: { condition: service_healthy }
+    healthcheck: { <<: *health, test: ["CMD", "/aurora-core", "healthcheck"] }
+
+  # ---- A のアプリのホストの nginx（場面 16。本物の frontend/nginx/aurora-apps.conf と起動スクリプトをそのまま使う） ----
+  # 本番の frontend のイメージ（npm の build）の代わりに、公式の nginx に読み取り専用で付ける。起動スクリプトは公式の入口が
+  # 動かすよう 0755 で /docker-entrypoint.d/ に写してから入口を呼ぶ（Windows のバインドマウントは実行の印が当てにならない）。
+  # 試験だけのコンテナ（本番の守りの対象外。10a の inspect も見ない）。
+  web-a:
+    image: nginx:1.30.8-alpine
+    entrypoint:
+      - /bin/sh
+      - -c
+      - install -m 0755 /aurora/40-aurora-apps-origin.sh /docker-entrypoint.d/40-aurora-apps-origin.sh && exec /docker-entrypoint.sh "$$@"
+      - sh
+    command: ["nginx", "-g", "daemon off;"]
+    environment:
+      AURORA_APPS_ORIGIN: *apps-origin
+      AURORA_MAIN_ORIGIN: http://127.0.0.1:3102
+      AURORA_STATIC_SITE_DOMAIN: localhost
+    volumes:
+      - ../../../../frontend/nginx/aurora-apps.conf:/etc/nginx/aurora-apps.conf:ro
+      - ../../../../frontend/docker-entrypoint.d/40-aurora-apps-origin.sh:/aurora/40-aurora-apps-origin.sh:ro
+      - ./web/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks: [a-web, a-ctl]
+    ports: ["127.0.0.1:18192:80"]
+    restart: "no"
+
+  # ---- 攻撃者（鍵を持つ・持たない両方の試験に使う。既定は idle で待つ） ----
+  # 相手の edge と同じ wan にいる（インターネットの代わり）。試験は docker compose run/exec で
+  # サブコマンド（identity / invite / request / serve / tcp-garbage / tcp-flood / udp-probe）を呼ぶ。
+  # serve・tcp-flood は compose run -d で名前（aurora-e2e-evilpeer・aurora-e2e-hold-N）を付けて動かし、試験の最後に消す。
+  attacker:
+    <<: *hardening
+    image: aurora-e2e-attack
+    build: *build-attack
+    command: ["idle"]
+    environment:
+      AURORA_ATTACK_LOG: warn
+    volumes: [attacker-data:/data]
+    networks: [wan]
+
+volumes:
+  edge-a-data:
+  edge-b-data:
+  edge-c-data:
+  edge-d-data:
+  attacker-data:
+
+# アドレスは決めておく（Docker の既定のアドレスの範囲は、ほかのプロジェクトのネットワークで使い切ることがある）。
+# 10.231.0.0/16 はこの試験だけ。どれも RFC 1918 のプライベートのアドレス（edge の接続先の決まりで通る）
+networks:
+  wan: { internal: true, ipam: { config: [{ subnet: 10.231.0.0/24 }] } }
+  a-int: { internal: true, ipam: { config: [{ subnet: 10.231.1.0/24 }] } }
+  b-int: { internal: true, ipam: { config: [{ subnet: 10.231.2.0/24 }] } }
+  c-int: { internal: true, ipam: { config: [{ subnet: 10.231.3.0/24 }] } }
+  d-int: { internal: true, ipam: { config: [{ subnet: 10.231.4.0/24 }] } }
+  a-site: { internal: true, ipam: { config: [{ subnet: 10.231.11.0/24 }] } }
+  b-site: { internal: true, ipam: { config: [{ subnet: 10.231.12.0/24 }] } }
+  c-site: { internal: true, ipam: { config: [{ subnet: 10.231.13.0/24 }] } }
+  d-site: { internal: true, ipam: { config: [{ subnet: 10.231.14.0/24 }] } }
+  a-ctl: { ipam: { config: [{ subnet: 10.231.21.0/24 }] } }
+  b-ctl: { ipam: { config: [{ subnet: 10.231.22.0/24 }] } }
+  c-ctl: { ipam: { config: [{ subnet: 10.231.23.0/24 }] } }
+  d-ctl: { ipam: { config: [{ subnet: 10.231.24.0/24 }] } }
+  a-web: { internal: true, ipam: { config: [{ subnet: 10.231.31.0/24 }] } }

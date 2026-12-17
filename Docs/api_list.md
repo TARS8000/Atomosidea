@@ -23,11 +23,16 @@
 
 ## 認証について
 
-- 認証方式は JWT（JSON Web Token）です。
+- 認証方式は JWT（JSON Web Token）です。有効期限は 15 分です。
 - ログイン成功時に発行されたトークンを `Authorization` ヘッダーに付与します。
 - 書式: `Authorization: Bearer <jwt_token>`
-- 管理者専用アカウントはローカル認証（メール・パスワード）で作成できます。一般ユーザーは Google OAuth2 認証を使用します。
-- ログアウトまたはアカウント削除で無効化されたトークン（Redis のブロックリスト）は、JWT を検証するすべてのサービスで拒否されます。
+- ログインすると、更新用トークンが HttpOnly の Cookie（`atm_refresh`、`Path=/api/auth`）で届きます。JWT が切れたら `POST /api/auth/refresh` で作り直します。
+- 一般ユーザーは Google OAuth2 認証か、`LOCAL_REGISTRATION_ENABLED=true` のときはユーザー名・パスワードで登録します。管理者アカウントは管理者コード付きのユーザー名・パスワード登録で作ります。メールアドレスは使いません。
+- ユーザー名（ログイン ID）は半角の英小文字・数字・`_` で 3〜20 文字です。大文字・小文字は区別せず、あとで変えられません。画面に出す表示名は別です。
+- パスワードを忘れたときに戻す方法は、管理者が出す仮パスワード（`POST /admin/temp-password`）だけです。
+- ログアウト・ログイン中の端末の削除・パスワード変更・アカウント削除で無効化されたトークン（Redis のブロックリスト）は、JWT を検証するすべてのサービスで拒否されます。
+- `/api/auth` のリクエストの本文は 64KiB までです。
+- 仕組みと運用（二段階認証・仮パスワードを含む）は [Auth.md](Auth.md) を参照してください。
 - Google ログイン後は JWT を URL に載せず、60 秒・1 回限りのコードを `POST /api/auth/oauth/exchange` でトークンに交換します。
 
 ---
@@ -40,14 +45,27 @@
 
 | メソッド | エンドポイント | 認証 | 説明 | リクエストボディ | レスポンス例 |
 |---|---|---|---|---|---|
-| `POST` | `/register` | 管理者コード | 管理者アカウントの登録。初回起動時などに使用します。`adminCode` が `ADMIN_REGISTRATION_CODE` と一致する必要があります。メール・パスワード（8文字以上）は必須です。201 / 400 / 403（コード不一致）/ 409（登録済み）。 | `{"email": "...", "password": "...", "adminCode": "..."}` | `{"message": "Admin user created successfully", "userID": "..."}` |
-| `POST` | `/login` | 不要 | ローカルログイン。メールとパスワードで認証し、JWTを返却します。認証失敗は 401、無効化されたアカウントは 403。 | `{"email": "...", "password": "..."}` | `{"token": "jwt_token_string"}` |
+| `GET` | `/config` | 不要 | 画面の出し分け用の設定。 | （なし） | `{"local_registration": false, "google_login": true, "mfa_available": true}` |
+| `POST` | `/register` | 不要（管理者は管理者コード） | ユーザー名・パスワードの登録。`username` はログイン用のユーザー名（半角の英字・数字・`_`、3〜20 文字。小文字にそろえて保存）、`display_name` は画面に出す表示名（省略するとユーザー名）。`adminCode` が `ADMIN_REGISTRATION_CODE` と一致すれば管理者アカウント。`admin` などの予約名は `adminCode` 付きのときだけ使えます。`adminCode` 無しの一般ユーザーの登録は `LOCAL_REGISTRATION_ENABLED=true` のときだけ受け付けます。パスワードは8文字以上で、ユーザー名と同じものは使えません。成功するとそのままログインした状態になり、更新用 Cookie も付きます。201 / 400 / 403（受け付けていない・コード不一致）/ 409（そのユーザー名はもう使われている）/ 429（IP ごと・サイト全体の上限）/ 503（Redis に届かない）。 | `{"username": "taro_01", "password": "...", "display_name": "たろう", "adminCode": "..."}`（`display_name`・`adminCode` は省略可） | `{"token": "...", "must_change_password": false, "userID": "..."}` |
+| `POST` | `/login` | 不要 | ローカルログイン。ユーザー名とパスワードで認証し、JWTを返却します（更新用 Cookie も付きます）。2026-12 より前にメールアドレスで登録した人は、`username` にメールアドレスを入れます。古い画面のため `email` のキーでも受け付けます。二段階認証が有効なら、トークンの代わりに `mfa_token` を返します。認証失敗は 401、無効化されたアカウントは 403、失敗が続いてロック中は 429、Redis に届かないときは 503。 | `{"username": "...", "password": "..."}` | `{"token": "...", "must_change_password": false}` または `{"mfa_required": true, "mfa_token": "..."}` |
+| `POST` | `/login/mfa` | 不要 | ログインの2段目。認証アプリの6桁のコードか予備コードを確かめ、JWTを返却します。引換券は5分・5回まで。間違いの 401 には `retryable`（同じ引換券でもう一度入れられるか）が付きます。 | `{"mfa_token": "...", "code": "123456"}` | `{"token": "...", "must_change_password": false, "used_recovery_code": false}` |
+| `POST` | `/refresh` | Cookie | 更新用 Cookie で新しいJWTを返却し、Cookie も作り直します。401 はログインし直し、409 は同じセッションの更新が同時に来たので少し待って送り直し。 | （なし） | `{"token": "...", "must_change_password": false}` |
 | `GET` | `/google/login` | 不要 | Google OAuth2認証の開始。ユーザーをGoogleの認証ページにリダイレクトします。`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` が設定されているときだけ登録されるルートです。 | （なし） | （リダイレクト） |
 | `GET` | `/google/callback` | 不要 | Google OAuth2認証のコールバック。Googleからの応答を処理し、ユーザーを登録またはログインさせたうえで、`/login/success?code=...` にリダイレクトします（コードは 60 秒・1 回限りで、JWT 自体は URL に載せません）。失敗時は `/login?error=...` にリダイレクトします。 | （クエリパラメータ） | （リダイレクト） |
-| `POST` | `/oauth/exchange` | 不要 | OAuth ワンタイムコードの交換。コールバックで受け取ったコードをJWTに交換します。200 / 400（`code` 無し）/ 401（無効または期限切れ）。 | `{"code": "..."}` | `{"token": "jwt_token_string"}` |
-| `POST` | `/logout` | JWT | ログアウト。現在のセッションで使用しているJWTをRedisのブロックリストに追加し、無効化します。 | （なし） | `{"message": "Successfully logged out"}` |
-| `DELETE` | `/me` | JWT | アカウント削除。認証ユーザーのプロフィール（profile-service）、チームのメンバー情報（team-service）、プロフィール画像、動画、ゲーム、静的サイトを削除します。ローカルアカウントは行を削除し、Googleアカウントは `status` を `deleted_data` にします。使用中のトークンも無効化されます。一部の後始末に失敗しても 200 を返し、失敗した項目を `cleanupErrors` に入れます（その場合の `message` は「アカウントは削除されましたが、一部のデータの削除に失敗しました。」）。auth-db の更新に失敗した場合は 500。 | （なし） | `{"message": "アカウントデータが正常に削除されました。", "cleanupErrors": []}` |
-| `GET` | `/me` | JWT | 自分のアカウント情報取得。auth-db にある認証ユーザー自身の情報を返します（フロントエンドは `provider` をアカウント削除ダイアログの文言の切り替えに使います）。`username` が未設定なら `null`。トークンが無効なら 401、行が無ければ 404。（以前あった認証不要の `GET /user/:userId` は削除されました） | （なし） | `{"id": "...", "email": "...", "username": "...", "provider": "local", "isAdmin": false, "status": "active"}` |
+| `POST` | `/oauth/exchange` | 不要 | OAuth ワンタイムコードの交換。コールバックで受け取ったコードをJWTに交換します（更新用 Cookie も付きます）。200 / 400（`code` 無し）/ 401（無効または期限切れ）。 | `{"code": "..."}` | `{"token": "...", "must_change_password": false}` |
+| `POST` | `/logout` | Cookie（あれば JWT も） | ログアウト。Cookie のセッションを消し、JWT が正しければRedisのブロックリストに追加して無効化します。トークンが切れていてもできます。 | （なし） | `{"message": "Successfully logged out"}` |
+| `DELETE` | `/me` | JWT | アカウント削除。認証ユーザーのプロフィール（profile-service）、チームのメンバー情報（team-service）、プロフィール画像、動画、ゲーム、静的サイトを削除します。最初に「削除中」の印（Redis）を付け、削除と同時に進んでいたアップロードも断ります（付けられなければ何も消さずに 503）。変換中の動画は変換を止めて片付けます。ローカルアカウントは行を削除し、Googleアカウントは `status` を `deleted_data` にします。使用中のトークンも無効化されます。一部の後始末に失敗しても 200 を返し、失敗した項目を `cleanupErrors` に入れます（その場合の `message` は「アカウントは削除されましたが、一部のデータの削除に失敗しました。」）。auth-db の更新に失敗した場合は 500。 | （なし） | `{"message": "アカウントデータが正常に削除されました。", "cleanupErrors": []}` |
+| `GET` | `/me` | JWT | 自分のアカウント情報取得。auth-db にある認証ユーザー自身の情報を返します（フロントエンドは `provider` をアカウント削除ダイアログの文言の切り替えに使います）。`login_id` はローカルのアカウントのログイン ID（Google は空）。`email` は Google のアカウントと古い（メールアドレスで登録した）アカウントだけに入り、新しいローカルのアカウントは空です。`username` は表示名で、未設定なら `null`。トークンが無効なら 401、行が無ければ 404。（以前あった認証不要の `GET /user/:userId` は削除されました） | （なし） | `{"id": "...", "email": "", "login_id": "taro_01", "username": "たろう", "provider": "local", "isAdmin": false, "status": "active"}` |
+| `POST` | `/password` | JWT | パスワード変更。今の端末以外のログインはすべて切れます。今のパスワードが違えば 400、同時に変えられたら 409。 | `{"current_password": "...", "new_password": "..."}` | `{"message": "...", "revoked_sessions": 1}` |
+| `GET` | `/mfa` | JWT | 二段階認証の状態。`login_id` はログイン ID（認証アプリに出るアカウント名と同じ）。 | （なし） | `{"available": true, "enabled": false, "recovery_codes_left": 0, "provider": "local", "login_id": "taro_01", "must_change_password": false}` |
+| `POST` | `/mfa/setup` | JWT | 二段階認証の鍵を作る（まだ有効にしない。10分）。`MFA_ENCRYPTION_KEY` が未設定なら 503。 | （なし） | `{"secret": "...", "otpauth_uri": "otpauth://...", "expires_in": 600}` |
+| `POST` | `/mfa/enable` | JWT | 二段階認証を有効にし、予備コード10個を返す（この1回しか見せない）。今の端末以外のログインはすべて切れます。 | `{"password": "...", "code": "123456"}` | `{"enabled": true, "recovery_codes": ["xxxxx-xxxxx", ...], "revoked_sessions": 1}` |
+| `POST` | `/mfa/disable` | JWT | 二段階認証を外す。`code` は6桁か予備コード。 | `{"password": "...", "code": "..."}` | `{"enabled": false}` |
+| `POST` | `/mfa/recovery-codes` | JWT | 予備コードを作り直す（前のものは使えなくなる）。 | `{"password": "...", "code": "..."}` | `{"recovery_codes": [...]}` |
+| `GET` | `/sessions` | JWT | ログイン中の端末の一覧。 | （なし） | `{"sessions": [{"id": "...", "created_at": "...", "last_used_at": "...", "user_agent": "...", "current": true}]}` |
+| `DELETE` | `/sessions/:id` | JWT | その端末をログアウトさせる。 | （なし） | `{"revoked": 1}` |
+| `POST` | `/sessions/revoke-others` | JWT | この端末以外をすべてログアウトさせる。 | （なし） | `{"revoked": 2}` |
+| `POST` | `/admin/temp-password` | JWT（管理者） | パスワードを忘れた人に仮パスワードを出す（パスワードを戻すただ 1 つの方法）。相手は `username`（ユーザー名。古いアカウントはメールアドレス。`email` のキーでも受け付けます）で指定します。その人のログインはすべて切れ、次のログインで変更を求められます。`reset_mfa` で二段階認証も外せます。管理者本人の確認し直しが要ります（自分のパスワード、二段階認証があればそのコード。Google の管理者は10分以内にログインし直す）。管理者のアカウントには出せません（403）。 | `{"username": "...", "reset_mfa": false, "admin_password": "...", "admin_code": "123456"}` | `{"temp_password": "...", "mfa_reset": false}` |
 
 ---
 
@@ -62,7 +80,7 @@
 | `GET` | `/me` | JWT | 自分のプロフィール取得。認証ユーザー自身の完全なプロフィール情報を取得します。プロフィール行が無い場合はその場で作成します。 | （なし） | `{"id": "...", "username": "...", "bio": "...", ...}` |
 | `GET` | `/:userId` | 不要 | 特定ユーザーのプロフィール取得。指定したユーザーIDの公開プロフィール情報を取得します（UUID 形式でなければ 400、存在しなければ 404）。 | （なし） | `{"id": "...", "username": "...", "bio": "...", ...}` |
 | `GET` | `/status` | JWT | 自分のステータス取得。認証ユーザーのアカウントステータスを取得します。 | （なし） | `{"status": "active"}` |
-| `PUT` | `` | JWT | プロフィール更新。認証ユーザーのユーザー名と自己紹介を更新し、`status` を `active` にします。 | `{"username": "New Name", "bio": "New Bio"}` | `{"message": "Profile updated successfully"}` |
+| `PUT` | `` | JWT | プロフィール更新。認証ユーザーの表示名（`username`）と自己紹介を更新し、`status` を `active` にします。ログイン用のユーザー名は変わりません。 | `{"username": "New Name", "bio": "New Bio"}` | `{"message": "Profile updated successfully"}` |
 | `PUT` | `/icon` | JWT | アイコン更新。認証ユーザーのプロフィールアイコンをSFSPでスキャン後に更新します（202 で受け付け）。画像（JPEG・PNG・GIF・WebP）以外は 415、`MAX_IMAGE_UPLOAD_BYTES`（既定 10 MiB）超過は 413。 | `multipart/form-data`（key: `icon`） | `{"message": "Icon upload accepted for scanning", "job_id": "...", "status": "scanning"}` |
 | `PUT` | `/background` | JWT | 背景画像更新。認証ユーザーの背景画像をSFSPでスキャン後に更新します（202 で受け付け）。画像以外は 415、サイズ超過は 413。 | `multipart/form-data`（key: `background`） | `{"message": "Background upload accepted for scanning", "job_id": "...", "status": "scanning"}` |
 

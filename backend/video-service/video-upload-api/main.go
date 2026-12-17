@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/atmosidea/shared/accountdeletion"
 	"github.com/atmosidea/shared/config"
 	"github.com/atmosidea/shared/event"
 	"github.com/atmosidea/shared/queue"
@@ -693,6 +694,21 @@ func uploadHandler(c *gin.Context) {
 		return
 	}
 
+	// 削除中・削除済みのアカウントからのアップロード（削除の前に認証を通り、削除の後に行を作った）なら、
+	// 作った行を消して断る。元ファイルは SFSP の片付けが消す（accountdeletion パッケージの説明を参照）。
+	if deleting, err := accountdeletion.IsDeleting(context.Background(), queue.RedisClient, uploaderUUID.String()); err != nil || deleting {
+		if _, delErr := db.Exec(context.Background(), "DELETE FROM videos WHERE id = $1", videoID); delErr != nil {
+			logger.Errorf("[VideoID: %s] Failed to delete video record of deleted account: %v", videoID, delErr)
+		}
+		if err != nil {
+			logger.Errorf("Redis error checking account deletion: %v", err)
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Failed to verify account"})
+			return
+		}
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "This account has been deleted"})
+		return
+	}
+
 	// 10. 既存クリーンファイルの場合はスキャンが走らない想定のため、完了イベントをこちらで作り直して
 	// キューに積み、videoWorker に変換させる。積めなかった場合はログのみで、応答は成功のまま返す。
 	if videoStatus == StatusProcessing {
@@ -878,6 +894,31 @@ func cleanupDeletedVideo(videoID string) {
 	logger.Infof("[VideoID: %s] Video was deleted during processing; removed its converted output.", videoID)
 }
 
+// videoDeletedPollInterval は変換中の動画の行がまだあるかを確かめる間隔。
+var videoDeletedPollInterval = 10 * time.Second
+
+// watchVideoDeleted は jobCtx が終わるまで、動画の行が消えていないかを一定間隔で確かめ、消えていれば cancel を呼ぶ。
+// DB に問い合わせられないときは止めない（消えたと確かめられたときだけ止める）。
+func watchVideoDeleted(jobCtx context.Context, videoID string, cancel context.CancelFunc) {
+	ticker := time.NewTicker(videoDeletedPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-jobCtx.Done():
+			return
+		case <-ticker.C:
+			ctx, done := context.WithTimeout(jobCtx, 5*time.Second)
+			exists, err := videoExists(ctx, videoID)
+			done()
+			if err == nil && !exists {
+				logger.Infof("[VideoID: %s] Video record disappeared during processing; cancelling the job", videoID)
+				cancel()
+				return
+			}
+		}
+	}
+}
+
 // processVideoAsync はクリーンな動画をダウンロードして HLS に変換し、MinIO へ展開する。
 // 戻り値は「DB が終端状態になった（または動画が削除済み）ためイベントを Ack してよいか」。
 func processVideoAsync(videoID, fileIDStr, filename string) bool {
@@ -905,6 +946,10 @@ func processVideoAsync(videoID, fileIDStr, filename string) bool {
 		logger.Errorf("[VideoID: %s] Processing failed: %s", videoID, details)
 		return updateVideoStatus(bg, videoID, StatusError, details) == nil
 	}
+
+	// 処理中に行が消えたら（アカウント削除など、この API を通らない削除も含む）変換を止める。
+	// 動画 1 本の削除はすぐ止める（cancelJob）が、アカウント削除は別のサービスから行を消すだけなので、ここで気づく。
+	go watchVideoDeleted(jobCtx, videoID, cancel)
 
 	// 1. ffmpeg の同時実行枠を確保する（待機中に削除されたら後始末して終える）
 	_ = updateVideoStatus(bg, videoID, StatusProcessing, "動画変換の順番待ち...")
@@ -1074,62 +1119,156 @@ func runFFmpeg(ctx context.Context, args ...string) error {
 	return err
 }
 
-// convertToHLS は入力動画を 360p / 480p / 720p / 1080p の HLS（H.264 + AAC、10 秒セグメント）に変換し、
-// 各画質のプレイリストを束ねるマスタープレイリスト hlsOutputDir/playlist.m3u8 を書き出す。
-func convertToHLS(ctx context.Context, inputPath, hlsOutputDir, videoID string) error {
-	// 画質ごとの高さとビットレート。
-	profiles := []struct {
-		height       int
-		videoBitrate string
-		audioBitrate string
-	}{
-		{height: 360, videoBitrate: "800k", audioBitrate: "96k"},
-		{height: 480, videoBitrate: "1200k", audioBitrate: "128k"},
-		{height: 720, videoBitrate: "2000k", audioBitrate: "128k"},
-		{height: 1080, videoBitrate: "4000k", audioBitrate: "192k"},
+// hlsProfile は HLS の 1 画質（高さとビットレート）。
+type hlsProfile struct {
+	height       int
+	videoBitrate string
+	audioBitrate string
+}
+
+// hlsProfiles は作る画質の候補（低い順）。元の動画より高い画質は作らない（selectHLSProfiles）。
+var hlsProfiles = []hlsProfile{
+	{height: 360, videoBitrate: "800k", audioBitrate: "96k"},
+	{height: 480, videoBitrate: "1200k", audioBitrate: "128k"},
+	{height: 720, videoBitrate: "2000k", audioBitrate: "128k"},
+	{height: 1080, videoBitrate: "4000k", audioBitrate: "192k"},
+}
+
+// x264Preset は変換の速さと圧縮率の兼ね合い。veryfast は fast より 2 倍ほど速く、同じビットレートでの画質の差は小さい
+// （ビットレートは画質ごとに固定しているので、ファイルの大きさは変わらない）。
+const x264Preset = "veryfast"
+
+// selectHLSProfiles は元の動画の高さ（表示したときの高さ）以下の画質だけを選ぶ。
+// 引き伸ばしても画質は上がらず、変換の時間とディスクを使うだけなので作らない。
+// いちばん低い画質（360p）は、元がもっと小さくても必ず作る（サムネイルもここから切り出す）。
+// 高さが分からない（0）ときは、今までどおり全部作る。
+func selectHLSProfiles(sourceHeight int) []hlsProfile {
+	if sourceHeight <= 0 {
+		return hlsProfiles
+	}
+	out := []hlsProfile{hlsProfiles[0]}
+	for _, p := range hlsProfiles[1:] {
+		// 少しだけ低い元（例：1280x718 や 1916x1076）でも、その画質は作る
+		if p.height <= sourceHeight+sourceHeight/20 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// probeDisplayHeight は ffprobe で最初の映像の、表示したときの高さを調べる（縦向きのスマホ動画は回転を考える）。
+// 調べられなければ 0 を返す。
+func probeDisplayHeight(ctx context.Context, inputPath string) int {
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(runCtx, "ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+		"-of", "json", inputPath).Output()
+	if err != nil {
+		logger.Warnf("ffprobe failed for %s: %v", inputPath, err)
+		return 0
+	}
+	return displayHeightFromProbe(out)
+}
+
+// displayHeightFromProbe は ffprobe の JSON から表示したときの高さを出す。90 度・270 度回転なら幅が高さになる。
+func displayHeightFromProbe(out []byte) int {
+	var probe struct {
+		Streams []struct {
+			Width    int               `json:"width"`
+			Height   int               `json:"height"`
+			Tags     map[string]string `json:"tags"`
+			SideData []struct {
+				Rotation float64 `json:"rotation"`
+			} `json:"side_data_list"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(out, &probe); err != nil || len(probe.Streams) == 0 {
+		return 0
+	}
+	st := probe.Streams[0]
+	rotation := 0
+	if r, err := strconv.Atoi(st.Tags["rotate"]); err == nil {
+		rotation = r
+	}
+	for _, sd := range st.SideData {
+		if sd.Rotation != 0 {
+			rotation = int(sd.Rotation)
+		}
+	}
+	if rotation%180 != 0 {
+		return st.Width
+	}
+	return st.Height
+}
+
+// hlsFFmpegArgs は 1 回の ffmpeg で、元の動画を 1 回だけ読んで全部の画質を出す引数を作る
+// （画質ごとに ffmpeg を動かすと、そのたびに元の動画を読み直すことになる）。
+// 音声が無い動画もあるので、音声は "0:a:0?"（あれば使う）で選ぶ。
+func hlsFFmpegArgs(inputPath, hlsOutputDir string, profiles []hlsProfile) []string {
+	var filter strings.Builder
+	fmt.Fprintf(&filter, "[0:v]split=%d", len(profiles))
+	for i := range profiles {
+		fmt.Fprintf(&filter, "[v%d]", i)
+	}
+	for i, p := range profiles {
+		// scale=-2:<高さ> で縦横比を保ったまま幅を偶数にする
+		fmt.Fprintf(&filter, ";[v%d]scale=-2:%d[v%dout]", i, p.height, i)
 	}
 
-	// 1. 画質ごとに ffmpeg を実行して <高さ>p/ 配下にプレイリストとセグメントを作る
-	for _, p := range profiles {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		_ = updateVideoStatus(context.Background(), videoID, StatusProcessing, fmt.Sprintf("%dpストリームを生成中...", p.height))
-		variantDir := fmt.Sprintf("%dp", p.height)
-		variantPath := filepath.Join(hlsOutputDir, variantDir)
-		if err := os.MkdirAll(variantPath, os.ModePerm); err != nil {
-			return fmt.Errorf("failed to create variant directory %s: %w", variantPath, err)
-		}
-
-		playlistPath := filepath.Join(variantPath, "playlist.m3u8")
-		segmentPath := filepath.Join(variantPath, "segment%03d.ts")
-
+	args := []string{"-i", inputPath, "-filter_complex", filter.String()}
+	for i, p := range profiles {
+		variantPath := filepath.Join(hlsOutputDir, fmt.Sprintf("%dp", p.height))
 		// キーフレーム間隔を 48 フレームに固定し、シーン切り替えでの挿入を無効にして、
-		// 画質間でセグメント境界を揃えやすくする。scale=-2:<高さ> で縦横比を保ったまま幅を偶数にする。
-		ffmpegArgs := []string{
-			"-i", inputPath,
-			"-preset", "fast",
+		// 画質間でセグメント境界を揃えやすくする。
+		args = append(args,
+			"-map", fmt.Sprintf("[v%dout]", i),
+			"-map", "0:a:0?",
+			"-c:v", "libx264",
+			"-preset", x264Preset,
+			"-profile:v", "main",
 			"-g", "48",
 			"-keyint_min", "48",
 			"-sc_threshold", "0",
-			"-vf", fmt.Sprintf("scale=-2:%d", p.height),
-			"-c:v", "libx264",
-			"-profile:v", "main",
 			"-b:v", p.videoBitrate,
 			"-maxrate", p.videoBitrate,
 			"-bufsize", fmt.Sprintf("%dk", p.height*3),
 			"-c:a", "aac",
 			"-b:a", p.audioBitrate,
+			"-f", "hls",
 			"-hls_time", "10",
 			"-hls_playlist_type", "vod",
-			"-hls_segment_filename", segmentPath,
-			playlistPath,
-		}
-
-		if err := runFFmpeg(ctx, ffmpegArgs...); err != nil {
-			return fmt.Errorf("ffmpeg failed for %dp: %w", p.height, err)
-		}
+			"-hls_segment_filename", filepath.Join(variantPath, "segment%03d.ts"),
+			filepath.Join(variantPath, "playlist.m3u8"),
+		)
 	}
+	return args
+}
+
+// convertToHLS は入力動画を HLS（H.264 + AAC、10 秒セグメント）に変換し、
+// 各画質のプレイリストを束ねるマスタープレイリスト hlsOutputDir/playlist.m3u8 を書き出す。
+// 画質は 360p / 480p / 720p / 1080p のうち、元の動画の高さ以下のもの（selectHLSProfiles）。
+func convertToHLS(ctx context.Context, inputPath, hlsOutputDir, videoID string) error {
+	profiles := selectHLSProfiles(probeDisplayHeight(ctx, inputPath))
+
+	// 1. 画質ごとの出力先を作り、1 回の ffmpeg で全部の画質を出す
+	names := make([]string, 0, len(profiles))
+	for _, p := range profiles {
+		variantPath := filepath.Join(hlsOutputDir, fmt.Sprintf("%dp", p.height))
+		if err := os.MkdirAll(variantPath, os.ModePerm); err != nil {
+			return fmt.Errorf("failed to create variant directory %s: %w", variantPath, err)
+		}
+		names = append(names, fmt.Sprintf("%dp", p.height))
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_ = updateVideoStatus(context.Background(), videoID, StatusProcessing, fmt.Sprintf("動画を変換中（%s）...", strings.Join(names, " / ")))
+	started := time.Now()
+	if err := runFFmpeg(ctx, hlsFFmpegArgs(inputPath, hlsOutputDir, profiles)...); err != nil {
+		return fmt.Errorf("ffmpeg failed (%s): %w", strings.Join(names, ","), err)
+	}
+	logger.Infof("[VideoID: %s] HLS conversion (%s) took %s", videoID, strings.Join(names, ","), time.Since(started).Round(time.Second))
 
 	// 2. マスタープレイリストを書き出す。BANDWIDTH は映像と音声のビットレートの合計、
 	// RESOLUTION は 16:9 を仮定して高さから幅を計算した値。

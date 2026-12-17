@@ -205,7 +205,59 @@ type cleanupJobInfo struct {
 	sha256        string
 	filename      string
 	targetService string
-	storagePath   string // MinIO上の保存パス
+	storagePath   string        // MinIO上の保存パス
+	finishedAgo   time.Duration // スキャンが終わってからの経過時間（scan_jobs.updated_at から）
+}
+
+const (
+	// cleanupGrace は、公開されないまま終わった投稿（行が無い・失敗で止まった）の元ファイルを消すまでの猶予。
+	// 投稿 API はスキャンを頼んだ直後に行を作り、各ワーカーは行が見つからなければ数十秒探し直すので、1 時間あれば十分。
+	cleanupGrace = time.Hour
+	// profileCleanupGrace はプロフィール画像の元ファイルを消すまでの猶予。profile-service は app-db に行を持たず、
+	// スキャン後すぐに公開用バケットへ写すので、時間だけで判断する（再試行の分も見て長めにとる）。
+	profileCleanupGrace = 24 * time.Hour
+)
+
+// cleanupAction は clean-files の元ファイルを消すかどうかを決める。
+// target は files.target_service、rowFound は app-db に対応する行があったか、appStatus はその行の status。
+//   - public になった → すぐ消す（今までどおり）
+//   - まだ検査中・変換中（scanning / processing）→ 消さない
+//   - 行が無い（公開前に投稿・アカウントが消された、または差し替え済みのサムネイル）・失敗で止まった（error / failed / quarantined など）
+//     → スキャンが終わってから cleanupGrace 経てば消す
+//   - プロフィール画像（app-db に行が無い）→ profileCleanupGrace 経てば消す
+//   - 知らない target → 消さない
+func cleanupAction(target string, rowFound bool, appStatus string, finishedAgo time.Duration) bool {
+	if cleanupTableQuery(target) == "" {
+		return target == "profile" && finishedAgo >= profileCleanupGrace
+	}
+	if rowFound && appStatus == "public" {
+		return true
+	}
+	if rowFound && (appStatus == "scanning" || appStatus == "processing") {
+		return false
+	}
+	return finishedAgo >= cleanupGrace
+}
+
+// cleanupTableQuery は target_service ごとに、ジョブ ID から app-db の行の status を引く SQL を返す。
+// 対応する表が無い target（profile や知らないもの）は空文字を返す。
+func cleanupTableQuery(target string) string {
+	switch strings.ToLower(target) {
+	case "video", "videos", "stream", "streams":
+		return "SELECT status FROM public.videos WHERE sfsp_job_id = $1"
+	case "game", "games":
+		return "SELECT status FROM public.games WHERE sfsp_job_id = $1"
+	case "static_site", "static_sites", "static-site", "staticsite":
+		return "SELECT status FROM public.static_sites WHERE sfsp_job_id = $1"
+	case "thumbnail", "video-thumbnail":
+		// サムネイルは videos の thumbnail_sfsp_job_id で参照される
+		return "SELECT status FROM public.videos WHERE thumbnail_sfsp_job_id = $1"
+	case "game-thumbnail":
+		return "SELECT status FROM public.games WHERE thumbnail_sfsp_job_id = $1"
+	case "site-thumbnail":
+		return "SELECT status FROM public.static_sites WHERE thumbnail_sfsp_job_id = $1"
+	}
+	return ""
 }
 
 // startCleanupWatcher は 30 秒ごとに runCleanupBatch を実行し、ctx がキャンセルされるまで続ける。
@@ -227,19 +279,22 @@ func startCleanupWatcher(ctx context.Context, cfg config.Config, appDB *pgxpool.
 	}
 }
 
-// runCleanupBatch は clean 判定済みで未クリーンアップのジョブを最大 50 件取得し、
-// それぞれ executeCleanupTask で app-db の公開状態を確認して clean-files から削除する。
+// runCleanupBatch は clean 判定済みで未クリーンアップのジョブを最大 100 件（ランダムに）取得し、
+// それぞれ executeCleanupTask で app-db の状態を確認し、cleanupAction が消すと判断したものを clean-files から削除する。
 // 個々のジョブの失敗はログに出すだけで、バッチ全体のエラーにはしない。
 func runCleanupBatch(ctx context.Context, cfg config.Config, appDB *pgxpool.Pool, logger *zap.SugaredLogger) error {
 	// 1. sfsp-db から「スキャン成功 (clean) かつ 未クリーンアップ」のジョブを取得
 	query := `
-       SELECT j.id, f.id, f.sha256, f.filename, f.target_service, f.storage_path
+       SELECT j.id, f.id, f.sha256, f.filename, f.target_service, f.storage_path,
+              EXTRACT(EPOCH FROM (NOW() - j.updated_at))::bigint
        FROM scan_jobs j
        JOIN files f ON j.file_id = f.id
        WHERE j.status = 'clean'
          AND (j.is_cleaned_up IS NOT TRUE)
-       LIMIT 50
+       ORDER BY random()
+       LIMIT 100
     `
+	// 消せないジョブ（変換中など）が先頭に溜まって他を止めないよう、毎回ランダムに選ぶ
 
 	rows, err := database.DB.Query(ctx, query)
 	if err != nil {
@@ -250,10 +305,12 @@ func runCleanupBatch(ctx context.Context, cfg config.Config, appDB *pgxpool.Pool
 	var jobs []cleanupJobInfo
 	for rows.Next() {
 		var j cleanupJobInfo
-		if err := rows.Scan(&j.jobID, &j.fileID, &j.sha256, &j.filename, &j.targetService, &j.storagePath); err != nil {
+		var finishedSecs int64
+		if err := rows.Scan(&j.jobID, &j.fileID, &j.sha256, &j.filename, &j.targetService, &j.storagePath, &finishedSecs); err != nil {
 			logger.Errorf("Failed to scan cleanup job row: %v", err)
 			continue
 		}
+		j.finishedAgo = time.Duration(finishedSecs) * time.Second
 		jobs = append(jobs, j)
 	}
 
@@ -271,58 +328,28 @@ func runCleanupBatch(ctx context.Context, cfg config.Config, appDB *pgxpool.Pool
 	return nil
 }
 
-// executeCleanupTask は 1 件のジョブについて、app-db 上の対応レコードの status が 'public' になっていれば
+// executeCleanupTask は 1 件のジョブについて、cleanupAction が「消す」と判断したら
 // clean-files バケットのオブジェクトを削除し、sfsp-db に is_cleaned_up = TRUE を記録する。
-// レコードが無い・未公開の場合は何もせず nil を返し、次回のバッチで再確認する。
+// 消さない場合は何もせず nil を返し、次回のバッチで再確認する。
 func executeCleanupTask(ctx context.Context, cfg config.Config, appDB *pgxpool.Pool, logger *zap.SugaredLogger, job cleanupJobInfo) error {
-	var query string
-
-	// ターゲットサービスに応じた app-db テーブル名の決定
-	switch strings.ToLower(job.targetService) {
-	case "video", "videos", "stream", "streams":
-		query = fmt.Sprintf("SELECT status FROM public.videos WHERE sfsp_job_id = $1")
-	case "game", "games":
-		query = fmt.Sprintf("SELECT status FROM public.games WHERE sfsp_job_id = $1")
-	case "static_site", "static_sites", "static-site", "staticsite":
-		query = fmt.Sprintf("SELECT status FROM public.static_sites WHERE sfsp_job_id = $1")
-	case "thumbnail", "video-thumbnail":
-		// サムネイルはvideosテーブルのthumbnail_sfsp_job_idで参照される
-		query = "SELECT status FROM public.videos WHERE thumbnail_sfsp_job_id = $1"
-	case "game-thumbnail":
-		// サムネイルはgamesテーブルのthumbnail_sfsp_job_idで参照される
-		query = "SELECT status FROM public.games WHERE thumbnail_sfsp_job_id = $1"
-	case "site-thumbnail":
-		// サムネイルはstatic_sitesテーブルのthumbnail_sfsp_job_idで参照される
-		query = "SELECT status FROM public.static_sites WHERE thumbnail_sfsp_job_id = $1"
-	default:
-		// ターゲットサービスが不明な場合は 3 テーブルを横断検索
-		query = `
-          SELECT status FROM (
-             SELECT status, sfsp_job_id FROM public.videos
-             UNION ALL
-             SELECT status, sfsp_job_id FROM public.games
-             UNION ALL
-             SELECT status, sfsp_job_id FROM public.static_sites
-          ) AS combined WHERE sfsp_job_id = $1 LIMIT 1
-       `
-	}
-
-	var appStatus string
-	err := appDB.QueryRow(ctx, query, job.jobID).Scan(&appStatus)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			// まだ app-db 側にレコードが存在しない・準備中の場合は次回へスキップ
-			return nil
+	rowFound := false
+	appStatus := ""
+	if query := cleanupTableQuery(job.targetService); query != "" {
+		err := appDB.QueryRow(ctx, query, job.jobID).Scan(&appStatus)
+		switch {
+		case err == nil:
+			rowFound = true
+		case errors.Is(err, pgx.ErrNoRows):
+			// 行が無い。作られる前か、公開前に消されたか（猶予を過ぎたら消す）
+		default:
+			return fmt.Errorf("failed to check status in app-db for job %s: %w", job.jobID, err)
 		}
-		return fmt.Errorf("failed to check status in app-db for job %s: %w", job.jobID, err)
 	}
-
-	// 'public' 以外（まだ処理中・非公開等）なら消去を行わない
-	if appStatus != "public" {
+	if !cleanupAction(job.targetService, rowFound, appStatus, job.finishedAgo) {
 		return nil
 	}
 
-	// 'public' が確認できたため clean-files バケットからオブジェクトを物理削除
+	// clean-files バケットからオブジェクトを物理削除
 	// storage_path は "<バケット>/<キー>" 形式で保存されているため、バケット名の接頭辞を外してキーにする
 	// （登録時は raw-files のパスなので RawFiles の接頭辞も外す）。空ならファイル ID をキーとする
 	cleanBucket := cfg.MinIO.Buckets.CleanFiles
@@ -334,8 +361,8 @@ func executeCleanupTask(ctx context.Context, cfg config.Config, appDB *pgxpool.P
 		objectName = job.fileID.String()
 	}
 
-	logger.Infof("Target job status is 'public'. Deleting clean file '%s' from bucket '%s' (JobID: %s)",
-		objectName, cleanBucket, job.jobID)
+	logger.Infof("Deleting clean file '%s' from bucket '%s' (JobID: %s, target: %s, row found: %t, status: %q)",
+		objectName, cleanBucket, job.jobID, job.targetService, rowFound, appStatus)
 
 	if err := storage.DeleteObject(ctx, cleanBucket, objectName); err != nil {
 		return fmt.Errorf("failed to delete object %s from MinIO bucket %s: %w", objectName, cleanBucket, err)

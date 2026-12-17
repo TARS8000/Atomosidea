@@ -80,6 +80,10 @@ const Header = () => {
         >
           Atmosidea
         </Typography>
+        {/* Aurora-Link でつながっている他の鯖の動画（ログインしていなくても見られる） */}
+        <Button component={RouterLink} to="/aurora" sx={{ color: 'text.primary', mr: 1, minWidth: 0 }}>
+          Aurora
+        </Button>
         {/* ログイン済みならナビゲーションとユーザーメニュー、未ログインならログイン・新規登録ボタンを表示する */}
         {isAuthenticated && user ? (
           <Box sx={{ display: 'flex', alignItems: 'center' }}>
@@ -148,6 +152,9 @@ const Header = () => {
                 <ListItemText>プロフィールを編集</ListItemText>
               </MenuItem>
               <MenuItem onClick={handleOpenAccountModal}>アカウント管理</MenuItem>
+              {user.isAdmin && (
+                <MenuItem component={RouterLink} to="/admin/aurora" onClick={handleClose}>Aurora-Link の設定</MenuItem>
+              )}
               <MenuItem onClick={handleLogout}>ログアウト</MenuItem>
             </Menu>
           </Box>

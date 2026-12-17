@@ -1,0 +1,41 @@
+# build context は backend/aurora-link。イメージに要るのは go.mod・go.sum・cmd・internal・test（試験用の段だけ）。
+# 秘密値・鍵・状態のファイルは、手元で試したときに置かれていても context に入れない。
+
+# Git・エディタ・この context の外で使うもの
+.git
+.gitignore
+.idea
+.vscode
+*.iml
+Dockerfile
+.dockerignore
+*.md
+# seccomp/ は aurora.json だけ（unittest の段の selfcheck の試験が形を確かめる）。README などは入れない
+seccomp/*
+!seccomp/aurora.json
+
+# 秘密値（実行時の設定は compose の environment から渡す。イメージに焼き込まない）
+**/.env
+**/.env.*
+
+# ノードの鍵・状態・孤立化の解除コード・依頼ファイル（/data の中身。手元で動かすと置かれることがある）
+**/identity.json
+**/state.json
+**/release-code.txt
+**/*.request
+**/.tmp-*
+
+# 手元で go build した実行ファイル（context の直下だけ。cmd/ の中のディレクトリは消さない）
+aurora-edge
+aurora-core
+aurora-attack
+fakesite
+*.exe
+
+# 試験の生成物
+test/e2e/out
+test/e2e/__pycache__
+**/*.py
+**/*.test
+**/*.out
+**/*.prof

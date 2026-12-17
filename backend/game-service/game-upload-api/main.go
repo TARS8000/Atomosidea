@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/atmosidea/shared/accountdeletion"
 	"github.com/atmosidea/shared/config"
 	"github.com/atmosidea/shared/queue"
 	"github.com/atmosidea/shared/ratelimit"
@@ -634,6 +635,17 @@ func uploadGameHandler(c *gin.Context) {
 			logger.Errorf("[GameID: %s] Failed to delete game record after upload error: %v", gameID, err)
 		}
 		c.JSON(status, gin.H{"error": msg})
+	}
+
+	// 削除中・削除済みのアカウントからのアップロード（削除の前に認証を通り、削除の後に行を作った）なら、
+	// 作った行を消して断る（accountdeletion パッケージの説明を参照）
+	if deleting, err := accountdeletion.IsDeleting(context.Background(), queue.RedisClient, userUUID.String()); err != nil {
+		logger.Errorf("Redis error checking account deletion: %v", err)
+		abort(http.StatusServiceUnavailable, "Failed to verify account")
+		return
+	} else if deleting {
+		abort(http.StatusUnauthorized, "This account has been deleted")
+		return
 	}
 
 	// ゲーム ZIP を sfsp-api に送ってスキャンを依頼する（タイムアウト 10 分）

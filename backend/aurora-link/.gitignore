@@ -1,0 +1,6 @@
+# go build をこのフォルダで行ったときの生成物
+/aurora-edge
+/aurora-core
+/aurora-attack
+/fakesite
+*.test

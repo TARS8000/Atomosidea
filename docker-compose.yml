@@ -69,6 +69,46 @@ x-postgres-healthcheck: &postgres-healthcheck
   retries: 30
   start_period: 30s
 
+# Aurora-Link の 2 つのコンテナ（aurora-edge・aurora-core）に共通の守り（Docs/AuroraLink.md §4.11）。
+# profiles: ["aurora"] なので、.env に COMPOSE_PROFILES=aurora と書いたとき（か --profile aurora）だけ動く。
+# イメージは FROM scratch の静的バイナリだけ（シェルなし）。uid 65532・読み取り専用・capability なし。
+# seccomp は使うシステムコールだけの許可リスト（backend/aurora-link/seccomp/README.md）。
+# no-new-privileges と組みで使う（外すと runc が seccomp を先に掛けて、起動の途中で止まる）
+x-aurora-hardening: &aurora-hardening
+  profiles: ["aurora"]
+  restart: always
+  read_only: true
+  user: "65532:65532"
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+    - seccomp=./backend/aurora-link/seccomp/aurora.json
+  # プロセス（スレッド）の数。compose は deploy の limits と同じ値でないと受け付けない
+  pids_limit: 64
+  # IPC の名前空間を分け、/dev/shm を作らない（private だと /dev/shm に書ける）。/dev/mqueue は読み取り専用の
+  # 空の tmpfs で覆う（メッセージキューもファイルとして作れてしまうので）。書けるのは edge の /data だけ
+  # （`docker exec atmosidea-aurora-edge /aurora-edge selfcheck` で確かめられる）
+  ipc: none
+  tmpfs:
+    - /dev/mqueue:ro,size=4k,mode=0555
+  deploy:
+    resources:
+      limits:
+        cpus: "1.0"
+        memory: 256m
+        pids: 64
+  ulimits:
+    nofile:
+      soft: 4096
+      hard: 4096
+  # 相手の鯖から来る依頼でログが増え続けてもディスクを埋めない
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 services:
   # ==========================================
   # 秘密値の確認（起動のたびに実行して終了する）
@@ -121,6 +161,8 @@ services:
       SFSP_VIDEO_WORKER_SECRET_KEY: ${SFSP_VIDEO_WORKER_SECRET_KEY:-}
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
       MONITOR_PASSWORD: ${MONITOR_PASSWORD:-}
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
+      AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
     volumes:
       - ./backend/secret-check/check-secrets.sh:/secret-check/check-secrets.sh:ro
 
@@ -431,19 +473,71 @@ services:
   # ==========================================
   # Application Services & Microservices
   # ==========================================
-  frontend:
+  # 画面（Next.js のサーバー）。外へのポートは無く、前に立つ frontend（nginx）からだけ届く（frontend-web-net）。
+  # 本文はブラウザで描き、サーバーが作るのは <head>（OGP）だけ。OGP のために公開 API を nginx 経由で匿名で読む
+  frontend-web:
     build:
       context: ./frontend
+      target: web
       args:
         CACHE_BUSTER: ${CACHE_BUSTER}
         VITE_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN}
+    container_name: atmosidea-frontend-web
+    restart: always
+    read_only: true
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ipc: none
+    # Next.js が書くのはキャッシュ（.next/cache）だけ。メモリの上の一時領域にする
+    tmpfs:
+      - /app/.next/cache:size=64m,uid=1000,gid=1000,mode=0700
+      - /tmp:size=16m,mode=1777
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 384m
+          pids: 128
+    environment:
+      # og:url・og:image を絶対 URL にする元
+      APP_URL: ${APP_URL:-http://localhost:3001}
+      # OGP のために公開 API を読む先（この鯖の nginx の OGP 用の口 8081。公開していない。匿名で読む）
+      OGP_API_ORIGIN: http://frontend:8081
+      NODE_OPTIONS: --max-old-space-size=256
+    # Node のエラーの記録（呼び出し履歴つき）でディスクを埋めさせない
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      # nginx（frontend）とだけ。internal なので外へは出られない
+      - frontend-web-net
+
+  frontend:
+    build:
+      context: ./frontend
+      target: nginx
+      args:
+        CACHE_BUSTER: ${CACHE_BUSTER}
     container_name: atmosidea-frontend
     restart: always
     deploy: *limits-small
     ports:
       - "3001:80"
+    environment:
+      # Aurora-Link のほかの鯖のゲーム・静的サイト（Docs/AuroraLink.md 4.13.9）。起動スクリプトだけが読む
+      AURORA_APPS_ORIGIN: ${AURORA_APPS_ORIGIN:-}
+      AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS: ${AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS:-}
+      AURORA_MAIN_ORIGIN: ${APP_URL:-http://localhost:3001}
+      AURORA_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}
     volumes:
       - ./frontend/nginx.conf:/etc/nginx/nginx.conf:ro
+      # Aurora-Link のアプリのホストの server（nginx.conf が include する。Docs/AuroraLink.md 4.13.9）
+      - ./frontend/nginx/aurora-apps.conf:/etc/nginx/aurora-apps.conf:ro
     depends_on:
       auth-service:
         condition: service_started
@@ -464,8 +558,15 @@ services:
         condition: service_started
       minio:
         condition: service_healthy
+      # nginx.conf の upstream frontend_web（画面の Next.js）
+      frontend-web:
+        condition: service_started
     networks:
       - atmosidea-network
+      # Aurora-Link：aurora-core とだけ（/api/aurora/ の転送先。core が公開 API を読む先）
+      - aurora-site
+      # 画面の Next.js（frontend-web）とだけ
+      - frontend-web-net
 
   auth-service:
     build:
@@ -493,6 +594,18 @@ services:
       # 同じアカウントへのログインに LOGIN_MAX_FAILURES 回失敗したら、LOGIN_LOCKOUT_MINUTES 分ロックする（総当たり対策）
       LOGIN_MAX_FAILURES: ${LOGIN_MAX_FAILURES:-10}
       LOGIN_LOCKOUT_MINUTES: ${LOGIN_LOCKOUT_MINUTES:-15}
+      # 一般ユーザーのユーザー名＋パスワードでの登録（true で受け付ける。メールアドレスは使わない）
+      LOCAL_REGISTRATION_ENABLED: ${LOCAL_REGISTRATION_ENABLED:-false}
+      # 接続元 IP ごとの 1 時間あたりの登録数（Tailscale のあいだは全員が同じ IP なのでサイト全体の上限）
+      REGISTER_LIMIT_PER_HOUR: ${REGISTER_LIMIT_PER_HOUR:-10}
+      # サイト全体の 1 時間あたりの登録数（IP を変えて数を増やされても、ここで止まる）
+      REGISTER_GLOBAL_LIMIT_PER_HOUR: ${REGISTER_GLOBAL_LIMIT_PER_HOUR:-50}
+      # 二段階認証の鍵を DB で暗号化する鍵（32 文字以上のランダムな値。空なら二段階認証は使えない）
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
+      # ログイン状態：アクセストークンの寿命（分）・更新用 Cookie の寿命（最後に使ってからの日数）・ログインからの最長日数
+      ACCESS_TOKEN_TTL_MINUTES: ${ACCESS_TOKEN_TTL_MINUTES:-15}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-30}
+      SESSION_MAX_DAYS: ${SESSION_MAX_DAYS:-90}
       PROFILE_SERVICE_URL: "http://profile-service:8084"
       DATABASE_URL: "postgres://auth_service_user:${AUTH_SERVICE_DB_PASSWORD}@auth-db:5432/auth_db?sslmode=disable"
       APP_DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@app-db:5432/app_db?sslmode=disable"
@@ -1095,10 +1208,112 @@ services:
     network_mode: none
     command: ["echo", "YARA client image built"]
 
+  # ==========================================
+  # Aurora-Link（任意。COMPOSE_PROFILES=aurora のときだけ。Docs/AuroraLink.md）
+  # ほかの Atomosidea の鯖と専用の暗号化トンネル（WireGuard をユーザー空間で動かす）でつなぎ、
+  # 相手の公開動画を見られるようにする。外に開くのは aurora-edge だけ。
+  # aurora-edge は Atomosidea のどのサービスにも届かない（aurora-internal には aurora-core しかいない）。
+  # aurora-core は DB・MinIO・Redis・JWT の鍵を持たず、nginx（frontend）の公開 API を匿名で読むだけ
+  # （aurora-site には frontend しかいない。Redis・MinIO・各サービスのいる atmosidea-network には入らない）。
+  # 2 つが持つ秘密は AURORA_LINK_KEY（内部 API の鍵）と、edge の /data のノードの鍵だけ
+  # ==========================================
+  aurora-edge:
+    <<: *aurora-hardening
+    build:
+      context: ./backend/aurora-link
+      target: edge
+    container_name: atmosidea-aurora-edge
+    environment:
+      # 内部 API の鍵（32 文字以上。setup.bat がランダムに作る）。空・短いと edge・core は起動しない
+      AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
+      # 最初の状態のノード名（あとで画面の「Aurora-Link の設定」から変えられる）
+      AURORA_NODE_NAME: ${AURORA_NODE_NAME:-Atomosidea}
+      # 招待コードに載せる接続先（相手がつなぎに来る先。カンマ区切り、udp://host:port か tcp://host:port。NAT の内側なら空）
+      AURORA_PUBLIC_ENDPOINTS: ${AURORA_PUBLIC_ENDPOINTS:-}
+      # コンテナの中の待ち受け（0 でその方式を使わない。ほかの番号にはしない。ホスト側の番号は AURORA_*_PUBLISH で変える）
+      AURORA_UDP_PORT: ${AURORA_UDP_PORT:-51820}
+      AURORA_TCP_PORT: ${AURORA_TCP_PORT:-7443}
+      AURORA_HEARTBEAT: ${AURORA_HEARTBEAT:-30s}
+      # 自分を孤立させるきっかけ（internal_auth,core_violation,file。none で全部無効）
+      AURORA_TRIPWIRES: ${AURORA_TRIPWIRES:-internal_auth,core_violation,file}
+      AURORA_MTU: ${AURORA_MTU:-1280}
+      AURORA_DATA_DIR: /data
+      AURORA_INTERNAL_LISTEN: ":8080"
+      # 内部 API（:8080）に依頼してよい接続元（ホスト名・IP・CIDR、カンマ区切り）。ほかからの依頼は 403 で、
+      # 鍵の誤りとして数えない（ほかのコンテナが internal_auth の仕掛けで孤立させられないように）。healthz は誰でも
+      AURORA_INTERNAL_CLIENTS: ${AURORA_INTERNAL_CLIENTS:-aurora-core}
+      # 相手 1 つに送るメディアの速さの上限（バイト/秒。0 で上限なし）。既定 8 MiB/s
+      AURORA_PEER_MAX_BYTES_PER_SEC: ${AURORA_PEER_MAX_BYTES_PER_SEC:-8388608}
+      AURORA_CORE_EXPORT_URL: http://aurora-core:8081
+      # Go のヒープの目安（コンテナの上限 256m より下で GC を急がせ、OOM で落ちにくくする）
+      GOMEMLIMIT: 200MiB
+      # 起動の直後に自分を Landlock で閉じ込める（何も実行できない・書けるのは /data だけ）。
+      # Landlock の無い古いカーネルでは起動しないので、そのときだけ best-effort にする
+      AURORA_LANDLOCK: ${AURORA_LANDLOCK:-required}
+    ports:
+      # WireGuard（UDP）と、UDP を開けられないとき用の TCP。どちらも鍵を知らない相手には何も返さない。
+      # IPv4 のアドレスにだけ公開する（aurora-edge-net は IPv4 だけなので、[::] にも公開すると Docker の
+      # userland-proxy が IPv6 の相手を全員ゲートウェイの IP に見せ、送信元ごとの上限を 1 人に埋められる）
+      - "${AURORA_PUBLISH_ADDR:-0.0.0.0}:${AURORA_UDP_PUBLISH:-51820}:51820/udp"
+      - "${AURORA_PUBLISH_ADDR:-0.0.0.0}:${AURORA_TCP_PUBLISH:-7443}:7443/tcp"
+    volumes:
+      # ノードの鍵（identity.json）・設定と状態（state.json）。消すと別のノードになる（相手に招待し直してもらう）
+      - aurora_edge_data:/data
+    healthcheck:
+      test: ["CMD", "/aurora-edge", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - aurora-edge-net # 外の鯖とのトンネル（ポートを公開する）
+      - aurora-internal # aurora-core だけ
+
+  aurora-core:
+    <<: *aurora-hardening
+    build:
+      context: ./backend/aurora-link
+      target: core
+    container_name: atmosidea-aurora-core
+    depends_on:
+      aurora-edge:
+        condition: service_started
+    environment:
+      AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
+      # :8080 は nginx の /api/aurora/ から、:8081 は edge からだけ（export API）
+      AURORA_CORE_LISTEN: ":8080"
+      AURORA_EXPORT_LISTEN: ":8081"
+      AURORA_EDGE_URL: http://aurora-edge:8080
+      # この鯖の nginx（公開 API を匿名で読む。管理者の確認は利用者のトークンで /api/auth/me）
+      AURORA_SITE_URL: http://frontend:80
+      AURORA_SITE_HOST: ${AURORA_SITE_HOST:-localhost}
+      # ほかの鯖のゲーム・静的サイト（Docs/AuroraLink.md 4.13）。:8082 は nginx のアプリのホストからだけ。
+      # AURORA_APPS_ORIGIN が空なら機能は無い（:8082 は 404・auth は 403 で答える）
+      AURORA_APPS_LISTEN: ":8082"
+      AURORA_APPS_ORIGIN: ${AURORA_APPS_ORIGIN:-}
+      AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS: ${AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS:-}
+      AURORA_MAIN_ORIGIN: ${APP_URL:-http://localhost:3001}
+      AURORA_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}
+      GOMEMLIMIT: 200MiB
+      # 起動の直後に自分を Landlock で閉じ込める（どこにも書けない・何も実行できない）
+      AURORA_LANDLOCK: ${AURORA_LANDLOCK:-required}
+    healthcheck:
+      test: ["CMD", "/aurora-core", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # atmosidea-network には入れない（Redis・MinIO・各サービスに直接届かないように）。
+    # どちらも internal なので、core は外へは出られない（外の鯖とのやり取りは edge を通すだけ）
+    networks:
+      - aurora-internal # aurora-edge
+      - aurora-site # frontend（nginx）だけ
+
 # ==========================================
 # Networks & Volumes
 # ==========================================
-# atmosidea-network だけが外部に出られる（Google OAuth を使う auth-service、ポートを公開する frontend など）。
+# atmosidea-network だけが外部に出られる（Google OAuth を使う auth-service、ポートを公開する frontend など。
+# Aurora-Link を使うときは aurora-edge だけの aurora-edge-net も）。
 # それ以外は internal: true（外向き通信なし・ポート公開不可）。DNS によるコンテナ間の名前解決は使える。
 # internal の値を変えたネットワークは作り直しが必要（docker compose down → up）。
 networks:
@@ -1130,6 +1345,26 @@ networks:
     driver: bridge
     name: sfsp-docker-guard-net
     internal: true
+  # Aurora-Link（COMPOSE_PROFILES=aurora のときだけ作られる）。aurora-edge だけが入り、外の鯖とのトンネルに使う。
+  # atmosidea-network のほかに外へ出られるのはここだけ（ポートを公開するので internal にできない）
+  aurora-edge-net:
+    driver: bridge
+    name: aurora-edge-net
+  # Aurora-Link：aurora-edge と aurora-core だけ
+  aurora-internal:
+    driver: bridge
+    name: aurora-internal
+    internal: true
+  # Aurora-Link：frontend（nginx）と aurora-core だけ。core はここから公開 API を読み、nginx は /api/aurora/ を送る
+  aurora-site:
+    driver: bridge
+    name: aurora-site
+    internal: true
+  # 画面の Next.js（frontend-web）と nginx（frontend）だけ。frontend-web は外へ出られず、ほかのサービスにも届かない
+  frontend-web-net:
+    driver: bridge
+    name: frontend-web-net
+    internal: true
 
 volumes:
   sfsp_temp_scan:
@@ -1139,3 +1374,5 @@ volumes:
   profile_db_data:
   team_db_data:
   sfsp_db_data:
+  # Aurora-Link の edge の /data（ノードの鍵と状態）
+  aurora_edge_data:

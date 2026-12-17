@@ -7,3 +7,5 @@ Dockerfile* text eol=lf
 *.conf text eol=lf
 # sfsp-docker-guard: its Go tests replay recorded Docker API requests from testdata/ line by line: keep LF
 backend/security/sfsp-docker-guard/** text=auto eol=lf
+# aurora-link：Go のテストの testdata・seccomp の JSON・e2e のスクリプトは Linux のコンテナで読むので LF のまま
+backend/aurora-link/** text=auto eol=lf

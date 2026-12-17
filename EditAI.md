@@ -78,7 +78,7 @@
 
 | 分類 | 技術 | 用途 |
 |---|---|---|
-| フロントエンド | React, Vite, TypeScript | SPA |
+| フロントエンド | Next.js 16（App Router）, React 19, TypeScript | 本文はブラウザで描く（旧 SPA と同じ）。サーバーは `<head>`・OGP だけ。[Docs/Frontend.md](Docs/Frontend.md) |
 | | MUI (`@mui/material`, `@mui/icons-material`) | UI コンポーネント |
 | | Axios | HTTP。`AuthContext.tsx` のインターセプターが `Authorization` を付与 |
 | | React Router DOM | ルーティング |
@@ -93,7 +93,7 @@
 | | go-redis/v8 | Redis |
 | | golang-jwt/jwt/v5 | JWT（HS256） |
 | データ | PostgreSQL 16 ×5 | `auth-db` / `app-db` / `profile-db` / `team-db` / `sfsp-db` |
-| | Redis 7 | ジョブキュー・完了イベント・JWT ブロックリスト |
+| | Redis 7 | ジョブキュー・完了イベント・JWT ブロックリスト・ログイン / 登録の回数・二段階認証の一時データ |
 | | MinIO ×1 | オブジェクトストレージ（バケットとユーザーで分離） |
 | セキュリティ | ClamAV, YARA | アップロードのスキャン（Docker サンドボックス内） |
 | 動画 | FFmpeg | HLS 変換・サムネイル生成（`video-upload-api` 内で実行） |
@@ -178,8 +178,9 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 
 | サービス | コンテナ名 | 内部ポート | 実装（`main.go` の場所） | 責務 |
 |---|---|---|---|---|
-| `frontend` | atmosidea-frontend | 80（ホスト 3001） | `frontend/`（`nginx.conf` はイメージの `/etc/nginx/nginx.conf` にコピーされ、compose が同じパスに読み取り専用でマウントして上書きする） | React 配信、API ゲートウェイ、MinIO へのプロキシ |
-| `auth-service` | atmosidea-auth-service | 8080 | `backend/auth/auth-worker/` | 登録・ログイン・Google OAuth・JWT・ログアウト・アカウント削除 |
+| `frontend` | atmosidea-frontend | 80（ホスト 3001） | `frontend/`（Dockerfile の target `nginx`。`nginx.conf` はイメージの `/etc/nginx/nginx.conf` にコピーされ、compose が同じパスに読み取り専用でマウントして上書きする） | 入口。画面は frontend-web へ中継、API ゲートウェイ、MinIO へのプロキシ |
+| `frontend-web` | atmosidea-frontend-web | 3000（公開しない） | `frontend/`（Dockerfile の target `web`、Next.js の standalone） | 画面（Next.js）。`frontend-web-net`（internal）だけ |
+| `auth-service` | atmosidea-auth-service | 8080 | `backend/auth/auth-worker/` | 登録・ログイン・Google OAuth・JWT とセッション（更新用 Cookie）・二段階認証・パスワード変更・仮パスワード・ログアウト・アカウント削除（[`Docs/Auth.md`](Docs/Auth.md)） |
 | `profile-service` | atmosidea-profile-service | 8084 | `backend/profile-service/profile-worker/` | プロフィール CRUD、画像のスキャン依頼、`sfsp:completed:profile` の処理 |
 | `mypage-service` | atmosidea-mypage-service | 8083 | `backend/profile-service/mypage-worker/` | 自分の投稿一覧 |
 | `team-service` | atmosidea-team-service | 8080 | `backend/team-service/team-worker/` | チーム・メンバー・加入申請・投稿・権限確認 |
@@ -224,9 +225,10 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `/edit-video/:id`, `/edit-game/:id`, `/edit-static-site/:id` | `EditVideoPage`, `EditGamePage`, `EditStaticSitePage` |
 | `/adjust-game/:id` | `AdjustGamePage` |
 | `/mypage`, `/edit-profile` | `MyPage`, `EditProfilePage` |
+| `/settings/security`（`?force=1` 仮パスワードのとき、`?recovery=1` 予備コードでログインしたとき） | `SecuritySettingsPage`（パスワード変更・二段階認証・ログイン中の端末・管理者の仮パスワード発行） |
 | `/teams`, `/teams/:token` | `TeamListPage`, `TeamDetailPage` |
 
-共通コンポーネント: `components/Header.tsx`, `ImageCropperModal.tsx`, `AccountDeletionModal.tsx`（どのルートからも使われていなかった `PrivateRoute.tsx` は削除済み）。チーム API のクライアント: `api/team.ts`（画面から使う関数だけ）。認証状態: `context/AuthContext.tsx`（`/api/profile/me` と `/api/auth/me` を並行取得し、`provider` は `/api/auth/me` から取る）。
+共通コンポーネント: `components/Header.tsx`, `ImageCropperModal.tsx`, `AccountDeletionModal.tsx`（どのルートからも使われていなかった `PrivateRoute.tsx` は削除済み）。チーム API のクライアント: `api/team.ts`（画面から使う関数だけ）。認証状態: `context/AuthContext.tsx`（`/api/profile/me` と `/api/auth/me` を並行取得し、`provider` は `/api/auth/me` から取る）。トークンの更新: `api/session.ts`（`POST /api/auth/refresh`。同じタブの同時呼び出しは 1 回にまとめ、409 なら少し待って送り直す）。
 
 ---
 
@@ -260,9 +262,9 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | カラム | 型 | 説明 |
 |---|---|---|
 | `id` | UUID PK | ユーザー ID（UUID v7 で生成） |
-| `username` | VARCHAR(255) | ユーザー名 |
+| `username` | VARCHAR(255) | 表示名（登録のときの値。プロフィールの画面で変えるのは profile-db のほう） |
 | `google_name` | VARCHAR(255) | Google のアカウント名 |
-| `email` | VARCHAR(255) NOT NULL | メールアドレス |
+| `email` | VARCHAR(255) NOT NULL | **`provider='local'` の行ではログイン ID（ユーザー名）**。2026-12 より前に登録したローカルのアカウントはメールアドレス。Google の行は Google のメールアドレス |
 | `password_hash` | VARCHAR(255) | bcrypt ハッシュ（ローカルアカウントのみ） |
 | `provider` | VARCHAR(50) | `local` / `google` |
 | `provider_id` | VARCHAR(255) | Google のユーザー ID |
@@ -270,8 +272,23 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `status` | VARCHAR(50) | `active` / `pending` / `deleted_data` |
 | `created_at` | TIMESTAMPTZ | 作成日時 |
 
-制約: `UNIQUE(provider, email)`, `UNIQUE(provider, provider_id)`。初期データの管理者は投入しない（管理者は `ADMIN_REGISTRATION_CODE` で登録する）。古いボリュームに残っている `admin@internal.local` は `DELETE FROM users WHERE email = 'admin@internal.local' AND provider = 'local';` で削除する。
+制約: `UNIQUE(provider, email)`, `UNIQUE(provider, provider_id)`。ローカルのアカウントでは `UNIQUE(provider, email)` がユーザー名の重複を防ぐ。初期データの管理者は投入しない（管理者は `ADMIN_REGISTRATION_CODE` で登録する）。古いボリュームに残っている `admin@internal.local` は `DELETE FROM users WHERE email = 'admin@internal.local' AND provider = 'local';` で削除する。
 - ログインできるのは `status` が `active` / `pending` のユーザーだけ（`deleted_data` などはパスワードログイン・Google ログイン・`authMiddleware` のすべてで拒否）。
+- **ユーザー名を `email` の列に入れているのはわざと。** `users` に列を足せない（下）ため。ローカルの行の `email` を「メールアドレス」として扱わないこと（メールを送る・形を確かめる・画面にメールアドレスとして出す、をしない）。`GET /api/auth/me` はこの列を `login_id` として返し、`@` を含むときだけ `email` にも入れる。
+- ローカルのアカウントは削除すると行ごと消える（`deleteAccountHandler`）ので、そのユーザー名はまた登録できる。Google のアカウントは行が残る（`deleted_data`）。
+
+**auth-service が起動時に作るテーブル**（`init.sql` には無い。`session.go` の `authSchemaSQL` で `CREATE TABLE IF NOT EXISTS`）
+
+| テーブル | 内容 |
+|---|---|
+| `auth_sessions` | セッション（更新用トークンの SHA-256 と 1 つ前のもの、最後のアクセストークンの `jti`、期限、User-Agent） |
+| `auth_mfa` | 二段階認証の鍵（`MFA_ENCRYPTION_KEY` で AES-256-GCM 暗号化）と最後に使った 30 秒の枠 |
+| `auth_recovery_codes` | 予備コードのハッシュと使った日時 |
+| `auth_password_state` | 仮パスワードのままか（`must_change`） |
+| `auth_retired_login_ids` | 削除したローカルのアカウントのユーザー名（同じ名前で登録させない） |
+
+- `users` は DB のスーパーユーザーの持ち物で、`auth_service_user` からは ALTER できない。そのため列を足さず、`user_id` で結ぶ別のテーブルにしている。外部キーも無いので、アカウント削除のときは auth-worker の `deleteAuthExtras` が行を消す。
+- 詳細は [`Docs/Auth.md`](Docs/Auth.md)。
 
 ### 5.2. profile-db
 
@@ -435,8 +452,14 @@ MinIO は **1 インスタンス**（`atmosidea-minio`、`minio:9000`）。デ�
 | `sfsp:completed:<target>` | List | sfsp-worker（LPUSH） | 各サービス（`DequeueReliable`） |
 | `<queue>:processing` | List | `DequeueReliable`（BRPOPLPUSH） | `Ack`（LREM）、`RecoverProcessing`（起動時に元のキューへ戻す） |
 | `sfsp:scan_queue:dead` | List | sfsp-worker（5 回失敗し、`failed` の確定もできなかったジョブ） | 手動確認用 |
-| `blocklist:<jti>` | String（TTL = JWT の残り有効期限） | auth-service（ログアウト、アカウント削除） | JWT を検証する全サービスの `authMiddleware` |
-| `oauth_code:<code>` | String（TTL 60 秒） | auth-service（Google コールバック） | auth-service `POST /api/auth/oauth/exchange`（GETDEL で 1 回だけ） |
+| `account_deleting:<ユーザー ID>` | String（TTL 24 時間） | auth-service（アカウント削除の最初。アカウントを消せなかったら外す） | video / game / static-site の upload-api（投稿の行を作った直後に確認し、付いていれば行を消して 401。Redis に届かなければ 503）。キーの形は `backend/shared/accountdeletion` |
+| `blocklist:<jti>` | String（TTL = JWT の残り有効期限） | auth-service（ログアウト、セッションの削除、パスワード変更・仮パスワードで切ったセッション、アカウント削除） | JWT を検証する全サービスの `authMiddleware` |
+| `sess_jti:<セッション ID>` | セッションで出したアクセストークンの jti の控え（トークンが切れるころに消える） | auth-service（ログイン・更新のたび） | auth-service（セッションを消すとき、全部 `blocklist:` へ） |
+| `oauth_code:<code>` | String（TTL 60 秒。中身はユーザー ID） | auth-service（Google コールバック） | auth-service `POST /api/auth/oauth/exchange`（GETDEL で 1 回だけ） |
+| `login_fail:<ハッシュ>` | String（カウンター） | auth-service（ログイン・2 段目・今のパスワードの確認の失敗） | auth-service（`LOGIN_MAX_FAILURES` でロック） |
+| `register_rate:all`、`register_rate:<ハッシュ>` | String（TTL 1 時間） | auth-service `POST /api/auth/register`（サイト全体と `X-Real-IP` ごと。形の正しい申し込みだけ数える） | 同左（`REGISTER_GLOBAL_LIMIT_PER_HOUR`、`REGISTER_LIMIT_PER_HOUR`。Redis に届かなければ 503） |
+| `mfa_setup:<ユーザー ID>` | String（TTL 10 分） | auth-service `POST /api/auth/mfa/setup` | auth-service `POST /api/auth/mfa/enable` |
+| `mfa_challenge:<ハッシュ>`（と `:tries`） | String（TTL 5 分） | auth-service `POST /api/auth/login`（二段階認証があるとき） | auth-service `POST /api/auth/login/mfa`（5 回まで） |
 
 Redis は `requirepass`（`REDIS_PASSWORD`）で保護している。接続先と DB 番号は compose で固定（`REDIS_ADDR=redis:6379`、`REDIS_DB=0`）で、`.env` に書くのは `REDIS_PASSWORD` だけ。アプリ側サービスは `REDIS_ADDR` + `REDIS_PASSWORD`（+ `REDIS_DB`）、sfsp-api / sfsp-worker は `REDIS_URL=redis://:<password>@redis:6379`（パスワードは URL エンコードが必要なので英数字にする）を使う。`REDIS_HOST` / `REDIS_PORT` はどのコードも読まないため compose から削除した。
 
@@ -490,21 +513,26 @@ SFSP（`backend/security/sfsp/`）も shared を使う（`go.mod` に `replace g
 
 ### 8.1. ログイン
 
-1. ローカル: `POST /api/auth/login`（email / password）→ auth-db で bcrypt 照合 → JWT を返す。
-2. Google: `GET /api/auth/google/login`（32 バイトの state を host-only・HttpOnly の Cookie に保存）→ Google → `/api/auth/google/callback`（state を定数時間で照合し Cookie を削除。userinfo は HTTP 200・id / email・`verified_email` を確認）→ 初回は auth-db に `status = 'active'` で作成し、profile-service の `http://profile-service:8084/internal/create`（`X-Internal-Key`）を呼ぶ → JWT を Redis の `oauth_code:<code>` に 60 秒保存し `/login/success?code=...` にリダイレクト → `LoginSuccessPage` が URL からコードを消して `POST /api/auth/oauth/exchange` で JWT を受け取る。**JWT を URL に載せない。**
+1. ローカル: `POST /api/auth/login`（`username` / `password`。`username` は小文字にそろえて `users.email` の列で探す。古いアカウントはメールアドレスを入れる。古い画面のため `email` のキーも受け付ける。登録の文字の規則は当てず、NUL と壊れた UTF-8 だけを断る）→ auth-db で bcrypt 照合 → セッションを作り、JWT（15 分）を返して更新用 Cookie `atm_refresh` を付ける。二段階認証があれば `{"mfa_required", "mfa_token"}` を返し、`POST /api/auth/login/mfa` で 6 桁のコードか予備コードを確かめてから同じように返す。
+2. Google: `GET /api/auth/google/login`（32 バイトの state を host-only・HttpOnly の Cookie に保存）→ Google → `/api/auth/google/callback`（state を定数時間で照合し Cookie を削除。userinfo は HTTP 200・id / email・`verified_email` を確認）→ 初回は auth-db に `status = 'active'` で作成し、profile-service の `http://profile-service:8084/internal/create`（`X-Internal-Key`）を呼ぶ → ユーザー ID を Redis の `oauth_code:<code>` に 60 秒保存し `/login/success?code=...` にリダイレクト → `LoginSuccessPage` が URL からコードを消して `POST /api/auth/oauth/exchange` を呼ぶ → ここでセッションを作り、JWT を返して Cookie を付ける。**JWT を URL に載せない。**
    - 無効なユーザー（`deleted_data` 等）はパスワードログインで 403、Google ログインで `/login?error=account_disabled`。
 3. フロントエンド（`AuthContext.tsx`）がトークンを `localStorage['token']` に保存 → `GET /api/profile/me` でユーザー情報を取得。
-   - トークンの期限切れ: logout API は呼ばず、ブラウザ側の状態だけを消して `/login` へ。
-   - `/api/profile/me` が **401** のときだけトークンを消す。それ以外のエラーではログイン状態を保ち、JWT の内容でユーザーを組み立てる。
+   - トークンが切れかけたら、送る前に `POST /api/auth/refresh`（Cookie だけ）で作り直す。API が 401 を返したら一度だけ作り直して送り直す。
+   - 作り直せない（401）ときだけ、ブラウザ側の状態を消して `/login` へ。通信できなかったときはログイン状態を保つ。
+   - `must_change_password` が true（管理者が出した仮パスワード）なら `/settings/security?force=1` へ移す。
+4. 更新用トークンは使うたびに作り直す。作り直して 60 秒以内の「1 つ前」のトークンはもう一度作り直して 200。60 秒より後の「1 つ前」は盗用とみなしてセッションを消す（出したアクセストークンも全部ブロックリストへ）。それ以外の値は 401 だけ（`sid` は秘密ではないので、それだけでは消さない）。同じセッションの更新が同時に来たら 409（`FOR UPDATE NOWAIT`）で送り直し。
+5. フロントエンドは JWT の `iat` から端末の時計のずれを見積もって `localStorage['tokenClockSkewMs']` に置き、有効期間の 1/4（最大 120 秒）前に更新する。トークンを付けるのは同じオリジンの `/api/...` だけで、切れたトークンは付けない。ログインが切れたら Snackbar を出して `/login` へ。ほかのタブのログアウトは `storage` イベントで拾う。セッションは最後に使ってから `REFRESH_TOKEN_TTL_DAYS`（30）日、ログインから `SESSION_MAX_DAYS`（90）日で切れる。
 
-### 8.2. 管理者登録
+### 8.2. 登録（一般ユーザー・管理者）
 
-`POST /api/auth/register` `{"email", "password", "adminCode"}`
+`POST /api/auth/register` `{"username", "password", "display_name"?, "adminCode"?}`（メールアドレスは聞かない）
 
-1. `adminCode` を `ADMIN_REGISTRATION_CODE` と定数時間で比較（不一致は 403。入力値はログに出さない）。
-2. email に `@` が必要、password は 8 文字以上（違反は 400）。
-3. 同じ email のローカルアカウントがあれば 409。
-4. `is_admin = TRUE` で作成し、ユーザー名は email の `@` より前。profile-service の `/internal/create` を呼ぶ。
+1. `adminCode` が無ければ一般ユーザーで、`LOCAL_REGISTRATION_ENABLED=true` のときだけ受け付ける（それ以外は 403）。
+2. `username`（ログイン ID）は前後の空白を取って小文字にし、半角の英小文字・数字・`_` で 3〜20 文字か確かめる（見た目の似た文字や見えない文字でのなりすましを防ぐ。あとで変えられない）。予約名（`admin`・`root`・`support`・`atomosidea` など 19 個。`account.go` の `reservedLoginIDs`）は `adminCode` 付きのときだけ通す。password は 8 文字以上・72 バイトまで・ユーザー名と同じ（大文字・小文字を区別しない）は不可。`display_name`（表示名）は省略するとユーザー名。30 文字までで、Cc / Cf / Co / Cs / Zl / Zp の文字（ゼロ幅・U+202E・BOM など）は不可。違反は 400。
+3. 形の正しい申し込みだけを数え、サイト全体で 1 時間 `REGISTER_GLOBAL_LIMIT_PER_HOUR`（50）回、接続元 IP（nginx の `X-Real-IP`）ごとに `REGISTER_LIMIT_PER_HOUR`（10）回まで（超えたら 429、Redis に届かなければ 503）。
+4. `adminCode` があれば、数えたあとで `ADMIN_REGISTRATION_CODE` と定数時間で比較する（不一致は 403。入力値はログに出さない。管理者コードの総当たりも 3 の上限で止まる）。一致すれば管理者。
+5. ユーザー名は `users.email` の列に入れる（`ON CONFLICT DO NOTHING`）。同じ名前のローカルアカウントがあれば 409「このユーザー名はもう使われています。別の名前にしてください。」。
+6. 作成して profile-service の `/internal/create` を呼び、そのままログインした状態にする（201 `{"token", "must_change_password", "userID"}` + Cookie）。
 
 ### 8.3. ゲーム
 
@@ -529,7 +557,7 @@ SFSP（`backend/security/sfsp/`）も shared を使う（`go.mod` に `replace g
    - 上限は `MAX_VIDEO_UPLOAD_BYTES`（既定 1 GiB、超過は 413）。sfsp-api へは io.Pipe でストリーミング送信する。
 2. **video-upload-api 内の goroutine**（`videoWorker`）が `sfsp:completed:stream` を `DequeueReliable` で取り出す → `clean` なら `processVideoAsync` を goroutine で実行:
    - `clean-files` から `UPLOAD_DIR`（`./backend/video-service/upload_workdir` を `/storage` にマウント）の `job-<id>-*` 一時ディレクトリへダウンロード（ユーザーのファイル名は使わない）。
-   - FFmpeg で 360p / 480p / 720p / 1080p の HLS とマスタープレイリストを作成し、サムネイルを生成（最初のセグメント、無ければ元動画から。生成に失敗したら ERROR ログを出し、サムネイル無しで公開を続ける）。同時実行数は `FFMPEG_MAX_CONCURRENCY`（既定 2）、ffmpeg 1 回ごとのタイムアウトは `FFMPEG_TIMEOUT`（既定 2h）。
+   - FFmpeg で 360p / 480p / 720p / 1080p のうち元の動画の高さ以下の画質（360p は必ず）の HLS とマスタープレイリストを作成し（ffprobe で高さを調べ、縦向きは回転を考える。ffmpeg 1 回で元を 1 回だけ読んで全画質を出す。x264 は preset veryfast）、サムネイルを生成（最初のセグメント、無ければ元動画から。生成に失敗したら ERROR ログを出し、サムネイル無しで公開を続ける）。同時実行数は `FFMPEG_MAX_CONCURRENCY`（既定 2）、ffmpeg 1 回ごとのタイムアウトは `FFMPEG_TIMEOUT`（既定 2h）。
    - 処理中に動画が削除されると、削除ハンドラーがジョブをキャンセルし、ジョブ側も行の存在を再確認して `videos/<id>/` と `thumbnails/<id>` を消す。
    - `videos/<id>/...` と `videos/thumbnails/<id>` にアップロード（失敗時は最大 5 回までバックオフしてリトライ）。
    - `filename = /videos/<id>/playlist.m3u8`、`status = 'public'` に更新し、ローカルの一時ファイルを削除。
@@ -552,13 +580,22 @@ SFSP（`backend/security/sfsp/`）も shared を使う（`go.mod` に `replace g
 ### 8.8. アカウント削除
 
 `DELETE /api/auth/me` → ローカルアカウントは物理削除、Google アカウントは `deleted_data` として扱い、app-db の投稿・MinIO（`user-profiles` / `games` / `static-sites` / `videos` の `<id>/` と `thumbnails/<id>`）を削除する。さらに `X-Internal-Key` 付きで次を呼ぶ。
+- 最初に Redis に `account_deleting:<ユーザー ID>`（24 時間）を付ける。付けられなければ何も消さずに 503。削除の前に認証を通ったアップロードが削除の後に投稿の行を作っても、各 upload-api がこの印を見て行を消し 401 を返す（`backend/shared/accountdeletion`）。auth-db の更新に失敗してアカウントが残るときは印を外す。
+- 投稿は「app-db の行 → MinIO のファイル」の順に消す（動画 1 本の削除と同じ）。処理中のワーカーは行が消えたことに気づいて自分の出力を片付ける：video-upload-api は変換中も 10 秒ごとに行を確かめ、消えていれば ffmpeg を止めて片付ける。game-worker / static-site-worker は公開の UPDATE が 0 行なら上げたファイルを消す。
+- 元ファイル（SFSP の `clean-files`）は 8.9 の片付けで消える。
 - profile-service `DELETE /internal/users/:userId` → profile-db の行と icon / background を削除。
 - team-service `DELETE /internal/users/:userId` → メンバー情報・加入申請・本人のチーム投稿を削除。唯一の owner だったチームは、最もロールが強く最も早く参加したメンバーに移譲し、誰もいなければチームごと削除。
 - どこかが失敗しても残りは続け、200 `{"message","cleanupErrors":[...]}` で失敗箇所を返す。使用中のトークンの jti はブロックリストに入れる。
+- auth-db の `auth_sessions`・`auth_mfa`・`auth_recovery_codes`・`auth_password_state` のその人の行も消す（外部キーが無いため。セッションで出したトークンもブロックリストへ）。ローカルのアカウントのユーザー名は `auth_retired_login_ids` に控え、別の人が同じ名前で登録できないようにする（"@" を含む以前のメールアドレスは控えない）。
 
 ### 8.9. SFSP のクリーンアップ
 
-sfsp-worker は 30 秒ごとに app-db を見て、`public` になったコンテンツの `clean-files` オブジェクトを削除し、`scan_jobs.is_cleaned_up` を立てる（`profile` は対象外）。
+sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100 件（毎回ランダムに。消せないジョブが先頭に溜まって他を止めないように）選び、app-db を見て次の場合に `clean-files` のオブジェクトを削除し、`scan_jobs.is_cleaned_up` を立てる（`cleanupAction`）。
+- `public` になった → すぐ消す。
+- 検査中・変換中（`scanning` / `processing`）→ 消さない。
+- 行が無い（公開前に投稿やアカウントが消された、差し替え済みのサムネイル）・失敗で止まった（`error` / `failed` / `quarantined` など）→ スキャンが終わってから 1 時間経てば消す。
+- `profile`（app-db に行が無い。profile-service はスキャン後すぐ公開用バケットへ写す）→ 24 時間経てば消す。
+- 知らない `target_service` → 消さない。
 
 ---
 
@@ -570,14 +607,28 @@ sfsp-worker は 30 秒ごとに app-db を見て、`public` になったコン�
 
 | メソッド | パス | 認証 | リクエスト | レスポンス |
 |---|---|---|---|---|
-| POST | `/register` | 管理者コード | `{"email","password","adminCode"}` | 201 `{"message","userID"}` / 400 / 403 / 409 |
-| POST | `/login` | — | `{"email","password"}` | 200 `{"token"}` / 403（無効なユーザー） |
+| GET | `/config` | — | — | 200 `{"local_registration","google_login","mfa_available"}` |
+| POST | `/register` | —（管理者は管理者コード） | `{"username","password","display_name"?,"adminCode"?}`（`username` はログイン ID、`display_name` は表示名で省略可） | 201 `{"token","must_change_password","userID"}` + Cookie / 400 / 403 / 409（ユーザー名が使われている）/ 429 / 503 |
+| POST | `/login` | — | `{"username","password"}`（古いアカウントは `username` にメールアドレス。`"email"` のキーも受け付ける） | 200 `{"token","must_change_password"}` + Cookie、または 200 `{"mfa_required":true,"mfa_token"}` / 401 / 403（無効なユーザー）/ 429（ロック中）/ 503（Redis に届かない） |
+| POST | `/login/mfa` | — | `{"mfa_token","code"}` | 200 `{"token","must_change_password","used_recovery_code"}` + Cookie / 401 `{"error","retryable"}` / 429 |
+| POST | `/refresh` | Cookie `atm_refresh` | — | 200 `{"token","must_change_password"}` + 新しい Cookie / 401 / 409（同じセッションの更新が同時に来た。送り直す） |
 | GET | `/google/login` | — | — | Google へリダイレクト（`GOOGLE_CLIENT_ID/SECRET` があるときだけ登録されるルート） |
 | GET | `/google/callback` | — | クエリ | `/login/success?code=...` へリダイレクト（コードは 60 秒・1 回限り） |
-| POST | `/oauth/exchange` | — | `{"code"}` | 200 `{"token"}` / 400 / 401（無効・期限切れ） |
-| POST | `/logout` | JWT | — | 200 `{"message":"Successfully logged out"}` |
-| GET | `/me` | JWT | — | 200 `{"id","email","username","provider":"local\|google","isAdmin","status"}`（auth-db の自分の行。`username` は NULL なら `null`）/ 401 / 404 |
+| POST | `/oauth/exchange` | — | `{"code"}` | 200 `{"token","must_change_password"}` + Cookie / 400 / 401（無効・期限切れ） |
+| POST | `/logout` | Cookie（あれば JWT も。どちらも無くてよい） | — | 200 `{"message":"Successfully logged out"}`（Cookie のセッションを消し、JWT が正しければ jti をブロックリストへ） |
+| GET | `/me` | JWT | — | 200 `{"id","email","login_id","username","provider":"local\|google","isAdmin","status"}`（auth-db の自分の行。`login_id` はローカルのアカウントの `users.email`（Google は `""`）。`email` は `@` を含むとき（Google・古いアカウント）だけで、新しいローカルのアカウントは `""`。`username` は表示名で、NULL なら `null`）/ 401 / 404 |
 | DELETE | `/me` | JWT | — | 200 `{"message","cleanupErrors":[...]}` |
+| POST | `/password` | JWT | `{"current_password","new_password"}` | 200 `{"message","revoked_sessions"}`（今の端末以外のセッションを消す）/ 400（今のパスワードが違う、など。401 にしないのはフロントエンドの 401 での送り直しを避けるため）/ 409（同時に変えられた）/ 429 |
+| GET | `/mfa` | JWT | — | 200 `{"available","enabled","recovery_codes_left","provider","login_id","must_change_password"}`（`login_id` は認証アプリのアカウント名とパスワード管理アプリに使う） |
+| POST | `/mfa/setup` | JWT | — | 200 `{"secret","otpauth_uri","expires_in"}` / 400（Google）/ 409 / 503（`MFA_ENCRYPTION_KEY` 未設定） |
+| POST | `/mfa/enable` | JWT | `{"password","code"}` | 200 `{"enabled":true,"recovery_codes":[...],"revoked_sessions"}`（今の端末以外のセッションを消す） |
+| POST | `/mfa/disable`、`/mfa/recovery-codes` | JWT | `{"password","code"}` | 200 `{"enabled":false}`、200 `{"recovery_codes":[...]}` / 400（パスワードかコードが違う） |
+| GET | `/sessions` | JWT | — | 200 `{"sessions":[{"id","created_at","last_used_at","user_agent","current"}]}` |
+| DELETE | `/sessions/:id` | JWT | — | 200 `{"revoked"}` / 404 |
+| POST | `/sessions/revoke-others` | JWT | — | 200 `{"revoked"}` |
+| POST | `/admin/temp-password` | JWT（DB の `is_admin`） | `{"username","reset_mfa","admin_password","admin_code"?}`（相手のユーザー名。古いアカウントはメールアドレス。`"email"` のキーも受け付ける） | 200 `{"temp_password","mfa_reset"}` / 400（名前が空・管理者本人の確認に失敗・相手が削除済み）/ 403（管理者でない・相手が管理者・Google の管理者が 10 分以内にログインし直していない `reauth_required`）/ 404 |
+
+- auth-service のリクエストの本文は 64KiB まで（`MaxBytesReader`）。Redis のタイムアウトは 2 秒。
 
 - 以前あった認証なしの `GET /user/:userId`（任意のユーザーの `provider` を返す）は 2026-10-29 に削除した。フロントエンドは `GET /me` の `provider` を使う（`AccountDeletionModal` が Google 用 / ローカル用の文言を切り替える）。
 
@@ -588,7 +639,7 @@ sfsp-worker は 30 秒ごとに app-db を見て、`public` になったコン�
 | GET | `/me` | JWT | 自分のプロフィール（無ければ作成） |
 | GET | `/status` | JWT | `{"status"}` |
 | GET | `/:userId` | — | 公開プロフィール（無ければ 404） |
-| PUT | （ベースパス） | JWT | `{"username","bio"}`、`status` を `active` に |
+| PUT | （ベースパス） | JWT | `{"username","bio"}`、`status` を `active` に（この `username` は profile-db の表示名。ログイン ID は変わらない） |
 | PUT | `/icon` | JWT | multipart `icon` → 202 `{"job_id","status":"scanning"}` |
 | PUT | `/background` | JWT | multipart `background` → 202 |
 
@@ -723,7 +774,7 @@ sfsp-worker は 30 秒ごとに app-db を見て、`public` になったコン�
 
 | location | 転送先 | 備考 |
 |---|---|---|
-| `/` | `/usr/share/nginx/html`（`try_files ... /index.html`） | SPA |
+| `/` | `frontend-web:3000`（Next.js） | 画面。GET/HEAD だけ、`Next-Action` は 404、回数制限 `req_page`。`^~ /_next/static/` は nginx でキャッシュ |
 | `^~ /api/profile/internal/`、`~ ^/api/.*/internal(/｜$)` | `return 404` | 内部 API を外部に出さない（表の都合で全角の `｜` と表記。実際の `nginx.conf` では半角のパイプ記号） |
 | `/api/auth`, `/api/profile`, `/api/my`, `/api/games`, `/api/static-sites`, `/api/teams` | 各サービス | プレフィックス一致 |
 | `/api/videos/upload` | video-upload-api | タイムアウト 300 秒、`client_max_body_size 1100m`、`proxy_request_buffering off` |
@@ -783,14 +834,17 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 
 ### 11.1. JWT
 
-- 発行: auth-service の `generateJWT`。HS256、署名鍵は `JWT_SECRET`（全サービス共通）、有効期限 7 日。
-- クレーム: `sub` / `userID` / `user_id` / `id`（すべて同じユーザー ID）、`username`、`isAdmin`、`exp`、`jti`（UUID）。
-- 保存場所: フロントエンドの `localStorage['token']`（Cookie ではない）。
+- 発行: auth-service の `generateJWT`。HS256、署名鍵は `JWT_SECRET`（全サービス共通）、有効期限 15 分（`ACCESS_TOKEN_TTL_MINUTES`）。2026-12 より前に出した 7 日のトークン（`sid` 無し）は期限まで通る。
+- クレーム: `sub` / `userID` / `user_id` / `id`（すべて同じユーザー ID）、`username`、`isAdmin`、`acctCreated`、`iat`（フロントエンドが端末の時計のずれを見積もるのに使う）、`exp`、`jti`（UUID）、`sid`（セッション ID）。
+- 保存場所: フロントエンドの `localStorage['token']`。更新用トークンは別に HttpOnly Cookie `atm_refresh`（`Path=/api/auth`、`SameSite=Strict`）にあり、JavaScript からは読めない。
+- auth-service の `authMiddleware` は、`Bearer ` の前置きと `exp` を必須にし、`sid` があれば文字列であること・`auth_sessions` にその行があって期限内であることも確かめる（消したセッションのトークンはすぐ 401）。ほかのサービスは `sid` を見ない。
+- `sid` の無い古い 7 日のトークンはセッションを消しても止まらない。デプロイのときに `JWT_SECRET` を替えるとよい。ログアウトのときに Redis に届かないと、そのトークンはブロックリストに入らず期限まで残る。
+- 仕組みと運用は [`Docs/Auth.md`](Docs/Auth.md)。
 - 検証: 各サービスの `authMiddleware`。auth / profile / mypage / team / video-* / game-upload-api / static-site-upload-api はすべて HS256 に固定し、`jti` の無いトークンは拒否する。game-upload-api と static-site-upload-api は同じ手順で、ユーザー ID を `sub` → `userID` → `user_id` → `id` の順に取り、UUID として解釈できなければ 401。
 
 ### 11.2. ログアウト（ブロックリスト）
 
-- `POST /api/auth/logout` が `blocklist:<jti>` を Redis に保存（TTL = 残りの有効期限）。
+- `POST /api/auth/logout` が Cookie のセッションを消し、`blocklist:<jti>` を Redis に保存（TTL = 残りの有効期限）。セッションを消すとき（端末の一覧から・パスワード変更・仮パスワード・アカウント削除）も、そのセッションで出したまだ有効なアクセストークンの jti を全部入れる（`sess_jti:<セッション ID>` に控えてある）。
 - auth-service の `authMiddleware` は、**署名を検証した後に** `blocklist:<jti>` を確認する（Redis エラー時は 500 で拒否）。
 - JWT を検証する全サービス（auth / profile / mypage / team / video-upload-api / video-worker / game-upload-api / static-site-upload-api）が同じ確認をする。Redis エラー時は拒否（fail closed）。認証が任意の公開 GET では、無効・失効済みのトークンは匿名として扱う。
 - auth-service は加えて、リクエストごとに auth-db の `status` を確認する。
@@ -856,8 +910,8 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 
 ### 12.4. JWT を localStorage に置くことのトレードオフ
 
-- 利点: Cookie を自動送信しないので CSRF が原理的に起きない。
-- 欠点: アプリのオリジン（`localhost:3001`）で XSS が 1 つでも成立すると、トークンを盗まれる。
+- 利点: アクセストークンは Cookie で自動送信しないので、API に CSRF が起きない。更新用 Cookie は `Path=/api/auth`・`SameSite=Strict` で、使えるのはトークンの更新とログアウトだけ。
+- 欠点: アプリのオリジン（`localhost:3001`）で XSS が 1 つでも成立すると、アクセストークンを盗まれる（寿命は 15 分。更新用 Cookie は HttpOnly なので読めない）。
 - そのため、**ユーザーがアップロードした HTML / JS をメインオリジンで実行させないこと**が最重要。新しい配信経路を追加するときは 12.3 の対策を必ず適用する。
 - 静的サイトは `sandbox` 付きの iframe で表示し、カメラ機能などのため `allow-same-origin` を許可している（サブドメイン分離で補っている）。
 
@@ -906,7 +960,7 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 | フロントエンドに `UploadPage` / `UploadGamePage` / `UploadStaticSitePage` がある | `UnifiedUploadPage`（`/upload?type=...`）に統合。`TeamListPage` / `TeamDetailPage` が追加 |
 | sfsp-api の `/health` は `/api/v1/health` | `/health`（`/api/v1` の外） |
 | `/api/auth/user/:userId` は JWT 必須 | 認証なし |
-| 管理者登録はコードだけで行い、既定値（`admin@internal.local` / 既定パスワード）で作成 | email・password・adminCode が必須。既定パスワードによる補完は廃止 |
+| 管理者登録はコードだけで行い、既定値（`admin@internal.local` / 既定パスワード）で作成 | username・password・adminCode が必須。既定パスワードによる補完は廃止 |
 | 管理用スクリプトに `test.bat`、`update_run.log` がある | 存在しない。`cleanup_auth_db.bat`・`cleanup_profiles.bat`・`cleanup_storage.bat`・`cleanup_sfsp_minio_data.bat` がある |
 | profile-service のスキャン処理は `profile-worker` という別サービス | profile-service（ディレクトリ名は `profile-worker`）自身の goroutine が処理する。独立したコンテナは無い |
 | （2026-10-26 以前の EditAI.md）Redis にパスワードは無い、ネットワークは `internal: true` でない、sfsp-worker が docker.sock と `.env` をマウント | Redis は `requirepass`。`backend-db-network` / `sfsp-isolated-net` などは `internal: true`。sfsp-worker は `sfsp-docker-proxy` 経由 |
@@ -914,12 +968,14 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 | （同上）Google ログイン後は `/login/success?token=` | `/login/success?code=` + `POST /api/auth/oauth/exchange` |
 | （同上）初期管理者 `admin@internal.local` が投入される | 投入しない |
 | （同上）ブロックリストを見るのは auth-service だけ | JWT を検証する全サービスが確認する |
+| （2026-12 以前）JWT の有効期限は 7 日。一般ユーザーのローカル登録は無く、`/register` は管理者だけ。`/logout` は JWT 必須 | JWT は 15 分で、更新用 Cookie で作り直す。`LOCAL_REGISTRATION_ENABLED=true` なら一般ユーザーもユーザー名で登録できる。`/logout` は Cookie だけでもできる（[`Docs/Auth.md`](Docs/Auth.md)） |
+| （2026-12 の自前ログインの最初の版）ローカルのアカウントはメールアドレス＋パスワードで登録・ログインする。メールアドレスは ASCII だけ・ドメインを確かめて、見た目の似た文字を断る | メールアドレスは使わない。ログインはユーザー名（半角の英小文字・数字・`_`、3〜20 文字、変えられない）で、`users.email` の列に入れる。なりすましは文字の種類と予約名（`admin` など）で防ぐ。表示名は別（`display_name`）。前にメールアドレスで登録した人は、ユーザー名の欄にメールアドレスを入れてログインする（[`Docs/Auth.md`](Docs/Auth.md)） |
 | （同上）`POST /api/profile/internal/create` は認証なし | `X-Internal-Key` 必須。正式なパスは `/internal/create` |
 | （2026-10-26〜28 の EditAI.md 13 章・16 章）多くの Dockerfile が `COPY --from=builder /app/.env ./.env` で `.env` をイメージに焼き込むため、`.env` が無いとビルドが失敗する | 2026-10-29 から、どの Dockerfile も `.env` をコピーしない。ルートの `.dockerignore` が `.env` / `.env.*` を除外し、設定は compose の `environment:` から実行時に渡る（[13 章](#13-ビルドと依存関係の制約)） |
 | （同上 13 章・AI_PROJECT_GUIDE.md）`profile-worker`・`game-upload-api`・`monitoring-service/backend` は Dockerfile 内で `go mod tidy` を実行し、SFSP は `go.sum` が無いときだけ実行する | 2026-10-29 から、どの Dockerfile も `go mod tidy` を実行しない（`go mod download` だけ）。全モジュールの `go.sum` をコミット済み（`monitoring-service/backend/go.sum` を新規追加）。`-a -installsuffix cgo` も削除 |
 | （同上 15.4）アプリ側サービスは `env_file: .env` で全サービスの秘密情報を受け取る | `env_file` は全サービスから削除。各サービスはコードが読む変数だけを `environment:` で受け取る（[4 章](#4-サービス一覧)のアンカー表） |
 | （同上 7.4・17 章・AI_PROJECT_GUIDE.md）SFSP は shared を使わず、`internal/model`・`internal/queue` に同じ定義を持つ | SFSP は `shared/config`・`shared/queue`・`shared/model`・`shared/event` を使う。`internal/model` は削除。独自に残るのは `internal/queue`（`sfsp:scan_queue` の信頼性キュー操作）と `internal/config` |
-| （同上 9.1）`GET /api/auth/user/:userId`（認証なし）が `{"provider"}` を返す | 削除。JWT 必須の `GET /api/auth/me` が `{"id","email","username","provider","isAdmin","status"}` を返し、フロントエンドの `AuthContext` が `provider` をここから取る（以前は `/api/profile/me` の応答に無い `provider` を読んでいたため、ローカルアカウントでも `AccountDeletionModal` が Google 用の文言を出していた） |
+| （同上 9.1）`GET /api/auth/user/:userId`（認証なし）が `{"provider"}` を返す | 削除。JWT 必須の `GET /api/auth/me` が `{"id","email","username","provider","isAdmin","status"}`（2026-12 から `login_id` も）を返し、フロントエンドの `AuthContext` が `provider` をここから取る（以前は `/api/profile/me` の応答に無い `provider` を読んでいたため、ローカルアカウントでも `AccountDeletionModal` が Google 用の文言を出していた） |
 | （同上 9.2）移行用の旧パス `POST /api/profile/internal/create`（`X-Internal-Key` 必須）が残っている | 削除。内部 API は `/internal/create`（`/api/profile` の外）だけ |
 | （同上 5 章・Docs/MinIO_DB.md）mypage-service は `mypage_service_user`（`AUTH_DATABASE_URL`、`MYPAGE_SERVICE_DB_PASSWORD`）で auth-db にも接続する | mypage-service は app-db だけに接続する。ロール・変数・`db-role-init` の処理を削除（既存ボリュームのロールは [5 章冒頭](#5-データベース)の SQL で消せる） |
 | （同上 5.4・README・Docs/MinIO_DB.md）team-db に `team_content` テーブルがある | init.sql から削除（未使用だった）。既存ボリュームには残る |
@@ -1034,7 +1090,7 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 | アップロードが `scanning` のまま | sfsp-worker のログで `Finished processing job: <id>` まで進んだか。完了イベントのキュー名と `target_service` が一致しているか |
 | 正常なファイルが `malicious` / `failed` | `sfsp-db.scan_results.raw_output` を確認。サンドボックスの Entrypoint を変更していないか（[12.2](#122-サンドボックスinternalsandboxdockergo)） |
 | ClamAV の「virus database is older than 7 days」警告 | `docker compose build --pull sfsp-clamav-client` |
-| ログイン直後にログアウトされる | `/api/profile/me` の応答。401 以外ではログアウトしない実装になっているか |
+| ログイン直後にログアウトされる | `/api/profile/me` と `/api/auth/refresh` の応答。401 のあと更新もできないときだけログアウトする実装になっているか。`atm_refresh` の Cookie が届いているか（`Path=/api/auth`） |
 | サブドメインで `AccessDenied` | `nginx.conf` のサブドメイン用 rewrite に `break` が付いていないか（[10.5](#105-サブドメインゲーム静的サイト)） |
 | Nginx の構文エラー | `server_name` の正規表現を引用符で囲んでいるか。`docker run --rm --add-host <各upstream>:127.0.0.1 -v .../nginx.conf:/etc/nginx/nginx.conf:ro nginx:alpine nginx -t` で確認できる |
 | HLS が再生できない | URL が `/api/videos/<id>/stream/playlist.m3u8` か。MinIO の `videos/<id>/` にファイルがあるか |
@@ -1097,5 +1153,6 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 - `README.md`: 人間向けの概要とクイックスタート
 - `AI_PROJECT_GUIDE.md`: AI 向けの入門（考え方・トラップ）
 - `SECURITY_EXPLANATION.md`: セキュリティ設計の説明（一部の記述は [14 章](#14-よくある誤解旧ドキュメントとの差分) のとおり古い）
-- `Docs/api_list.md`、`Docs/Nginx.md`、`Docs/MinIO_DB.md`: 補足資料
+- `Docs/api_list.md`、`Docs/Nginx.md`、`Docs/MinIO_DB.md`、`Docs/DoS.md`: 補足資料
+- `Docs/Auth.md`: ログイン・セッション・二段階認証・仮パスワードの仕組みと運用
 - `backend/security/sfsp/docs/`: SFSP の ADR・Runbook・脅威モデル・インシデント対応

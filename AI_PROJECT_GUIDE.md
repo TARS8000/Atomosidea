@@ -104,7 +104,7 @@
 | **MQ (メッセージキュー)** | サービス間で非同期にメッセージをやり取りする仕組み。Redisで実装。 |
 | **S3 / MinIO** | Amazon S3互換のオブジェクトストレージ。画像・動画・ゲームファイルを保存。 |
 | **HLS** | 動画を小さな区切り(.ts)に分け、品質に応じて配信する方式。`.m3u8`は再生リスト。 |
-| **JWT** | 認証トークン。署名付きの小さなデータ。提示することで「本人確認」。本プロジェクトでは HS256・有効期限7日。 |
+| **JWT** | 認証トークン。署名付きの小さなデータ。提示することで「本人確認」。本プロジェクトでは HS256・有効期限15分（更新用のCookieで作り直す）。 |
 | **Sandbox (サンドボックス)** | 不正プログラムを隔離して実行する安全な箱。本プロジェクトではネットワーク無しのDockerコンテナ。 |
 | **ClamAV / YARA** | アンチウイルス(ClamAV)とマルウェアパターン検出(YARA)のツール。 |
 | **Nginx** | ウェブサーバー。リクエストを振り分ける「受付係」的役割も担う。 |
@@ -116,13 +116,13 @@
 
 ## 5. サービス一覧（誰が何を担当するか）
 
-`docker-compose.yml` には25サービスが定義されています（DB・Redis・MinIO・初期化用・イメージのビルド専用を含む）。**役割別にグループ化して覚えると分かりやすい**です。
+`docker-compose.yml` には28サービスが定義されています（DB・Redis・MinIO・初期化用・イメージのビルド専用を含む）。このほかに、Aurora-Link を使うとき（`.env` で `COMPOSE_PROFILES=aurora`）だけ動く `aurora-edge`・`aurora-core` の2つがあります（5.5）。**役割別にグループ化して覚えると分かりやすい**です。
 
 ### 5.1. ユーザー向け（直接アクセスされるもの）
 | サービス | 役割 | 入口パス |
 |---|---|---|
 | `frontend` | Nginx＋React。全体の入口。 | ホスト3001 |
-| `auth-service` | ログイン/登録/Googleログイン/JWT/ログアウト/アカウント削除 | `/api/auth/*` |
+| `auth-service` | ログイン/登録/Googleログイン/JWTとセッション/二段階認証/パスワード変更/ログアウト/アカウント削除 | `/api/auth/*` |
 | `profile-service` | プロフィール管理＋アイコンスキャン | `/api/profile/*` |
 | `mypage-service` | マイページ（自分の投稿一覧） | `/api/my/*` |
 | `team-service` | チーム管理＋トークンベースのクローズドコンテンツ共有（閲覧・投稿権限の判定） | `/api/teams/*` |
@@ -153,6 +153,21 @@
 | **Redis** | ジョブキュー＋完了イベント＋JWTブロックリスト＋OAuthの一時コード（`requirepass` あり） |
 | **初期化用** | `secret-check`（`.env` の秘密値が空・見本のままなら起動を止める）, `minio-init`（バケット・ユーザー・ポリシー作成）, `db-role-init`（DBロールのパスワード設定） |
 | **monitoring-service** | 運用ダッシュボード（任意。別composeで起動、Basic認証あり） |
+
+### 5.5. Aurora-Link（任意・鯖同士をつなぐ）
+ほかの Atomosidea の鯖と WireGuard のトンネルでつなぎ、相手の公開動画を見せ合う機能です。既定では動きません（`profiles: ["aurora"]`）。設計と「実装の契約」は [`Docs/AuroraLink.md`](Docs/AuroraLink.md)。
+
+| サービス | 役割 | ネットワーク |
+|---|---|---|
+| `aurora-edge` | トンネル（UDP 51820・TCP 7443 をホストに公開）・相手の検査と隔離・自分の孤立化・設定の保存（ボリューム `aurora_edge_data`） | `aurora-edge-net`（外向き）、`aurora-internal` |
+| `aurora-core` | 利用者・管理者向け API（Nginx の `/api/aurora/*`）と、相手に見せる公開動画の用意（`frontend` 経由で読むだけ。DB・Redis・MinIO の鍵は持たない） | `aurora-internal`・`aurora-site`（frontend だけ）。どちらも `internal: true` で、core は外へ出られない |
+
+- 外に開くのは `aurora-edge` だけで、Atomosidea のサービスのうち edge が届くのは `aurora-core` だけ。2つの間は `AURORA_LINK_KEY`（`X-Aurora-Key`）で認証する。
+- どちらも Go の静的バイナリを FROM scratch に入れたイメージ（`backend/aurora-link/Dockerfile` の `edge`・`core` ターゲット）。uid 65532・読み取り専用・capability なし・`no-new-privileges`・`ipc: none`・専用の seccomp（`backend/aurora-link/seccomp/aurora.json`、許可リスト）。シェルが無いので healthcheck はバイナリの `healthcheck` サブコマンド。守りが効いているかは `selfcheck` サブコマンドで中から確かめる。
+- Nginx は `location ^~ /api/aurora/` の中に、配信（HLS・サムネイル）だけを受ける正規表現の location を入れ子にしている（`^~` なので外側の正規表現 location は効かない）。
+- 試験は Docker の `golang:1.27.5` で `go test -race ./...`、通し試験は `backend/aurora-link/test/e2e/run_e2e.py`（A〜D の 4 ノードと攻撃者。プロジェクト名 `aurora-e2e`）。
+- **AIの対応**: seccomp は許可リストなので、新しいシステムコールを使うコード（例: `net.Interfaces()`、AF_UNIX、実行できるメモリの確保、素の `conn.StdNetBind`）は動かない。足すときは `backend/aurora-link/seccomp/README.md` の手順で確かめてから許可する。
+- **AIの対応**: 招待の接続先はループバック・リンクローカルに送らない（`tcpbind.CheckDestination`）。`AURORA_ALLOW_LOOPBACK_ENDPOINTS=1` は試験だけで、本番の compose に足さない。API・状態コード・環境変数を変えるときは、先に `Docs/AuroraLink.md` の「実装の契約」を直す。
 
 ⚠️ **数字を覚える理由:** 「5基のDB」「1基のMinIO（バケットとユーザーで分離）」は、このプロジェクトの構成を示す指標です。AIが「DBを増やす」「新規ストレージ追加」を提案・実装する際は、この数字と各サービスの依存関係を正しく理解しているかが問われます。古い資料にある「4基のDB」「6基のMinIO」は誤りです。
 
@@ -202,15 +217,20 @@
 ユーザー → /api/auth/login → auth-service → auth-db 検証
                                     │ 成功
                                     ▼
-                             JWT発行（HS256・有効期限7日・jti付き）→ frontendがlocalStorageに保存
+                             （二段階認証があれば /api/auth/login/mfa で6桁のコードを確認）
+                             JWT発行（HS256・有効期限15分・jti・sid付き）→ frontendがlocalStorageに保存
+                             更新用トークンは HttpOnly Cookie（atm_refresh、Path=/api/auth）
                                     │ 以降のAPIで Authorization: Bearer <token> を付与
                                     ▼
                          各サービスがJWT署名を検証し、Redisのブロックリスト(blocklist:<jti>)も確認
                                     → アクセス許可/拒否
 ```
 
-- ログアウトすると `jti` がRedisのブロックリストに入り、全サービスでそのトークンが使えなくなる（Redisエラー時は拒否）。
-- Googleログインでは、JWTをURLに載せない。auth-serviceが60秒・1回限りのコードを発行し、フロントが `POST /api/auth/oauth/exchange` でJWTに引き換える。
+- JWTが切れかけたら、frontendが `POST /api/auth/refresh` で作り直す（更新用トークンも毎回作り直し、1つ前のものが60秒より後に使われたら盗用とみなしてセッションを消す）。端末の時計のずれはJWTの `iat` から見積もる。
+- ログアウトすると、セッションが消え、`jti` がRedisのブロックリストに入り、全サービスでそのトークンが使えなくなる（Redisエラー時は拒否）。
+- 一般ユーザーのユーザー名での登録は `LOCAL_REGISTRATION_ENABLED=true` のときだけ（メールアドレスは集めない）。ユーザー名は半角の英小文字・数字・`_` の3〜20文字で変えられず、`admin` などの予約名は管理者コードが要る。表示名は別。パスワードを忘れた人を戻す方法は、管理者が出す仮パスワードだけ。詳細は [`Docs/Auth.md`](Docs/Auth.md)。
+- auth-db の `users.email` の列は、`provider='local'` の行ではログイン ID（ユーザー名）。`users` を ALTER できないための、わざとの使い方。メールアドレスとして扱わないこと。
+- Googleログインでは、JWTをURLに載せない。auth-serviceが60秒・1回限りのコードを発行し、フロントが `POST /api/auth/oauth/exchange` でJWTに引き換える（このときセッションと更新用Cookieも作る）。
 - サービス間の内部API（例: `/internal/create`、`/internal/users/:userId`）は `X-Internal-Key` で守られ、Nginxからは届かない。
 
 ### 6.3. SFSPスキャン（セキュリティの中核）
@@ -281,8 +301,8 @@ AIが変更を行う際、特に注意すべき**プロジェクト固有の制�
 ## 8. セキュリティ（理解すべき3点）
 
 ### 8.1. JWT + localStorage のトレードオフ
-- **メリット**: CSRF攻撃を原理的に阻止（Cookie自動送信に依存しない）。
-- **デメリット**: XSSが1箇所でも成功すると `localStorage` のJWTが一瞬で盗まれる。
+- **メリット**: APIへのCSRF攻撃を阻止（APIはCookie自動送信に依存しない。更新用Cookieは `/api/auth` だけに届き、`SameSite=Strict`）。
+- **デメリット**: XSSが1箇所でも成功すると `localStorage` のJWTが一瞬で盗まれる（寿命は15分。更新用CookieはHttpOnlyなので読めない）。
 - **対策**: Reactの自動エスケープ（`dangerouslySetInnerHTML` は使わない）、ユーザーがアップロードしたHTML/JSをメインオリジンで実行させない（サブドメイン分離、`CSP: sandbox` と `nosniff`）、`npm audit`。なおメインページのCSPは `script-src` に `unsafe-inline` / `unsafe-eval` を含むため、CSPだけに頼れる強さではない。
 
 ### 8.2. iframe sandbox

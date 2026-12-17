@@ -1,22 +1,29 @@
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import Header from './components/Header';
-import HomePage from './pages/HomePage';
-import UnifiedUploadPage from './pages/UnifiedUploadPage';
-import LoginPage from './pages/LoginPage';
-import RegisterPage from './pages/RegisterPage'; // インポートパスを修正済み
-import VideoDetailPage from './pages/VideoDetailPage';
-import LoginSuccessPage from './pages/LoginSuccessPage';
-import GameDetailPage from './pages/GameDetailPage';
-import AdjustGamePage from './pages/AdjustGamePage';
-import EditGamePage from './pages/EditGamePage';
-import EditVideoPage from './pages/EditVideoPage';
-import MyPage from './pages/MyPage';
-import EditProfilePage from './pages/EditProfilePage';
-import StaticSiteDetailPage from './pages/StaticSiteDetailPage';
-import EditStaticSitePage from './pages/EditStaticSitePage';
-import TeamListPage from './pages/TeamListPage';
-import TeamDetailPage from './pages/TeamDetailPage'; // 新しく追加したページをインポートする
+import HomePage from './views/HomePage';
+import UnifiedUploadPage from './views/UnifiedUploadPage';
+import LoginPage from './views/LoginPage';
+import RegisterPage from './views/RegisterPage'; // インポートパスを修正済み
+import VideoDetailPage from './views/VideoDetailPage';
+import LoginSuccessPage from './views/LoginSuccessPage';
+import GameDetailPage from './views/GameDetailPage';
+import AdjustGamePage from './views/AdjustGamePage';
+import EditGamePage from './views/EditGamePage';
+import EditVideoPage from './views/EditVideoPage';
+import MyPage from './views/MyPage';
+import EditProfilePage from './views/EditProfilePage';
+import StaticSiteDetailPage from './views/StaticSiteDetailPage';
+import EditStaticSitePage from './views/EditStaticSitePage';
+import TeamListPage from './views/TeamListPage';
+import TeamDetailPage from './views/TeamDetailPage'; // 新しく追加したページをインポートする
+import SecuritySettingsPage from './views/SecuritySettingsPage';
+import AuroraPage from './views/AuroraPage';
+import AuroraVideoPage from './views/AuroraVideoPage';
+import AuroraGamePage from './views/AuroraGamePage';
+import AuroraSitePage from './views/AuroraSitePage';
+import AuroraAdminPage from './views/AuroraAdminPage';
+import AuroraAppDocumentGuard from './components/AuroraAppDocumentGuard';
 import { Container, CssBaseline, ThemeProvider } from '@mui/material';
 import theme from './theme';
 
@@ -30,6 +37,8 @@ function App() {
       <CssBaseline />
       <Router>
         <AuthProvider>
+          {/* ほかの鯖のアプリのページは、SPA の中の移動でなく読み直して開く（CSP の frame-src。Docs/AuroraLink.md 4.13.10） */}
+          <AuroraAppDocumentGuard />
           <Header />
           {/* ヘッダーは position="fixed" で本文に重なるため、上側に余白（pt: 12）を取る */}
           <Container component="main" sx={{ pt: 12, mb: 4 }}>
@@ -52,8 +61,15 @@ function App() {
               <Route path="/login/success" element={<LoginSuccessPage />} />
               <Route path="/mypage" element={<MyPage />} />
               <Route path="/edit-profile" element={<EditProfilePage />} />
+              <Route path="/settings/security" element={<SecuritySettingsPage />} />
               <Route path="/teams" element={<TeamListPage />} />
               <Route path="/teams/:token" element={<TeamDetailPage />} />
+              {/* Aurora-Link（つながっている他の鯖の動画と、管理者の設定） */}
+              <Route path="/aurora" element={<AuroraPage />} />
+              <Route path="/aurora/:node/videos/:id" element={<AuroraVideoPage />} />
+              <Route path="/aurora/:node/games/:id" element={<AuroraGamePage />} />
+              <Route path="/aurora/:node/sites/:id" element={<AuroraSitePage />} />
+              <Route path="/admin/aurora" element={<AuroraAdminPage />} />
             </Routes>
           </Container>
         </AuthProvider>
