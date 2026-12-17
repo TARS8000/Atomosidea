@@ -1392,7 +1392,7 @@ server {
   読み直した `origin + pathname` が元の文字列とちょうど同じ（`/a/../b`・大文字・既定のポートの書き方・`%xx` で別の URL にならない）、ホストの先頭の
   ラベルがちょうど `<g|s>-<id>-<node>`、残りが 2 つ以上の DNS のラベルで最後のラベルに英字がある、オリジンが `window.location.origin` と違い、
   ホストとその残りが `window.location.hostname` と同じでもその下（`.<hostname>` で終わる）でもその上（`hostname` が `.<ホストのラベルを除いた残り>`
-  で終わる）でもなく、残りがビルドの `VITE_STATIC_SITE_DOMAIN`（あれば）とも同じ・上・下でなく、パスが `/` ＋ 入口（`isAppEntry`：4.13.2 の形で
+  で終わる）でもなく、残りがビルドの `NEXT_PUBLIC_STATIC_SITE_DOMAIN`（あれば。compose のビルド引数は `VITE_STATIC_SITE_DOMAIN` のまま）とも同じ・上・下でなく、パスが `/` ＋ 入口（`isAppEntry`：4.13.2 の形で
   `html`・`htm`）。一覧・詳細の `url` が通らなければ空にし（項目は残す）、詳細の画面は「開く URL が正しくないので、開けません」と出して
   iframe もリンクも出さない（`AuroraAppFrame` も出す直前にもう一度確かめる）。
 - 誤りの文（4.8 のコード）：404 は「そのゲームは見つからないか、今は遊べません。」「その静的サイトは見つからないか、今は見られません。」、

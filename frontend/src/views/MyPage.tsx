@@ -56,7 +56,7 @@ const MyPage = () => {
   // UserID をコピーした直後かどうか（ボタンのツールチップ切り替え用）
   const [copiedId, setCopiedId] = useState(false);
   // 静的サイトを配信するドメイン（ビルド時の環境変数。未設定なら localhost）
-  const staticSiteDomain = import.meta.env.VITE_STATIC_SITE_DOMAIN || 'localhost';
+  const staticSiteDomain = process.env.NEXT_PUBLIC_STATIC_SITE_DOMAIN || 'localhost';
 
   // 認証情報の読み込み完了後に、プロフィールと自分のコンテンツ一覧を並行取得する。
   useEffect(() => {

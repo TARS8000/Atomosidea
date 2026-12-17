@@ -373,7 +373,6 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 };
 
 // 認証コンテキストを取得するフック。AuthProvider の外で呼ぶと例外を投げる。
-// eslint-disable-next-line react-refresh/only-export-components
 export const useAuth = () => {
   const context = useContext(AuthContext);
   if (context === undefined) {

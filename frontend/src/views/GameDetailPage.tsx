@@ -98,7 +98,7 @@ const GameDetailPage = () => {
 
     // 終端状態でなければポーリングを開始する
     if (!['public', 'rejected', 'error', 'invalid', 'failed', 'quarantined'].includes(currentStatus)) {
-      pollingInterval = setInterval(fetchGameStatus, 5000);
+      pollingInterval = window.setInterval(fetchGameStatus, 5000);
     }
 
     return () => clearInterval(pollingInterval);

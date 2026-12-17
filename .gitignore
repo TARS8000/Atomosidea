@@ -29,6 +29,9 @@ logs/
 
 # Frontend build outputs
 frontend/dist/
+frontend/.next/
+frontend/next-env.d.ts
+frontend/tsconfig.tsbuildinfo
 
 # OS junk
 Thumbs.db

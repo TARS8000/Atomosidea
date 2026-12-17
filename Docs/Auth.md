@@ -3,7 +3,7 @@
 Atomosidea の自前のログイン（ユーザー名＋パスワード）、ログイン状態（セッション）、二段階認証、管理者の仮パスワードをまとめる。
 メールアドレスは集めないし、使わない（2026-12 より前の古いアカウントだけは例外。下の「ユーザー名（ログイン ID）と表示名」）。
 実装は `backend/auth/auth-worker/`（`account.go`・`session.go`・`mfa.go`・`totp.go`・`main.go`）。各ファイルの先頭のコメントにも設計を書いてある。
-画面は `frontend/src/pages/LoginPage.tsx`・`RegisterPage.tsx`・`SecuritySettingsPage.tsx`（`/settings/security`）、トークンの更新は `frontend/src/api/session.ts` と `context/AuthContext.tsx`。
+画面は `frontend/src/views/LoginPage.tsx`・`RegisterPage.tsx`・`SecuritySettingsPage.tsx`（`/settings/security`）、トークンの更新は `frontend/src/api/session.ts` と `context/AuthContext.tsx`。
 
 ## 全体の形
 

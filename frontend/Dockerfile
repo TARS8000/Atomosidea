@@ -1,13 +1,20 @@
-# Build stage（Node.js 24 LTS。版を固定する）
+# 画面（Next.js）と、その前に立つ nginx の 2 つのイメージをこの 1 つの Dockerfile から作る。
+#   target web   … Next.js のサーバー（node server.js）。サービス frontend-web（docker-compose.yml）
+#   target nginx … 今までの nginx（CSP・回数制限・/api の中継・Aurora のアプリのホスト）。サービス frontend
+# 画面の HTML・JS は web が返し、nginx は location / をそこへ中継する（frontend/nginx.conf）。
+
+# ---- Build stage（Node.js 24 LTS。版を固定する） ----
 FROM node:24.22.3-alpine AS builder
 WORKDIR /app
 
 # Set build arguments
 ARG CACHE_BUSTER
+# 名前は Vite のころのまま（compose・VM の make-compose.py が渡している）。中では NEXT_PUBLIC_ に移す
 ARG VITE_STATIC_SITE_DOMAIN
 
-# Set environment variables from build arguments
-ENV VITE_STATIC_SITE_DOMAIN=${VITE_STATIC_SITE_DOMAIN}
+# ブラウザに埋め込む値（ビルドのときに JS へ書き込まれる。旧 import.meta.env.VITE_STATIC_SITE_DOMAIN）
+ENV NEXT_PUBLIC_STATIC_SITE_DOMAIN=${VITE_STATIC_SITE_DOMAIN}
+ENV NEXT_TELEMETRY_DISABLED=1
 
 COPY package*.json ./
 # npm キャッシュのクリアと安定版オプションでのインストール
@@ -17,11 +24,27 @@ COPY . .
 # Run the build command
 RUN npm run build
 
-# Production stage
+# ---- Next.js のサーバー ----
+FROM node:24.22.3-alpine AS web
+WORKDIR /app
+ENV NODE_ENV=production \
+    NEXT_TELEMETRY_DISABLED=1 \
+    HOSTNAME=0.0.0.0 \
+    PORT=3000
+# standalone は server.js と、動かすのに要る node_modules だけを持つ。静的なファイル（.next/static）は別に置く
+COPY --from=builder --chown=root:root /app/.next/standalone ./
+COPY --from=builder --chown=root:root /app/.next/static ./.next/static
+# 動かす利用者は root でない node（ファイルは root のものなので、書き換えられない。compose で read_only にもする）
+USER node
+EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:3000/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+CMD ["node", "server.js"]
+
+# ---- nginx（既定の target。compose で target を書かないビルドもこれになる） ----
 # 版を固定する（stable-alpine のままだと、手元・サーバーに残った古いイメージが --build でも使われ続ける）。
 # 1.30.7 以上は NGINX2Root（CVE-2026-123007 ほか 4 件）の修正版。上げるときはこの行を変える
-FROM nginx:1.30.8-alpine
-COPY --from=builder /app/dist /usr/share/nginx/html
+FROM nginx:1.30.8-alpine AS nginx
 COPY nginx.conf /etc/nginx/nginx.conf
 # Aurora-Link のほかの鯖のゲーム・静的サイト（Docs/AuroraLink.md 4.13.9）。アプリのホストの server（静的）と、
 # 起動のたびに AURORA_APPS_ORIGIN から /etc/nginx/aurora.d/*.conf を作るスクリプト（公式イメージの入口が動かす）

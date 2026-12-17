@@ -44,7 +44,7 @@ const StaticSiteDetailPage: React.FC = () => {
   const [currentStatus, setCurrentStatus] = useState<string>(initialStatus);
 
   // 公開サイトを配信するドメイン（サイト ID をサブドメインにして配信する）
-  const staticSiteDomain = import.meta.env.VITE_STATIC_SITE_DOMAIN || 'localhost';
+  const staticSiteDomain = process.env.NEXT_PUBLIC_STATIC_SITE_DOMAIN || 'localhost';
 
   // サイト情報を取得し、終端状態になるまで 5 秒ごとにポーリングする。
   // currentStatus が変わるたびに effect が再実行され、取得とポーリング設定をやり直す。
