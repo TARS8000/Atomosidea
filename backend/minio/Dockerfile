@@ -12,6 +12,8 @@ RUN go install -trimpath -ldflags "-s -w -X github.com/minio/minio/cmd.Version=$
  && go install -trimpath -ldflags "-s -w -X github.com/minio/mc/cmd.Version=${MC_VERSION} -X github.com/minio/mc/cmd.ReleaseTag=${MC_RELEASE}" github.com/minio/mc@${MC_RELEASE}
 
 FROM alpine:3.24.4
+# alpine の新しいタグが出るまで、ベースに入っている busybox・libssl3 などを修正版に上げる（CVE 監査 2026-12-18）
+RUN apk upgrade --no-cache
 # curl は minio の healthcheck、sh は minio-init のスクリプトが使う（公式イメージと同じく root で動かす）
 RUN apk add --no-cache ca-certificates curl
 COPY --from=build /go/bin/minio /go/bin/mc /usr/bin/
