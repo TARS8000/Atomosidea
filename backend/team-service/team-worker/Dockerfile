@@ -7,6 +7,8 @@ ENV GOPROXY="https://proxy.golang.org|https://goproxy.io|direct"
 RUN go mod download
 RUN CGO_ENABLED=0 GOOS=linux go build -o main .
 FROM alpine:3.24.4
+# alpine の新しいタグが出るまで、ベースに入っている busybox・libssl3 などを修正版に上げる（CVE 監査 2026-12-18）
+RUN apk upgrade --no-cache
 RUN apk --no-cache add ca-certificates tzdata
 WORKDIR /app
 COPY --from=builder /app/backend/team-service/team-worker/main ./main
