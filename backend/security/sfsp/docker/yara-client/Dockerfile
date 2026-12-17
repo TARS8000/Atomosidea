@@ -1,5 +1,7 @@
 # Use a minimal base image
 FROM alpine:3.24.4
+# alpine の新しいタグが出るまで、ベースに入っている busybox・libssl3 などを修正版に上げる（CVE 監査 2026-12-18）
+RUN apk upgrade --no-cache
 
 # Install YARA
 RUN apk add --no-cache yara

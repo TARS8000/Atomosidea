@@ -26,6 +26,8 @@ RUN npm run build
 
 # ---- Next.js のサーバー ----
 FROM node:24.22.3-alpine AS web
+# alpine の新しいタグが出るまで、ベースに入っている busybox・libssl3 などを修正版に上げる（CVE 監査 2026-12-18）
+RUN apk upgrade --no-cache
 WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
@@ -45,6 +47,8 @@ CMD ["node", "server.js"]
 # 版を固定する（stable-alpine のままだと、手元・サーバーに残った古いイメージが --build でも使われ続ける）。
 # 1.30.7 以上は NGINX2Root（CVE-2026-123007 ほか 4 件）の修正版。上げるときはこの行を変える
 FROM nginx:1.30.8-alpine AS nginx
+# alpine の新しいタグが出るまで、ベースに入っている busybox・libssl3 などを修正版に上げる（CVE 監査 2026-12-18）
+RUN apk upgrade --no-cache
 COPY nginx.conf /etc/nginx/nginx.conf
 # Aurora-Link のほかの鯖のゲーム・静的サイト（Docs/AuroraLink.md 4.13.9）。アプリのホストの server（静的）と、
 # 起動のたびに AURORA_APPS_ORIGIN から /etc/nginx/aurora.d/*.conf を作るスクリプト（公式イメージの入口が動かす）
