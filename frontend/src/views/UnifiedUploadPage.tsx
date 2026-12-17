@@ -280,7 +280,7 @@ const UnifiedUploadPage = () => {
   const currentType = UPLOAD_TYPES[type];
 
   return (
-    <Container maxWidth="sm" sx={{ py: 6 }}>
+    <Container maxWidth="sm" sx={{ py: { xs: 2, sm: 6 } }}>
       <Typography variant="h4" component="h1" gutterBottom sx={{ display: 'flex', alignItems: 'center' }}>
         <UploadIcon sx={{ mr: 1 }} />
         アップロード
@@ -289,7 +289,7 @@ const UnifiedUploadPage = () => {
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
       {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
 
-      <Paper sx={{ p: 3 }}>
+      <Paper sx={{ p: { xs: 2, sm: 3 } }}>
         {/* コンテンツ種別 */}
         <FormControl component="fieldset" sx={{ mb: 3 }}>
           <FormLabel component="legend">コンテンツ種別</FormLabel>
@@ -431,7 +431,7 @@ const UnifiedUploadPage = () => {
               {currentType.label}ファイルを選択
               <input type="file" hidden accept={currentType.accept} onChange={handleFileChange} />
             </Button>
-            {file && <Typography sx={{ ml: 2, display: 'inline' }}>{file.name}</Typography>}
+            {file && <Typography sx={{ ml: 2, display: 'inline', wordBreak: 'break-all' }}>{file.name}</Typography>}
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
               {currentType.hint}
             </Typography>
@@ -443,7 +443,7 @@ const UnifiedUploadPage = () => {
               サムネイル画像を選択
               <input type="file" hidden accept="image/*" onChange={handleThumbnailChange} />
             </Button>
-            {thumbnail && <Typography sx={{ ml: 2, display: 'inline' }}>{thumbnail.name}</Typography>}
+            {thumbnail && <Typography sx={{ ml: 2, display: 'inline', wordBreak: 'break-all' }}>{thumbnail.name}</Typography>}
 {thumbnailPreview && (
                <Box sx={{ mt: 1, display: 'flex', alignItems: 'center' }}>
 <img

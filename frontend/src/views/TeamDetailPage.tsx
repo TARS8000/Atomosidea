@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
+import { CARD_GRID_SX } from '../components/cardGrid';
 import {
   Container,
   Typography,
@@ -17,7 +18,6 @@ import {
   Tooltip,
   Tabs,
   Tab,
-  Grid,
   Card,
   CardMedia,
   CardContent,
@@ -100,6 +100,8 @@ const withCacheBuster = (url: string | null | undefined): string | undefined => 
  * 自分のロールに応じて、投稿の検索、メンバーのロール変更・削除、参加リクエストの承認、
  * チーム設定の変更・チーム削除などの操作を出し分ける。
  */
+
+
 const TeamDetailPage = () => {
   // URL のチームトークン（チーム ID ではない）
   const { token } = useParams<{ token: string }>();
@@ -458,10 +460,10 @@ const TeamDetailPage = () => {
   const renderContentThumbnail = (item: TeamContentItem) => {
     const thumb = item.thumbnail_path || item.thumbnail_url;
     if (thumb) {
-      return <CardMedia component="img" height="140" image={withCacheBuster(thumb)} alt={item.title} />;
+      return <CardMedia component="img" image={withCacheBuster(thumb)} alt={item.title} sx={{ aspectRatio: '16 / 9', objectFit: 'cover' }} />;
     }
     return (
-      <Box sx={{ height: 140, display: 'flex', alignItems: 'center', justifyContent: 'center', bgcolor: 'action.hover' }}>
+      <Box sx={{ aspectRatio: '16 / 9', display: 'flex', alignItems: 'center', justifyContent: 'center', bgcolor: 'action.hover' }}>
         <Typography color="text.secondary">サムネイルなし</Typography>
       </Box>
     );
@@ -472,9 +474,9 @@ const TeamDetailPage = () => {
   const renderContentGrid = (type: TeamContentType, items: TeamContentItem[]) => {
     const link = CONTENT_LINKS[type];
     return (
-      <Grid container spacing={3}>
+      <Box sx={CARD_GRID_SX}>
         {items.map((item) => (
-          <Grid item key={`${type}-${item.id}`} xs={12} sm={6} md={4} lg={3}>
+          <Box key={`${type}-${item.id}`}>
             <Card
                 component="div"
                 onClick={() => navigate(link.detail(item.id))}
@@ -527,9 +529,9 @@ const TeamDetailPage = () => {
                   )}
                 </CardActions>
               </Card>
-          </Grid>
+          </Box>
         ))}
-      </Grid>
+      </Box>
     );
   };
 
@@ -543,7 +545,7 @@ const TeamDetailPage = () => {
   }
 
   return (
-    <Container maxWidth="lg" sx={{ py: 6 }}>
+    <Container maxWidth="lg" sx={{ py: { xs: 2, sm: 6 } }}>
       {/* エラー表示。「権限」を含むメッセージは警告扱いにして鍵アイコンを付ける */}
       {error && (
         <Alert severity={error.includes('権限') ? 'warning' : 'error'} sx={{ mb: 2 }}>
@@ -556,8 +558,9 @@ const TeamDetailPage = () => {
       {team && !error && (
         <>
           {/* ヘッダー: チーム名・公開区分・説明と、ロールに応じた操作ボタン */}
-<Paper sx={{ p: 3, mb: 3, borderTop: `4px solid ${theme.palette.primary.main}` }}>
-             <Box sx={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 2 }}>
+<Paper sx={{ p: { xs: 2, sm: 3 }, mb: 3, borderTop: `4px solid ${theme.palette.primary.main}` }}>
+             {/* スマホではチーム名の下に操作ボタンを並べる */}
+             <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, alignItems: { xs: 'stretch', sm: 'flex-start' }, justifyContent: 'space-between', gap: 2 }}>
                <Box sx={{ minWidth: 0, flexGrow: 1 }}>
                  <Typography variant="h4" component="h1" fontWeight="bold" noWrap title={team.name}>{team.name}</Typography>
                 <Box sx={{ display: 'flex', alignItems: 'center', mt: 1, mb: 1 }}>
@@ -572,7 +575,7 @@ const TeamDetailPage = () => {
               {/* ホストにはチーム設定・削除ボタンを出す */}
               {canManageTeam && (
                 <>
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mr: 1 }}>
+                  <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1, mr: { xs: 0, sm: 1 }, flexShrink: 0 }}>
                     <Button variant="contained" size="small" onClick={openSettings} startIcon={<EditIcon />} color="primary">
                       チーム設定
                     </Button>
@@ -762,8 +765,8 @@ InputProps={{ startAdornment: <SearchIcon sx={{ mr: 1, color: 'text.secondary' }
                     <Alert severity="info">参加リクエストはありません。</Alert>
                   ) : (
                     joinRequests.filter((r) => r.status === 'pending').map((r) => (
-                      <Box key={r.id} sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', py: 1 }}>
-                        <Box sx={{ display: 'flex', alignItems: 'center' }}>
+                      <Box key={r.id} sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 1, py: 1 }}>
+                        <Box sx={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
                           <Avatar sx={{ width: 32, height: 32, mr: 1 }}>{(r.user_id || '?').charAt(0).toUpperCase()}</Avatar>
                           <Typography variant="body2" noWrap title={usernames[r.user_id] || r.user_id}>{usernames[r.user_id] || r.user_id}</Typography>
                           <Chip size="small" label={r.status} sx={{ ml: 1 }} color={r.status === 'pending' ? 'warning' : 'default'} />
@@ -781,7 +784,7 @@ InputProps={{ startAdornment: <SearchIcon sx={{ mr: 1, color: 'text.secondary' }
               )}
               {/* メンバー一覧と退出ボタン */}
               <Box sx={{ mb: 2 }}>
-                <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
                   <Typography variant="h6" gutterBottom>メンバー管理</Typography>
                   {/* 無効化したボタンでもツールチップが出るよう span で包む */}
                   {myRole && (
@@ -807,10 +810,11 @@ InputProps={{ startAdornment: <SearchIcon sx={{ mr: 1, color: 'text.secondary' }
                     // 自分より弱いロールのメンバーだけ変更・削除できる（team-service と同じ規則）
                     const canManageThis = !isSelf && canManageTeamMember(myRole, m.role);
                     return (
-                      <Box key={`${m.user_id}-${m.role}`} sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', py: 1, gap: 1 }}>
-                        <Box sx={{ display: 'flex', alignItems: 'center', flexGrow: 1, minWidth: 0 }}>
-                          <Avatar sx={{ width: 32, height: 32, mr: 1 }}>{(m.user_id || '?').charAt(0).toUpperCase()}</Avatar>
-                          <Box>
+                      <Box key={`${m.user_id}-${m.role}`} sx={{ display: 'flex', flexWrap: { xs: 'wrap', sm: 'nowrap' }, alignItems: 'center', justifyContent: 'space-between', py: 1, gap: 1, borderBottom: { xs: 1, sm: 0 }, borderColor: 'divider' }}>
+                        {/* スマホでは名前の行を 1 行使い、権限の選択と削除ボタンは次の行に回す */}
+                        <Box sx={{ display: 'flex', alignItems: 'center', flexGrow: 1, minWidth: 0, flexBasis: { xs: '100%', sm: 'auto' } }}>
+                          <Avatar sx={{ width: 32, height: 32, mr: 1, flexShrink: 0 }}>{(m.user_id || '?').charAt(0).toUpperCase()}</Avatar>
+                          <Box sx={{ minWidth: 0 }}>
                             <Typography variant="body1" fontWeight="bold" noWrap title={usernames[m.user_id] || m.user_id}>
                               {usernames[m.user_id] || m.user_id}
                             </Typography>
@@ -830,7 +834,7 @@ InputProps={{ startAdornment: <SearchIcon sx={{ mr: 1, color: 'text.secondary' }
                             onChange={(e) => {
                               if (e.target.value !== m.role) handleRoleChange(m.user_id, e.target.value);
                             }}
-                            sx={{ minWidth: 150 }}
+                            sx={{ minWidth: 150, flexGrow: { xs: 1, sm: 0 } }}
                             label="権限"
                           >
                             {TEAM_ROLES.filter((r) => r === m.role || canGrantTeamRole(myRole, r)).map((r) => (
