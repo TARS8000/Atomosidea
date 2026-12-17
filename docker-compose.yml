@@ -698,10 +698,11 @@ services:
       dockerfile: backend/video-service/video-upload-api/Dockerfile
     container_name: atmosidea-video-upload-api
     restart: always
+    # 動画の変換（ffmpeg）がいちばん CPU を使う。4 vCPU の VM で 3 まで使わせ、残り 1 をほかのサービスに残す
     deploy:
       resources:
         limits:
-          cpus: "2.0"
+          cpus: "3.0"
           memory: 4g
     depends_on:
       app-db:
