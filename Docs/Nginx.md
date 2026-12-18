@@ -43,9 +43,9 @@ NginxはDocker Composeにより`frontend`サービスとして定義され、`ht
 
 ### ビルドフロー（`frontend/Dockerfile`）
 
-1. **ビルドステージ:** `node:24.22.3-alpine` で `npm ci --legacy-peer-deps`（`package-lock.json` どおりに依存を入れる）→ `npm run build`（`next build`、standalone）。ビルド引数 `VITE_STATIC_SITE_DOMAIN`（名前は Vite のころのまま）を `NEXT_PUBLIC_STATIC_SITE_DOMAIN` として取り込みます。
-2. **target `web`（サービス `frontend-web`）:** `node:24.22.3-alpine` に `.next/standalone` と `.next/static` を置き、利用者 `node` で `node server.js`（:3000）。
-3. **target `nginx`（サービス `frontend`、既定の target）:** `nginx:1.30.8-alpine` に `nginx.conf`・Aurora のアプリのホストの設定と起動スクリプトをコピーします（画面のファイルは持たない）。
+1. **ビルドステージ:** `node:24.24.0-alpine` で `npm ci --legacy-peer-deps`（`package-lock.json` どおりに依存を入れる）→ `npm run build`（`next build`、standalone）。ビルド引数 `VITE_STATIC_SITE_DOMAIN`（名前は Vite のころのまま）を `NEXT_PUBLIC_STATIC_SITE_DOMAIN` として取り込みます。
+2. **target `web`（サービス `frontend-web`）:** `node:24.24.0-alpine` に `.next/standalone` と `.next/static` を置き、利用者 `node` で `node server.js`（:3000）。
+3. **target `nginx`（サービス `frontend`、既定の target）:** `nginx:1.30.9-alpine` に `nginx.conf`・Aurora のアプリのホストの設定と起動スクリプトをコピーします（画面のファイルは持たない）。
 4. コンテナ起動時は `nginx -g "daemon off;"` でフォアグラウンド起動します。
 
 > **補足:** `Dockerfile` がイメージにコピーする先（`/etc/nginx/nginx.conf`）と、`docker-compose.yml` が `frontend/nginx.conf` を読み取り専用でマウントする先は同じパスです。compose で起動したときはマウントしたホストのファイルが使われるので、設定を変えたら再ビルドせずに `docker compose restart frontend` で反映できます（イメージ単体で起動した場合もビルド時の `nginx.conf` がそのまま使われます）。以前の `Dockerfile` は `/etc/nginx/conf.d/default.conf` にコピーしていました。

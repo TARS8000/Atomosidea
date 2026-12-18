@@ -1512,7 +1512,7 @@ server {
   `AURORA_STATIC_SITE_DOMAIN=localhost`・`AURORA_APPS_LISTEN=:8082`。core-d は `AURORA_APPS_ORIGIN` なし（使えない鯖）。core-a の :8082 を
   `127.0.0.1:18191`、core-d の :8082 を `127.0.0.1:18194` に出す（`x-ctl`）。試験はブラウザーの代わりに Host を付けて送る
   （3102 は Host の中の形だけ。ホストのポート 3102 は使わない）。
-- `web-a`（場面 15・16）：`nginx:1.30.8-alpine` に `frontend/nginx/aurora-apps.conf` と起動スクリプトを読み取り専用で付け、
+- `web-a`（場面 15・16）：`nginx:1.30.9-alpine` に `frontend/nginx/aurora-apps.conf` と起動スクリプトを読み取り専用で付け、
   http の中で `include` するだけの小さな nginx.conf（`test/e2e/web/nginx.conf`。本番の nginx.conf と同じ順で `aurora-apps.conf` →
   `aurora.d/http*.conf` を include し、default_server が「画面」の代わりに `$aurora_apps_frame` を `X-E2E-Frame-Src` で見せる）で動かす。
   起動スクリプトは入口の前に `install -m 0755` で `/docker-entrypoint.d/` に写す（Windows のバインドマウントは実行の印が当てにならない）。
