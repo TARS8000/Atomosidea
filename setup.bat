@@ -40,6 +40,8 @@ echo.
 rem ffmpeg scratch dir of video-upload-api / video-worker (bind-mounted to /storage). MinIO data (backend\storage_data) is created by Docker.
 if not exist "backend\video-service\upload_workdir\videos" mkdir "backend\video-service\upload_workdir\videos"
 if not exist "backend\video-service\upload_workdir\thumbnails" mkdir "backend\video-service\upload_workdir\thumbnails"
+rem ffmpeg scratch dir of music-api (bind-mounted to /storage; UPLOAD_DIR=/storage/music).
+if not exist "backend\music-service\upload_workdir\music" mkdir "backend\music-service\upload_workdir\music"
 
 echo Step 2: Stopping and removing old containers...
 docker compose down

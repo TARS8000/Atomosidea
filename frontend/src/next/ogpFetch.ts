@@ -1,5 +1,5 @@
 /**
- * 作品ページ（動画・ゲーム・静的サイト）の OGP に使う作品の情報を、公開 API から読む。サーバー（Next.js）だけで使う。
+ * 作品ページ（動画・ゲーム・静的サイト・音楽）の OGP に使う作品の情報を、公開 API から読む。サーバー（Next.js）だけで使う。
  *
  * - 読む先は環境変数 OGP_API_ORIGIN（この鯖の nginx の OGP 用の口。例 http://frontend:8081）だけ。ほかへは依頼しない（SSRF にしない）。
  *   URL の ID は種類ごとの形（10 文字の英小文字・数字）を確かめ、encodeURIComponent してから入れる。リダイレクトはたどらない。
@@ -16,22 +16,22 @@
  */
 
 import type { Metadata } from 'next';
-import { workMetadata } from './ogp';
+import { workMetadata, type WorkOgType } from './ogp';
 
-export type WorkKind = 'video' | 'game' | 'staticSite';
+export type WorkKind = 'video' | 'game' | 'staticSite' | 'music';
 
 /** OGP に使う作品の情報（公開 API の応答から、確かめた項目だけを取り出したもの）。 */
 export interface PublicWork {
   title: string;
   description: string;
-  /** サムネイルのパス（/videos/thumbnails/... など。無ければ null） */
+  /** サムネイルのパス（/videos/thumbnails/...・/api/music/<ID>/cover/... など。無ければ null） */
   thumbnailPath: string | null;
 }
 
 /** 種類ごとの詳細 API のパスと、サムネイルの項目名・パスの形。 */
 const KINDS: Record<
   WorkKind,
-  { apiPath: string; pagePath: string; ogType: 'website' | 'video.other'; thumbField: string; thumbPattern: RegExp }
+  { apiPath: string; pagePath: string; ogType: WorkOgType; thumbField: string; thumbPattern: RegExp }
 > = {
   // video-worker の GET /api/videos/:id。サムネイルは thumbnail_path（/videos/thumbnails/<動画 ID>）
   video: {
@@ -57,11 +57,19 @@ const KINDS: Record<
     thumbField: 'thumbnail_url',
     thumbPattern: /^\/static-sites\/thumbnails\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/,
   },
+  // music-api の GET /api/music/:id。ジャケット画像は cover_path（/api/music/<曲 ID>/cover/<16 桁の 16 進>.jpg。無ければ ""）
+  music: {
+    apiPath: '/api/music/',
+    pagePath: '/music/',
+    ogType: 'music.song',
+    thumbField: 'cover_path',
+    thumbPattern: /^\/api\/music\/[a-z0-9]{10}\/cover\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/,
+  },
 };
 
 /**
- * 作品の ID の形。3 種類とも backend が crypto/rand の 5 バイトから作る 10 文字の 16 進（generateRandomID）。
- * nginx も動画の配信・ゲームの配信・静的サイトのサブドメインで [a-z0-9]{10} として扱うので、それに合わせる。
+ * 作品の ID の形。4 種類とも backend が crypto/rand の 5 バイトから作る 10 文字の 16 進（generateRandomID）。
+ * nginx も動画の配信・ゲームの配信・静的サイトのサブドメイン・音楽の配信で [a-z0-9]{10} として扱うので、それに合わせる。
  */
 const WORK_ID_PATTERN = /^[a-z0-9]{10}$/;
 

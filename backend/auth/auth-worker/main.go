@@ -35,9 +35,9 @@ import (
 
 // サービス全体で共有する接続・設定値。main() の起動時に環境変数から初期化される。
 //   - dbAuth: auth-db（users テーブル）への接続プール
-//   - dbApp: app-db（games / static_sites / videos）への接続プール。アカウント削除時に使う
+//   - dbApp: app-db（games / static_sites / videos / music）への接続プール。アカウント削除時に使う
 //   - redisClient: JWT ブロックリストと OAuth ワンタイムコードの保存先
-//   - minioClient*: プロフィール画像・ゲーム・静的サイト・動画それぞれの MinIO クライアント
+//   - minioClient*: プロフィール画像・ゲーム・静的サイト・動画・音楽それぞれの MinIO クライアント
 //   - jwtSecret: JWT の HS256 署名鍵
 //   - googleOauthConfig: Google OAuth2 設定（クライアント ID/シークレット未設定なら nil）
 //   - appURL: フロントエンドの公開 URL（CORS の許可オリジンと Google のリダイレクト URL に使う）
@@ -54,6 +54,7 @@ var (
 	minioClientGame       *minio.Client
 	minioClientStaticSite *minio.Client
 	minioClientVideo      *minio.Client // VIDEO_MINIO_* の認証情報が未設定の場合は nil
+	minioClientMusic      *minio.Client // MUSIC_MINIO_* の認証情報が未設定の場合は nil
 	jwtSecret             []byte
 	googleOauthConfig     *oauth2.Config
 	appURL                string
@@ -66,6 +67,7 @@ var (
 	gameBucketName        string = "games"
 	staticSiteBucketName  string = "static-sites"
 	videoBucketName       string = "videos"
+	musicBucketName       string = "music"
 
 	// internalHTTPClient はサービス間呼び出し（profile-service、team-service、Google）に使う。
 	internalHTTPClient = &http.Client{Timeout: 15 * time.Second}
@@ -302,6 +304,12 @@ func main() {
 	}
 	videoMinioAccessKey := os.Getenv("VIDEO_MINIO_ACCESS_KEY_ID")
 	videoMinioSecretKey := os.Getenv("VIDEO_MINIO_SECRET_ACCESS_KEY")
+	musicMinioEndpoint := os.Getenv("MUSIC_MINIO_ENDPOINT")
+	if musicMinioEndpoint == "" {
+		musicMinioEndpoint = minioEndpoint
+	}
+	musicMinioAccessKey := os.Getenv("MUSIC_MINIO_ACCESS_KEY_ID")
+	musicMinioSecretKey := os.Getenv("MUSIC_MINIO_SECRET_ACCESS_KEY")
 	minioUseSSL := os.Getenv("MINIO_USE_SSL") == "true"
 
 	// 4. auth-db に接続する（5 秒間隔で最大 5 回試行）
@@ -391,6 +399,19 @@ func main() {
 		}
 	} else {
 		log.Println("WARNING: VIDEO_MINIO_ACCESS_KEY_ID / VIDEO_MINIO_SECRET_ACCESS_KEY not set; video objects will not be deleted on account deletion.")
+	}
+
+	// 音楽用（HLS とジャケット画像）。アカウント削除時に使う。認証情報がなければ作成せず nil のままにする
+	if musicMinioAccessKey != "" && musicMinioSecretKey != "" && musicMinioEndpoint != "" {
+		minioClientMusic, err = minio.New(musicMinioEndpoint, &minio.Options{
+			Creds:  credentials.NewStaticV4(musicMinioAccessKey, musicMinioSecretKey, ""),
+			Secure: minioUseSSL,
+		})
+		if err != nil {
+			log.Fatalf("Unable to connect to music MinIO: %v", err)
+		}
+	} else {
+		log.Println("WARNING: MUSIC_MINIO_ACCESS_KEY_ID / MUSIC_MINIO_SECRET_ACCESS_KEY not set; music objects will not be deleted on account deletion.")
 	}
 
 	// 7. Gin ルーターを作成し、CORS は APP_URL のオリジンのみ許可する
@@ -937,6 +958,29 @@ func deleteAccountHandler(c *gin.Context) {
 			}
 			if err := minioClientVideo.RemoveObject(ctx, videoBucketName, "thumbnails/"+videoID, minio.RemoveObjectOptions{}); err != nil {
 				fail("video-thumbnail:"+videoID, err)
+			}
+		}
+	}
+
+	// --- 音楽: app-db の行を削除してから MinIO の music/<id>/（HLS とジャケット画像）を消す ---
+	// public.music は music-api が起動時に作るので、まだ無い DB（music-api を一度も起動していない）では何もしない。
+	// 変換中の曲は、music-api が行の消えたことに気づいて変換を止め、上げたファイルを片付ける。
+	// 音楽用 MinIO クライアントが未設定の場合はファイル削除を失敗扱いにし、DB の行だけ削除する
+	var musicTableExists bool
+	if err := dbApp.QueryRow(ctx, "SELECT to_regclass('public.music') IS NOT NULL").Scan(&musicTableExists); err != nil {
+		fail("music", err)
+	} else if musicTableExists {
+		musicIDs, err := queryIDs(ctx, "DELETE FROM music WHERE uploader_id = $1 RETURNING id::text", userID)
+		if err != nil {
+			fail("music", err)
+		}
+		for _, musicID := range musicIDs {
+			if minioClientMusic == nil {
+				fail("music:"+musicID, errors.New("music MinIO credentials are not configured"))
+				continue
+			}
+			if err := removeObjectsWithPrefix(ctx, minioClientMusic, musicBucketName, musicID+"/"); err != nil {
+				fail("music:"+musicID, err)
 			}
 		}
 	}

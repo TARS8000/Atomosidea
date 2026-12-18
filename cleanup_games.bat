@@ -17,7 +17,7 @@ echo This script will permanently delete:
 echo   1. All game records from the 'games' table in app-db (app_db).
 echo   2. All objects in the MinIO 'games' bucket (container: atmosidea-minio).
 echo.
-echo This action does NOT affect video / static site data.
+echo This action does NOT affect video / music / static site data.
 echo.
 echo WARNING: This action is irreversible.
 echo NOTE: The containers 'atmosidea-app-db' and 'atmosidea-minio' must be running.

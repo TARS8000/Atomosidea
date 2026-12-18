@@ -3,11 +3,12 @@ setlocal
 cd /d "%~dp0"
 cls
 rem ---------------------------------------------------------------------------
-rem Deletes ALL stored media: every object in the buckets 'videos', 'games',
-rem 'user-profiles' and 'static-sites' of the single MinIO container
-rem (atmosidea-minio), and empties the ffmpeg scratch directory
-rem backend\video-service\upload_workdir. The SFSP buckets (raw-files,
-rem clean-files, quarantine) are handled by cleanup_sfsp_minio_data.bat.
+rem Deletes ALL stored media: every object in the buckets 'videos', 'music',
+rem 'games', 'user-profiles' and 'static-sites' of the single MinIO container
+rem (atmosidea-minio), and empties the ffmpeg scratch directories
+rem backend\video-service\upload_workdir and backend\music-service\upload_workdir.
+rem The SFSP buckets (raw-files, clean-files, quarantine) are handled by
+rem cleanup_sfsp_minio_data.bat.
 rem Files only - database rows are NOT touched.
 rem The data lives in the bind mount .\backend\storage_data, but it is emptied
 rem through MinIO (mc), never by deleting that directory from the host.
@@ -18,11 +19,12 @@ echo =================================================
 echo =           Storage Cleanup Script            =
 echo =================================================
 echo.
-echo This script will permanently delete all uploaded videos,
+echo This script will permanently delete all uploaded videos, music,
 echo game assets, profile images, and static sites from the unified MinIO
 echo (container: atmosidea-minio), buckets:
-echo   videos, games, user-profiles, static-sites
-echo and empty the scratch directory 'backend\video-service\upload_workdir'.
+echo   videos, music, games, user-profiles, static-sites
+echo and empty the scratch directories 'backend\video-service\upload_workdir'
+echo and 'backend\music-service\upload_workdir'.
 echo.
 echo WARNING: This action is irreversible and only deletes files.
 echo It does NOT update the database records.
@@ -47,7 +49,7 @@ if /i not "%_RUNNING%"=="true" (
     goto :eof
 )
 
-for %%B in (videos games user-profiles static-sites) do (
+for %%B in (videos music games user-profiles static-sites) do (
     echo.
     echo Deleting all objects from the MinIO '%%B' bucket...
     docker exec atmosidea-minio sh -c "export MC_HOST_local=http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@localhost:9000; mc rm --recursive --force local/%%B"
@@ -65,6 +67,12 @@ for %%D in (videos thumbnails) do (
     if exist "backend\video-service\upload_workdir\%%D" rmdir /S /Q "backend\video-service\upload_workdir\%%D"
     mkdir "backend\video-service\upload_workdir\%%D"
 )
+echo   - Scratch directory has been emptied.
+
+echo.
+echo Cleaning up the 'backend\music-service\upload_workdir' scratch directory...
+if exist "backend\music-service\upload_workdir\music" rmdir /S /Q "backend\music-service\upload_workdir\music"
+mkdir "backend\music-service\upload_workdir\music"
 echo   - Scratch directory has been emptied.
 
 echo.

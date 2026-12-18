@@ -51,6 +51,18 @@ type StaticSite struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// Music はマイページの音楽一覧の 1 件。ThumbnailURL には music.cover_path（ジャケット画像）の値を入れる。
+// 変換中・失敗した曲も出すので status も返す。
+type Music struct {
+	ID           string    `json:"id"`
+	Title        string    `json:"title"`
+	Artist       string    `json:"artist"`
+	ThumbnailURL string    `json:"thumbnail_url"`
+	Status       string    `json:"status"`
+	UploaderID   string    `json:"uploader_id"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
 // authMiddleware は Authorization ヘッダーの JWT を検証し、ユーザー ID（UUID 文字列）を
 // コンテキストの "userID" に入れる。検証に失敗したら 401（Redis エラー時は 500）で中断する。
 func authMiddleware() gin.HandlerFunc {
@@ -144,7 +156,7 @@ func main() {
 		log.Printf("WARNING: Failed to connect to Redis at %s: %v", redisAddr, err)
 	}
 	cancelPing()
-	// app-db（動画・ゲーム・静的サイトの各テーブル）に接続する
+	// app-db（動画・ゲーム・静的サイト・音楽の各テーブル）に接続する
 	appDbUrl := os.Getenv("APP_DATABASE_URL")
 
 	dbApp, err = pgxpool.New(context.Background(), appDbUrl)
@@ -161,6 +173,7 @@ func main() {
 		api.GET("/videos", myVideosHandler)
 		api.GET("/games", myGamesHandler)
 		api.GET("/static-sites", myStaticSitesHandler)
+		api.GET("/music", myMusicHandler)
 	}
 
 	log.Println("INFO: MyPage service starting on port 8083")
@@ -259,4 +272,46 @@ func myStaticSitesHandler(c *gin.Context) {
 		sites = append(sites, s)
 	}
 	c.JSON(http.StatusOK, sites)
+}
+
+// myMusicHandler はログイン中のユーザーがアップロードした音楽を新しい順に返す（status による絞り込みはしない）。
+// public.music は music-api が起動時に作るので、まだ無い DB では空の一覧を返す。
+// 読み取れなかった行はログに残して飛ばす。
+func myMusicHandler(c *gin.Context) {
+	uploaderID := c.GetString("userID")
+	ctx := c.Request.Context()
+
+	var tableExists bool
+	if err := dbApp.QueryRow(ctx, "SELECT to_regclass('public.music') IS NOT NULL").Scan(&tableExists); err != nil {
+		log.Printf("ERROR: Database query failed in myMusicHandler: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve music"})
+		return
+	}
+	if !tableExists {
+		c.JSON(http.StatusOK, []Music{})
+		return
+	}
+
+	rows, err := dbApp.Query(ctx,
+		`SELECT id, title, COALESCE(artist, ''), COALESCE(cover_path, ''), status, uploader_id::text, created_at
+        FROM music
+        WHERE uploader_id = $1
+        ORDER BY created_at DESC`, uploaderID)
+	if err != nil {
+		log.Printf("ERROR: Database query failed in myMusicHandler: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve music"})
+		return
+	}
+	defer rows.Close()
+
+	music := []Music{}
+	for rows.Next() {
+		var m Music
+		if err := rows.Scan(&m.ID, &m.Title, &m.Artist, &m.ThumbnailURL, &m.Status, &m.UploaderID, &m.CreatedAt); err != nil {
+			log.Printf("Error scanning music row: %v", err)
+			continue
+		}
+		music = append(music, m)
+	}
+	c.JSON(http.StatusOK, music)
 }

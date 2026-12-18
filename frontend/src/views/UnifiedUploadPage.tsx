@@ -47,7 +47,7 @@ interface UploadField {
   redirect: (id: string) => string;
 }
 
-// 種別キー（video / game / site）ごとのアップロード設定。?type= クエリの値もこのキーで照合する。
+// 種別キー（video / game / site / music）ごとのアップロード設定。?type= クエリの値もこのキーで照合する。
 const UPLOAD_TYPES: Record<string, UploadField> = {
   video: {
     label: '動画',
@@ -74,10 +74,22 @@ const UPLOAD_TYPES: Record<string, UploadField> = {
     hint: 'HTML/CSS/JSファイルを含むZIPファイルを選択してください。',
     redirect: (id) => `/static-sites/${id}`,
   },
+  // 音楽。受け付けの判定はサーバーがファイルの先頭のバイトで行う（accept はファイル選択の絞り込みだけ）
+  music: {
+    label: '音楽',
+    fileField: 'audio',
+    endpoint: '/api/music/upload',
+    accept: 'audio/*,.mp3,.m4a,.aac,.flac,.wav,.ogg,.opus,.aif,.aiff',
+    hint: '音声ファイル（MP3・M4A・AAC・FLAC・WAV・Ogg・Opus・AIFF など、500MB まで）を選択してください。',
+    redirect: (id) => `/music/${id}`,
+  },
 };
 
+// 音楽のジャケット画像の上限（music-api の MAX_IMAGE_UPLOAD_BYTES の既定 10 MiB に合わせる）
+const MUSIC_COVER_MAX_BYTES = 10 * 1024 * 1024;
+
 /**
- * 動画・ゲーム・静的サイトを1画面でアップロードする統合ページ。
+ * 動画・ゲーム・静的サイト・音楽を1画面でアップロードする統合ページ。
  * クエリ ?type= で初期の種別を、?team= でチーム限定投稿の対象チーム（トークン）を指定できる。
  */
 const UnifiedUploadPage = () => {
@@ -90,6 +102,8 @@ const UnifiedUploadPage = () => {
   const [type, setType] = useState<string>('video');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  // アーティスト名（音楽のときだけ入力欄を出して送る。空ならサーバーがファイルのタグから埋める）
+  const [artist, setArtist] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [thumbnail, setThumbnail] = useState<File | null>(null);
   const [thumbnailPreview, setThumbnailPreview] = useState<string | null>(null);
@@ -183,12 +197,18 @@ const UnifiedUploadPage = () => {
   };
 
   /**
-   * サムネイル画像の選択を受け取る。
-   * 100MB 以上なら拒否し、それ以外はプレビュー用の Object URL を作って表示する。
+   * サムネイル画像（音楽ではジャケット画像）の選択を受け取る。
+   * 100MB 以上（音楽のジャケットは 10MB を超えるもの）なら拒否し、それ以外はプレビュー用の Object URL を作って表示する。
    */
   const handleThumbnailChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files) {
       const imageFile = e.target.files[0];
+      // 選択を取り消したとき（ブラウザによっては空の一覧で change が来る）は何もしない
+      if (!imageFile) return;
+      if (type === 'music' && imageFile.size > MUSIC_COVER_MAX_BYTES) {
+        setError('ジャケット画像のサイズは10MB以下である必要があります。');
+        return;
+      }
       if (imageFile.size > 100 * 1024 * 1024) {
         setError('サムネイル画像のサイズは100MB未満である必要があります。');
         return;
@@ -222,11 +242,21 @@ const UnifiedUploadPage = () => {
       setError('タイトルを入力してください。');
       return;
     }
+    // ジャケット画像の大きさは選んだときにも確かめるが、ほかの種別で選んでから音楽に切り替えた場合に備えてここでも見る
+    // （サーバーの 413 は音声ファイルをすべて送り終えたあとにしか返らないため）
+    if (type === 'music' && thumbnail && thumbnail.size > MUSIC_COVER_MAX_BYTES) {
+      setError('ジャケット画像のサイズは10MB以下である必要があります。');
+      return;
+    }
 
     // 2. 送信するフォームデータを組み立てる
     const formData = new FormData();
     formData.append('title', title);
     formData.append('description', description);
+    // アーティストは音楽のときだけ送る
+    if (type === 'music') {
+      formData.append('artist', artist);
+    }
     // チーム限定のときだけ team_id にチームトークンを入れる（空ならバックエンドは全体公開として扱う）
     if (scope === 'team') {
       formData.append('team_id', selectedTeam);
@@ -259,8 +289,8 @@ const UnifiedUploadPage = () => {
         },
       });
       setSuccess('アップロードが開始されました。処理が完了するまでしばらくお待ちください。');
-      // 5. 応答の ID のキー名はサービスごとに異なる（動画: videoID / ゲーム: gameId / サイト: siteId）
-      const id = response.data.videoID || response.data.gameId || response.data.siteId;
+      // 5. 応答の ID のキー名はサービスごとに異なる（動画: videoID / ゲーム: gameId / サイト: siteId / 音楽: musicId）
+      const id = response.data.videoID || response.data.gameId || response.data.siteId || response.data.musicId;
       if (id) {
         navigate(UPLOAD_TYPES[type].redirect(id));
       }
@@ -278,6 +308,7 @@ const UnifiedUploadPage = () => {
 
   // 現在選択中の種別の設定（ボタン文言・accept・説明文に使う）
   const currentType = UPLOAD_TYPES[type];
+  const isMusic = type === 'music';
 
   return (
     <Container maxWidth="sm" sx={{ py: 6 }}>
@@ -413,6 +444,20 @@ const UnifiedUploadPage = () => {
             onChange={(e) => setTitle(e.target.value)}
             disabled={uploading}
           />
+          {/* アーティスト（音楽のときだけ） */}
+          {isMusic && (
+            <TextField
+              label="アーティスト"
+              variant="outlined"
+              fullWidth
+              value={artist}
+              onChange={(e) => setArtist(e.target.value)}
+              disabled={uploading}
+              inputProps={{ maxLength: 255 }}
+              helperText="空のときは音声ファイルのタグから読み取ります。"
+              sx={{ mt: 2 }}
+            />
+          )}
           <TextField
             label="説明"
             variant="outlined"
@@ -437,10 +482,10 @@ const UnifiedUploadPage = () => {
             </Typography>
           </Box>
 
-          {/* サムネイル画像の選択とプレビュー */}
+          {/* サムネイル画像（音楽ではジャケット画像）の選択とプレビュー。ジャケットは正方形寄りに見せる */}
           <Box sx={{ mt: 2 }}>
             <Button variant="outlined" component="label">
-              サムネイル画像を選択
+              {isMusic ? 'ジャケット画像を選択' : 'サムネイル画像を選択'}
               <input type="file" hidden accept="image/*" onChange={handleThumbnailChange} />
             </Button>
             {thumbnail && <Typography sx={{ ml: 2, display: 'inline' }}>{thumbnail.name}</Typography>}
@@ -448,10 +493,10 @@ const UnifiedUploadPage = () => {
                <Box sx={{ mt: 1, display: 'flex', alignItems: 'center' }}>
 <img
                    src={thumbnailPreview}
-                   alt="サムネプレビュー"
+                   alt={isMusic ? 'ジャケットプレビュー' : 'サムネプレビュー'}
                    style={{
-                     maxWidth: 240,
-                     maxHeight: 135,
+                     maxWidth: isMusic ? 180 : 240,
+                     maxHeight: isMusic ? 180 : 135,
                      objectFit: 'contain',
                      border: '1px solid',
                      borderColor: 'divider',
