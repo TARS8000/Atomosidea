@@ -197,7 +197,7 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `sfsp-scan-volume-init` | sfsp-scan-volume-init | — | docker-compose.yml（`sfsp-yara-client` イメージを root で一時利用） | 起動のたびに 1 回だけ動き、スキャン用ボリューム `sfsp_temp_scan` の所有者を 10001 に揃える（非 root 化前に作られた既存ボリューム用）。`CHOWN` / `FOWNER` / `DAC_READ_SEARCH` のみ許可、ネットワークなし、読み取り専用ルート。`sfsp-worker` はこの完了を待つ |
 | `sfsp-docker-guard` | sfsp-docker-guard | 2375 | `backend/security/sfsp-docker-guard/` | sfsp-worker と sfsp-docker-proxy の間の検査プロキシ（Go 標準ライブラリのみ）。`internal/sandbox/docker.go` が送るリクエストだけを通し、コンテナ作成の本文は許可した項目だけで作り直す。資源の上限は docker.go と同じ値ちょうど、/tmp の tmpfs は noexec に作り直す。サンドボックスは同時に 2 つ・停止済みを含めて 32 まで（`SFSP_GUARD_MAX_ACTIVE_SANDBOXES` / `SFSP_GUARD_MAX_SANDBOXES`）。許可するイメージ・スキャン用ボリュームは `SFSP_GUARD_ALLOWED_IMAGES` / `SFSP_GUARD_SCAN_VOLUME` |
 | `sfsp-docker-proxy` | sfsp-docker-proxy | 2375 | `tecnativa/docker-socket-proxy`（compose で定義） | Docker API プロキシ（届くのは sfsp-docker-guard だけ）。`CONTAINERS` / `IMAGES` / `POST` / `PING` のみ許可 |
-| `secret-check` | atmosidea-secret-check | — | `backend/secret-check/check-secrets.sh` | 起動のたびに 1 回だけ動き、`.env` の秘密値が空・短すぎ・見本のままなら失敗する。DB・redis・minio が `service_completed_successfully` で待つ。秘密値の変数を足したら、ここと `.env.example`・`setup.bat` にも足す |
+| `secret-check` | atmosidea-secret-check | — | `backend/secret-check/check-secrets.sh` | 起動のたびに 1 回だけ動き、`.env` の秘密値が空・短すぎ・見本のままなら失敗する。DB・redis・minio が `service_completed_successfully` で待つ。秘密値の変数を足したら、ここと `.env.example`・`setup/setup-env.sh` の `is_secret` にも足す |
 | `db-role-init` | atmosidea-db-role-init | — | `backend/db-init/sync-role-passwords.sh` | 起動のたびに 1 回だけ動き、`.env` の値で DB ロールのパスワードを `ALTER ROLE` する |
 | `auth-db` ほか DB | atmosidea-*-db / sfsp-db | 5432 | 各 `init.sql` | [5 章](#5-データベース) |
 | `redis` | atmosidea-redis | 6379 | — | [7 章](#7-redis-と共有パッケージshared) |
@@ -1125,8 +1125,8 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 
 ### 18.1. セットアップ
 
-1. `cp .env.example .env` を実行し、パスワード・`JWT_SECRET`・`ADMIN_REGISTRATION_CODE`・MinIO のキーを変更する（`.env.example` の値は公開済み）。Google ログインを使う場合は `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` を設定する。
-2. `setup.bat`（初回）または `docker compose up -d --build`。
+1. `./setup.sh`（Windows は `setup.bat`）。`.env` を `.env.example` から作って空の秘密値を全部ランダムにし（`.env` があれば入っている値は変えず、空の秘密値と増えた項目だけ足す）、`docker compose up -d --build` まで行う。本体は `setup/setup-env.sh` で、`setup/compose.yml` のコンテナ（`postgres:16`、ネットワークなし）で動く。ランダムにする変数は `is_secret` の一覧で、`backend/secret-check/check-secrets.sh` が見る変数を全部含めること。
+2. Google ログインを使う場合は、setup の途中で `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` を入れる（あとで `.env` に書いてもよい）。
 3. `http://localhost:3001` を開く。
 4. 「新規登録」→「管理者として登録」で自分の管理者を作る（初期管理者 `admin@internal.local` は投入されない。古いボリュームに残っている場合は [5.1](#51-auth-db) の SQL で削除する）。
 5. 任意: `monitoring-service/scripts/start.bat`（または `docker compose --env-file ../.env -f docker-compose.monitoring.yml up -d --build`）→ `http://127.0.0.1:8090`。ログインは `.env` の `MONITOR_USERNAME` / `MONITOR_PASSWORD`。
@@ -1135,7 +1135,7 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 
 | スクリプト | 内容 |
 |---|---|
-| `setup.bat` | 初回。`.env` を対話的に作り、ビルドして起動 |
+| `setup.sh` / `setup.bat` | 初回（何度実行してもよい）。`.env` を作る・空の秘密値と足りない項目を埋める → ビルドして起動。`--no-start`・`--yes` |
 | `start.bat` | `.env` の有無を確認して `docker compose up -d`。公開されているのは `http://localhost:3001` だけ（MinIO コンソールは非公開）。監視ダッシュボードの起動手順も表示 |
 | `stop.bat` | `docker compose down`（DB と MinIO のデータは残る） |
 | `update.bat` | 全停止（ネットワーク定義の変更に備える）→ キャッシュなしで再ビルド → 起動 |

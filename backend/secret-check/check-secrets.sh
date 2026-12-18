@@ -75,7 +75,7 @@ if [ -n "${AURORA_LINK_KEY:-}" ]; then
 fi
 
 if [ "$ng" -ne 0 ]; then
-  echo "secret-check: .env を直してください。新しく始めるなら setup.bat（または README の「環境変数を用意する」）で全部ランダムに作れます。" >&2
+  echo "secret-check: .env を直してください。新しく始めるなら setup.sh（Windows は setup.bat）で全部ランダムに作れます。" >&2
   echo "secret-check: すでにデータがあるなら、README の「秘密値を替える」の手順で替えてください（.env を作り直すだけだと DB に入れなくなります）。" >&2
   exit 1
 fi
