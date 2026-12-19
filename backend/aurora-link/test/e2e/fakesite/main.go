@@ -7,6 +7,7 @@
 //	GET /api/videos/{id}/stream/{path...}  HLS（本物の nginx → MinIO と同じく、公開でない動画のものも返す）
 //	GET /videos/thumbnails/{name}          サムネイル
 //	GET /api/games・/api/static-sites ...  ゲーム・静的サイト（apps.go）
+//	GET /api/teams ...                     チーム（team-service。teams.go）
 //	GET /api/auth/me                       "Bearer admin-token"・"Bearer second-admin-token" → 管理者、
 //	                                       "Bearer user-token" → 一般、ほかは 401
 //	GET /healthz                           ヘルスチェック
@@ -143,6 +144,9 @@ type site struct {
 	// apps はゲーム・静的サイト（新しい順。apps.go）
 	apps     []*siteApp
 	appsByID map[string]*siteApp
+	// teams はチーム（新しい順。teams.go）
+	teams        []*siteTeam
+	teamsByToken map[string]*siteTeam
 }
 
 // videoID は名前と枠から決まった動画 ID（[0-9a-f]{10}、本物の ^[a-z0-9]{10}$ に合う）を作る。
@@ -363,6 +367,7 @@ func newSite(name, mode string) (*site, error) {
 	}
 	sort.SliceStable(s.videos, func(i, j int) bool { return s.videos[i].Meta.CreatedAt.After(s.videos[j].Meta.CreatedAt) })
 	s.newApps()
+	s.newTeams()
 	return s, nil
 }
 
@@ -558,6 +563,10 @@ func (s *site) handler(log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET /api/static-sites/{id}", s.handleAppDetail(appSite))
 	mux.HandleFunc("GET /games/thumbnails/{name}", s.handleAppThumb(appGame))
 	mux.HandleFunc("GET /static-sites/thumbnails/{name}", s.handleAppThumb(appSite))
+	mux.HandleFunc("GET /api/teams", s.handleTeamList)
+	mux.HandleFunc("GET /api/teams/mine", handleTeamsMine)
+	mux.HandleFunc("GET /api/teams/{token}", s.handleTeamDetail)
+	mux.HandleFunc("GET /api/teams/{token}/content", s.handleTeamContent)
 	return logRequests(log, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Host が "<10 文字の ID>.<なにか>" なら nginx の server 1（ゲーム・静的サイトのファイル）
 		if id, ok := appHostID(r.Host); ok {
@@ -650,6 +659,29 @@ type manifestApp struct {
 	Files        map[string]manifestFile `json:"files"`
 }
 
+type manifestPost struct {
+	ID         string    `json:"id"`
+	AuthorID   string    `json:"author_id"`
+	AuthorName string    `json:"author_name"`
+	Title      string    `json:"title"`
+	Body       string    `json:"body"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type manifestTeam struct {
+	Slot        string         `json:"slot"`
+	ID          string         `json:"id"`
+	Token       string         `json:"token"`
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	IsPublic    bool           `json:"is_public"`
+	CreatedBy   string         `json:"created_by"`
+	CreatedAt   time.Time      `json:"created_at"`
+	MemberCount int            `json:"member_count"`
+	Email       string         `json:"email"`
+	Posts       []manifestPost `json:"posts"`
+}
+
 type manifestVideo struct {
 	Slot          string                  `json:"slot"`
 	ID            string                  `json:"id"`
@@ -677,7 +709,8 @@ func runManifest() error {
 		Mode   string          `json:"mode"`
 		Videos []manifestVideo `json:"videos"`
 		Apps   []manifestApp   `json:"apps"`
-	}{Name: s.name, Mode: s.mode, Apps: []manifestApp{}}
+		Teams  []manifestTeam  `json:"teams"`
+	}{Name: s.name, Mode: s.mode, Apps: []manifestApp{}, Teams: []manifestTeam{}}
 	for _, v := range s.videos {
 		mv := manifestVideo{
 			Slot: v.Slot, ID: v.Meta.ID, Title: v.Meta.Title, Status: v.Meta.Status, TeamID: v.Meta.TeamID,
@@ -713,6 +746,16 @@ func runManifest() error {
 			ma.Files[p] = manifestFile{Size: n, SHA256: sum, ContentType: f.contentType, Encoding: f.encoding}
 		}
 		out.Apps = append(out.Apps, ma)
+	}
+	for _, t := range s.teams {
+		mt := manifestTeam{Slot: t.Slot, ID: t.ID, Token: t.Token, Name: t.Name, Description: t.Description, IsPublic: t.IsPublic,
+			CreatedBy: t.CreatedBy, CreatedAt: t.CreatedAt, MemberCount: t.MemberCount, Email: teamOwnerEmail(s.name),
+			Posts: []manifestPost{}}
+		for _, p := range t.Posts {
+			mt.Posts = append(mt.Posts, manifestPost{ID: p.ID, AuthorID: p.AuthorID, AuthorName: p.AuthorName, Title: p.Title,
+				Body: p.Body, CreatedAt: p.CreatedAt})
+		}
+		out.Teams = append(out.Teams, mt)
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")

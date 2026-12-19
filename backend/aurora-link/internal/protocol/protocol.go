@@ -93,6 +93,10 @@ const (
 	KindAppFile
 	// 自動公開モードの紹介（Docs/AuroraLink.md 4.14.5。edge が自分で答え、core には取り次がない）
 	KindPublicPeers
+	// チーム（4.15）
+	KindTeamList
+	KindTeamDetail
+	KindTeamPosts
 )
 
 func (k Kind) String() string {
@@ -121,6 +125,12 @@ func (k Kind) String() string {
 		return "app_file"
 	case KindPublicPeers:
 		return "public_peers"
+	case KindTeamList:
+		return "team_list"
+	case KindTeamDetail:
+		return "team_detail"
+	case KindTeamPosts:
+		return "team_posts"
 	}
 	return "invalid"
 }
@@ -128,6 +138,11 @@ func (k Kind) String() string {
 // IsApp はゲーム・静的サイト（アプリ）の種類か。
 func (k Kind) IsApp() bool {
 	return k == KindAppList || k == KindAppDetail || k == KindAppThumbnail || k == KindAppFile
+}
+
+// IsTeam はチームの種類か（4.15）。
+func (k Kind) IsTeam() bool {
+	return k == KindTeamList || k == KindTeamDetail || k == KindTeamPosts
 }
 
 // Route は検証済みのノード同士の API の 1 つの依頼先。
@@ -143,6 +158,8 @@ type Route struct {
 	FilePath string
 	// Encoded は FilePath が "<名前>.<内側>.gz|br" で、内側が圧縮の印を付けてよい種類（KindAppFile）
 	Encoded bool
+	// TeamToken はチームのトークン（KindTeamDetail / KindTeamPosts。TeamTokenRe）
+	TeamToken string
 }
 
 // ParsePeerPath は "/aurora/v1/" より後ろ（例 "videos/abc0123456/hls/360p/playlist.m3u8"）を読む。
@@ -164,6 +181,8 @@ func ParsePeerPath(rest string) (Route, bool) {
 		return Route{Kind: KindAppList, App: AppSite}, true
 	case "public/peers":
 		return Route{Kind: KindPublicPeers}, true
+	case "teams":
+		return Route{Kind: KindTeamList}, true
 	}
 	if r, ok, isApp := parseAppRoute(rest); isApp {
 		return r, ok
@@ -171,6 +190,9 @@ func ParsePeerPath(rest string) (Route, bool) {
 	// files/ の形（parseAppRoute）のほかは今までどおり 128 バイトまで
 	if len(rest) > 128 {
 		return Route{}, false
+	}
+	if r, ok, isTeam := parseTeamRoute(rest); isTeam {
+		return r, ok
 	}
 	const vp = "videos/"
 	if !strings.HasPrefix(rest, vp) {
@@ -236,6 +258,12 @@ func (r Route) Rest() string {
 		return AppPlural(r.App) + "/" + r.AppID + "/thumbnail"
 	case KindAppFile:
 		return AppPlural(r.App) + "/" + r.AppID + "/files/" + r.FilePath
+	case KindTeamList:
+		return "teams"
+	case KindTeamDetail:
+		return "teams/" + r.TeamToken
+	case KindTeamPosts:
+		return "teams/" + r.TeamToken + "/posts"
 	}
 	return ""
 }
@@ -246,7 +274,7 @@ func (r Route) Path() string { return PathPrefix + r.Rest() }
 // MaxBytes はその種類の応答の大きさの上限。
 func (r Route) MaxBytes() int64 {
 	switch r.Kind {
-	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail:
+	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail, KindTeamList, KindTeamDetail, KindTeamPosts:
 		return MaxJSONBytes
 	case KindThumbnail, KindAppThumbnail:
 		return MaxThumbnailBytes
@@ -267,7 +295,7 @@ func (r Route) MaxBytes() int64 {
 // （印のあるときは AppFileType(path, true)）。
 func (r Route) ContentType() string {
 	switch r.Kind {
-	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail, KindPublicPeers:
+	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail, KindPublicPeers, KindTeamList, KindTeamDetail, KindTeamPosts:
 		return "application/json; charset=utf-8"
 	case KindAppFile:
 		return AppFileType(r.FilePath, false)
@@ -290,6 +318,8 @@ type Hello struct {
 	Time     int64  `json:"time"`
 	// Apps はいま呼び出し元にゲーム・静的サイトを見せているか（4.13.1。古い版の相手は送らない＝false）
 	Apps bool `json:"apps,omitempty"`
+	// Teams はいま呼び出し元にチームを見せているか（4.15.1。古い版の相手は送らない＝false）
+	Teams bool `json:"teams,omitempty"`
 	// Public はこの鯖が自動公開モードか（4.14.5。古い版の相手は送らない＝false）
 	Public bool `json:"public,omitempty"`
 }
@@ -319,6 +349,8 @@ type Signal struct {
 	Reports []Report `json:"reports,omitempty"` // 送り手が最近隔離した相手
 	// Apps は送り手がこの受け手にゲーム・静的サイトを見せているか（心拍。4.13.1。古い版の相手は送らない＝false）
 	Apps bool `json:"apps,omitempty"`
+	// Teams は送り手がこの受け手にチームを見せているか（心拍。4.15.1。古い版の相手は送らない＝false）
+	Teams bool `json:"teams,omitempty"`
 	// Public は送り手が自動公開モードか（心拍。4.14.5。古い版の相手は送らない＝false）
 	Public bool `json:"public,omitempty"`
 }
@@ -501,12 +533,13 @@ func DecodeSignal(body []byte) (Signal, error) {
 		Time    int64           `json:"time"`
 		Reports json.RawMessage `json:"reports"`
 		Apps    bool            `json:"apps"`
+		Teams   bool            `json:"teams"`
 		Public  bool            `json:"public"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return Signal{}, errors.New("protocol: bad json")
 	}
-	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Public: raw.Public}
+	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public}
 	if r := bytes.TrimSpace(raw.Reports); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(r))
 		reps, err := decodeObjects[Report](dec, MaxReports, "reports")

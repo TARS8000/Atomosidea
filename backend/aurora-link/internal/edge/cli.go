@@ -90,6 +90,8 @@ type CLIStatusPeer struct {
 	AllowShare       bool     `json:"allow_share"`
 	AllowAppsView    bool     `json:"allow_apps_view"`
 	AllowAppsShare   bool     `json:"allow_apps_share"`
+	AllowTeamsView   bool     `json:"allow_teams_view"`
+	AllowTeamsShare  bool     `json:"allow_teams_share"`
 	Quarantined      bool     `json:"quarantined"`
 	QuarantineReason string   `json:"quarantine_reason"`
 	QuarantinedAt    int64    `json:"quarantined_at"`
@@ -165,6 +167,8 @@ func ReadCLIStatus(dataDir string) (CLIStatus, error) {
 			AllowShare:       p.AllowShare,
 			AllowAppsView:    p.AllowAppsView,
 			AllowAppsShare:   p.AllowAppsShare,
+			AllowTeamsView:   p.AllowTeamsView,
+			AllowTeamsShare:  p.AllowTeamsShare,
 			Quarantined:      p.Quarantined,
 			QuarantineReason: clean(p.QuarantineReason, protocol.MaxReasonRunes),
 			QuarantinedAt:    p.QuarantinedAt,
@@ -204,6 +208,7 @@ func StatusSummary(dataDir string) (string, error) {
 	fmt.Fprintf(&b, "  共有            : %s\n", onOff(st.Settings.ShareEnabled))
 	fmt.Fprintf(&b, "  アプリ          : 見る %s・見せる %s", onOff(st.Settings.AppsViewEnabled), onOff(st.Settings.AppsShareEnabled))
 	fmt.Fprintln(&b)
+	fmt.Fprintf(&b, "  チーム          : 見る %s・見せる %s\n", onOff(st.Settings.TeamsViewEnabled), onOff(st.Settings.TeamsShareEnabled))
 	fmt.Fprintf(&b, "  自動公開モード  : %s（ブロック %d 件）\n", onOff(st.Settings.PublicMode), len(st.PublicBlocked))
 	fmt.Fprintf(&b, "  知らせの方針    : %s（しきい値 %d）、隔離の点数 %.0f\n",
 		st.Settings.AlertPolicy, st.Settings.AlertThreshold, st.Settings.QuarantineThreshold)
@@ -236,8 +241,9 @@ func StatusSummary(dataDir string) (string, error) {
 				kind += "・紹介元 " + p.IntroducedBy
 			}
 		}
-		fmt.Fprintf(&b, "    - %s [%s] %s（%s）  見る:%s 見せる:%s アプリを見る:%s アプリを見せる:%s\n",
-			p.Name, p.NodeIDDisplay, state, kind, onOff(p.AllowView), onOff(p.AllowShare), onOff(p.AllowAppsView), onOff(p.AllowAppsShare))
+		fmt.Fprintf(&b, "    - %s [%s] %s（%s）  見る:%s 見せる:%s アプリを見る:%s アプリを見せる:%s チームを見る:%s チームを見せる:%s\n",
+			p.Name, p.NodeIDDisplay, state, kind, onOff(p.AllowView), onOff(p.AllowShare), onOff(p.AllowAppsView), onOff(p.AllowAppsShare),
+			onOff(p.AllowTeamsView), onOff(p.AllowTeamsShare))
 		if len(p.Endpoints) > 0 {
 			fmt.Fprintf(&b, "      接続先: %s\n", strings.Join(p.Endpoints, ", "))
 		}

@@ -208,6 +208,8 @@ type Team struct {
 	AllowMemberInvite bool           `json:"allow_member_invite"`
 	CreatedBy         NullableString `json:"created_by"`
 	CreatedAt         time.Time      `json:"created_at"`
+	// MemberCount はメンバーの数。匿名の公開チームの一覧・詳細（公開チームのときだけ）で入れる。ほかでは出さない
+	MemberCount *int `json:"member_count,omitempty"`
 }
 
 // teamColumns は Team を取得する SELECT/RETURNING の列リスト。scanTeam の Scan 順と一致させること。
@@ -544,10 +546,19 @@ func createTeamHandler(c *gin.Context) {
 }
 
 // getTeamByTokenHandler はトークンでチーム情報を取得する（認証なし。非公開チームでも返す）。
+// 公開チームのときだけ member_count（メンバーの数）を付ける。
 func getTeamByTokenHandler(c *gin.Context) {
 	t := resolveTeam(c, c.Param("token"))
 	if t == nil {
 		return
+	}
+	if t.IsPublic {
+		var n int
+		if err := dbTeam.QueryRow(c.Request.Context(), "SELECT COUNT(*) FROM team_members WHERE team_id = $1", t.ID).Scan(&n); err != nil {
+			internalError(c, err)
+			return
+		}
+		t.MemberCount = &n
 	}
 	c.JSON(http.StatusOK, t)
 }
@@ -577,9 +588,31 @@ func listTeams(c *gin.Context, query string, args ...any) {
 	c.JSON(http.StatusOK, teams)
 }
 
-// listPublicTeamsHandler は公開チームを新しい順に一覧する（認証なし）。
+// listPublicTeamsHandler は公開チームを新しい順に一覧する（認証なし）。各チームに member_count（メンバーの数）を付ける。
 func listPublicTeamsHandler(c *gin.Context) {
-	listTeams(c, "SELECT "+teamColumns+" FROM teams WHERE is_public = true ORDER BY created_at DESC")
+	rows, err := dbTeam.Query(c.Request.Context(),
+		"SELECT "+teamColumns+", (SELECT COUNT(*) FROM team_members m WHERE m.team_id = teams.id) FROM teams WHERE is_public = true ORDER BY created_at DESC")
+	if err != nil {
+		internalError(c, err)
+		return
+	}
+	defer rows.Close()
+	teams := []Team{}
+	for rows.Next() {
+		var t Team
+		var n int
+		if err := rows.Scan(&t.ID, &t.Token, &t.Name, &t.Description, &t.IsPublic, &t.AutoApprove, &t.AllowMemberInvite, &t.CreatedBy, &t.CreatedAt, &n); err != nil {
+			internalError(c, err)
+			return
+		}
+		t.MemberCount = &n
+		teams = append(teams, t)
+	}
+	if err := rows.Err(); err != nil {
+		internalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, teams)
 }
 
 // listMyTeamsHandler は呼び出し元が所属するチームを新しい順に一覧する（JWT 認証必須）。

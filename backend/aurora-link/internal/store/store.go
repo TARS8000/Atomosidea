@@ -61,6 +61,9 @@ type Settings struct {
 	// 保存する中身が前の版と同じ（前の版の edge に戻せる。ON にしたまま戻すと知らない項目で起動しない）
 	AppsViewEnabled  bool `json:"apps_view_enabled,omitempty"`  // この鯖の利用者が、ほかの鯖のアプリを見る（全体）
 	AppsShareEnabled bool `json:"apps_share_enabled,omitempty"` // この鯖のアプリを相手に見せる（全体）
+	// チーム（team-service。4.15.1）。既定は OFF。omitempty なので OFF のあいだは前の版と同じ中身
+	TeamsViewEnabled  bool `json:"teams_view_enabled,omitempty"`  // この鯖の利用者が、ほかの鯖のチームを見る（全体）
+	TeamsShareEnabled bool `json:"teams_share_enabled,omitempty"` // この鯖のチームを相手に見せる（全体）
 	// PublicMode は自動公開モード（4.14）。既定は OFF。omitempty なので OFF のあいだは前の版と同じ中身
 	PublicMode bool `json:"public_mode,omitempty"`
 }
@@ -78,7 +81,11 @@ type Peer struct {
 	// AllowAppsView はこちらの利用者が相手のゲーム・静的サイトを見るか（既定 OFF。4.13.1）
 	AllowAppsView bool `json:"allow_apps_view,omitempty"`
 	// AllowAppsShare は相手にこちらのゲーム・静的サイトを見せるか（既定 OFF。4.13.1）
-	AllowAppsShare   bool   `json:"allow_apps_share,omitempty"`
+	AllowAppsShare bool `json:"allow_apps_share,omitempty"`
+	// AllowTeamsView はこちらの利用者が相手の公開チームを見るか（既定 OFF。4.15.1）
+	AllowTeamsView bool `json:"allow_teams_view,omitempty"`
+	// AllowTeamsShare は相手にこちらの公開チームを見せるか（既定 OFF。4.15.1）
+	AllowTeamsShare  bool   `json:"allow_teams_share,omitempty"`
 	Quarantined      bool   `json:"quarantined"`
 	QuarantineReason string `json:"quarantine_reason,omitempty"`
 	QuarantinedAt    int64  `json:"quarantined_at,omitempty"`

@@ -31,6 +31,15 @@ export const isAppKind = (v: unknown): v is AuroraAppKind => v === 'game' || v =
 /** API のパスの種類（game → games、site → sites）。 */
 export const appKindPath = (kind: AuroraAppKind): 'games' | 'sites' => (kind === 'game' ? 'games' : 'sites');
 
+// --- チーム（Docs/AuroraLink.md 4.15） ---
+
+/** 公開チームのトークン（URL の識別子。protocol の TeamToken と同じ形）。 */
+export const TEAM_TOKEN_RE = /^[a-z0-9]{24}$/;
+export const isTeamToken = (v: unknown): v is string => typeof v === 'string' && TEAM_TOKEN_RE.test(v);
+/** チームの投稿の ID（UUID の小文字の形）。 */
+export const TEAM_POST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const isTeamPostId = (v: unknown): v is string => typeof v === 'string' && TEAM_POST_ID_RE.test(v);
+
 // アプリのファイルのパスの 1 段（protocol.ParseAppPath と同じ。"." で始まる名前・空の段・%・\・空白・ASCII 以外は書けない）
 const APP_SEGMENT_RE = /^[A-Za-z0-9_@+-][A-Za-z0-9._@+-]*$/;
 
@@ -345,6 +354,7 @@ const ERROR_TEXTS: [RegExp, ErrorText][] = [
   [/^edge_error$|failed$/i, 'aurora-edge で処理に失敗しました。edge のログを確かめてください。'],
   [/^unauthorized$/i, 'ログインし直してください。'],
   [/^apps not shared$/i, '相手の鯖がゲーム・静的サイトを見せていません。'],
+  [/^teams not shared$/i, '相手の鯖がチームを見せていません。'],
   [/^app too large$/i, 'このゲーム・静的サイトは大きすぎるので、この鯖では開けません。'],
   [/^(forbidden by peer|not shared|peer not available)$/i, '相手の鯖が見せていません。'],
   [/^forbidden$/i, 'この操作は管理者だけができます。'],
@@ -429,15 +439,21 @@ export interface AuroraPublicStatus {
    * （configured・全体が有効・孤立していない・「ほかの鯖のゲーム・静的サイトを見られるようにする」）、peers_online は見られる鯖の数。
    */
   apps: { configured: boolean; enabled: boolean; peers_online: number };
+  /**
+   * ほかの鯖の公開チーム（4.15.5）。enabled はこの鯖の利用者が今見られるか（全体が有効・孤立していない・「チームを見る」）、
+   * peers_online は見られる鯖の数。
+   */
+  teams: { enabled: boolean; peers_online: number };
 }
 
-/** GET /api/aurora/peers の 1 件。videos・apps は、その鯖の動画・ゲームと静的サイトを見てよいか。 */
+/** GET /api/aurora/peers の 1 件。videos・apps・teams は、その鯖の動画・ゲームと静的サイト・チームを見てよいか。 */
 export interface AuroraPeerSummary {
   node_id: string;
   name: string;
   online: boolean;
   videos: boolean;
   apps: boolean;
+  teams: boolean;
 }
 
 /**
@@ -466,6 +482,31 @@ export interface AuroraApp {
 export interface AuroraAppList {
   apps: AuroraApp[];
   errors: AuroraPeerError[];
+}
+
+/** 相手の鯖の公開チーム（protocol.Team ＋ どの鯖のものか。4.15）。member_count の 0 は「分からない」を含む。 */
+export interface AuroraTeam {
+  token: string;
+  node_id: string;
+  node_name: string;
+  name: string;
+  description: string;
+  created_at: string;
+  member_count: number;
+}
+
+export interface AuroraTeamList {
+  teams: AuroraTeam[];
+  errors: AuroraPeerError[];
+}
+
+/** 公開チームの投稿（protocol.TeamPost）。body は文字としてだけ出す（HTML にしない・リンクにしない）。 */
+export interface AuroraTeamPost {
+  id: string;
+  title: string;
+  body: string;
+  author_name: string;
+  created_at: string;
 }
 
 /** 相手の鯖の動画（protocol.Video ＋ どの鯖のものか）。 */
@@ -498,6 +539,7 @@ const UNAVAILABLE: AuroraPublicStatus = {
   name: '',
   peers_online: 0,
   apps: { configured: false, enabled: false, peers_online: 0 },
+  teams: { enabled: false, peers_online: 0 },
 };
 
 const toVideo = (v: unknown, fallbackNode?: string): AuroraVideo | null => {
@@ -582,6 +624,84 @@ const toAppList = (data: unknown, kind: AuroraAppKind, fallbackNode?: string): A
     .map((e) => ({ node_id: e.node_id as string, error: cleanText(e.error, 200) }));
   return { apps, errors };
 };
+
+// チームの上限（protocol/teams.go と同じ値）
+export const MAX_TEAM_NAME_LEN = 255;
+export const MAX_TEAM_DESC_LEN = 5000;
+export const MAX_TEAM_POST_TITLE_LEN = 255;
+export const MAX_TEAM_POST_BODY_LEN = 10000;
+export const MAX_TEAM_MEMBERS = 1000000;
+const MAX_TEAM_POSTS = 50;
+
+const toTeam = (v: unknown, fallbackNode?: string): AuroraTeam | null => {
+  const o = obj(v);
+  if (!isTeamToken(o.token)) return null;
+  const node = isNodeId(o.node_id) ? o.node_id : fallbackNode;
+  if (!isNodeId(node)) return null;
+  return {
+    token: o.token,
+    node_id: node,
+    node_name: cleanText(o.node_name, MAX_NAME_LEN),
+    name: cleanText(o.name, MAX_TEAM_NAME_LEN) || '(無題)',
+    description: cleanText(o.description, MAX_TEAM_DESC_LEN, true),
+    created_at: cleanText(o.created_at, 64),
+    member_count: Math.floor(inRange(o.member_count, 0, MAX_TEAM_MEMBERS, 0)),
+  };
+};
+
+const toTeamList = (data: unknown, fallbackNode?: string): AuroraTeamList => {
+  const o = ensureObject(data);
+  const seen = new Set<string>();
+  const teams: AuroraTeam[] = [];
+  for (const item of list(o.teams, 2000)) {
+    const t = toTeam(item, fallbackNode);
+    if (!t || seen.has(`${t.node_id}/${t.token}`)) continue;
+    seen.add(`${t.node_id}/${t.token}`);
+    teams.push(t);
+  }
+  const errors = list(o.errors, 100)
+    .map((e) => obj(e))
+    .filter((e) => isNodeId(e.node_id))
+    .map((e) => ({ node_id: e.node_id as string, error: cleanText(e.error, 200) }));
+  return { teams, errors };
+};
+
+const toTeamPost = (v: unknown): AuroraTeamPost | null => {
+  const o = obj(v);
+  if (!isTeamPostId(o.id)) return null;
+  return {
+    id: o.id,
+    title: cleanText(o.title, MAX_TEAM_POST_TITLE_LEN) || '(無題)',
+    body: cleanText(o.body, MAX_TEAM_POST_BODY_LEN, true),
+    author_name: cleanText(o.author_name, MAX_NAME_LEN),
+    created_at: cleanText(o.created_at, 64),
+  };
+};
+
+const toTeamPosts = (data: unknown): AuroraTeamPost[] => {
+  const o = ensureObject(data);
+  const seen = new Set<string>();
+  const posts: AuroraTeamPost[] = [];
+  for (const item of list(o.posts, MAX_TEAM_POSTS * 2)) {
+    const p = toTeamPost(item);
+    if (!p || seen.has(p.id)) continue;
+    seen.add(p.id);
+    posts.push(p);
+    if (posts.length >= MAX_TEAM_POSTS) break;
+  }
+  return posts;
+};
+
+/** 相手のチームの API の基点（形が違えば null）。 */
+export const auroraTeamPath = (node: string, token: string): string | null =>
+  isNodeId(node) && isTeamToken(token) ? `/api/aurora/peers/${node}/teams/${token}` : null;
+
+/** チームの誤りの文（4.15.6）。 */
+export const auroraTeamErrorText = (err: unknown): string =>
+  auroraErrorText(err, 'チームを読み込めませんでした。', {
+    403: 'この鯖のチームは今は見られません。',
+    404: 'そのチームは見つからないか、今は見られません。',
+  });
 
 /** 相手のアプリの API の基点（形が違えば null）。 */
 export const auroraAppPath = (kind: AuroraAppKind, node: string, id: string): string | null =>
@@ -706,6 +826,12 @@ export const auroraApi = {
             peers_online: enabled ? Math.max(0, Math.floor(num(a.peers_online))) : 0,
           };
         })(),
+        // 古い core は teams を返さない（＝使えない）
+        teams: (() => {
+          const t = obj(d.teams);
+          const enabled = bool(t.enabled);
+          return { enabled, peers_online: enabled ? Math.max(0, Math.floor(num(t.peers_online))) : 0 };
+        })(),
       };
     } catch (err) {
       if (isCoreMissing(err)) return UNAVAILABLE;
@@ -730,6 +856,7 @@ export const auroraApi = {
         // 古い core（videos を返さない）の一覧は、動画を見てよい鯖だけだった
         videos: p.videos !== false,
         apps: bool(p.apps),
+        teams: bool(p.teams),
       });
     }
     return out;
@@ -805,6 +932,39 @@ export const auroraApi = {
     if (!base) throw new Error('bad id');
     return fetchThumbnail(`${base}/thumbnail`, signal);
   },
+
+  // --- チーム（4.15.5。status().teams.enabled のときだけ呼ぶ） ---
+
+  /** つながっている鯖すべての公開チーム。 */
+  teams: async (q: string, signal?: AbortSignal): Promise<AuroraTeamList> => {
+    const res = await publicHttp.get('/api/aurora/teams', { params: queryParams(q), signal, timeout: 30000 });
+    return toTeamList(res.data);
+  },
+
+  /** 1 つの鯖の公開チーム。 */
+  peerTeams: async (node: string, q: string, signal?: AbortSignal): Promise<AuroraTeamList> => {
+    const res = await publicHttp.get(`/api/aurora/peers/${needNode(node)}/teams`, { params: queryParams(q), signal, timeout: 20000 });
+    return toTeamList(res.data, node);
+  },
+
+  /** 公開チーム 1 件。 */
+  team: async (node: string, token: string, signal?: AbortSignal): Promise<AuroraTeam> => {
+    const base = auroraTeamPath(node, token);
+    if (!base) throw new Error('bad token');
+    const res = await publicHttp.get(base, { signal, timeout: 20000 });
+    const t = toTeam(ensureObject(res.data), node);
+    // 別のチーム・別の鯖のチームが返ってきたら使わない
+    if (!t || t.token !== token || t.node_id !== node) throw new AuroraUnavailableError();
+    return t;
+  },
+
+  /** 公開チームの投稿（新しい順に 50 件まで）。 */
+  teamPosts: async (node: string, token: string, signal?: AbortSignal): Promise<AuroraTeamPost[]> => {
+    const base = auroraTeamPath(node, token);
+    if (!base) throw new Error('bad token');
+    const res = await publicHttp.get(`${base}/posts`, { signal, timeout: 20000 });
+    return toTeamPosts(res.data);
+  },
 };
 
 // --- 管理者向け（共有の axios。AuthContext の interceptor が Authorization ヘッダーを付ける） ---
@@ -819,6 +979,10 @@ export interface AuroraSettings {
   apps_view_enabled: boolean;
   /** この鯖のゲーム・静的サイトを相手に見せる（全体） */
   apps_share_enabled: boolean;
+  /** この鯖の利用者が、ほかの鯖の公開チームを見る（全体。4.15.1。古い edge は返さない＝ false） */
+  teams_view_enabled: boolean;
+  /** この鯖の公開チームを相手に見せる（全体） */
+  teams_share_enabled: boolean;
   /** 自動公開モード（4.14。古い edge は返さない＝ false） */
   public_mode: boolean;
   node_name: string;
@@ -857,6 +1021,12 @@ export interface AuroraPeerStatus {
   allow_apps_share: boolean;
   /** 相手が最後の心拍・hello で「この鯖にアプリを見せている」と知らせてきたか */
   remote_apps: boolean;
+  /** この相手のチームを見る（4.15.1） */
+  allow_teams_view: boolean;
+  /** この相手にこの鯖のチームを見せる */
+  allow_teams_share: boolean;
+  /** 相手が最後の心拍・hello で「この鯖にチームを見せている」と知らせてきたか */
+  remote_teams: boolean;
   quarantined: boolean;
   quarantine_reason: string;
   quarantined_at: number;
@@ -967,6 +1137,8 @@ export interface AuroraPeerPatch {
   allow_share?: boolean;
   allow_apps_view?: boolean;
   allow_apps_share?: boolean;
+  allow_teams_view?: boolean;
+  allow_teams_share?: boolean;
 }
 
 /** 管理者が打ち込む「アドレスで繋ぐ」の接続先の形（tcp://ホスト:ポート。ホストは名前・IPv4・[IPv6]）。細かい確かめは edge が行う。 */
@@ -1003,6 +1175,8 @@ const toSettings = (v: unknown): AuroraSettings => {
     share_enabled: bool(o.share_enabled),
     apps_view_enabled: bool(o.apps_view_enabled),
     apps_share_enabled: bool(o.apps_share_enabled),
+    teams_view_enabled: bool(o.teams_view_enabled),
+    teams_share_enabled: bool(o.teams_share_enabled),
     public_mode: bool(o.public_mode),
     node_name: cleanText(o.node_name, MAX_NAME_LEN),
     alert_policy: p === 'off' || p === 'warn' || p === 'auto' ? p : 'auto',
@@ -1024,6 +1198,9 @@ const toPeerStatus = (v: unknown): AuroraPeerStatus | null => {
     allow_apps_view: bool(o.allow_apps_view),
     allow_apps_share: bool(o.allow_apps_share),
     remote_apps: bool(o.remote_apps),
+    allow_teams_view: bool(o.allow_teams_view),
+    allow_teams_share: bool(o.allow_teams_share),
+    remote_teams: bool(o.remote_teams),
     quarantined: bool(o.quarantined),
     quarantine_reason: cleanText(o.quarantine_reason, MAX_REASON_LEN),
     quarantined_at: num(o.quarantined_at),

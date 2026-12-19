@@ -111,12 +111,14 @@ type ReportedUs struct {
 	At     int64  `json:"at"`
 }
 
-// SettingsStatus は状態に載せる設定。state.json では省く（omitempty）アプリの 2 つの設定も、ここでは必ず載せる
+// SettingsStatus は状態に載せる設定。state.json では省く（omitempty）アプリ・チームの 2 つずつの設定も、ここでは必ず載せる
 // （浅い方のフィールドが勝つ）。
 type SettingsStatus struct {
 	store.Settings
-	AppsViewEnabled  bool `json:"apps_view_enabled"`
-	AppsShareEnabled bool `json:"apps_share_enabled"`
+	AppsViewEnabled   bool `json:"apps_view_enabled"`
+	AppsShareEnabled  bool `json:"apps_share_enabled"`
+	TeamsViewEnabled  bool `json:"teams_view_enabled"`
+	TeamsShareEnabled bool `json:"teams_share_enabled"`
 }
 
 // PeerStatus は相手 1 件の状態。
@@ -134,7 +136,11 @@ type PeerStatus struct {
 	AllowAppsView  bool `json:"allow_apps_view"`
 	AllowAppsShare bool `json:"allow_apps_share"`
 	// RemoteApps は相手が最後の心拍・hello で「この鯖にアプリを見せている」と知らせてきたか（メモリだけ）
-	RemoteApps       bool         `json:"remote_apps"`
+	RemoteApps      bool `json:"remote_apps"`
+	AllowTeamsView  bool `json:"allow_teams_view"`
+	AllowTeamsShare bool `json:"allow_teams_share"`
+	// RemoteTeams は相手が最後の心拍・hello で「この鯖にチームを見せている」と知らせてきたか（メモリだけ。4.15.1）
+	RemoteTeams      bool         `json:"remote_teams"`
 	Quarantined      bool         `json:"quarantined"`
 	QuarantineReason string       `json:"quarantine_reason"`
 	QuarantinedAt    int64        `json:"quarantined_at"`
@@ -191,7 +197,8 @@ func (n *Node) status() Status {
 		TunnelIP:      n.id.TunnelIP.String(),
 		Endpoints:     append([]string{}, n.cfg.PublicEndpoints...),
 		Listening:     Listening{UDP: n.cfg.UDPPort, TCP: n.cfg.TCPPort, Up: n.tun.IsUp()},
-		Settings:      SettingsStatus{Settings: snap.Settings, AppsViewEnabled: snap.Settings.AppsViewEnabled, AppsShareEnabled: snap.Settings.AppsShareEnabled},
+		Settings: SettingsStatus{Settings: snap.Settings, AppsViewEnabled: snap.Settings.AppsViewEnabled, AppsShareEnabled: snap.Settings.AppsShareEnabled,
+			TeamsViewEnabled: snap.Settings.TeamsViewEnabled, TeamsShareEnabled: snap.Settings.TeamsShareEnabled},
 		Isolation: IsolationStatus{
 			Isolated: n.isIsolated(snap),
 			Reason:   snap.Isolation.Reason,
@@ -242,6 +249,8 @@ func (n *Node) peerStatus(snap store.State, p store.Peer, stats map[[32]byte]tun
 		AllowShare:       p.AllowShare,
 		AllowAppsView:    p.AllowAppsView,
 		AllowAppsShare:   p.AllowAppsShare,
+		AllowTeamsView:   p.AllowTeamsView,
+		AllowTeamsShare:  p.AllowTeamsShare,
 		Quarantined:      p.Quarantined,
 		QuarantineReason: p.QuarantineReason,
 		QuarantinedAt:    p.QuarantinedAt,
@@ -269,6 +278,7 @@ func (n *Node) peerStatus(snap store.State, p store.Peer, stats map[[32]byte]tun
 		ps.RemoteStatus = r.remoteStatus
 		ps.RemoteVersion = r.remoteVersion
 		ps.RemoteApps = r.remoteApps
+		ps.RemoteTeams = r.remoteTeams
 		ps.RemotePublic = r.remotePublic
 	}
 	n.mu.Unlock()

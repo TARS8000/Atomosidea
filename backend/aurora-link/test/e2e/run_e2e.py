@@ -12,7 +12,8 @@
 #   python -I run_e2e.py --keep         最後に down しない（あとで docker compose ... で調べる）
 #   python -I run_e2e.py --no-build     既にあるイメージを使う
 #   python -I run_e2e.py --only 2,4,10  指定したシナリオだけ（1 を外すと、動いているスタックをそのまま使う）
-#                                       順番は 1〜9・11・12・13・14・15・16・17・10（10 は最後にコンテナの守りを確かめる）
+#                                       順番は 1〜9・11・12・13・14・15・16・17・18・10（10 は最後にコンテナの守りを確かめる）
+#                                       18（チーム）だけなら --only 1,18（A・B がつながっていなければ 18 がつなぐ）
 #   python -I run_e2e.py --self-check   compose の検証と fakesite の build・単体試験だけ
 #
 # ノード：A・B（ふつう）、C（細工した中身を返す偽の Atomosidea の前に本物の edge・core）、
@@ -20,8 +21,10 @@
 # serve で「登録された悪い相手の鯖」、tcp-flood で鍵なしの TCP の洪水にもなる）。
 # ゲーム・静的サイト（14〜16。Docs/AuroraLink.md 4.13.11）は core-a の :8082（127.0.0.1:18191）・core-d の :8082（18194）と、
 # 本物の frontend/nginx/aurora-apps.conf と起動スクリプトの nginx（web-a、18192）に Host を付けて送る。
+# チーム（18。Docs/AuroraLink.md 4.15）は A の利用者が B の公開チームと投稿を読む（偽の Atomosidea の /api/teams）。
 import argparse
 import base64
+import datetime
 import hashlib
 import http.client
 import json
@@ -33,6 +36,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2352,6 +2356,331 @@ def scenario_public_mode(manifests):
                and all(s == 200 for s in sts.values()), f"put={sts} enabled={off}")
 
 
+# ---------------------------------------------------------------- scenario 18: teams (4.15)
+
+# 相手の鯖の応答に出てはいけない項目（team-service が返す・偽の Atomosidea が混ぜるもの）
+TEAM_LEAK_KEYS = ("created_by", "author_id", "team_id", "auto_approve", "allow_member_invite", "is_public",
+                  "contact_email", "author_email", "email", "user_id", "role", "members")
+EMAIL_RE_CHARS = "@"
+
+
+def manifest_team(man, slot):
+    for t in man.get("teams") or []:
+        if t["slot"] == slot:
+            return t
+    raise RuntimeError(f"team slot {slot} not in manifest {man.get('name')}")
+
+
+def json_keys(v, out=None):
+    # JSON の値の中の全部のキー（入れ子も）
+    out = set() if out is None else out
+    if isinstance(v, dict):
+        for k, x in v.items():
+            out.add(k)
+            json_keys(x, out)
+    elif isinstance(v, list):
+        for x in v:
+            json_keys(x, out)
+    return out
+
+
+def team_leaks(raw, js, man, allow_ids=()):
+    # 応答（生のバイトと読んだ JSON）に、出してはいけない項目・値が無いか。allow_ids は出してよい UUID（投稿の ID）
+    probs = []
+    keys = json_keys(js) if js is not None else set()
+    bad_keys = sorted(keys & set(TEAM_LEAK_KEYS))
+    if bad_keys:
+        probs.append(f"keys={bad_keys}")
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    secrets = set()
+    for t in man.get("teams") or []:
+        secrets.update((t["id"], t["created_by"], t["email"]))
+        for p in t.get("posts") or []:
+            secrets.add(p["author_id"])
+        if not t["is_public"]:
+            # 非公開チームは何も出ない（トークン・名前・投稿の題・本文・ID）
+            secrets.update((t["token"], t["name"]))
+            for p in t.get("posts") or []:
+                secrets.update((p["id"], p["title"], p["body"]))
+    found = sorted(s for s in secrets - set(allow_ids) if s and s in text)
+    if found:
+        probs.append(f"values={[f[:40] for f in found]}")
+    if EMAIL_RE_CHARS in text:
+        probs.append("email-like '@'")
+    return probs
+
+
+def same_time(a, b):
+    # RFC3339 の時刻が同じか（Z と +00:00・小数秒の違いは気にしない）
+    try:
+        pa = datetime.datetime.fromisoformat(str(a).replace("Z", "+00:00"))
+        pb = datetime.datetime.fromisoformat(str(b).replace("Z", "+00:00"))
+        return pa == pb
+    except ValueError:
+        return False
+
+
+def team_site_requests(service, token=None):
+    # 偽の Atomosidea に届いたチームの依頼（/api/teams...）
+    out = []
+    for o in site_log_requests(service):
+        p = o.get("path") or ""
+        if not p.startswith("/api/teams"):
+            continue
+        if token is not None and not p.startswith(f"/api/teams/{token}"):
+            continue
+        out.append(o)
+    return out
+
+
+def wait_remote_teams(node, peer_id, want, timeout=60):
+    return wait_for(lambda: (bool(peer_field(node, peer_id, "remote_teams")) == want, peer_field(node, peer_id, "remote_teams")),
+                    timeout=timeout, interval=2)
+
+
+def peer_events_about(node, peer_id, kinds=None):
+    return [e for e in admin_events(node) if e.get("node_id") == peer_id and (kinds is None or e.get("kind") in kinds)]
+
+
+def ensure_pair_ab():
+    # 場面 3 を飛ばして 18 だけを動かしたとき（--only 1,18 など）は、ここで A と B をつなぐ
+    a_id, b_id = node_id_of("a"), node_id_of("b")
+    if peer_by_id(admin_status("a"), b_id) is None or peer_by_id(admin_status("b"), a_id) is None:
+        log("18: A and B are not paired yet; pairing them now")
+        if peer_by_id(admin_status("a"), b_id) is None:
+            add_peer("a", admin_invite("b"))
+        if peer_by_id(admin_status("b"), a_id) is None:
+            add_peer("b", admin_invite("a"))
+    return a_id, b_id
+
+
+def team_view(t, b_id):
+    # 相手の鯖の利用者に見えてよい形（4.15.1 の「出す」項目 ＋ node_id）
+    return {"token": t["token"], "name": t["name"], "description": t["description"], "member_count": t["member_count"],
+            "node_id": b_id}
+
+
+def team_matches(got, t, b_id):
+    want = team_view(t, b_id)
+    return all(got.get(k) == v for k, v in want.items()) and same_time(got.get("created_at"), t["created_at"])
+
+
+def scenario_teams(manifests):
+    # B の公開チーム（team-service の is_public）とその投稿を、A の利用者が読む（4.15）。
+    # 既定はどれも OFF。見せる側（B の teams_share_enabled・allow_teams_share）と見る側（A の teams_view_enabled・
+    # allow_teams_view）の 4 つと、B が心拍で知らせる teams がそろったときだけ出る。非公開チームは出ず、トークンを知っていても 404。
+    # 応答には UUID・作った人や投稿者の利用者 ID・加入の設定・メールが出ない。最後にスイッチを全部 OFF に戻す
+    man = manifests["site-b"]
+    try:
+        tpub, tpub2, tpriv = (manifest_team(man, s) for s in ("tpub", "tpub2", "tpriv"))
+    except RuntimeError as e:
+        record("18 fakesite has teams", False, str(e))
+        return False
+    a_id, b_id = ensure_pair_ab()
+    ok, _ = wait_online("a", b_id, timeout=120)
+    if not ok:
+        record("18 B is online at A before the teams check", False)
+        return False
+    post_ids = [p["id"] for p in tpub["posts"]]
+    try:
+        # 18a: 既定はどれも OFF。A が見るだけ ON にしても、B が見せなければ何も出ず、B には何も届かない
+        sa = public_status("a")
+        adm_a, adm_b = admin_status("a"), admin_status("b")
+        pa = peer_by_id(adm_a, b_id) or {}
+        pb = peer_by_id(adm_b, a_id) or {}
+        defaults_off = ((sa.get("teams") or {}).get("enabled") is False
+                        and not pa.get("allow_teams_view") and not pa.get("allow_teams_share") and not pa.get("remote_teams")
+                        and not pb.get("allow_teams_view") and not pb.get("allow_teams_share") and not pb.get("remote_teams")
+                        and (adm_a.get("settings") or {}).get("teams_view_enabled") is False
+                        and (adm_a.get("settings") or {}).get("teams_share_enabled") is False
+                        and (adm_b.get("settings") or {}).get("teams_view_enabled") is False
+                        and (adm_b.get("settings") or {}).get("teams_share_enabled") is False)
+        st_list, js_list, _ = http_json("a", "/api/aurora/teams")
+        st_peer, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams")
+        st_det, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")
+        st_posts, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}/posts")
+        put_settings("a", teams_view_enabled=True)
+        patch_peer("a", b_id, allow_teams_view=True)
+        time.sleep(HEARTBEAT + 3)  # 心拍（10 秒）と core の状態の覚え（3 秒）を過ぎても
+        pa = peer_by_id(admin_status("a"), b_id) or {}
+        sa1 = public_status("a")
+        st_list1, js_list1, _ = http_json("a", "/api/aurora/teams")
+        st_peer1, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams")
+        st_det1, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")
+        site_reqs = team_site_requests("site-b")
+        b_events = peer_events_about("b", a_id, ("unknown_path", "traversal", "bad_request"))
+        record("18a teams are off by default on both sides; A viewing alone shows nothing and nothing reaches B "
+               "(A sends no /aurora/v1/teams to a peer that does not share teams)",
+               defaults_off and st_list == 200 and (js_list or {}).get("teams") == [] and (js_list or {}).get("errors") == []
+               and st_peer == 404 and st_det == 404 and st_posts == 404
+               and pa.get("allow_teams_view") is True and not pa.get("remote_teams")
+               and (sa1.get("teams") or {}).get("enabled") is True and (sa1.get("teams") or {}).get("peers_online") == 0
+               and st_list1 == 200 and (js_list1 or {}).get("teams") == [] and (js_list1 or {}).get("errors") == []
+               and st_peer1 == 404 and st_det1 == 404 and not site_reqs and not b_events,
+               f"defaults_off={defaults_off} list={st_list}:{js_list} peer={st_peer} detail={st_det} posts={st_posts} | "
+               f"one-sided: remote_teams={pa.get('remote_teams')} teams={sa1.get('teams')} list={st_list1}:{js_list1} "
+               f"peer={st_peer1} detail={st_det1} | site-b teams requests={len(site_reqs)} b_events={len(b_events)}")
+
+        # 18b: B も見せる（全体 ＋ A への allow_teams_share）→ 心拍のあと A の remote_teams が true、peers_online が 1、
+        #      /api/aurora/peers の B に teams:true
+        put_settings("b", teams_share_enabled=True)
+        patch_peer("b", a_id, allow_teams_share=True)
+        ok, rt = wait_remote_teams("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+
+        def enabled():
+            s = public_status("a").get("teams") or {}
+            return s.get("enabled") is True and s.get("peers_online") == 1, s
+        ok2, teams_st = wait_for(enabled, timeout=20, interval=1)
+        st_pl, js_pl, _ = http_json("a", "/api/aurora/peers")
+        b_item = next((p for p in (js_pl or {}).get("peers", []) if p.get("node_id") == b_id), {})
+        record("18b both sides opt in -> A sees remote_teams=true, status.teams enabled with 1 peer, peers[B].teams=true",
+               ok and ok2 and st_pl == 200 and b_item.get("teams") is True,
+               f"remote_teams={rt} teams={teams_st} peers={st_pl}:{b_item}")
+
+        # 18c: 一覧は B の公開チームだけ（新しい順。非公開は出ない）。member_count・作った日時はそのまま、?q= で絞れる
+        def listed():
+            st, js, raw = http_json("a", "/api/aurora/teams")
+            mine = [t for t in (js or {}).get("teams", []) if t.get("node_id") == b_id]
+            return st == 200 and len(mine) == 2, (st, js, raw)
+        ok_l, (st_l, js_l, raw_l) = wait_for(listed, timeout=20, interval=2)
+        all_b = [t for t in (js_l or {}).get("teams", []) if t.get("node_id") == b_id]
+        order_ok = [t.get("token") for t in all_b] == [tpub["token"], tpub2["token"]]
+        fields_ok = (len(all_b) == 2 and team_matches(all_b[0], tpub, b_id) and team_matches(all_b[1], tpub2, b_id)
+                     and all(t.get("node_name") for t in all_b))
+        st_p, js_p, raw_p = http_json("a", f"/api/aurora/peers/{b_id}/teams")
+        peer_tokens = [t.get("token") for t in (js_p or {}).get("teams", [])]
+        q = urllib.parse.quote("夕焼け")
+        st_q, js_q, raw_q = http_json("a", f"/api/aurora/teams?q={q}")
+        st_pq, js_pq, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams?q={urllib.parse.quote('SITE-B 公開')}")
+        st_qn, js_qn, _ = http_json("a", "/api/aurora/teams?q=no-such-team-xyz")
+        q_ok = (st_q == 200 and [t.get("token") for t in (js_q or {}).get("teams", []) if t.get("node_id") == b_id] == [tpub2["token"]]
+                and st_pq == 200 and [t.get("token") for t in (js_pq or {}).get("teams", [])] == [tpub["token"]]
+                and st_qn == 200 and not [t for t in (js_qn or {}).get("teams", []) if t.get("node_id") == b_id])
+        leaks = {k: team_leaks(r, j, man) for k, (r, j) in
+                 {"list": (raw_l, js_l), "peer": (raw_p, js_p), "q": (raw_q, js_q)}.items()}
+        leaks = {k: v for k, v in leaks.items() if v}
+        record("18c A's team list has only B's public teams (newest first) with name/description/member_count/created_at; "
+               "?q= filters case-insensitively; no UUID/created_by/auto_approve/allow_member_invite/email",
+               ok_l and order_ok and fields_ok and (js_l or {}).get("errors") == [] and st_p == 200
+               and peer_tokens == [tpub["token"], tpub2["token"]] and q_ok and not leaks,
+               f"list={st_l}:{[(t.get('token'), t.get('name'), t.get('member_count')) for t in all_b]} "
+               f"errors={(js_l or {}).get('errors')} peer={st_p}:{peer_tokens} q={st_q}/{st_pq}/{st_qn} leaks={leaks}")
+
+        # 18d: 詳細と投稿（新しい順、題・本文（改行も）・投稿者の表示名・日時）。投稿のない公開チームは空の一覧
+        st_d, js_d, raw_d = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")
+        st_ps, js_ps, raw_ps = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}/posts")
+        st_ps2, js_ps2, raw_ps2 = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub2['token']}/posts")
+        posts = (js_ps or {}).get("posts") or []
+        want_posts = tpub["posts"]
+        posts_ok = (len(posts) == len(want_posts) == 2 and all(
+            g.get("id") == w["id"] and g.get("title") == w["title"] and g.get("body") == w["body"]
+            and g.get("author_name") == w["author_name"] and same_time(g.get("created_at"), w["created_at"])
+            for g, w in zip(posts, want_posts)))
+        leaks = {k: team_leaks(r, j, man, allow_ids=post_ids) for k, (r, j) in
+                 {"detail": (raw_d, js_d), "posts": (raw_ps, js_ps), "posts2": (raw_ps2, js_ps2)}.items()}
+        leaks = {k: v for k, v in leaks.items() if v}
+        record("18d team detail (with node_id/node_name, member_count) and posts (newest first, body newlines kept, "
+               "author_name only) through A; a public team without posts gives an empty list; nothing leaks",
+               st_d == 200 and team_matches(js_d or {}, tpub, b_id) and bool((js_d or {}).get("node_name"))
+               and st_ps == 200 and posts_ok and st_ps2 == 200 and (js_ps2 or {}).get("posts") == [] and not leaks,
+               f"detail={st_d}:{js_d} posts={st_ps}:{[(p.get('title'), p.get('author_name')) for p in posts]} "
+               f"posts2={st_ps2}:{js_ps2} leaks={leaks}")
+
+        # 18e: 非公開チームはトークンを知っていても 404（詳細・投稿）。B の core は非公開チームの投稿を読みに行かない
+        #      （先に詳細で公開を確かめる）。知らないトークン・形の違うトークンも 404（形違いは 400 でもよい）。
+        #      B の偽の Atomosidea に届いたチームの依頼には Cookie・Authorization が無い。A は B を点数にしない
+        before_score = peer_field("a", b_id, "score", 0) or 0
+        before_ev = len(peer_events_about("a", b_id))
+        hid = {
+            "private-detail": http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpriv['token']}"),
+            "private-posts": http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpriv['token']}/posts"),
+            "unknown": http_json("a", f"/api/aurora/peers/{b_id}/teams/{'0' * 24}"),
+            "unknown-posts": http_json("a", f"/api/aurora/peers/{b_id}/teams/{'0' * 24}/posts"),
+        }
+        bad_form = {
+            "upper": http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token'].upper()}")[0],
+            "short": http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token'][:23]}")[0],
+        }
+        time.sleep(1)
+        after_score = peer_field("a", b_id, "score", 0) or 0
+        after_ev = len(peer_events_about("a", b_id))
+        priv_content = [o for o in team_site_requests("site-b", tpriv["token"]) if (o.get("path") or "").endswith("/content")]
+        reqs = team_site_requests("site-b")
+        creds = [o for o in reqs if o.get("auth") or o.get("cookie")]
+        leaks = {k: team_leaks(v[2], v[1], man) for k, v in hid.items()}
+        leaks = {k: v for k, v in leaks.items() if v}
+        record("18e B's private team is 404 through A even with its token (detail and posts), B's core never reads its posts; "
+               "unknown/malformed tokens 404/400; B's site sees no cookies/auth; A does not score B",
+               all(v[0] == 404 for v in hid.values()) and all(s in (400, 404) for s in bad_form.values())
+               and not priv_content and bool(reqs) and not creds and not leaks
+               and after_score <= before_score + 0.01 and after_ev == before_ev,
+               f"{ {k: v[0] for k, v in hid.items()} } bad_form={bad_form} private_content_reads={len(priv_content)} "
+               f"site_requests={len(reqs)} with_creds={len(creds)} leaks={leaks} "
+               f"score {before_score:.1f}->{after_score:.1f} events {before_ev}->{after_ev}")
+
+        # 18f: B が A への allow_teams_share を切る → 心拍のあと A の remote_teams が false、一覧から消え（errors も空）、
+        #      詳細・投稿は 404/403、B にはもう依頼が届かない
+        patch_peer("b", a_id, allow_teams_share=False)
+        ok_rt, _ = wait_remote_teams("a", b_id, False, timeout=3 * HEARTBEAT + 15)
+
+        def gone():
+            st, js, _ = http_json("a", "/api/aurora/teams")
+            mine = [t for t in (js or {}).get("teams", []) if t.get("node_id") == b_id]
+            return st == 200 and not mine and (js or {}).get("errors") == [], (st, js)
+        ok_gone, (st_g, js_g) = wait_for(gone, timeout=20, interval=2)
+        time.sleep(4)  # core の状態の覚え（3 秒）を過ぎてから、B に届く依頼を数える
+        n_before = len(team_site_requests("site-b"))
+        off = {
+            "peer-list": http_req("a", f"/api/aurora/peers/{b_id}/teams")[0],
+            "detail": http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")[0],
+            "posts": http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}/posts")[0],
+        }
+        st_g2, js_g2, _ = http_json("a", f"/api/aurora/teams?q={urllib.parse.quote('公開')}")
+        time.sleep(1)
+        n_after = len(team_site_requests("site-b"))
+        b_events = peer_events_about("b", a_id, ("unknown_path", "traversal", "bad_request"))
+        record("18f B stops sharing with A -> A's remote_teams false, B's teams leave A's list (no errors), "
+               "detail/posts 404/403, and no further team requests reach B",
+               ok_rt and ok_gone and all(s in (403, 404) for s in off.values())
+               and st_g2 == 200 and not [t for t in (js_g2 or {}).get("teams", []) if t.get("node_id") == b_id]
+               and n_after == n_before and not b_events,
+               f"remote_teams_off={ok_rt} list={st_g}:{js_g} off={off} q={st_g2} site-b requests {n_before}->{n_after} "
+               f"b_events={len(b_events)}")
+
+        # 18g: 相手ごとは戻し、B の全体（teams_share_enabled）を切っても同じく消える。戻すとまた見える。
+        #      A の全体（teams_view_enabled）を切ると status.teams.enabled が false で一覧は空
+        patch_peer("b", a_id, allow_teams_share=True)
+        ok_on, _ = wait_remote_teams("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        put_settings("b", teams_share_enabled=False)
+        ok_off2, _ = wait_remote_teams("a", b_id, False, timeout=3 * HEARTBEAT + 15)
+        ok_gone2, _ = wait_for(gone, timeout=20, interval=2)
+        det_off2 = http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")[0]
+        put_settings("b", teams_share_enabled=True)
+        ok_on2, _ = wait_remote_teams("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        ok_back, _ = wait_for(listed, timeout=20, interval=2)
+        put_settings("a", teams_view_enabled=False)
+
+        def view_off():
+            s = public_status("a").get("teams") or {}
+            st, js, _ = http_json("a", "/api/aurora/teams")
+            return (s.get("enabled") is False and st == 200 and (js or {}).get("teams") == []
+                    and (js or {}).get("errors") == []), (s, st, js)
+        ok_vo, vo = wait_for(view_off, timeout=20, interval=1)
+        det_vo = http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")[0]
+        record("18g B turns teams_share_enabled off -> gone from A (detail 404/403), on again -> back; "
+               "A turns teams_view_enabled off -> status.teams.enabled=false, empty list, detail 404",
+               ok_on and ok_off2 and ok_gone2 and det_off2 in (403, 404) and ok_on2 and ok_back and ok_vo and det_vo == 404,
+               f"peer_on={ok_on} global_off={ok_off2}/{ok_gone2}/{det_off2} global_on={ok_on2}/{ok_back} "
+               f"view_off={ok_vo}:{vo} detail={det_vo}")
+    finally:
+        # 後片付け（途中で終わっても必ず）：チームのスイッチを全部 OFF に戻す（既定の状態。ほかの場面に響かせない）
+        sts = [put_settings(n, teams_view_enabled=False, teams_share_enabled=False)[0] for n in "ab"]
+        sts.append(patch_peer("a", b_id, allow_teams_view=False, allow_teams_share=False)[0])
+        sts.append(patch_peer("b", a_id, allow_teams_view=False, allow_teams_share=False)[0])
+        record("18h cleanup: all team switches off again on A and B", all(s == 200 for s in sts), f"status={sts}")
+    return True
+
+
 # ---------------------------------------------------------------- scenario 10: hardening
 
 def inspect(service):
@@ -2604,12 +2933,19 @@ def self_check():
             record("fakesite manifest has 1 listed game and 1 listed site", listed == ["game", "site"], f"listed={listed}")
         except Exception as e:  # noqa: BLE001
             record("fakesite manifest has 1 listed game and 1 listed site", False, str(e))
+        try:
+            pubs = sorted(t["slot"] for t in man["teams"] if t["is_public"])
+            privs = sorted(t["slot"] for t in man["teams"] if not t["is_public"])
+            record("fakesite manifest has 2 public teams and 1 private team", pubs == ["tpub", "tpub2"] and privs == ["tpriv"],
+                   f"public={pubs} private={privs}")
+        except Exception as e:  # noqa: BLE001
+            record("fakesite manifest has 2 public teams and 1 private team", False, str(e))
         subprocess.run(["docker", "image", "rm", "-f", img], capture_output=True, timeout=60)
 
 
 # ---------------------------------------------------------------- main
 
-SCENARIOS = "1,2,3,4,5,6,7,8,9,11,12,13,14,15,16,17,10"
+SCENARIOS = "1,2,3,4,5,6,7,8,9,11,12,13,14,15,16,17,18,10"
 
 
 def main():
@@ -2677,6 +3013,8 @@ def main():
             scenario_apps_nginx(a_id or node_id_of("a"), b_id or node_id_of("b"), manifests)
         if "17" in want:
             scenario_public_mode(manifests)
+        if "18" in want:
+            scenario_teams(manifests)
         if "10" in want:
             scenario_hardening()
     except Exception as e:  # noqa: BLE001

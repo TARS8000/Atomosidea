@@ -828,7 +828,7 @@ location ^~ /api/aurora/ {
   - 通しには nginx がいないので、nginx の `auth_request`（隔離・孤立化のあとキャッシュの配信を出さない）・資格情報を core に
     渡さないこと・`/api/aurora/admin/` の IP ごとの上限・`frame-ancestors` は、本物の nginx の設定と偽の core で手で確かめた
     （アプリのホストの nginx だけは場面 16 で本物を動かす。4.13.11）。
-  - ゲーム・静的サイト（場面 14・15・16）は 4.13.11。自動公開モード（場面 17）は 4.14.11。
+  - ゲーム・静的サイト（場面 14・15・16）は 4.13.11。自動公開モード（場面 17）は 4.14.11。チーム（場面 18）は 4.15.7。
 
 ### 4.13 ゲーム・静的サイト（アプリ）
 
@@ -1846,8 +1846,130 @@ WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた�
     付けた攻撃者）の扉は `AURN refused`。ブロックを解く（204、2 回目は 404）と E はまた繋げる。
   - 17o：最後に B・D・E の公開モードを OFF に戻す（場面 10 はそのあと）。
 
+### 4.15 チーム（team-service）
+
+動画・アプリに加えて、相手の鯖の**公開チーム**（team-service の `is_public = true`）とその投稿を、この鯖の利用者が読めるようにする。
+読むだけ（加入・投稿・申請はできない。相手の鯖の利用者のアカウントは、この鯖には無い）。
+
+#### 4.15.1 見せる範囲と、見せる・見る条件
+
+見せるのは「その鯖にログインしていない人に見えるもの」だけ（core は今までどおり nginx の匿名の公開 API だけを読む）：
+
+| 出す | 出さない |
+|---|---|
+| 公開チームのトークン（24 文字。URL の識別子）・名前・説明・作った日時・メンバーの数（`member_count`） | 非公開チーム（一覧にも詳細にも出さない。トークンを知っていても 404）。チームの UUID・`created_by`（作った人の利用者 ID）・`auto_approve`・`allow_member_invite` |
+| 公開チームの投稿（新しい順に 50 件まで）：ID（UUID）・題・本文（10000 文字まで）・投稿者の表示名・日時 | 投稿者の利用者 ID（`author_id`）・`team_id`。メンバーの一覧（利用者 ID・ロール・参加日時）・加入申請・`/permission`・メール（そもそも team-service は持たない） |
+
+- メンバーは数だけ（team-service の匿名の `GET /api/teams`・`GET /api/teams/{token}` に、公開チームのときだけ `member_count` を足す。
+  非公開チームでは出さない）。メンバーの一覧は team-service でもログインが要るので出さない。
+- チームの動画（`team_id` のある動画）は出さない（動画の共有は今までどおり公開・チームなしだけ。§5）。
+
+状態（`state.json`）に足す項目（どれも bool、既定 false、`omitempty`。移行・古い版への戻し方は 4.13.1 と同じ）：
+
+| 場所 | 項目 | 意味 |
+|---|---|---|
+| `Settings` | `teams_view_enabled` | この鯖の利用者が、ほかの鯖のチームを見る（全体） |
+| `Settings` | `teams_share_enabled` | この鯖のチームを相手に見せる（全体） |
+| `Peer` | `allow_teams_view` | この相手のチームを見る |
+| `Peer` | `allow_teams_share` | この相手にこの鯖のチームを見せる |
+
+条件（全部の AND。動画・アプリのスイッチとは独立）：
+
+| こと | 条件 |
+|---|---|
+| 相手にチームを見せる（相手の依頼に答える・心拍と hello の `teams: true`） | 全体が有効 ∧ 孤立していない ∧ 相手が有効・未隔離 ∧ `teams_share_enabled` ∧ その相手の `allow_teams_share` |
+| この鯖の利用者が相手のチームを見る | 全体が有効 ∧ 孤立していない ∧ 相手が有効・未隔離（core は `active` も） ∧ `teams_view_enabled` ∧ その相手の `allow_teams_view` ∧ その相手の `remote_teams` |
+
+`remote_teams`：相手が最後の心拍・hello で `teams: true` を送ってきたか（edge のメモリだけ。扱いは `remote_apps` と同じ：起動時・隔離・無効・削除・
+`teams` の無い心拍で false、公開モードを OFF にしたら自動の相手のものを忘れる）。**こちらから相手にチームの依頼を送るのは `remote_teams` が true の
+相手だけ**（古い版の相手は `teams` を `unknown_path` の点数にするため）。`ProtocolVersion` は 1 のまま。
+招待の取り込み（`POST /internal/v1/peers`）・`PATCH /internal/v1/peers/{node}` に `allow_teams_view`・`allow_teams_share`（省けば false／変えない）、
+`PUT /internal/v1/settings` に `teams_view_enabled`・`teams_share_enabled` を足す。`PeerStatus` に `allow_teams_view`・`allow_teams_share`・`remote_teams`、
+`Status.settings` に 2 つの項目を足す。
+
+#### 4.15.2 パスと JSON（`protocol/teams.go`）
+
+相手向けの API の `rest` に足す形（`ParsePeerPath`。128 バイトの上限の中）：`teams`・`teams/{token}`・`teams/{token}/posts`。
+`{token}` は `^[a-z0-9]{24}$`。`Route.TeamToken`、`Kind` に `KindTeamList`・`KindTeamDetail`・`KindTeamPosts`（`team_list`・`team_detail`・`team_posts`。
+`Kind.IsTeam()`）。応答はどれも JSON（`MaxJSONBytes` 1 MiB、`application/json; charset=utf-8`）。
+
+```json
+{"teams":[{"token":"abcdefghijklmnopqrstu012","name":"...","description":"...","created_at":"2026-12-16T00:00:00Z","member_count":3}]}
+{"token":"...","name":"...","description":"...","created_at":"...","member_count":3}
+{"posts":[{"id":"0f0e0d0c-0b0a-4908-8706-050403020100","title":"...","body":"...","author_name":"...","created_at":"..."}]}
+```
+
+- `Team.Clean`：トークンの形（違えば誤り）、名前は 255 文字（空は「(無題)」）・説明は 5000 文字（改行あり）を `SanitizeText`、`member_count` は
+  0〜1000000 でなければ 0（分からない）、`created_at` は動画と同じ（24 時間より先は一覧から落とし、詳細では今の時刻に直す）。
+- `TeamPost.Clean`：ID は UUID の小文字の形（違えば誤り）、題 255 文字（空は「(無題)」）、本文 10000 文字（改行あり。長ければ切る）、
+  `author_name` 64 文字、`created_at` は同じ。
+- 一覧：チーム 100 件・投稿 50 件まで、重複なし、どれかが誤りなら全体が誤り。`DecodeTeamList`・`DecodeTeamPostList`（要素を 1 つずつ読む）・
+  `MarshalTeamList`・`MarshalTeamPostList`（1 MiB に収まらなければ後ろを落とす）。
+- `Hello`・`Signal` に `teams`（bool、`omitempty`）を足す。心拍の本文は受け手ごと（`apps` と同じ）。
+
+#### 4.15.3 相手向けの API（edge が答える側）と取り次ぎ（取り込む側）
+
+| メソッドとパス | 応答 | 条件 |
+|---|---|---|
+| `GET /aurora/v1/teams?q=` | `TeamList`（100 件） | 4.15.1 の見せる条件。違えば 403 `not shared`（点数なし） |
+| `GET /aurora/v1/teams/{token}` | `Team` | 同上。公開でなければ 404 |
+| `GET /aurora/v1/teams/{token}/posts` | `TeamPostList`（50 件） | 同上。公開でなければ 404 |
+
+- 回数・同時の数・本文を溜める取り次ぎは動画の一覧・詳細と同じ枠。core の export への問い合わせは 15 秒。
+  core の応答は取り込む側と同じ決まりで確かめる（だめなら 404。点数にしない）。
+- 取り込む側（core からの `GET /internal/v1/fetch/{node}/teams...`）：形が違えば 400 と `core_violation`。`teams_view_enabled`・`allow_teams_view`・
+  `remote_teams` のどれかが false なら 403 `{"error":"teams not shared"}`（相手には送らない）。ほかは 4.7 と同じ。時間の上限 8 秒、
+  相手の応答は `DecodeTeamList`・`DecodeTeamPostList`・`Team.Clean`（詳細はトークンが依頼と同じ）を通し、だめなら `invalid_response`。
+
+#### 4.15.4 core の export（この鯖のチームを読む）
+
+| メソッドとパス | 中身 |
+|---|---|
+| `GET /export/v1/teams?q=` | `GET /api/teams`（匿名。公開チームだけを新しい順に返す。件数の上限が無いので配列を 1 件ずつ読み（8 MiB まで）、`is_public == true` をもう一度確かめ、`q`（あれば）を名前・説明に大文字小文字を区別せず含むものだけにし、100 件そろったら読むのをやめる） |
+| `GET /export/v1/teams/{token}` | `GET /api/teams/{token}`（匿名。この API は非公開チームも返すので、`is_public == true` でトークンが同じときだけ。ほかは 404） |
+| `GET /export/v1/teams/{token}/posts` | 先に詳細で公開を確かめ（`publicCache`。キー `t:<token>`）、`GET /api/teams/{token}/content`（匿名。新しい順。1 件ずつ読み 8 MiB まで、50 件で止める） |
+
+詰め直しは 4.15.1 の「出す」項目だけ（`id`（チームの UUID）・`created_by`・`author_id`・`team_id`・`auto_approve`・`allow_member_invite` は落とす）。
+
+#### 4.15.5 core の利用者向け API（`/api/aurora/`、:8080）
+
+- `GET /api/aurora/status` に `"teams":{"enabled":bool,"peers_online":n}`（`enabled` は全体が有効 ∧ 孤立していない ∧ `teams_view_enabled`）。
+- `GET /api/aurora/peers` の各項目に `"teams":bool`（「見る」条件）。チームだけ見てよい相手も一覧に載せる。
+
+| メソッドとパス | 応答 |
+|---|---|
+| `GET /api/aurora/teams?q=` | `{"teams":[{...Team,"node_id","node_name"}],"errors":[{"node_id","error"}]}`。動画の集め方と同じ（相手の 403 は黙って飛ばす）。`teams.enabled` が false なら `{"teams":[],"errors":[]}` |
+| `GET /api/aurora/peers/{node}/teams?q=` | `{"teams":[...同じ項目]}` |
+| `GET /api/aurora/peers/{node}/teams/{token}` | `Team` ＋ `node_id`・`node_name` |
+| `GET /api/aurora/peers/{node}/teams/{token}/posts` | `{"posts":[TeamPost...]}` |
+
+「見る」条件を満たさなければ 404 `not_found`（edge に送らない）。管理者向け（`/api/aurora/admin/...`）は設定・相手の項目を edge にそのまま渡す。
+
+#### 4.15.6 画面
+
+- `/aurora` に「チーム」のタブ（`teams.enabled` のときだけ）。カードは名前・説明・メンバーの数・鯖の名前。
+- `/aurora/<ノード ID>/teams/<トークン>`：チームの名前・説明・メンバーの数・作った日と、投稿の一覧（題・投稿者の表示名・日時・本文）。
+  本文は文字としてだけ出す（HTML として解釈しない。改行は保つ）。加入・投稿のボタンは出さない。
+- 管理画面：全体の「チームを見る」「チームを見せる」、相手ごとの「チームを見る」「チームを見せる」のスイッチ（どれも既定 OFF）。
+
+#### 4.15.7 試験
+
+- 単体：`protocol/teams_test.go`（パス・Clean・読み書きの上限）、`siteclient/teams_test.go`（非公開・漏らさない項目・件数で止める）、
+  `edge/teams_test.go`（見せる・見る条件、`remote_teams`、`core_violation`・`invalid_response`）、`store/teams_test.go`（古い `state.json`）、
+  `core` の `TestUserTeams*`・`TestExportTeams*`・`TestTeamsListBudget`、`fakesite/teams_test.go`。
+- 通し（場面 18。`--only 1,18` でも動く）：偽の Atomosidea は B に公開チーム 2 つ（投稿 2 件・0 件）と非公開チーム 1 つ（投稿 1 件）を持ち、
+  どの応答にも外に出してはいけない項目（`id`・`created_by`・`author_id`・`team_id`・`auto_approve`・`allow_member_invite`・メール）を混ぜる。
+  - 18a・b：既定は全部 OFF で何も見えず、B のサイトに `/api/teams` の依頼も来ない。B が見せて A が見ると `remote_teams` が true になる。
+  - 18c〜e：A の一覧・`?q=`・詳細・投稿に B の公開チームだけが出て、漏らさない項目が無い。非公開チームはトークンを知っていても 404。
+  - 18f・g：B が A への見せるを切る・全体を切る、A が全体の見るを切ると、一覧から消え、詳細は 404/403、B に依頼が届かない。18h で全部 OFF に戻す。
+
 ## 5. 既知の制限
 
+- **チーム：非公開にしたチームがしばらく見える**：export の公開の確認（`t:<トークン>`）は 60 秒、core の集めた一覧は 5 秒覚える。
+  非公開にしたあとしばらくは、相手の鯖の利用者がその詳細・投稿を読めることがある。
+- **チーム：本文に書かれた個人情報は消さない**：team-service が持たない個人情報（メールなど）は出さないが、利用者が公開チームの
+  説明・投稿の本文に書いたメールアドレスなどは、この鯖でログインしていない人に見えるのと同じく相手にも見える。
+- **チーム：投稿は新しい 50 件まで・チームの動画は出さない**：それより古い投稿、チームに属する動画（`team_id` のある動画）は相手から見えない。
 - **nginx の IP ごとの上限を core が全部で分け合う**：core の匿名の依頼（相手の鯖のための一覧・詳細・HLS）は、この鯖の nginx から見て
   全部 core の 1 つの IP から来る。`req_ip`（200 回/秒）・`req_static`（100 回/秒）・`req_api`（Authorization がないので IP ごとの 30 回/秒）・
   `conn_ip` に当たると、export は 503 `busy` を返す（相手の edge は点数にしない）。相手の利用者には「混み合っています」と出る。

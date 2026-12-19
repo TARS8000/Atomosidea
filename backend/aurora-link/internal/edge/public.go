@@ -63,7 +63,7 @@ func (n *Node) publicOpen(snap store.State) bool {
 // setDoorLocked は扉の関数を tunnel に置く・外す（applyMu を持って呼ぶ）。開けたときは種と紹介の回りを
 // それぞれの待ち時間のあとに始めさせる（起動したとき・ON にしたとき・有効に戻したとき・孤立を解いたとき）。
 // 開けた時刻（doorOpenedAt）を覚え、掃除・追い出しは扉が閉じていたあいだを数えない（4.14.7）。
-// 公開モードが OFF のあいだは、自動の相手の remote_apps・remote_public を忘れる（ON に戻したら次の心拍・hello で知る）。
+// 公開モードが OFF のあいだは、自動の相手の remote_apps・remote_teams・remote_public を忘れる（ON に戻したら次の心拍・hello で知る）。
 func (n *Node) setDoorLocked(snap store.State) {
 	if !snap.Settings.PublicMode {
 		n.forgetAutoRemoteFlags(snap)
@@ -94,7 +94,7 @@ func (n *Node) setDoorLocked(snap store.State) {
 	}
 }
 
-// forgetAutoRemoteFlags は自動の相手の remote_apps・remote_public を忘れる（公開モードが OFF のあいだ。
+// forgetAutoRemoteFlags は自動の相手の remote_apps・remote_teams・remote_public を忘れる（公開モードが OFF のあいだ。
 // 自動の相手はやりとりしない相手なので、心拍・hello が来ず古い値が残る）。
 func (n *Node) forgetAutoRemoteFlags(snap store.State) {
 	n.mu.Lock()
@@ -102,7 +102,7 @@ func (n *Node) forgetAutoRemoteFlags(snap store.State) {
 	for i := range snap.Peers {
 		if p := &snap.Peers[i]; p.IsPublic() {
 			if r := n.rt[p.NodeID]; r != nil {
-				r.remoteApps, r.remotePublic = false, false
+				r.remoteApps, r.remoteTeams, r.remotePublic = false, false, false
 			}
 		}
 	}
@@ -484,6 +484,8 @@ func (n *Node) addPublicPeer(ctx context.Context, p store.Peer, introducedBy str
 	p.AllowShare = true
 	p.AllowAppsView = false
 	p.AllowAppsShare = false
+	p.AllowTeamsView = false
+	p.AllowTeamsShare = false
 	p.AddedAt = max(now.Unix(), 0)
 	var removed []removedPeer
 	err := n.st.Update(func(s *store.State) error {

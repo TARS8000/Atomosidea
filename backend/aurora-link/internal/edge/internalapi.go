@@ -304,6 +304,9 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 		// ゲーム・静的サイト（4.13.1）は省けば OFF
 		AllowAppsView  *bool `json:"allow_apps_view"`
 		AllowAppsShare *bool `json:"allow_apps_share"`
+		// チーム（4.15.1）も省けば OFF
+		AllowTeamsView  *bool `json:"allow_teams_view"`
+		AllowTeamsShare *bool `json:"allow_teams_share"`
 		// ExpectedNodeID は管理者が相手と確かめたノード ID（画面が inspect の結果から送る）。違えば断る
 		ExpectedNodeID string `json:"expected_node_id"`
 	}
@@ -330,6 +333,8 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 	p.AllowShare = req.AllowShare == nil || *req.AllowShare
 	p.AllowAppsView = req.AllowAppsView != nil && *req.AllowAppsView
 	p.AllowAppsShare = req.AllowAppsShare != nil && *req.AllowAppsShare
+	p.AllowTeamsView = req.AllowTeamsView != nil && *req.AllowTeamsView
+	p.AllowTeamsShare = req.AllowTeamsShare != nil && *req.AllowTeamsShare
 	p.AddedAt = now.Unix()
 	newIP, _, _ := n.tunnelIPOf(p.WGPub)
 	// 相手の合計が埋まっていれば自動の相手を 1 つ追い出す（4.14.3 の 4・4.14.9）ための材料
@@ -534,6 +539,9 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		// ゲーム・静的サイト（4.13.1）
 		AllowAppsView  *bool `json:"allow_apps_view"`
 		AllowAppsShare *bool `json:"allow_apps_share"`
+		// チーム（4.15.1）
+		AllowTeamsView  *bool `json:"allow_teams_view"`
+		AllowTeamsShare *bool `json:"allow_teams_share"`
 		// Origin は "invite" だけ（自動の相手を「残す」＝招待の相手にする。4.14.8。招待の相手を自動にはできない）
 		Origin *string `json:"origin"`
 	}
@@ -577,6 +585,12 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 			if req.AllowAppsShare != nil {
 				s.Peers[i].AllowAppsShare = *req.AllowAppsShare
 			}
+			if req.AllowTeamsView != nil {
+				s.Peers[i].AllowTeamsView = *req.AllowTeamsView
+			}
+			if req.AllowTeamsShare != nil {
+				s.Peers[i].AllowTeamsShare = *req.AllowTeamsShare
+			}
 			if req.Origin != nil && s.Peers[i].IsPublic() {
 				// 紹介元も消す（招待の相手は前の版の state.json と同じ形になり、前の版の edge に戻せる）
 				s.Peers[i].Origin = ""
@@ -598,8 +612,8 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 	if req.Enabled != nil && !*req.Enabled {
 		n.dropClient(nodeID)
 		n.forgetVotesBy(nodeID)
-		// 無効にした相手の「見せている」は忘れる（つなぎ直したら次の心拍・hello で知る）
-		n.setRemoteApps(nodeID, false)
+		// 無効にした相手の「見せている」（アプリ・チーム）は忘れる（つなぎ直したら次の心拍・hello で知る）
+		n.forgetRemoteShares(nodeID)
 	}
 	if kept {
 		n.mon.Log(nodeID, monitor.KindInfo, "public peer kept (now an invite peer)")
@@ -668,6 +682,8 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 		ShareEnabled        *bool    `json:"share_enabled"`
 		AppsViewEnabled     *bool    `json:"apps_view_enabled"`
 		AppsShareEnabled    *bool    `json:"apps_share_enabled"`
+		TeamsViewEnabled    *bool    `json:"teams_view_enabled"`
+		TeamsShareEnabled   *bool    `json:"teams_share_enabled"`
 		NodeName            *string  `json:"node_name"`
 		AlertPolicy         *string  `json:"alert_policy"`
 		AlertThreshold      *int     `json:"alert_threshold"`
@@ -715,6 +731,12 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.AppsShareEnabled != nil {
 			s.Settings.AppsShareEnabled = *req.AppsShareEnabled
+		}
+		if req.TeamsViewEnabled != nil {
+			s.Settings.TeamsViewEnabled = *req.TeamsViewEnabled
+		}
+		if req.TeamsShareEnabled != nil {
+			s.Settings.TeamsShareEnabled = *req.TeamsShareEnabled
 		}
 		if req.NodeName != nil {
 			s.Settings.NodeName = name
@@ -816,7 +838,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		return
 	}
 	q := ""
-	if route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList {
+	if hasQuery(route.Kind) {
 		vals, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "bad query")
@@ -855,6 +877,17 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		// 予算を超えたアプリの新しいファイルは、TTL のあいだ相手に取りに行かない（4.13.5。超えたときに app_budget を記録済み）
 		if route.Kind == protocol.KindAppFile && n.budget.Refuses(apps.Key(node, route.App, route.AppID), route.FilePath) {
 			writeError(w, http.StatusForbidden, "app too large")
+			return
+		}
+	} else if route.Kind.IsTeam() {
+		// チームも動画の「見る」とは別の条件（4.15.1・4.15.3）。相手が「見せている」と知らせてきていなければ送らない
+		// （古い版の相手に送ると unknown_path の点数にされる）
+		if !n.peerActive(snap, peer) {
+			writeError(w, http.StatusForbidden, "peer not available")
+			return
+		}
+		if !n.teamsViewable(snap, peer) {
+			writeError(w, http.StatusForbidden, "teams not shared")
 			return
 		}
 	} else if !n.peerActive(snap, peer) || !peer.AllowView {
@@ -964,8 +997,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		writeError(w, http.StatusBadGateway, "bad response from peer")
 		return
 	}
-	if route.Kind == protocol.KindHello || route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist ||
-		route.Kind == protocol.KindAppList || route.Kind == protocol.KindAppDetail {
+	if bufferedJSON(route.Kind) {
 		// 本文を溜める枠は、相手が応答を返し始めてから取る（応答の遅い相手に枠を持たせない）
 		rel, ok := n.outBuf.acquire(r.Context(), node, bufWait)
 		if !ok {
@@ -996,6 +1028,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		rt.remoteStatus = hello.Status
 		rt.remoteVersion = hello.Version
 		rt.remoteApps = hello.Apps
+		rt.remoteTeams = hello.Teams
 		rt.remotePublic = hello.Public
 		n.mu.Unlock()
 		if hello.Status == protocol.StatusIsolating {
