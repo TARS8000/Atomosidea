@@ -95,6 +95,9 @@ func TestValidatePlaylistValid(t *testing.T) {
 		{name: "real master 4 variants", kind: Master, in: realMaster(360, 480, 720, 1080)},
 		{name: "real master 1 variant", kind: Master, in: realMaster(360)},
 		{name: "real master 2 variants", kind: Master, in: realMaster(360, 480)},
+		// 先に 360p だけで公開し、後から残りの画質を足したマスターで上書きする（足す順は決まっていない）
+		{name: "real master 360p then added variants out of order", kind: Master, in: realMaster(360, 1080, 720, 480)},
+		{name: "real master 360p and 720p only", kind: Master, in: realMaster(360, 720)},
 		{name: "ffmpeg media", kind: Media, in: ffmpegMedia},
 		{name: "ffmpeg short media (targetduration 0)", kind: Media, in: ffmpegMediaShort},
 		{name: "3 hours of segments (4 digit names)", kind: Media, in: longMedia(1080, "10.000000")},
