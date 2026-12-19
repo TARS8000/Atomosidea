@@ -59,13 +59,18 @@
 
 ### 1. 環境変数を用意する
 
-`.env.example` の秘密値（パスワード・鍵・MinIO のキー名）は空です。`setup.bat` を使う場合は、Google の認証情報を入力するだけで、全部ランダムに作られます。自分で作る場合は、次のコマンドで空の秘密値を全部ランダムな値にした `.env` を作れます（Google の値は、使うなら後で書きます）。
+`.env.example` の秘密値（パスワード・鍵・MinIO のキー名）は空です。セットアップのスクリプトが、空の秘密値を全部ランダムな値にした `.env` を作り、そのままビルドして起動します。要るのは Docker だけです（処理は Docker のコンテナの中で動きます）。
 
-```bash
-(umask 077; while IFS= read -r l; do case "$l" in
-  *PASSWORD=|*_KEY=|*_KEY_ID=|JWT_SECRET=|ADMIN_REGISTRATION_CODE=|MINIO_ROOT_USER=) l="$l$(openssl rand -hex 32)" ;;
-esac; printf '%s\n' "$l"; done < .env.example > .env)
-```
+| OS | コマンド |
+|---|---|
+| Mac / Linux | `./setup.sh` |
+| Windows | `setup.bat`（ダブルクリックでも可） |
+
+- 聞かれるのは、Google ログインのクライアント ID / シークレット（使わないなら空 Enter）と、一般ユーザーのユーザー名登録を受け付けるか（`LOCAL_REGISTRATION_ENABLED`）だけです。
+- **何度実行しても大丈夫です。** `.env` があれば、入っている値は変えず、空の秘密値と `.env.example` に増えた項目だけを足します（変えたときは元の `.env` を `.env.bak-日時` に残します）。新しい版に上げたあとにもう一度実行すると、増えた秘密値が入ります。
+- `--no-start` で `.env` を作るだけ、`--yes` で何も聞かずに進めます（Google の値は環境変数 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` で渡せます）。
+- Linux で `docker` に `sudo` が要るなら `sudo ./setup.sh`（`.env` は元のユーザーのファイルとして作ります）。
+- 中身は `setup/setup-env.sh`（`setup/compose.yml` のコンテナで動く）。本体の `docker-compose.yml` は `.env` が無いと読み込めないので、別のファイルにしています。
 
 秘密値が空・短すぎ・以前の見本の値（`your-…`、`change-me…`、`minioadmin…` など。公開されている）のままだと、`secret-check` が失敗して何も起動しません。どの変数かは `docker logs atmosidea-secret-check` に出ます（値は出ません）。
 
@@ -140,7 +145,7 @@ Windows ではスクリプトを使えます。
 
 | やりたいこと | コマンド |
 |---|---|
-| 初回セットアップ（`.env` の対話作成 → ビルド → 起動。Google のクライアント ID / シークレットの入力が必要） | `setup.bat` |
+| 初回セットアップ（`.env` の作成 → ビルド → 起動。何度実行してもよい） | `setup.bat`（Mac / Linux は `./setup.sh`） |
 | 起動 | `start.bat` |
 | 停止 | `stop.bat` |
 | コード変更を反映（`git pull` → キャッシュなしで再ビルド → 起動。秘密値の変数が増えたリリースでは、先に [既存の環境に新しい秘密値を足す](#既存の環境に新しい秘密値を足す音楽機能の追加など)） | `update.bat` |
@@ -182,7 +187,7 @@ docker compose --env-file ../.env -f docker-compose.monitoring.yml up -d --build
 
 Aurora-Link は、Atomosidea をセルフホストしている鯖同士を専用の暗号化トンネルでつなぎ、相手の鯖の公開動画を `/aurora` で見られるようにする機能です。既定では動きません。
 
-1. `.env` の `# COMPOSE_PROFILES=aurora` の `#` を外し、`AURORA_LINK_KEY`（`setup.bat` か上のコマンドでランダムに入る）と、`AURORA_NODE_NAME`・`AURORA_PUBLIC_ENDPOINTS`（相手がつなぎに来る先。ループバック・リンクローカルのアドレスは相手の edge が送らないので書かない）を書く
+1. `.env` の `# COMPOSE_PROFILES=aurora` の `#` を外し、`AURORA_LINK_KEY`（`setup.sh` / `setup.bat` がランダムに入れる）と、`AURORA_NODE_NAME`・`AURORA_PUBLIC_ENDPOINTS`（相手がつなぎに来る先。ループバック・リンクローカルのアドレスは相手の edge が送らないので書かない）を書く
 2. `docker compose up -d --build`（`aurora-edge`・`aurora-core` が増える）。ルーター・クラウドのファイアウォールで UDP 51820（だめなら TCP 7443）を開ける
 3. 管理者でログインし、ヘッダーのメニューの「Aurora-Link の設定」（`/admin/aurora`）で招待コードを作って相手と交換する（表示されたノード ID を相手と確かめる）
 
@@ -624,7 +629,8 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 ├── EditAI.md                         # AI 向け詳細仕様
 ├── AI_PROJECT_GUIDE.md               # AI 向けの入門ガイド
 ├── SECURITY_EXPLANATION.md           # セキュリティ設計
-└── *.bat                             # 管理用スクリプト
+├── setup.sh / setup/                 # セットアップ（Mac / Linux の入口と、コンテナで動く本体）
+└── *.bat                             # 管理用スクリプト（Windows）
 ```
 
 ---
@@ -633,7 +639,7 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 
 | スクリプト | 内容 |
 |---|---|
-| `setup.bat` | 初回セットアップ。`.env` を対話的に作成し、ビルドして起動 |
+| `setup.sh` / `setup.bat` | 初回セットアップ。`.env` を作り（あれば空の秘密値と足りない項目だけ埋め）、ビルドして起動。`--no-start`・`--yes` あり。Mac / Linux は `setup.sh`、Windows は `setup.bat` |
 | `start.bat` | 起動（`docker compose up -d`） |
 | `stop.bat` | 停止（`docker compose down`） |
 | `update.bat` | `git pull` の後、全コンテナを停止し、キャッシュなしで再ビルドして起動 |

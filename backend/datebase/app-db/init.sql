@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS public.videos (
      team_id VARCHAR(24),
      -- アップロードした本体の大きさ（ユーザーごとの保存量の上限に使う。backend/shared/uploadguard）
      upload_bytes BIGINT NOT NULL DEFAULT 0,
+     -- リンク限定（プライベートリンク）のトークン。NULL なら通常（全体公開かチーム限定）。値があれば一覧に出さず、
+     -- 詳細 API は ?share=<このトークン> のときだけ投稿者以外に見せる（backend/shared/sharelink）
+     share_token VARCHAR(64),
      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
                               );
@@ -43,6 +46,9 @@ CREATE TABLE IF NOT EXISTS public.games (
      native_height INTEGER DEFAULT 720 NOT NULL,
      -- アップロードした本体の大きさ（ユーザーごとの保存量の上限に使う。backend/shared/uploadguard）
      upload_bytes BIGINT NOT NULL DEFAULT 0,
+     -- リンク限定（プライベートリンク）のトークン。NULL なら通常（全体公開かチーム限定）。値があれば一覧に出さず、
+     -- 詳細 API は ?share=<このトークン> のときだけ投稿者以外に見せる（backend/shared/sharelink）
+     share_token VARCHAR(64),
      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
                               );
@@ -64,6 +70,9 @@ CREATE TABLE IF NOT EXISTS public.static_sites (
      thumbnail_url VARCHAR(255),
      -- アップロードした本体の大きさ（ユーザーごとの保存量の上限に使う。backend/shared/uploadguard）
      upload_bytes BIGINT NOT NULL DEFAULT 0,
+     -- リンク限定（プライベートリンク）のトークン。NULL なら通常（全体公開かチーム限定）。値があれば一覧に出さず、
+     -- 詳細 API は ?share=<このトークン> のときだけ投稿者以外に見せる（backend/shared/sharelink）
+     share_token VARCHAR(64),
      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
                               );

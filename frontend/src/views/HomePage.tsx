@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
-import { Container, Typography, Grid, Card, CardContent, CardMedia, Box, CircularProgress, Alert, Avatar, Tabs, Tab, useTheme, TextField } from '@mui/material';
+import { Container, Typography, Card, CardContent, CardMedia, Box, CircularProgress, Alert, Avatar, Tabs, Tab, useTheme, TextField } from '@mui/material';
 import { Link } from 'react-router-dom';
+import { CARD_GRID_SX } from '../components/cardGrid';
 import VideocamIcon from '@mui/icons-material/Videocam';
 import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';
@@ -25,6 +26,8 @@ interface Content {
   // アーティスト名（音楽だけ。無ければ空文字）
   artist?: string;
 }
+
+
 
 /**
  * トップページ。動画・ゲーム・静的サイト・音楽の一覧をまとめて取得し、
@@ -144,7 +147,7 @@ const HomePage = () => {
 
   // コンテンツのカードをグリッド表示する。カード全体が詳細ページへのリンクになる。
   const renderContentGrid = (contentArray: Content[]) => (
-    <Grid container spacing={3}>
+    <Box sx={CARD_GRID_SX}>
       {contentArray.map((content) => {
         const isStaticSite = content.type === 'static-site';
         // 静的サイトのカードも、サイト本体ではなく詳細ページ（StaticSiteDetailPage）へリンクする。
@@ -157,13 +160,13 @@ const HomePage = () => {
         const CardComponent = Link; // Linkコンポーネントを直接使用
 
         return (
-          <Grid item key={`${content.type}-${content.id}`} xs={12} sm={6} md={4} lg={3}>
+          <Box key={`${content.type}-${content.id}`}>
             <Card
               component={CardComponent}
               to={linkUrl}
               sx={{ height: '100%', display: 'flex', flexDirection: 'column', textDecoration: 'none', boxShadow: 1, position: 'relative', '&:hover': { transform: 'translateY(-4px)', boxShadow: 6 }, transition: 'transform 0.2s ease-in-out, box-shadow 0.2s ease-in-out' }}
             >
-              <CardMedia image={withCacheBuster(content.thumbnail_url)} sx={{ height: 140, backgroundSize: content.type === 'game' || content.type === 'music' ? 'contain' : 'cover', bgcolor: 'black' }} />
+              <CardMedia image={withCacheBuster(content.thumbnail_url)} sx={{ aspectRatio: '16 / 9', backgroundSize: content.type === 'game' || content.type === 'music' ? 'contain' : 'cover', bgcolor: 'black' }} />
               <CardContent sx={{ flexGrow: 1 }}>
                 <Typography gutterBottom variant="h6" component="div" noWrap>{content.title}</Typography>
                 {/* 音楽はアーティスト名があれば曲名の下に出す */}
@@ -180,20 +183,20 @@ const HomePage = () => {
                 {content.type === 'video' ? <VideocamIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'game' ? <SportsEsportsIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'music' ? <MusicNoteIcon sx={{ fontSize: 18, color: 'white' }} /> : <PublicIcon sx={{ fontSize: 18, color: 'white' }} />}
               </Box>
             </Card>
-          </Grid>
+          </Box>
         );
       })}
-    </Grid>
+    </Box>
   );
 
   return (
     <Container maxWidth="lg">
-      <Box sx={{ my: 4 }}>
+      <Box sx={{ my: { xs: 2, sm: 4 } }}>
         <Typography variant="h4" component="h1" gutterBottom>コンテンツ一覧</Typography>
         <TextField label="検索" variant="outlined" fullWidth value={searchTerm} onChange={handleSearchChange} sx={{ mb: 3 }} />
         {isSearching && <Box sx={{ display: 'flex', justifyContent: 'center', my: 2 }}><CircularProgress size={24} /></Box>}
         <Box sx={{ borderBottom: 1, borderColor: 'divider', mb: 3 }}>
-          <Tabs value={tabIndex} onChange={handleTabChange} aria-label="content category tabs" variant="scrollable" scrollButtons="auto">
+          <Tabs value={tabIndex} onChange={handleTabChange} aria-label="content category tabs" variant="scrollable" scrollButtons={false} sx={{ '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}>
             <Tab label="すべて" />
             <Tab label="動画" />
             <Tab label="ゲーム" />

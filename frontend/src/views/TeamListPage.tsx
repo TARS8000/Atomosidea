@@ -105,9 +105,9 @@ const TeamListPage = () => {
   };
 
   return (
-    <Container maxWidth="md" sx={{ py: 6 }}>
+    <Container maxWidth="md" sx={{ py: { xs: 2, sm: 6 } }}>
       {/* 見出しと作成ボタン */}
-      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 3 }}>
+      <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 3 }}>
         <Typography variant="h4" component="h1" fontWeight="bold">
           <GroupIcon sx={{ mr: 1, verticalAlign: 'middle' }} />
           チーム
@@ -131,7 +131,7 @@ const TeamListPage = () => {
           <CircularProgress />
         </Box>
       ) : teams.length === 0 ? (
-        <Paper sx={{ p: 6, textAlign: 'center' }}>
+        <Paper sx={{ p: { xs: 3, sm: 6 }, textAlign: 'center' }}>
           <Typography color="text.secondary">まだチームがありません。</Typography>
           <Button onClick={handleOpenCreate} sx={{ mt: 2 }}>最初のチームを作成</Button>
         </Paper>
@@ -143,12 +143,14 @@ const TeamListPage = () => {
               <Card sx={{ height: '100%' }}>
                 <CardActionArea onClick={() => navigate(`/teams/${team.token}`)} sx={{ height: '100%' }}>
                   <Box sx={{ p: 3 }}>
-                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1 }}>
+                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 1 }}>
                       <Typography variant="h6" component="h2" noWrap>{team.name}</Typography>
                       <Chip
                         size="small"
                         label={team.is_public ? '公開' : '非公開'}
                         sx={{
+                          flexShrink: 0,
+
                           bgcolor: team.is_public ? theme.palette.primary.main : theme.palette.grey[400],
                           color: 'white',
                         }}

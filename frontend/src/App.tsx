@@ -46,8 +46,16 @@ function App() {
             {/* ほかの鯖のアプリのページは、SPA の中の移動でなく読み直して開く（CSP の frame-src。Docs/AuroraLink.md 4.13.10） */}
             <AuroraAppDocumentGuard />
             <Header />
-            {/* ヘッダーは position="fixed" で本文に重なるため、上側に余白（pt: 12）を取る */}
-            <Container component="main" sx={{ pt: 12, mb: 4 }}>
+            {/* ヘッダーは position="fixed" で本文に重なるため、上側に余白を取る（スマホはヘッダーが低いので少なめ）。
+                各ページも Container を使うため、スマホでは内側の Container の左右余白を 0 にして二重の余白を避ける */}
+            <Container
+              component="main"
+              sx={{
+                pt: { xs: 9, sm: 12 },
+                mb: 4,
+                '& .MuiContainer-root': { px: { xs: 0, sm: 3 } },
+              }}
+            >
               <Routes>
                 <Route path="/" element={<HomePage />} />
   {/* 投稿画面は /upload に統一し、旧 URL は type クエリ付きの /upload へリダイレクトする */}

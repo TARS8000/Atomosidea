@@ -132,6 +132,7 @@ MinIO へ転送する location（サブドメイン配信の `location /`・`@fa
 | `/api/videos/upload` | `video_upload_service` | 動画のアップロード。`client_max_body_size 1100m`、`proxy_request_buffering off`、`proxy_read_timeout` / `proxy_connect_timeout` / `proxy_send_timeout` 300秒 |
 | `~ ^/api/videos/delete/(?<video_id>[a-zA-Z0-9]+)$` | `video_upload_service` | 削除用。`/api/videos/$video_id` に rewrite して転送 |
 | `~ ^/api/videos/[a-zA-Z0-9]+/thumbnail$` | `video_upload_service` | 動画サムネイル削除用。これが無いと下の `/api/videos` に転送され `video-worker` で処理できない |
+| `~ '^/api/videos/([a-z0-9]{10})/stream/playlist\.m3u8$'` | `video_storage` | HLS のマスタープレイリスト。下と同じだが、キャッシュは nginx 5 秒・ブラウザ `no-cache`（あとから画質を足して差し替えるため） |
 | `~ '^/api/videos/([a-z0-9]{10})/stream/(.*)$'` | `video_storage` | HLS配信（`/videos/$1/$2` のオブジェクトキーへ rewrite） |
 | `/api/videos` | `video_worker_service` | 動画リスト・詳細・メタデータ更新（上の正規表現に当たらなかった残り全部） |
 | `~ ^/api/music/upload/chunks(/\|$)` | `music_api` | 音楽の分割アップロード。動画の分割アップロードと同じ（`client_max_body_size 51m`、`req_chunk`） |
@@ -158,7 +159,8 @@ proxy_set_header X-Forwarded-Proto $scheme;
 
 - **エンドポイント:** `/api/videos/:id/stream/:path`
 - **処理:** URLをMinIOのパス `/videos/:id/:path`（バケット `videos`、オブジェクトキー `:id/:path`）へ rewrite し、`video_storage` へプロキシします。`:id` は10文字の英小文字・数字です。
-- **キャッシュ:** `Cache-Control: public, max-age=3600` を付与し、マニフェスト（`.m3u8`）やセグメント（`.ts`）を1時間キャッシュします。
+- **キャッシュ:** `Cache-Control: public, max-age=3600` を付与し、画質ごとのプレイリスト（`<画質>/playlist.m3u8`）やセグメント（`.ts`）を1時間キャッシュします（nginx 側は 10 分）。
+  マスタープレイリスト（`:id/playlist.m3u8`）だけは別の location で、nginx は 5 秒だけ覚え、ブラウザには `Cache-Control: no-cache` を返します。動画は先に 360p だけで公開し、あとで高い画質を足してマスタープレイリストを差し替えるためです。
 - **ヘッダー:** `Access-Control-Allow-Origin: *` に加え、ユーザーがアップロードしたオブジェクトをメインオリジンで配信するため、`Content-Security-Policy: sandbox`（`default-src 'none'` 等）と `X-Content-Type-Options: nosniff` を付与します。
 - フロントエンドは`hls.js`を使用して再生します。
 

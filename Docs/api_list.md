@@ -110,6 +110,7 @@
 | `GET` | `` | `video-worker` | 不要 | 動画リスト取得。公開済み（`status='public'`）の動画リストを検索クエリ付きで取得します。`team` を指定しない場合は全体公開（`team_id` なし）の動画のみで、`team=<token>` を指定するとそのチーム限定の動画を返します（チームの閲覧権限 `can_view` が必要。無ければ 403）。 | （クエリ: `q=search_term`、`team=<token>`） | `[{"id": "...", "title": "...", ...}]` |
 | `GET` | `/:id` | `video-worker` | 任意 | 動画詳細取得。指定した動画のメタデータを取得します。投稿者本人と管理者は状態にかかわらず閲覧できます。それ以外は `public` かつ（`team_id` があれば）`can_view` のときだけで、見せられない場合は存在を明かさないよう 404 を返します。 | （なし） | `{"id": "...", "title": "...", ...}` |
 | `PUT` | `/:id` | `video-worker` | JWT | 動画メタデータ更新。指定した動画のタイトルと説明を更新します。投稿者または管理者のみ（他は 403）。`thumbnail` を付けた場合はSFSPでスキャンし、202 で受け付けます。画像以外は 415、サイズ超過は 413。 | `multipart/form-data`（keys: `title`、`description`、任意で `thumbnail`） | `{"message": "Video updated successfully"}`（サムネイル付きの場合は 202 `{"message": "Thumbnail upload accepted for scanning", "job_id": "...", "status": "scanning"}`） |
+| `PUT` | `/:id/share` | `video-worker` | JWT | リンク限定の入り切り・共有リンクの作り直し（プライベートリンク。EditAI.md 8.7.1）。投稿者本人のみ（他は 404）。リンク限定の作品は一覧に出ず、詳細は投稿者以外には `?share=<トークン>` が一致したときだけ返る。投稿時は `visibility=private` でリンク限定にできる。 | `{"private": true, "regenerate": false}` | `{"is_private": true, "share_token": "..."}` |
 | `GET` | `/:id/stream/<path>` | Nginx（MinIO直配信） | 不要 | 動画ストリーミング。HLSのマスタープレイリスト（`playlist.m3u8`）やセグメントを取得します。NginxがリクエストをMinIOの `videos` バケットのオブジェクトキー `<id>/<path>` へ変換して直接配信します（`:id` は10文字の英小文字・数字）。 | （なし） | （HLSマニフェスト） |
 
 ---
@@ -127,6 +128,7 @@
 | `GET` | `/:id` | 任意 | ゲーム詳細取得。指定したゲームのメタデータを取得します。投稿者本人と管理者は状態にかかわらず閲覧できます。それ以外は `public` のみ（それ以外は 404）で、`team_id` があるゲームは `can_view` が必要です（無ければ 403、team-service に問い合わせられなければ 502）。投稿者本人と管理者には `thumbnail_sfsp_job_id` と `processing_details`（展開の進捗・失敗理由）も返します。投稿者名（`uploader_name`）は含みません。 | （なし） | `{"id": "...", "title": "...", ...}` |
 | `PUT` | `/:id` | JWT | ゲームメタデータ更新。指定したゲームのタイトル、説明、サムネイルを更新します。投稿者本人のみ（他は 403）。`thumbnail` を付けた場合はSFSPでスキャンし、202 で受け付けます。 | `multipart/form-data`（keys: `title`、`description`、`thumbnail`） | `{"message": "Game details updated successfully"}`（サムネイル付きの場合は 202 `{"message": "Thumbnail upload accepted for scanning", "job_id": "...", "status": "scanning"}`） |
 | `PUT` | `/adjust/:id` | JWT | ゲーム表示調整。ゲームの表示スケールとオフセットを更新します。投稿者本人のみ。 | `{"scale": 1.0, "offset_x": 0, "offset_y": 0}` | `{"message": "Adjustments saved successfully"}` |
+| `PUT` | `/:id/share` | JWT | リンク限定の入り切り・共有リンクの作り直し（プライベートリンク。EditAI.md 8.7.1）。投稿者本人のみ（他は 404）。リンク限定の作品は一覧に出ず、詳細は投稿者以外には `?share=<トークン>` が一致したときだけ返る。投稿時は `visibility=private` でリンク限定にできる。 | `{"private": true, "regenerate": false}` | `{"is_private": true, "share_token": "..."}` |
 | `DELETE` | `/:id` | JWT | ゲーム削除。指定したゲームと関連するMinIO上のファイルをすべて削除します。投稿者または管理者のみ。 | （なし） | `{"message": "Game deleted successfully"}` |
 | `DELETE` | `/:id/thumbnail` | JWT | ゲームサムネイル削除。投稿者本人のみ。 | （なし） | `{"message": "Thumbnail deleted successfully"}` |
 
@@ -144,6 +146,7 @@
 | `GET` | `` | 不要 | static-siteリスト取得。公開済み（`status='public'`）のサイトリストを検索クエリ付きで取得します。`team` を指定しない場合は全体公開（`team_id` なし）のサイトのみで、`team=<token>` を指定するとそのチーム限定のサイトを返します（`can_view` が必要。無ければ 403、team-service に問い合わせられなければ 502）。 | （クエリ: `q=search_term`、`team=<token>`） | `[{"id": "...", "title": "...", ...}]` |
 | `GET` | `/:id` | 任意 | static-site詳細取得。指定したサイトのメタデータを取得します。投稿者本人と管理者は状態にかかわらず閲覧できます。それ以外は `public` かつ（`team_id` があれば）`can_view` のときだけで、見せられない場合は 404 を返します（team-service に問い合わせられなければ 502）。 | （なし） | `{"id": "...", "title": "...", ...}` |
 | `PUT` | `/:id` | JWT | static-siteメタデータ更新。指定したサイトのタイトルと説明を更新します。投稿者または管理者のみ（他は 403）。`thumbnail` を付けた場合はSFSPでスキャンし、202 で受け付けます。 | `multipart/form-data`（keys: `title`、`description`、任意で `thumbnail`） | `{"message": "Static site updated successfully"}`（サムネイル付きの場合は 202 `{"message": "Thumbnail upload accepted for scanning", "job_id": "...", "status": "scanning"}`） |
+| `PUT` | `/:id/share` | JWT | リンク限定の入り切り・共有リンクの作り直し（プライベートリンク。EditAI.md 8.7.1）。投稿者本人のみ（他は 404）。リンク限定の作品は一覧に出ず、詳細は投稿者以外には `?share=<トークン>` が一致したときだけ返る。投稿時は `visibility=private` でリンク限定にできる。 | `{"private": true, "regenerate": false}` | `{"is_private": true, "share_token": "..."}` |
 | `DELETE` | `/:id` | JWT | static-site削除。指定したサイトと関連するMinIO上のファイルをすべて削除します。投稿者または管理者のみ。 | （なし） | `{"message": "Static site deleted successfully"}` |
 | `DELETE` | `/:id/thumbnail` | JWT | static-siteサムネイル削除。投稿者または管理者のみ。 | （なし） | `{"message": "Thumbnail deleted successfully"}` |
 

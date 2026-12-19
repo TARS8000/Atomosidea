@@ -23,6 +23,7 @@ import (
 	"github.com/atmosidea/shared/config"
 	"github.com/atmosidea/shared/queue"
 	"github.com/atmosidea/shared/ratelimit"
+	"github.com/atmosidea/shared/sharelink"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
@@ -161,6 +162,10 @@ type StaticSite struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 	// 投稿者・管理者以外には返さない内部情報
 	ThumbnailSfspJobID *uuid.UUID `json:"thumbnail_sfsp_job_id,omitempty"`
+	// IsPrivate はリンク限定（一覧に出さず、共有リンクを知っている人だけが見られる）か。
+	IsPrivate bool `json:"is_private"`
+	// ShareToken は共有リンクのトークン。投稿者本人にだけ返す。
+	ShareToken *string `json:"share_token,omitempty"`
 }
 
 // SfspUploadResponse は sfsp-api の POST /api/v1/files の応答（使うのは job_id だけ）。
@@ -283,6 +288,13 @@ func main() {
 	// 保存量・ディスク・処理待ちの判定と、分割アップロードの準備
 	initUploadGuard(context.Background(), maxSiteUploadBytes)
 
+	// リンク限定（share_token）の列を用意する。sharelink パッケージの説明を参照。
+	for _, stmt := range sharelink.SchemaSQL {
+		if _, err := db.ExecContext(context.Background(), stmt); err != nil {
+			logger.Warnf("Share link schema (%s): %v", stmt, err)
+		}
+	}
+
 	// ユーザーごとのアップロード制限（UPLOAD_LIMIT_*、未設定なら既定値）
 	uploadLimits := ratelimit.LoadUploadLimitsFromEnv()
 	logger.Infof("Per-user upload limits: %d/hour, %d/day, %d concurrent", uploadLimits.PerHour, uploadLimits.PerDay, uploadLimits.Concurrent)
@@ -301,6 +313,7 @@ func main() {
 		auth.PUT("/api/static-sites/:id", imageLimitMiddleware(), updateStaticSiteHandler)
 		auth.DELETE("/api/static-sites/:id", deleteStaticSiteHandler)
 		auth.DELETE("/api/static-sites/:id/thumbnail", deleteThumbnailHandler)
+		auth.PUT("/api/static-sites/:id/share", updateStaticSiteShareHandler)
 	}
 
 	// 8. サーバーを起動する（既定ポートは 8085）
@@ -582,6 +595,18 @@ func uploadStaticSiteHandler(c *gin.Context) {
 		return
 	}
 
+	// visibility=private ならリンク限定で投稿する（一覧に出さず、共有リンクを知っている人だけが見られる）。
+	var shareToken *string
+	if sharelink.WantsPrivate(c.PostForm("visibility")) {
+		t, err := sharelink.NewToken()
+		if err != nil {
+			logger.Errorf("ERROR: Failed to generate share token: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create share link"})
+			return
+		}
+		shareToken = &t
+	}
+
 	// 3. サイト本体のファイルを開いてサイズを確認する（分割アップロードなら upload_id から組み立て済みのファイルを開く）
 	file, fileName, fileSize, ok := openMainUpload(c, "file")
 	if !ok {
@@ -635,8 +660,8 @@ func uploadStaticSiteHandler(c *gin.Context) {
 	// 行を先に作成し、sfsp-api の応答を受けたらすぐに job_id を書き込む。
 	// こうすることで完了イベントが届いた時点で行が必ず存在する（残る隙間はワーカーの再試行で吸収する）。
 	_, err = db.ExecContext(reqCtx,
-		"INSERT INTO static_sites (id, user_id, title, description, status, minio_path, team_id, upload_bytes, created_at, updated_at) VALUES ($1, $2, $3, $4, 'scanning', $5, $6, $7, NOW(), NOW())",
-		siteID, userUUID, title, description, "", teamIDVal, fileSize)
+		"INSERT INTO static_sites (id, user_id, title, description, status, minio_path, team_id, upload_bytes, share_token, created_at, updated_at) VALUES ($1, $2, $3, $4, 'scanning', $5, $6, $7, $8, NOW(), NOW())",
+		siteID, userUUID, title, description, "", teamIDVal, fileSize, shareToken)
 	if err != nil {
 		logger.Errorf("ERROR: Failed to insert static site into DB: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to register static site"})
@@ -709,6 +734,7 @@ func uploadStaticSiteHandler(c *gin.Context) {
 
 // listStaticSitesHandler は GET /api/static-sites を処理し、公開済みの静的サイト一覧を新しい順に返す。
 // クエリ q でタイトルの部分一致検索、team でチーム限定の一覧に切り替える（認証は任意）。
+// リンク限定のサイトはどちらにも出さない。
 func listStaticSitesHandler(c *gin.Context) {
 	reqCtx := c.Request.Context()
 	searchTerm := c.Query("q")
@@ -716,7 +742,7 @@ func listStaticSitesHandler(c *gin.Context) {
 
 	// team パラメータ: ある場合はそのチーム限定(team_id = $)、なければ公開(team_id IS NULL)のみ。
 	// status='public' のみを表示。プレースホルダーは args の順序に合わせて番号を振る。
-	whereConds := []string{"status = 'public'"}
+	whereConds := []string{"status = 'public'", "share_token IS NULL"}
 	var args []interface{}
 	argIdx := 1
 	if teamToken != "" {
@@ -782,8 +808,8 @@ func getStaticSiteHandler(c *gin.Context) {
 	var s StaticSite
 	var description, teamID sql.NullString
 	// 1. 行を取得する（権限確認の前に取得し、存在しない場合は 404）
-	err := db.QueryRowContext(reqCtx, "SELECT id, user_id, team_id, title, description, minio_path, status, processing_details, entry_point_path, thumbnail_url, created_at, updated_at, thumbnail_sfsp_job_id FROM static_sites WHERE id = $1", siteID).Scan(
-		&s.ID, &s.UserID, &teamID, &s.Title, &description, &s.MinioPath, &s.Status, &s.ProcessingDetails, &s.EntryPointPath, &s.ThumbnailURL, &s.CreatedAt, &s.UpdatedAt, &s.ThumbnailSfspJobID)
+	err := db.QueryRowContext(reqCtx, "SELECT id, user_id, team_id, title, description, minio_path, status, processing_details, entry_point_path, thumbnail_url, created_at, updated_at, thumbnail_sfsp_job_id, share_token FROM static_sites WHERE id = $1", siteID).Scan(
+		&s.ID, &s.UserID, &teamID, &s.Title, &description, &s.MinioPath, &s.Status, &s.ProcessingDetails, &s.EntryPointPath, &s.ThumbnailURL, &s.CreatedAt, &s.UpdatedAt, &s.ThumbnailSfspJobID, &s.ShareToken)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Static site not found"})
@@ -798,14 +824,21 @@ func getStaticSiteHandler(c *gin.Context) {
 
 	// 2. 閲覧権限: 投稿者（と管理者）は常に閲覧可。それ以外は status='public' のみ、
 	// チーム限定ならチームの閲覧権限（can_view）が必要。存在を漏らさないため 404 を返す。
+	// リンク限定なら ?share= が share_token と一致する必要がある（このときはチームの確認をしない）。
 	userID, isAdmin := optionalUser(c)
 	isOwner := userID != "" && strings.EqualFold(userID, s.UserID)
+	s.IsPrivate = s.ShareToken != nil
 	if !isOwner && !isAdmin {
 		if s.Status != "public" {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Static site not found"})
 			return
 		}
-		if s.TeamID != "" {
+		if s.IsPrivate {
+			if !sharelink.Matches(s.ShareToken, c.Query("share")) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "Static site not found"})
+				return
+			}
+		} else if s.TeamID != "" {
 			perm, err := fetchTeamPermission(reqCtx, s.TeamID, viewerAuthHeader(c, userID))
 			if err != nil {
 				logger.Errorf("getStaticSiteHandler: team permission check failed: %v", err)
@@ -821,7 +854,62 @@ func getStaticSiteHandler(c *gin.Context) {
 		s.ProcessingDetails = nil
 		s.ThumbnailSfspJobID = nil
 	}
+	// 共有リンクのトークンは投稿者本人にだけ見せる（管理者にも見せない）。
+	if !isOwner {
+		s.ShareToken = nil
+	}
 	c.JSON(http.StatusOK, s)
+}
+
+// updateStaticSiteShareHandler は PUT /api/static-sites/:id/share を処理し、リンク限定の入り切りと共有リンクの作り直しを行う。
+// 投稿者本人だけができる（管理者でも他人のサイトの共有リンクは扱えない）。本文は sharelink.Request。
+func updateStaticSiteShareHandler(c *gin.Context) {
+	reqCtx := c.Request.Context()
+	siteID := c.Param("id")
+	var req sharelink.Request
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4<<10)
+	if err := c.ShouldBindJSON(&req); err != nil || req.Private == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		return
+	}
+
+	var ownerID string
+	var current sql.NullString
+	err := db.QueryRowContext(reqCtx, "SELECT user_id, share_token FROM static_sites WHERE id = $1", siteID).Scan(&ownerID, &current)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Static site not found"})
+			return
+		}
+		logger.Errorf("updateStaticSiteShareHandler: lookup failed for site ID %s: %v", siteID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update sharing"})
+		return
+	}
+	if !strings.EqualFold(ownerID, c.GetString("userID")) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Static site not found"})
+		return
+	}
+
+	var cur *string
+	if current.Valid {
+		cur = &current.String
+	}
+	next, err := sharelink.NextToken(cur, req)
+	if err != nil {
+		logger.Errorf("updateStaticSiteShareHandler: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update sharing"})
+		return
+	}
+	if _, err := db.ExecContext(reqCtx, "UPDATE static_sites SET share_token = $1, updated_at = NOW() WHERE id = $2", next, siteID); err != nil {
+		logger.Errorf("updateStaticSiteShareHandler: update failed for site ID %s: %v", siteID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update sharing"})
+		return
+	}
+	resp := sharelink.Response{IsPrivate: next != nil}
+	if next != nil {
+		resp.ShareToken = *next
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // updateStaticSiteHandler は PUT /api/static-sites/:id を処理する（投稿者または管理者のみ）。
