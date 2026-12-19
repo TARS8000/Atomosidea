@@ -27,6 +27,7 @@ import (
 	"github.com/atmosidea/shared/event"
 	"github.com/atmosidea/shared/queue"
 	"github.com/atmosidea/shared/ratelimit"
+	"github.com/atmosidea/shared/sharelink"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
 	"github.com/golang-jwt/jwt/v5"
@@ -363,6 +364,13 @@ func initTables(ctx context.Context, pool *pgxpool.Pool) error {
 			return fmt.Errorf("failed to migrate videos table (%s): %w", stmt, err)
 		}
 	}
+	// リンク限定（share_token）の列。sharelink パッケージの説明を参照。
+	// ほかのサービスのテーブルがまだ無いこともあるので、失敗はログだけにする（そのテーブルのサービスが起動時に足す）。
+	for _, stmt := range sharelink.SchemaSQL {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			logger.Warnf("Share link schema (%s): %v", stmt, err)
+		}
+	}
 
 	logger.Info("Database tables initialized successfully.")
 	return nil
@@ -628,6 +636,18 @@ func uploadHandler(c *gin.Context) {
 		return
 	}
 
+	// visibility=private ならリンク限定で投稿する（一覧に出さず、共有リンクを知っている人だけが見られる）。
+	var shareToken *string
+	if sharelink.WantsPrivate(c.PostForm("visibility")) {
+		t, err := sharelink.NewToken()
+		if err != nil {
+			logger.Errorf("Error generating share token: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create share link"})
+			return
+		}
+		shareToken = &t
+	}
+
 	// 6. SFSP へファイルを送ってスキャンを依頼する（接続できない場合は 503、それ以外の失敗は 500）
 	originalFilename := displayFilename(videoOrigName)
 
@@ -686,8 +706,8 @@ func uploadHandler(c *gin.Context) {
 		teamIDVal = nil
 	}
 	_, err = db.Exec(context.Background(),
-		"INSERT INTO videos (id, title, description, filename, uploader_id, team_id, status, sfsp_job_id, processing_details, upload_bytes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-		videoID, title, description, originalFilename, uploaderUUID, teamIDVal, videoStatus, sfspJobID, processingDetails, videoSize)
+		"INSERT INTO videos (id, title, description, filename, uploader_id, team_id, status, sfsp_job_id, processing_details, upload_bytes, share_token) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+		videoID, title, description, originalFilename, uploaderUUID, teamIDVal, videoStatus, sfspJobID, processingDetails, videoSize, shareToken)
 	if err != nil {
 		logger.Errorf("Error creating initial video record: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create video record"})

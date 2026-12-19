@@ -7,6 +7,8 @@ import FullscreenExitIcon from '@mui/icons-material/FullscreenExit';
 import EditIcon from '@mui/icons-material/Edit';
 import SettingsIcon from '@mui/icons-material/Settings';
 import { useAuth } from '../context/AuthContext';
+import ShareLinkPanel from '../components/ShareLinkPanel';
+import { detailApiUrl, shareTokenFromSearch } from '../api/shareLink';
 import { useElementWidth } from '../hooks/useElementWidth';
 import { useFrameFullscreen, PSEUDO_FULLSCREEN_SX } from '../hooks/useFrameFullscreen';
 
@@ -32,6 +34,10 @@ interface Game {
   /** ゲーム本来の幅・高さ（px）。未設定なら偽値になる。 */
   native_width: number;
   native_height: number;
+  /** リンク限定（共有リンクを知っている人だけが見られる）か */
+  is_private?: boolean;
+  /** 共有リンクのトークン（投稿者本人にだけ返る） */
+  share_token?: string;
 }
 
 /** GET /api/profile/:id から投稿者名だけを使う。 */
@@ -48,6 +54,8 @@ const GameDetailPage = () => {
   const location = useLocation();
   // アップロード直後の遷移では location.state で初期 status が渡される（無ければ 'unknown'）
   const initialStatus = (location.state as { initialStatus?: string })?.initialStatus || 'unknown';
+  // 共有リンク（?share=）で開かれたときのトークン。詳細 API にそのまま渡す
+  const shareToken = shareTokenFromSearch(location.search);
 
   const [game, setGame] = useState<Game | null>(null);
   const [uploader, setUploader] = useState<Uploader | null>(null);
@@ -71,7 +79,7 @@ const GameDetailPage = () => {
     const fetchGameStatus = async () => {
       if (!id) return;
       try {
-        const gameRes = await axios.get(`/api/games/${id}`);
+        const gameRes = await axios.get(detailApiUrl('games', id, shareToken));
         const fetchedGame: Game = gameRes.data;
         setGame(fetchedGame);
         setCurrentStatus(fetchedGame.status);
@@ -108,7 +116,7 @@ const GameDetailPage = () => {
     }
 
     return () => clearInterval(pollingInterval);
-  }, [id, currentStatus]);
+  }, [id, currentStatus, shareToken]);
 
   /** 確認ダイアログの後、DELETE /api/games/:id でゲームを削除してトップページへ遷移する。 */
   const handleDelete = async () => {
@@ -153,6 +161,8 @@ const GameDetailPage = () => {
   // ★ 比較箇所を String() に変換して安全に比較するように修正
   // 投稿者本人または管理者のみ編集・削除できる（UI 上の表示制御。実際の権限はバックエンドで検証される）
   const canEdit = user && (String(user.userID) === String(game.uploader_id) || user.isAdmin);
+  // 共有リンクの設定は投稿者本人だけ
+  const isOwner = Boolean(user && String(user.userID).toLowerCase() === String(game.uploader_id).toLowerCase());
 
   // ゲーム本来のサイズ（未設定時は 960x600 とみなす）
   const nativeWidth = game.native_width || 960;
@@ -274,6 +284,14 @@ const GameDetailPage = () => {
         <Typography variant="body1" sx={{ mt: 2, whiteSpace: 'pre-wrap' }}>
           {game.description}
         </Typography>
+        {isOwner && (
+            <ShareLinkPanel
+                key={game.id}
+                kind="games"
+                id={game.id}
+                initial={{ is_private: Boolean(game.is_private), share_token: game.share_token }}
+            />
+        )}
       </Container>
   );
 };

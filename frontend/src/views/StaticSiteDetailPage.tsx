@@ -5,6 +5,8 @@ import { Box, Typography, Container, Paper, CircularProgress, Alert, Button, Sta
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import EditIcon from '@mui/icons-material/Edit';
 import { useAuth } from '../context/AuthContext';
+import ShareLinkPanel from '../components/ShareLinkPanel';
+import { detailApiUrl, shareTokenFromSearch } from '../api/shareLink';
 
 /** GET /api/static-sites/:id が返す静的サイト情報。 */
 interface StaticSite {
@@ -20,6 +22,10 @@ interface StaticSite {
   status: string;
   processing_details: string;
   created_at: string;
+  /** リンク限定（共有リンクを知っている人だけが見られる）か */
+  is_private?: boolean;
+  /** 共有リンクのトークン（投稿者本人にだけ返る） */
+  share_token?: string;
 }
 
 // これらの status になったらポーリングを止める（スキャン・展開の終端状態）
@@ -37,6 +43,8 @@ const StaticSiteDetailPage: React.FC = () => {
 
   // アップロード直後の遷移では location.state で初期 status が渡される（無ければ 'unknown'）
   const initialStatus = (location.state as { initialStatus?: string })?.initialStatus || 'unknown';
+  // 共有リンク（?share=）で開かれたときのトークン。詳細 API にそのまま渡す
+  const shareToken = shareTokenFromSearch(location.search);
 
   const [staticSite, setStaticSite] = useState<StaticSite | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -54,7 +62,7 @@ const StaticSiteDetailPage: React.FC = () => {
     // サイト情報を 1 回取得し、終端状態ならポーリングを止める。
     const fetchStaticSite = async () => {
       try {
-        const response = await axios.get<StaticSite>(`/api/static-sites/${id}`);
+        const response = await axios.get<StaticSite>(detailApiUrl('static-sites', id ?? '', shareToken));
         setStaticSite(response.data);
         setCurrentStatus(response.data.status);
 
@@ -88,7 +96,7 @@ const StaticSiteDetailPage: React.FC = () => {
       setError('サイトIDが指定されていません。');
       setLoading(false);
     }
-  }, [id, currentStatus]);
+  }, [id, currentStatus, shareToken]);
 
   /** 編集ページへ遷移する。 */
   const handleEditClick = () => {
@@ -292,6 +300,15 @@ const StaticSiteDetailPage: React.FC = () => {
                 </Box>
               </Box>
             </Paper>
+        )}
+
+        {isOwner && (
+            <ShareLinkPanel
+                key={staticSite.id}
+                kind="static-sites"
+                id={staticSite.id}
+                initial={{ is_private: Boolean(staticSite.is_private), share_token: staticSite.share_token }}
+            />
         )}
       </Container>
   );
