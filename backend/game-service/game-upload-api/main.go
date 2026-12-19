@@ -26,6 +26,7 @@ import (
 	"github.com/andybalholm/brotli"
 	"github.com/atmosidea/shared/accountdeletion"
 	"github.com/atmosidea/shared/config"
+	"github.com/atmosidea/shared/progress"
 	"github.com/atmosidea/shared/queue"
 	"github.com/atmosidea/shared/ratelimit"
 	"github.com/gin-gonic/gin"
@@ -152,6 +153,8 @@ type Game struct {
 	// ProcessingDetails は game-worker が書き込む進捗・失敗理由。投稿者（と管理者）にだけ返す。
 	ProcessingDetails *string   `json:"processing_details,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
+	// Progress は後処理（スキャン・展開・配置）の進み具合。詳細 API で、処理中のものを投稿者（と管理者）にだけ返す。
+	Progress *progress.Progress `json:"progress,omitempty"`
 }
 
 // AdjustPayload は PUT /api/games/adjust/:id で受け取る表示調整値（拡大率とオフセット）。
@@ -907,6 +910,7 @@ func gameDetailsHandler(c *gin.Context) {
 	// 投稿者本人か管理者なら、内部情報も含めてそのまま返す
 	viewer := optionalAuth(c)
 	if viewer != nil && (viewer.UserID == g.UploaderID || viewer.IsAdmin) {
+		g.Progress = detailProgress(c.Request.Context(), progress.KindGame, g.ID, g.Status)
 		c.JSON(http.StatusOK, g)
 		return
 	}

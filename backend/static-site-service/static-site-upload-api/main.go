@@ -21,6 +21,7 @@ import (
 
 	"github.com/atmosidea/shared/accountdeletion"
 	"github.com/atmosidea/shared/config"
+	"github.com/atmosidea/shared/progress"
 	"github.com/atmosidea/shared/queue"
 	"github.com/atmosidea/shared/ratelimit"
 	"github.com/gin-gonic/gin"
@@ -161,6 +162,8 @@ type StaticSite struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 	// 投稿者・管理者以外には返さない内部情報
 	ThumbnailSfspJobID *uuid.UUID `json:"thumbnail_sfsp_job_id,omitempty"`
+	// 後処理（スキャン・展開・配置）の進み具合。詳細 API で、処理中のものを投稿者（と管理者）にだけ返す
+	Progress *progress.Progress `json:"progress,omitempty"`
 }
 
 // SfspUploadResponse は sfsp-api の POST /api/v1/files の応答（使うのは job_id だけ）。
@@ -820,6 +823,9 @@ func getStaticSiteHandler(c *gin.Context) {
 		// 投稿者以外には内部情報を返さない
 		s.ProcessingDetails = nil
 		s.ThumbnailSfspJobID = nil
+	} else {
+		// 進み具合は投稿者（と管理者）にだけ返す（ほかの人は public しか見られず、public では出ないため）
+		s.Progress = detailProgress(reqCtx, progress.KindStaticSite, s.ID, s.Status)
 	}
 	c.JSON(http.StatusOK, s)
 }

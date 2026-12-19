@@ -22,6 +22,7 @@ import (
 
 	"github.com/atmosidea/shared/config"
 	"github.com/atmosidea/shared/event"
+	"github.com/atmosidea/shared/progress"
 	"github.com/atmosidea/shared/queue"
 	"github.com/go-redis/redis/v8"
 	_ "github.com/lib/pq"
@@ -351,15 +352,25 @@ func updateProcessingStatus(siteID, status, details string) error {
 
 // downloadCleanFile は clean-files 上のオブジェクト（キーは sfsp が保存する <file_id>）を f に書き込み、
 // 取得したキーを返す。limit を超えるオブジェクトは errLimitExceeded を返す。
-func downloadCleanFile(ctx context.Context, logPrefix string, ev event.ScanCompletionEvent, f *os.File, limit int64) (string, error) {
+// tr が nil でなければ、取得したバイト数を tr に伝える（大きさが分からなければ % は出さない）。
+func downloadCleanFile(ctx context.Context, logPrefix string, ev event.ScanCompletionEvent, f *os.File, limit int64, tr *progress.Tracker) (string, error) {
 	key := ev.FileID.String()
 	obj, err := sfspMinioClient.GetObject(ctx, sfspBucketName, key, minio.GetObjectOptions{})
 	if err != nil {
 		return "", fmt.Errorf("get %s: %w", key, err)
 	}
 	defer obj.Close()
+	var w io.Writer = f
+	if tr != nil {
+		// 大きさは進み具合の分母にだけ使う（取れなくても取得は続ける。上限の判定は下の CopyN で行う）
+		var total int64
+		if st, err := obj.Stat(); err == nil {
+			total = st.Size
+		}
+		w = io.MultiWriter(f, newByteProgress(ctx, tr, total))
+	}
 	// limit+1 バイトまで読み、limit を超えて読めたら上限超過と判定する（EOF は正常終了扱い）
-	n, err := io.CopyN(f, obj, limit+1)
+	n, err := io.CopyN(w, obj, limit+1)
 	if err == io.EOF {
 		err = nil
 	}
@@ -454,6 +465,10 @@ func processStaticSiteJob(siteID string, ev event.ScanCompletionEvent) error {
 		return updateProcessingStatus(siteID, status, details)
 	}
 
+	// 進み具合（progress:static-site:<id>）は詳細 API が画面に返す。終わったら・失敗したら消す
+	tr := progress.NewTracker(queue.RedisClient, progress.KindStaticSite, siteID)
+	defer tr.Clear(ctx)
+
 	// 1. clean-files から ZIP を一時ファイルへダウンロードする（サイズ上限付き）
 	tmpZip, err := os.CreateTemp("", "static-site-*.zip")
 	if err != nil {
@@ -463,9 +478,10 @@ func processStaticSiteJob(siteID string, ev event.ScanCompletionEvent) error {
 	defer os.Remove(tempZipPath)
 	defer tmpZip.Close()
 
+	tr.Stage(ctx, stageDownloading, labelDownloading)
 	_ = updateProcessingStatus(siteID, "processing", "クリーンなファイルをダウンロード中...")
 
-	downloadedKey, err := downloadCleanFile(ctx, logPrefix, ev, tmpZip, maxSiteUploadBytes)
+	downloadedKey, err := downloadCleanFile(ctx, logPrefix, ev, tmpZip, maxSiteUploadBytes, tr)
 	if err == errLimitExceeded {
 		return fail("failed", fmt.Sprintf("ZIP file exceeds the maximum size of %d bytes", maxSiteUploadBytes))
 	}
@@ -476,7 +492,8 @@ func processStaticSiteJob(siteID string, ev event.ScanCompletionEvent) error {
 		return fail("failed", fmt.Sprintf("Failed to write temp file: %v", err))
 	}
 
-	// 2. ZIP を開く
+	// 2. ZIP を開く（展開は手順 6 の配置と一緒に行うので、ここでは % を出さない）
+	tr.Stage(ctx, stageExtracting, labelExtracting)
 	_ = updateProcessingStatus(siteID, "processing", "ZIPファイルを解凍中...")
 	zipReader, err := zip.OpenReader(tempZipPath)
 	if err != nil {
@@ -560,7 +577,10 @@ func processStaticSiteJob(siteID string, ev event.ScanCompletionEvent) error {
 
 	// 6. 各エントリを公開用 MinIO の "<siteID>/<relPath>" にアップロードする。
 	//    remaining は展開後合計の残り許容量。途中で失敗したらアップロード済みのファイルを削除する
+	tr.Stage(ctx, stagePlacing, labelPlacing)
 	_ = updateProcessingStatus(siteID, "processing", "ファイルをアップロード中...")
+	// 分母はヘッダーの申告サイズの合計（手順 3 で数えたもの。ディレクトリ以外のエントリはすべて entries にある）
+	placed := newByteProgress(ctx, tr, int64(declaredTotal))
 	remaining := siteMaxExtractedBytes
 	for _, e := range entries {
 		declared := int64(e.file.UncompressedSize64)
@@ -581,7 +601,7 @@ func processStaticSiteJob(siteID string, ev event.ScanCompletionEvent) error {
 		// 宣言サイズを信用せず、実際に読んだバイト数でも上限を強制する
 		lr := &limitedReader{r: rc, n: limit}
 		minioPath := path.Join(siteID, e.relPath)
-		_, err = minioClient.PutObject(ctx, minioBucket, minioPath, lr, declared, minio.PutObjectOptions{ContentType: contentTypeFor(e.relPath)})
+		_, err = minioClient.PutObject(ctx, minioBucket, minioPath, lr, declared, minio.PutObjectOptions{ContentType: contentTypeFor(e.relPath), Progress: placed})
 		rc.Close()
 		if err != nil {
 			removeSitePrefix(ctx, siteID)
@@ -595,6 +615,7 @@ func processStaticSiteJob(siteID string, ev event.ScanCompletionEvent) error {
 	}
 
 	// 7. DB ステータスを 'public' に更新（エントリポイントは常に "index.html"）
+	tr.Stage(ctx, stageFinalizing, labelFinalizing)
 	entryPointPath := "index.html"
 	res, err := db.Exec("UPDATE static_sites SET status = 'public', entry_point_path = $1, processing_details = NULL WHERE id = $2", entryPointPath, siteID)
 	if err != nil {
@@ -691,7 +712,7 @@ func processStaticSiteThumbnail(ctx context.Context, ev *event.ScanCompletionEve
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
 
-	downloadedKey, err := downloadCleanFile(ctx, logPrefix, *ev, tmp, maxImageUploadBytes)
+	downloadedKey, err := downloadCleanFile(ctx, logPrefix, *ev, tmp, maxImageUploadBytes, nil)
 	if err != nil {
 		logger.Errorf("%s Download thumbnail from SFSP failed: %v", logPrefix, err)
 		return clearThumbnailJob(siteID, jobID)
