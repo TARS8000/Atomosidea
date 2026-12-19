@@ -1,10 +1,11 @@
 import { ComponentProps, ReactNode, useEffect, useRef, useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
-import { Box, Card, CardContent, CardMedia, Chip, Stack, Typography } from '@mui/material';
+import { Box, Card, CardContent, CardMedia, Stack, Typography } from '@mui/material';
 import HubIcon from '@mui/icons-material/Hub';
 import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import WebIcon from '@mui/icons-material/Web';
 import { AuroraApp, appKindPath, auroraApi, formatDate } from '../api/aurora';
+import AuroraKindBadge from './AuroraKindBadge';
 
 /** 種類ごとの表示（チップの文字とアイコン）。 */
 export const APP_KIND_LABEL = { game: 'ゲーム', site: '静的サイト' } as const;
@@ -89,7 +90,7 @@ const Thumb = ({ app, fallback }: { app: AuroraApp; fallback: ReactNode }) => {
 
 /**
  * Aurora-Link でつながっている鯖のゲーム・静的サイト 1 件のカード（/aurora の一覧とトップページで使う）。
- * 「ほかの鯖」の印・種類・鯖の名前を出し、この鯖の投稿と見分けられるようにする。開くのはこの鯖の
+ * 右上の印（種類と「ほかの鯖」）と鯖の名前を出し、この鯖の投稿と見分けられるようにする。開くのはこの鯖の
  * /aurora/<node>/games/<id>・/aurora/<node>/sites/<id>（そこで注意書きと一緒に別のサイトの枠で動かす）。
  * peerName は表示する鯖の名前（呼ぶ側が peerDisplayNames で作る）。
  */
@@ -113,10 +114,6 @@ const AuroraAppCard = ({ app, peerName }: { app: AuroraApp; peerName: string }) 
       <Typography gutterBottom variant="h6" component="div" noWrap title={app.title}>
         {app.title}
       </Typography>
-      <Stack direction="row" spacing={0.5} useFlexGap flexWrap="wrap" sx={{ mb: 0.5 }}>
-        <Chip size="small" icon={<AppKindIcon kind={app.kind} />} label={APP_KIND_LABEL[app.kind]} />
-        <Chip size="small" color="secondary" variant="outlined" icon={<HubIcon />} label="ほかの鯖" />
-      </Stack>
       <Stack direction="row" alignItems="center" spacing={0.5} sx={{ minWidth: 0 }}>
         <HubIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
         <Typography variant="body2" color="text.secondary" noWrap>
@@ -129,23 +126,8 @@ const AuroraAppCard = ({ app, peerName }: { app: AuroraApp; peerName: string }) 
         </Typography>
       )}
     </CardContent>
-    {/* 右上に「ほかの鯖」の印を出す（トップページでこの鯖の投稿と見分けられるように） */}
-    <Box
-      sx={{
-        position: 'absolute',
-        top: 8,
-        right: 8,
-        backgroundColor: 'rgba(100, 100, 100, 0.7)',
-        borderRadius: 1,
-        p: '2px 4px',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-      }}
-      title={`Aurora-Link でつながっている鯖の${APP_KIND_LABEL[app.kind]}`}
-    >
-      <HubIcon sx={{ fontSize: 18, color: 'white' }} />
-    </Box>
+    {/* 右上に種類と「ほかの鯖」の印を出す（種類を混ぜた一覧でも、この鯖の投稿と見分けられるように） */}
+    <AuroraKindBadge kind={app.kind} />
   </Card>
 );
 

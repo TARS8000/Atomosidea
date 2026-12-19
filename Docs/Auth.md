@@ -196,7 +196,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 | `SESSION_MAX_DAYS` | `90` | ログインしてからの最長日数（使い続けていても切れる） |
 | `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_MINUTES` | `10` / `15` | ログイン（2 段目・今のパスワードの確認を含む）の失敗がこの回数続いたら、その分だけロック |
 
-`MFA_ENCRYPTION_KEY` は `secret-check` も見る。入れるなら 32 文字未満だと何も起動しない。`setup.bat` と README の `.env` を作るコマンドは、ほかの秘密値と同じくランダムな値を入れる。
+`MFA_ENCRYPTION_KEY` は `secret-check` も見る。入れるなら 32 文字未満だと何も起動しない。`setup.sh` / `setup.bat` は、ほかの秘密値と同じくランダムな値を入れる（空なら、既存の `.env` でも埋める）。
 
 ## 運用
 

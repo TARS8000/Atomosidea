@@ -101,7 +101,8 @@ const ImageCropperModal = ({ open, onClose, onSave, imageSrc, aspect }: ImageCro
     <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth>
       <DialogTitle>画像を調整</DialogTitle>
       <DialogContent>
-        <Box sx={{ display: 'flex', justifyContent: 'center', my: 2, maxHeight: '60vh' }}>
+        <Box sx={{ display: 'flex', justifyContent: 'center', my: 2, maxHeight: '60vh', maxWidth: '100%', '& img': { maxWidth: '100%' } }}>
+
           <ReactCrop
             crop={crop}
             onChange={(_, percentCrop) => setCrop(percentCrop)}
@@ -120,26 +121,30 @@ const ImageCropperModal = ({ open, onClose, onSave, imageSrc, aspect }: ImageCro
           </ReactCrop>
         </Box>
 
-        {/* プレビューの拡大率・回転角度を調整するスライダー */}
-        <Box sx={{ display: 'flex', gap: 4, alignItems: 'center', mt: 2 }}>
-          <Typography sx={{ minWidth: '50px' }}>拡大:</Typography>
-          <Slider
-            value={scale}
-            min={0.5}
-            max={4}
-            step={0.1}
-            aria-labelledby="scale-slider"
-            onChange={(_, newValue) => setScale(newValue as number)}
-          />
-          <Typography sx={{ minWidth: '50px' }}>回転:</Typography>
-          <Slider
-            value={rotate}
-            min={-180}
-            max={180}
-            step={1}
-            aria-labelledby="rotate-slider"
-            onChange={(_, newValue) => setRotate(newValue as number)}
-          />
+        {/* プレビューの拡大率・回転角度を調整するスライダー（スマホでは縦に 2 段で並べる） */}
+        <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, gap: { xs: 1, sm: 4 }, mt: 2 }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, flex: 1 }}>
+            <Typography sx={{ minWidth: '50px' }}>拡大:</Typography>
+            <Slider
+              value={scale}
+              min={0.5}
+              max={4}
+              step={0.1}
+              aria-labelledby="scale-slider"
+              onChange={(_, newValue) => setScale(newValue as number)}
+            />
+          </Box>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, flex: 1 }}>
+            <Typography sx={{ minWidth: '50px' }}>回転:</Typography>
+            <Slider
+              value={rotate}
+              min={-180}
+              max={180}
+              step={1}
+              aria-labelledby="rotate-slider"
+              onChange={(_, newValue) => setRotate(newValue as number)}
+            />
+          </Box>
         </Box>
       </DialogContent>
       <DialogActions>
