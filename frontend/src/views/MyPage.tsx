@@ -11,6 +11,7 @@ import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import CopyIcon from '@mui/icons-material/ContentCopy';
+import LinkIcon from '@mui/icons-material/Link';
 
 // マイページに表示するコンテンツ 1 件（/api/my/* の結果に種別を付けたもの）。
 interface Content {
@@ -25,6 +26,8 @@ interface Content {
   description?: string;
   status?: string;
   entry_point_path?: string;
+  /** リンク限定（共有リンクを知っている人だけが見られる）か。共有リンクは詳細ページで扱う */
+  is_private?: boolean;
 }
 
 // /api/profile/:id から取得するプロフィール。
@@ -199,6 +202,12 @@ const MyPage = () => {
                   <Typography variant="body2" color="text.secondary">{content.uploader_name}</Typography>
                 </Box>
               </CardContent>
+              {content.is_private && (
+                <Box title="リンク限定" sx={{ position: 'absolute', top: 8, left: 8, backgroundColor: 'rgba(100, 100, 100, 0.7)', borderRadius: 1, p: '2px 6px', display: 'flex', alignItems: 'center', gap: 0.5, color: 'white' }}>
+                  <LinkIcon sx={{ fontSize: 16 }} />
+                  <Typography variant="caption" sx={{ color: 'white' }}>リンク限定</Typography>
+                </Box>
+              )}
               <Box sx={{ position: 'absolute', top: 8, right: 8, backgroundColor: 'rgba(100, 100, 100, 0.7)', borderRadius: 1, p: '2px 4px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                 {content.type === 'video' ? <VideocamIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'game' ? <SportsEsportsIcon sx={{ fontSize: 18, color: 'white' }} /> : <PublicIcon sx={{ fontSize: 18, color: 'white' }} />}
               </Box>

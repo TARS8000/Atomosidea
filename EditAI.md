@@ -327,6 +327,7 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `thumbnail_sfsp_job_id` | UUID | サムネイル差し替えのスキャンジョブ |
 | `processing_details` | TEXT | 失敗理由など |
 | `team_id` | VARCHAR(24) | チームトークン。NULL なら全体公開、値があればそのチーム限定 |
+| `share_token` | VARCHAR(64) | プライベートリンクのトークン（[8.7.1](#871-プライベートリンクリンク限定)）。NULL なら通常、値があればリンク限定 |
 | `created_at` / `updated_at` | TIMESTAMPTZ | 作成・更新日時 |
 
 **games**
@@ -340,6 +341,7 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `sfsp_job_id` / `thumbnail_sfsp_job_id` | UUID | |
 | `processing_details` | TEXT | |
 | `team_id` | VARCHAR(24) | |
+| `share_token` | VARCHAR(64) | videos と同じ |
 | `game_url` | VARCHAR(255) | `http://<id>.<STATIC_SITE_DOMAIN>:<port>/index.html` |
 | `thumbnail_url` | VARCHAR(255) | `/games/thumbnails/<id>` |
 | `scale` | REAL（既定 1.0） | 表示倍率（ユーザー調整） |
@@ -358,6 +360,7 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `sfsp_job_id` / `thumbnail_sfsp_job_id` | UUID | |
 | `processing_details` | TEXT | |
 | `team_id` | VARCHAR(24) | |
+| `share_token` | VARCHAR(64) | videos と同じ |
 | `minio_path` | VARCHAR(255) NOT NULL | `static-sites` バケット内のプレフィックス |
 | `entry_point_path` | VARCHAR(255)（既定 `index.html`） | エントリーポイント |
 | `thumbnail_url` | VARCHAR(255) | `/static-sites/thumbnails/<ランダム>.<拡張子>` |
@@ -577,6 +580,18 @@ SFSP（`backend/security/sfsp/`）も shared を使う（`go.mod` に `replace g
   - game-upload-api と static-site-upload-api は同じ実装: トークンを `^[A-Za-z0-9]{1,24}$` で検証してから問い合わせ（形式が違えば権限なし）、検証できた JWT だけを転送し、team-service に届かない・想定外の応答のときは拒否する（fail closed。一覧・詳細は 502、投稿は権限なし扱い）。team-service が 404 を返したら権限なし。
 - 退出・削除: 自分自身はいつでも退出できる（最後の owner は 409 `code: last_owner`）。他人を削除できるのは admin 以上で、相手のロールが自分より弱いときだけ。
 
+### 8.7.1. プライベートリンク（リンク限定）
+
+- 自分が選んだ作品だけを、リンクを知っている人に見せる仕組み。共通部品は `backend/shared/sharelink`（トークンの生成・一定時間の比較・列を足す SQL）。
+- `videos` / `games` / `static_sites` の `share_token`（VARCHAR(64)）が NULL なら通常（全体公開かチーム限定）。値（base64url 32 文字・192 ビット）があればリンク限定。
+- 一覧（全体・`?team=`・`?q=`。Aurora-Link のほかの鯖への公開もこの一覧を使う）は `share_token IS NULL` だけを返す。
+- 詳細 `GET /api/<種類>/:id` は、投稿者・管理者以外には `public` かつ `?share=` が `share_token` と一致するときだけ返す（違えば 404）。一致すればチームの `can_view` は見ない（投稿者が渡したリンクを優先）。応答の `is_private` は全員に、`share_token` は投稿者本人にだけ返す（管理者にも返さない）。
+- 投稿時はフォームに `visibility=private` を入れるとリンク限定で作る。あとから `PUT /api/<種類>/:id/share`（本文 `{"private": bool, "regenerate": bool}`、投稿者本人だけ。ほかは 404）で入り切り・作り直しができる。解除するとトークンを消すので、もう一度リンク限定にすると別のリンクになる。
+- 列は init.sql のほか、video-upload-api・video-worker・game-upload-api・static-site-upload-api・mypage-worker が起動時に `ADD COLUMN IF NOT EXISTS` で足す（失敗はログだけ）。
+- 画面: 投稿画面の公開範囲に「リンク限定」、詳細ページの投稿者本人にだけ「プライベートリンク」の枠（入り切り・コピー・作り直し）、マイページのカードに「リンク限定」の印。共有リンクは `/<videos|games|static-sites>/<ID>?share=<トークン>`。
+- OGP は匿名・`?share=` なしで詳細を読むので、リンク限定の作品は出さない（サイト全体の既定のまま）。
+- ⚠️ 守れるのは詳細 API まで。動画の HLS・ゲームと静的サイトのサブドメイン・サムネイルは Nginx が MinIO から直接配信していて、作品 ID を知っていれば取れる（チーム限定と同じ。[15.4](#154-残っている問題2026-10-26-の対応後に判明)）。リンクを作り直しても、すでに作品 ID を知っている人は止められない。
+
 ### 8.8. アカウント削除
 
 `DELETE /api/auth/me` → ローカルアカウントは物理削除、Google アカウントは `deleted_data` として扱い、app-db の投稿・MinIO（`user-profiles` / `games` / `static-sites` / `videos` の `<id>/` と `thumbnails/<id>`）を削除する。さらに `X-Internal-Key` 付きで次を呼ぶ。
@@ -662,8 +677,9 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 | DELETE | `/delete/:id` | video-upload-api（Nginx が `/api/videos/:id` に書き換え） | 投稿者 | 動画と HLS・サムネイルを削除 |
 | DELETE | `/:id/thumbnail` | video-upload-api（Nginx の専用 location で振り分け） | 投稿者 | サムネイルを MinIO から削除し `thumbnail_path` を NULL に |
 | GET | （ベースパス） | video-worker | — | 一覧（`?q=`、`?team=`）。`status='public'` のみ。`?team=` が無ければ `team_id IS NULL`、あれば `can_view` が必要（無ければ 403） |
-| GET | `/:id` | video-worker | 任意 | 詳細。投稿者・管理者以外は `public` かつ（`team_id` があれば `can_view`）のときだけ。見せられなければ 404 |
+| GET | `/:id` | video-worker | 任意 | 詳細。投稿者・管理者以外は `public` かつ（リンク限定なら `?share=` が一致、そうでなく `team_id` があれば `can_view`）のときだけ。見せられなければ 404 |
 | PUT | `/:id` | video-worker | 投稿者 | multipart `title`, `description`, 任意で `thumbnail` |
+| PUT | `/:id/share` | video-worker | 投稿者本人のみ（ほかは 404） | `{"private","regenerate"}`。リンク限定の入り切り・作り直し（[8.7.1](#871-プライベートリンクリンク限定)） |
 | GET | `/:id/stream/<path>` | Nginx → MinIO | — | HLS |
 
 ### 9.4. ゲーム — `/api/games`（game-upload-api）
@@ -675,6 +691,7 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 | GET | `/:id` | 任意 | 詳細。投稿者・管理者以外は `public` のみ（それ以外 404）、`team_id` があれば `can_view`（無ければ 403、team-service 不達は 502）。投稿者・管理者にだけ `thumbnail_sfsp_job_id` と `processing_details`（game-worker が書く進捗・失敗理由）を返す。応答に `uploader_name` は無い |
 | PUT | `/:id` | 投稿者本人のみ（管理者でも 403） | multipart `title`, `description`, `thumbnail` |
 | PUT | `/adjust/:id` | 投稿者本人のみ | `{"scale","offset_x","offset_y"}` |
+| PUT | `/:id/share` | 投稿者本人のみ（ほかは 404） | `{"private","regenerate"}`。リンク限定の入り切り・作り直し。リンク限定のゲームの詳細は `?share=` が一致しなければ 404 |
 | DELETE | `/:id` | 投稿者 | ゲームと MinIO のファイルを削除（管理者も可） |
 | DELETE | `/:id/thumbnail` | 投稿者本人のみ | サムネイル削除 |
 
@@ -686,6 +703,7 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 | GET | （ベースパス） | — | 一覧（`?q=`、`?team=`。public かつ `team_id IS NULL`、`?team=` は `can_view` が必要（無ければ 403、team-service 不達は 502）） |
 | GET | `/:id` | 任意 | 詳細。投稿者・管理者以外は `public` かつ（`team_id` があれば `can_view`）のときだけ、それ以外 404。team-service 不達は 502 |
 | PUT | `/:id` | 投稿者 | タイトル・説明 |
+| PUT | `/:id/share` | 投稿者本人のみ（ほかは 404） | `{"private","regenerate"}`。リンク限定の入り切り・作り直し。リンク限定のサイトの詳細は `?share=` が一致しなければ 404 |
 | DELETE | `/:id` | 投稿者 | サイトと MinIO のファイルを削除 |
 | DELETE | `/:id/thumbnail` | 投稿者 | サムネイル削除 |
 

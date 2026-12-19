@@ -26,6 +26,8 @@ import VolumeOffIcon from '@mui/icons-material/VolumeOff';
 import FullscreenIcon from '@mui/icons-material/Fullscreen';
 import FullscreenExitIcon from '@mui/icons-material/FullscreenExit';
 import Hls from 'hls.js';
+import ShareLinkPanel from '../components/ShareLinkPanel';
+import { detailApiUrl, shareTokenFromSearch } from '../api/shareLink';
 
 // --- 独自プレイヤーコントロール用のスタイル付きコンポーネント ---
 // 動画の下端に重ねて表示する半透明のコントロールバー。opacity で表示/非表示を切り替える。
@@ -60,6 +62,10 @@ interface Video {
   status: string;
   /** 処理中の進捗説明や失敗理由 */
   processing_details: string | null;
+  /** リンク限定（共有リンクを知っている人だけが見られる）か */
+  is_private?: boolean;
+  /** 共有リンクのトークン（投稿者本人にだけ返る） */
+  share_token?: string;
 }
 
 /** GET /api/profile/:id が返す投稿者情報（この画面では名前だけを使う）。 */
@@ -88,6 +94,8 @@ const VideoDetailPage = () => {
   const location = useLocation();
   // 遷移元が router の state で渡した初期ステータス（無ければ 'unknown'）
   const initialStatus = (location.state as { initialStatus?: string })?.initialStatus || 'unknown';
+  // 共有リンク（?share=）で開かれたときのトークン。詳細 API にそのまま渡す
+  const shareToken = shareTokenFromSearch(location.search);
 
   const [video, setVideo] = useState<Video | null>(null);
   const [uploader, setUploader] = useState<Uploader | null>(null);
@@ -135,7 +143,7 @@ const VideoDetailPage = () => {
     const fetchDetails = async () => {
       try {
         // 1. 動画情報を取得する
-        const videoApiUrl = `/api/videos/${id}`;
+        const videoApiUrl = detailApiUrl('videos', id, shareToken);
         const videoRes = await axios.get(videoApiUrl);
 
         setVideo(videoRes.data);
@@ -372,6 +380,8 @@ const VideoDetailPage = () => {
 
   // 投稿者本人または管理者なら編集・削除ボタンを出す（表示制御のみ。実際の権限判定はバックエンドで行う）
   const canEdit = user && (String(user.userID) === String(video.uploader_id) || user.isAdmin);
+  // 共有リンクの設定は投稿者本人だけ
+  const isOwner = Boolean(user && String(user.userID).toLowerCase() === String(video.uploader_id).toLowerCase());
 
   return (
       <Container>
@@ -462,6 +472,14 @@ const VideoDetailPage = () => {
         <Typography variant="body1" sx={{ mt: 2, whiteSpace: 'pre-wrap' }}>
           {video.description}
         </Typography>
+        {isOwner && (
+            <ShareLinkPanel
+                key={video.id}
+                kind="videos"
+                id={video.id}
+                initial={{ is_private: Boolean(video.is_private), share_token: video.share_token }}
+            />
+        )}
       </Container>
   );
 };
