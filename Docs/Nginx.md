@@ -10,6 +10,7 @@
 - [Server Block の構成](#server-block-の構成)
 - [API ルーティング](#api-ルーティング)
 - [HLS 動画配信](#hls-動画配信)
+- [音楽の配信](#音楽の配信)
 - [ストレージへのプロキシ](#ストレージへのプロキシ)
 - [サブドメインによるゲーム・static-site 配信](#サブドメインによるゲーム・static-site-配信)
 - [セキュリティとパフォーマンスの設定](#セキュリティとパフォーマンスの設定)
@@ -25,7 +26,7 @@ Nginxは`frontend`コンテナ内に組み込まれ、すべてのHTTPリクエ�
 - **画面の中継:** `/` などのAPI以外のパスは、画面の Next.js（`frontend-web:3000`、[Frontend.md](Frontend.md)）へ中継します。GET/HEAD だけを通し（Server Actions は使わない）、`Next-Action` ヘッダーは 404、`x-middleware-subrequest` と Next.js の移動用のヘッダー（`RSC` など）は消して渡します。HTML の `Cache-Control` は `no-cache` に替えます（Next.js の `no-store` のままだと戻るボタンの bfcache に入らない）。Next.js が 400・500 を返したときと `//` を 308 でまとめるときは、トップの文書を返します（旧 SPA の `try_files` と同じ）。`/_next/static/`（ハッシュ付きの JS・CSS）は nginx でキャッシュします。詳しくは [Frontend.md](Frontend.md) の「仕組み」「守り」。
 - **動的コンテンツの振り分け:** `/api/...` へのリクエストを、パスに応じて適切なバックエンドサービスにプロキシします。
 
-また、MinIOストレージに保存された動画（HLS）、サムネイル、プロフィール画像も直接配信します。ゲームと静的サイトの本体は、アプリとは別オリジンのサブドメイン用 Server Block から配信します（メインオリジンでは配信しません）。
+また、MinIOストレージに保存された動画・音楽（HLS）、サムネイル、音楽のジャケット画像、プロフィール画像も直接配信します。ゲームと静的サイトの本体は、アプリとは別オリジンのサブドメイン用 Server Block から配信します（メインオリジンでは配信しません）。
 
 ---
 
@@ -39,7 +40,7 @@ NginxはDocker Composeにより`frontend`サービスとして定義され、`ht
 | 公開ポート | `3001:80`（ホスト3001 → コンテナ80） |
 | ベースイメージ | `nginx:stable-alpine` |
 | 設定ファイル | `./frontend/nginx.conf` を `/etc/nginx/nginx.conf` に読み込み（読み取り専用） |
-| 依存サービス | `auth-service`・`video-upload-api`・`video-worker`・`game-upload-api`・`mypage-service`・`profile-service`・`static-site-upload-api`（`depends_on` で起動順序を制御。`team-service` と `minio` は含まれません） |
+| 依存サービス | `auth-service`・`video-upload-api`・`video-worker`・`music-api`・`game-upload-api`・`mypage-service`・`profile-service`・`static-site-upload-api`・`team-service`・`minio`（healthy）・`frontend-web`（`depends_on` で起動順序を制御。upstream のホスト名は起動時に解決するので、コンテナが無いと `host not found in upstream` で落ちる） |
 
 ### ビルドフロー（`frontend/Dockerfile`）
 
@@ -70,6 +71,7 @@ Nginxは`upstream`で各サービスの内部ホスト名とポートを定義�
 | `static_site_upload_api` | `static-site-upload-api:8085` | static-siteアップロードAPI |
 | `video_upload_service` | `video-upload-api:8080` | 動画アップロード |
 | `video_worker_service` | `video-worker:8081` | 動画配信・メタデータ |
+| `music_api` | `music-api:8086` | 音楽のアップロード・変換・一覧・詳細・更新・削除（[Music.md](Music.md)） |
 
 ### MinIO ストレージ
 
@@ -81,10 +83,11 @@ Atomosideaは**1つのMinIOインスタンス**（`minio:9000`）を持ち、Ngi
 | `profile_storage` | `minio:9000` | アイコン・背景画像（`user-profiles`バケット） |
 | `static_site_storage` | `minio:9000` | 静的サイトのファイル（`static-sites`バケット） |
 | `video_storage` | `minio:9000` | 動画・サムネイル（`videos`バケット） |
+| `music_storage` | `minio:9000` | 音声のHLS・ジャケット画像（`music`バケット） |
 
 すべてのMinIOストレージは内部ポート`9000`で統一されています。
 
-MinIO へ転送する location（サブドメイン配信の `location /`・`@fallback_static_site`、HLS、各サムネイル、プロフィール画像）には `limit_except GET HEAD { deny all; }` を入れ、外からの PUT・POST・DELETE などは 403 にしています。正規のアップロードは各 upload-api が MinIO SDK で直接書き込むので、nginx 経由で MinIO に書き込む経路はありません（MinIO の脆弱性 CVE-2025-62506 などを外から突かれないようにするため）。
+MinIO へ転送する location（サブドメイン配信の `location /`・`@fallback_static_site`、HLS（動画・音楽）、各サムネイル、音楽のジャケット画像、プロフィール画像）には `limit_except GET HEAD { deny all; }` を入れ、外からの PUT・POST・DELETE などは 403 にしています。正規のアップロードは各 upload-api が MinIO SDK で直接書き込むので、nginx 経由で MinIO に書き込む経路はありません（MinIO の脆弱性 CVE-2025-62506 などを外から突かれないようにするため）。
 
 > **補足:** サムネイルは専用バケットではなく、動画サムネイルが`videos`バケット内の`thumbnails/<id>`キー、static-siteサムネイルが`static-sites`バケット内の`thumbnails/<id>`キーに格納されます。独立した`thumbnails`バケットは存在しません（ゲームのサムネイルも`games`バケットの`thumbnails/`以下です）。
 
@@ -106,7 +109,7 @@ MinIO へ転送する location（サブドメイン配信の `location /`・`@fa
 
 - **listen:** `80 default_server`
 - **server_name:** `localhost 127.0.0.1`
-- **役割:** メインのReactアプリ配信と、すべての`/api/...`ルーティング、MinIOからのサムネイル・プロフィール画像・HLSの配信を担当します。
+- **役割:** メインのReactアプリ配信と、すべての`/api/...`ルーティング、MinIOからのサムネイル・プロフィール画像・HLS（動画・音楽）・音楽のジャケット画像の配信を担当します。
 
 ---
 
@@ -132,6 +135,10 @@ MinIO へ転送する location（サブドメイン配信の `location /`・`@fa
 | `~ '^/api/videos/([a-z0-9]{10})/stream/playlist\.m3u8$'` | `video_storage` | HLS のマスタープレイリスト。下と同じだが、キャッシュは nginx 5 秒・ブラウザ `no-cache`（あとから画質を足して差し替えるため） |
 | `~ '^/api/videos/([a-z0-9]{10})/stream/(.*)$'` | `video_storage` | HLS配信（`/videos/$1/$2` のオブジェクトキーへ rewrite） |
 | `/api/videos` | `video_worker_service` | 動画リスト・詳細・メタデータ更新（上の正規表現に当たらなかった残り全部） |
+| `~ ^/api/music/upload/chunks(/\|$)` | `music_api` | 音楽の分割アップロード。動画の分割アップロードと同じ（`client_max_body_size 51m`、`req_chunk`） |
+| `/api/music/upload` | `music_api` | 音楽のアップロード。動画のアップロードと同じ制限で、`client_max_body_size 550m`、`proxy_request_buffering off`、タイムアウト300秒 |
+| `~ '^/api/music/([a-z0-9]{10})/((?:stream\|cover)/.+)$'` | `music_storage` | 音声のHLSとジャケット画像（`/music/$1/$2` のオブジェクトキーへ rewrite。下の「音楽の配信」） |
+| `/api/music` | `music_api` | 音楽リスト・詳細・更新・削除・ジャケット画像の削除（上に当たらなかった残り全部。API が music-api 1つなので動画のような振り分けは無い） |
 
 `/api/profile/internal/` と、`/api/` 配下の任意の階層にある `/internal` は、バックエンドの内部API（`/internal/...`、`X-Internal-Key` で保護）を外部に晒さないよう、Nginxが 404 を返します。正規表現のlocationはプレフィックスのlocation（`/api/profile` など）より優先されるため、後者のプロキシが内部APIを受けてしまわないよう、`/api/profile/internal/` は `^~` を付けて正規表現より前に確定させています。
 
@@ -156,6 +163,19 @@ proxy_set_header X-Forwarded-Proto $scheme;
   マスタープレイリスト（`:id/playlist.m3u8`）だけは別の location で、nginx は 5 秒だけ覚え、ブラウザには `Cache-Control: no-cache` を返します。動画は先に 360p だけで公開し、あとで高い画質を足してマスタープレイリストを差し替えるためです。
 - **ヘッダー:** `Access-Control-Allow-Origin: *` に加え、ユーザーがアップロードしたオブジェクトをメインオリジンで配信するため、`Content-Security-Policy: sandbox`（`default-src 'none'` 等）と `X-Content-Type-Options: nosniff` を付与します。
 - フロントエンドは`hls.js`を使用して再生します。
+
+---
+
+## 音楽の配信
+
+音楽も動画と同じく、`music-api` を通さず Nginx が MinIO の `music` バケットから直接配信します（[Music.md](Music.md) の9章）。
+
+- **エンドポイント:** `/api/music/:id/stream/:path`（HLS）、`/api/music/:id/cover/<16桁の16進>.jpg`（ジャケット画像）
+- **処理:** `rewrite ... /music/$1/$2 break;` で MinIO のパス `/music/:id/stream/...`・`/music/:id/cover/...`（バケット `music`）へ変換し、`music_storage` へプロキシします。`limit_except GET HEAD { deny all; }`。
+- **キャッシュ:** nginx のキャッシュ（キー `"m|$uri"`、200 は10分）に加えて `Cache-Control: public, max-age=3600`。ジャケット画像は差し替えのたびに名前が変わるので、動画のサムネイルと違い長く覚えてよい。
+- **ヘッダー:** 動画のHLSと同じ `Content-Security-Policy: sandbox`・`X-Content-Type-Options: nosniff`・`Access-Control-Allow-Origin: *`。
+- `DELETE /api/music/:id/cover`（後ろに `/` が無い）はこの location に当たらず、`/api/music` で `music-api` に届きます。
+- OGP 用の口（`listen 8081`。[Frontend.md](Frontend.md) の「OGP」）にも `~ '^/api/music/[a-z0-9]{10}$'`（GET・HEAD だけ、Authorization と Cookie を消す）を足しています。
 
 ---
 
@@ -207,11 +227,11 @@ add_header Permissions-Policy "camera=(self), microphone=(self), geolocation=(),
 メインBlockでは、セキュリティとパフォーマンスの設定を行っています。
 
 - **Content-Security-Policy (CSP):** スクリプト・スタイル・メディア・フレームなどの送信元を限定し、XSSなどの攻撃を緩和します。スクリプトは自オリジンのみ（`'self' 'unsafe-inline' 'unsafe-eval'`。以前あった外部CDN `https://cdn.jsdelivr.net` は削除）、`connect-src` は `'self'` と `http://localhost(:3001)`（以前あった `ws://localhost` は削除）で、ゲーム・static-siteのサブドメインをiframeで埋め込めるよう `frame-src` に `http://*.localhost` を許可しています。`worker-src` が無いため `default-src 'self'` が適用され、hls.js の blob: Worker は起動できません（hls.js はメインスレッドで処理するので再生は可能。`EditAI.md` 15.4）。
-- **client_max_body_size:** メインBlockの既定は `12m`（画像10 MiB＋multipartのオーバーヘッド）です。大きなファイルを受け付けるアップロードAPIだけ、専用のlocationで引き上げています（`/api/videos/upload` と `/api/games/upload` は `1100m`、`/api/static-sites/upload` は `550m`。いずれも `proxy_request_buffering off`）。正確な上限はバックエンドが `MAX_*_UPLOAD_BYTES` で検査し、超過すると 413 を返します。
+- **client_max_body_size:** メインBlockの既定は `12m`（画像10 MiB＋multipartのオーバーヘッド）です。大きなファイルを受け付けるアップロードAPIだけ、専用のlocationで引き上げています（`/api/videos/upload` と `/api/games/upload` は `1100m`、`/api/static-sites/upload` と `/api/music/upload` は `550m`。いずれも `proxy_request_buffering off`）。正確な上限はバックエンドが `MAX_*_UPLOAD_BYTES` で検査し、超過すると 413 を返します。
 - **パフォーマンス:** `sendfile`、`tcp_nopush`、`tcp_nodelay`、`keepalive_timeout` などで静的ファイル配信を高速化しています。
-- **タイムアウト:** 動画・ゲーム・static-siteのアップロードなど時間がかかる処理に対し、アップロード用のlocationで `proxy_read_timeout`・`proxy_send_timeout` を300秒に設定しています（`/api/videos/upload` のみ `proxy_connect_timeout` も300秒）。それ以外のlocationはNginxの既定値です。
+- **タイムアウト:** 動画・ゲーム・static-site・音楽のアップロードなど時間がかかる処理に対し、アップロード用のlocationで `proxy_read_timeout`・`proxy_send_timeout` を300秒に設定しています（`/api/videos/upload` と `/api/music/upload` は `proxy_connect_timeout` も300秒）。それ以外のlocationはNginxの既定値です。
 - **内部APIの遮断:** `/api/profile/internal/` と `/api/*/internal` は 404 を返し、サービス間の内部APIを外部に出しません。
-- **ユーザーがアップロードしたファイル:** サムネイル・プロフィール画像・HLSのlocationには、`Content-Security-Policy: sandbox` と `X-Content-Type-Options: nosniff` を付けます。locationの中で `add_header` を1つでも書くと、serverレベルの `add_header`（メインのCSP）は**継承されません**。ヘッダーを追加するときは、必要なものをすべてそのlocationに書いてください。
+- **ユーザーがアップロードしたファイル:** サムネイル・プロフィール画像・HLS（動画・音楽）・音楽のジャケット画像のlocationには、`Content-Security-Policy: sandbox` と `X-Content-Type-Options: nosniff` を付けます。locationの中で `add_header` を1つでも書くと、serverレベルの `add_header`（メインのCSP）は**継承されません**。ヘッダーを追加するときは、必要なものをすべてそのlocationに書いてください。
 
 ---
 
@@ -238,7 +258,7 @@ location /api/auth/ {
 - **理由:** 末尾のスラッシュを付けない場合、NginxはリクエストURIをそのままバックエンドへ渡します（例: `GET /api/auth/me` → `http://auth_service/api/auth/me`）。
 - これにより、各バックエンド（Go/Gin）は自身の担当パスプレフィックス（`/api/auth` 等）を含めてルーティングを定義でき、コードの可読性が向上します。
 - 末尾にスラッシュを付けると、`location`でマッチした部分が削られて `/me` だけが送られるため、バックエンドのルーティングが複雑化します。**現在の設計はこの規約に依存しているため、変更は禁止です。**
-- 動画の削除（`/api/videos/delete/:id`）とHLS配信は、`rewrite ... break` で書き換えたURIがバックエンドへ渡ります。
+- 動画の削除（`/api/videos/delete/:id`）とHLS配信（動画・音楽）・音楽のジャケット画像の配信は、`rewrite ... break` で書き換えたURIがバックエンドへ渡ります。
 
 ### 7.2. ヘッダー転送の義務化
 
@@ -287,7 +307,7 @@ location ~ ^/api/videos/delete/(?<video_id>[a-zA-Z0-9]+)$ {
 - **動画・ゲームが処理されない:** スキャンプロセスやFFmpegの実行エラーをログで確認してください。Redisへの接続も確認します。
 - **設定を変更した場合:** `nginx.conf` だけを変えたなら、構文を確認（`nginx -t`）したうえで `docker compose restart frontend` で反映します。`update.bat` は `git pull`、全コンテナの停止、キャッシュを使わない再ビルド、起動までを行う完全な再構築です。
 - **`/internal` を含むAPIが 404 になる:** 仕様です。サービス間の内部APIは Nginx から転送しません。
-- **アップロードが 413 になる:** Nginxの `client_max_body_size`（既定 12m、アップロード用locationは 1100m / 550m）か、バックエンドの `MAX_*_UPLOAD_BYTES` の上限を超えています。
+- **アップロードが 413 になる:** Nginxの `client_max_body_size`（既定 12m、アップロード用locationは 1100m / 550m、分割アップロードの各部分は 51m）か、バックエンドの `MAX_*_UPLOAD_BYTES` の上限を超えています。
 
 ---
 

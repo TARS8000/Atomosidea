@@ -18,6 +18,16 @@ if not exist ".env" (
     goto :eof
 )
 
+rem Secrets added by the music feature (Docs/Music.md, section 3). Without them secret-check fails and,
+rem because Step 2 stops everything first, the whole site would stay down. Check before stopping anything.
+for %%K in (MUSIC_MINIO_ACCESS_KEY_ID MUSIC_MINIO_SECRET_ACCESS_KEY SFSP_MUSIC_WORKER_ACCESS_KEY SFSP_MUSIC_WORKER_SECRET_KEY) do (
+    findstr /r /c:"^%%K=." .env >nul || (
+        echo [ERROR] %%K is not set in .env. Add it first ^(see README: new secrets^). Nothing was stopped.
+        pause
+        goto :eof
+    )
+)
+
 echo Step 1: Pulling latest changes from Git...
 git pull || echo [WARN] git pull failed (uncommitted local changes present?). Continuing with current working tree - rebuild will use the local code.
 echo.

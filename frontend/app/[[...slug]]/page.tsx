@@ -11,11 +11,12 @@ import { workPageMetadata, type WorkKind } from '../../src/next/ogpFetch';
  * HTTP の状態は旧 SPA（nginx の try_files で何でも index.html）と同じく、どの URL も 200。
  */
 
-/** 作品のページ（旧 App.tsx の /videos/:id・/games/:id・/static-sites/:id）だけ OGP を作品のものにする。 */
+/** 作品のページ（App.tsx の /videos/:id・/games/:id・/static-sites/:id・/music/:id）だけ OGP を作品のものにする。 */
 const WORK_PAGES: Record<string, WorkKind> = {
   videos: 'video',
   games: 'game',
   'static-sites': 'staticSite',
+  music: 'music',
 };
 
 export async function generateMetadata({ params }: { params: Promise<{ slug?: string[] }> }): Promise<Metadata> {

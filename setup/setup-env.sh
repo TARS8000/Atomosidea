@@ -223,5 +223,7 @@ fi
 
 # 動画の変換の作業ディレクトリ（video-upload-api / video-worker が /storage にマウントする）
 mkdir -p backend/video-service/upload_workdir/videos backend/video-service/upload_workdir/thumbnails
+# 音楽の変換の作業ディレクトリ（music-api が /storage にマウントする。UPLOAD_DIR=/storage/music）
+mkdir -p backend/music-service/upload_workdir/music
 
 [ -z "$samples" ] || exit 3

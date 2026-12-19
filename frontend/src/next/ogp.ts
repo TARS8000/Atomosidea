@@ -50,22 +50,25 @@ export const cleanOgpText = (raw: string, max: number): string => {
   return `${chars.slice(0, max - 1).join('').trimEnd()}…`;
 };
 
+/** 作品ページの og:type（動画は video.other、音楽は music.song、ゲーム・静的サイトは website）。 */
+export type WorkOgType = 'website' | 'video.other' | 'music.song';
+
 const OGP_TITLE_MAX = 100;
 const OGP_DESCRIPTION_MAX = 200;
 
 /**
- * 作品ページ（動画・ゲーム・静的サイト）の OGP。<title> はサイト全体の既定（'Atmosidea'）のまま変えず、
+ * 作品ページ（動画・ゲーム・静的サイト・音楽）の OGP。<title> はサイト全体の既定（'Atmosidea'）のまま変えず、
  * og:title・twitter:title だけを作品名にする。
  * og:url・og:image は APP_URL があるときだけ絶対 URL で出す（無ければ出さない）。
  * @param path ページのパス（例 /videos/<ID>。ID は形を確かめたもの）
- * @param thumbnailPath サムネイルのパス（/videos/thumbnails/... など。形を確かめたもの。無ければ null）
+ * @param thumbnailPath サムネイルのパス（/videos/thumbnails/...・/api/music/<ID>/cover/... など。形を確かめたもの。無ければ null）
  */
 export const workMetadata = (work: {
   title: string;
   description: string;
   thumbnailPath: string | null;
   path: string;
-  ogType: 'website' | 'video.other';
+  ogType: WorkOgType;
 }): Metadata => {
   const base = appUrl();
   const title = cleanOgpText(work.title, OGP_TITLE_MAX) || SITE_NAME;

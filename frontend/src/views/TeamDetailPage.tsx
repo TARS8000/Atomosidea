@@ -37,6 +37,7 @@ import SearchIcon from '@mui/icons-material/Search';
 import VideoIcon from '@mui/icons-material/PlayArrow';
 import GamesIcon from '@mui/icons-material/SportsEsports';
 import WebIcon from '@mui/icons-material/Web';
+import MusicNoteIcon from '@mui/icons-material/MusicNote';
 import LockIcon from '@mui/icons-material/Lock';
 import PublicIcon from '@mui/icons-material/Public';
 import PersonIcon from '@mui/icons-material/Person';
@@ -80,11 +81,12 @@ const TABS: { key: string; label: string }[] = [
   { key: 'videos', label: '動画' },
   { key: 'games', label: 'ゲーム' },
   { key: 'sites', label: 'サイト' },
+  { key: 'music', label: '音楽' },
   { key: 'members', label: 'メンバー' },
 ];
 
 // コンテンツ一覧を取得するタブ（「すべて」と「メンバー」以外）
-const CONTENT_TAB_KEYS: TeamContentType[] = ['videos', 'games', 'sites'];
+const CONTENT_TAB_KEYS: TeamContentType[] = ['videos', 'games', 'sites', 'music'];
 
 // サムネを強制的に取得するためのキャッシュバスタ（アップロード後に旧画像が混入するのを防止）。
 // 注: 付与する v= の値は URL 自体から作るため、URL が変わらない限りクエリも同じになる。
@@ -96,7 +98,7 @@ const withCacheBuster = (url: string | null | undefined): string | undefined => 
 
 /**
  * チーム詳細ページ（/teams/:token）。
- * チーム情報とメンバーを取得し、タブで投稿コンテンツ（動画・ゲーム・サイト）とメンバー管理を切り替える。
+ * チーム情報とメンバーを取得し、タブで投稿コンテンツ（動画・ゲーム・サイト・音楽）とメンバー管理を切り替える。
  * 自分のロールに応じて、投稿の検索、メンバーのロール変更・削除、参加リクエストの承認、
  * チーム設定の変更・チーム削除などの操作を出し分ける。
  */
@@ -135,15 +137,17 @@ const TeamDetailPage = () => {
   const [joinRequestsLoading, setJoinRequestsLoading] = useState(false);
   const [joinMessage, setJoinMessage] = useState('');
 
-  // コンテンツ（動画/ゲーム/サイト）
+  // コンテンツ（動画/ゲーム/サイト/音楽）
   const [contentSearch, setContentSearch] = useState<Record<TeamContentType, string>>({
     videos: '',
     games: '',
     sites: '',
+    music: '',
   });
   const [videos, setVideos] = useState<TeamContentItem[]>([]);
   const [games, setGames] = useState<TeamContentItem[]>([]);
   const [staticSites, setStaticSites] = useState<TeamContentItem[]>([]);
+  const [music, setMusic] = useState<TeamContentItem[]>([]);
   const [contentLoading, setContentLoading] = useState(false);
   const [contentError, setContentError] = useState('');
   // ユーザー ID → ユーザー名のキャッシュ（投稿者・メンバー・参加リクエストの表示に共用）
@@ -235,8 +239,9 @@ const TeamDetailPage = () => {
 
   // コンテンツ一覧取得。種別ごとの API を検索語付きで呼び、結果を対応する state に入れて投稿者名も取得する。
   // contentSearch を依存に持つため、検索語が変わるたびに関数が作り直され、下の effect で再取得される。
+  // optional が true なら、失敗しても一覧全体のエラーにせず、その種別を空にする（「すべて」タブの音楽に使う）。
   const loadContent = useCallback(
-    async (type: TeamContentType) => {
+    async (type: TeamContentType, optional = false) => {
       if (!token) return;
       setContentLoading(true);
       setContentError('');
@@ -250,13 +255,22 @@ const TeamDetailPage = () => {
           const r = await contentApi.listGames(token, search);
           setGames(r.data || []);
           void loadUsernames(r.data || []);
-        } else {
+        } else if (type === 'sites') {
           const r = await contentApi.listStaticSites(token, search);
           setStaticSites(r.data || []);
           void loadUsernames(r.data || []);
+        } else {
+          const r = await contentApi.listMusic(token, search);
+          setMusic(r.data || []);
+          void loadUsernames(r.data || []);
         }
       } catch (err: any) {
-        setContentError('一覧の取得に失敗しました。');
+        if (optional) {
+          console.warn(`Failed to load team ${type}:`, err);
+          if (type === 'music') setMusic([]);
+        } else {
+          setContentError('一覧の取得に失敗しました。');
+        }
       } finally {
         setContentLoading(false);
       }
@@ -264,14 +278,16 @@ const TeamDetailPage = () => {
     [token, contentSearch, loadUsernames]
   );
 
-  // タブ切り替え・検索語変更時にコンテンツを読み込む。「すべて」タブでは3種類をまとめて取得する。
-  // 注: 3種類が同じ contentLoading を共有するため、最初に終わった取得でローディング表示が消える。
+  // タブ切り替え・検索語変更時にコンテンツを読み込む。「すべて」タブでは4種類をまとめて取得する。
+  // 注: 4種類が同じ contentLoading を共有するため、最初に終わった取得でローディング表示が消える。
   useEffect(() => {
     if (activeTab === 'all') {
       Promise.all([
         loadContent('videos'),
         loadContent('games'),
         loadContent('sites'),
+        // 音楽は新しく足したサービスなので、読めなくてもほかの 3 種類は出す（トップ・マイページと同じ扱い）
+        loadContent('music', true),
       ]);
     } else if (CONTENT_TAB_KEYS.includes(activeTab as TeamContentType)) {
       loadContent(activeTab as TeamContentType);
@@ -447,8 +463,10 @@ const TeamDetailPage = () => {
         await contentApi.deleteVideo(id);
       } else if (type === 'games') {
         await contentApi.deleteGame(id);
-      } else {
+      } else if (type === 'sites') {
         await contentApi.deleteStaticSite(id);
+      } else {
+        await contentApi.deleteMusic(id);
       }
       await loadContent(type);
     } catch (err: any) {
@@ -456,11 +474,12 @@ const TeamDetailPage = () => {
     }
   };
 
-  // カードのサムネイルを描画する。動画は thumbnail_path、ゲーム/サイトは thumbnail_url を使い、無ければ代替表示にする
-  const renderContentThumbnail = (item: TeamContentItem) => {
-    const thumb = item.thumbnail_path || item.thumbnail_url;
+  // カードのサムネイルを描画する。動画は thumbnail_path、ゲーム/サイトは thumbnail_url、音楽は cover_path を使い、無ければ代替表示にする。
+  // 音楽のジャケットは正方形なので、切り取らずに全体を見せる
+  const renderContentThumbnail = (type: TeamContentType, item: TeamContentItem) => {
+    const thumb = item.thumbnail_path || item.thumbnail_url || item.cover_path;
     if (thumb) {
-      return <CardMedia component="img" image={withCacheBuster(thumb)} alt={item.title} sx={{ aspectRatio: '16 / 9', objectFit: 'cover' }} />;
+      return <CardMedia component="img" image={withCacheBuster(thumb)} alt={item.title} sx={type === 'music' ? { aspectRatio: '16 / 9', objectFit: 'contain', bgcolor: 'black' } : { aspectRatio: '16 / 9', objectFit: 'cover' }} />;
     }
     return (
       <Box sx={{ aspectRatio: '16 / 9', display: 'flex', alignItems: 'center', justifyContent: 'center', bgcolor: 'action.hover' }}>
@@ -492,11 +511,17 @@ const TeamDetailPage = () => {
                   cursor: 'pointer',
                 }}
               >
-                {renderContentThumbnail(item)}
+                {renderContentThumbnail(type, item)}
                 <CardContent sx={{ flexGrow: 1 }}>
                   <Typography variant="h6" component="div" noWrap title={item.title}>
                     {item.title}
                   </Typography>
+                  {/* 音楽はアーティスト名があれば曲名の下に出す */}
+                  {type === 'music' && item.artist && (
+                    <Typography variant="body2" color="text.secondary" noWrap title={item.artist}>
+                      {item.artist}
+                    </Typography>
+                  )}
                   <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 60, overflow: 'hidden' }}>
                     {item.description || '説明はありません。'}
                   </Typography>
@@ -621,14 +646,14 @@ const TeamDetailPage = () => {
             </Tabs>
           </Paper>
 
-{/* すべて（動画・ゲーム・サイトを種別ごとにまとめて表示） */}
+{/* すべて（動画・ゲーム・サイト・音楽を種別ごとにまとめて表示） */}
            {activeTab === 'all' && (
              <>
                {contentLoading ? (
                  <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}><CircularProgress /></Box>
                ) : contentError ? (
                  <Alert severity="error">{contentError}</Alert>
-               ) : (videos.length + games.length + staticSites.length) === 0 ? (
+               ) : (videos.length + games.length + staticSites.length + music.length) === 0 ? (
                  <Paper sx={{ p: 4, textAlign: 'center' }}>
                    <Typography color="text.secondary">まだ投稿物がありません。</Typography>
                  </Paper>
@@ -656,6 +681,14 @@ const TeamDetailPage = () => {
                          <WebIcon sx={{ mr: 1 }} /> サイト ({staticSites.length})
                        </Typography>
                        {renderContentGrid('sites', staticSites)}
+                     </Box>
+                   )}
+                   {music.length > 0 && (
+                     <Box sx={{ mb: 4 }}>
+                       <Typography variant="h6" gutterBottom sx={{ display: 'flex', alignItems: 'center' }}>
+                         <MusicNoteIcon sx={{ mr: 1 }} /> 音楽 ({music.length})
+                       </Typography>
+                       {renderContentGrid('music', music)}
                      </Box>
                    )}
                  </>
@@ -748,6 +781,35 @@ InputProps={{ startAdornment: <SearchIcon sx={{ mr: 1, color: 'text.secondary' }
                 </Paper>
               ) : (
                 renderContentGrid('sites', staticSites)
+              )}
+            </>
+          )}
+
+          {/* 音楽 */}
+          {activeTab === 'music' && (
+            <>
+              {canPost && (
+                <Box sx={{ mb: 2 }}>
+                  <TextField
+                    fullWidth
+                    size="small"
+                    placeholder="曲名・アーティストで検索..."
+                    value={contentSearch.music}
+                    onChange={(e) => setContentSearch((prev) => ({ ...prev, music: e.target.value }))}
+                    InputProps={{ startAdornment: <SearchIcon sx={{ mr: 1, color: 'text.secondary' }} /> }}
+                  />
+                </Box>
+              )}
+              {contentLoading ? (
+                <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}><CircularProgress /></Box>
+              ) : contentError ? (
+                <Alert severity="error">{contentError}</Alert>
+              ) : music.length === 0 ? (
+                <Paper sx={{ p: 4, textAlign: 'center' }}>
+                  <Typography color="text.secondary">まだ音楽がありません。</Typography>
+                </Paper>
+              ) : (
+                renderContentGrid('music', music)
               )}
             </>
           )}

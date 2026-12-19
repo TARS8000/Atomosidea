@@ -4,7 +4,7 @@
 //     （一時ファイル・MinIO への保存・展開で、受け取ったサイズの数倍を一時的に使うため）。
 //     ディスクが埋まると DB や Redis も書けなくなり、サイト全体が止まる
 //   - 処理待ち：sfsp のスキャン待ち・動画の変換待ちが多すぎるなら断る（重い処理を際限なく積まない）
-//   - 保存量：ユーザーごとの合計（games / static_sites / videos の upload_bytes の和）が上限を超えるなら断る。
+//   - 保存量：ユーザーごとの合計（games / static_sites / videos / music の upload_bytes の和）が上限を超えるなら断る。
 //     作ってから日の浅いアカウントは上限を小さくする
 //
 // 判定に必要な値を読めなかったとき（Redis・DB・ディスクの情報が取れない）は、断らずに通す。
@@ -15,6 +15,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/atmosidea/shared/queue"
@@ -61,19 +62,46 @@ func (c Config) String() string {
 }
 
 // SchemaSQL は保存量を数えるための列を足す SQL。各アップロード API が起動時に流す（何度流してもよい）。
-// 3 つのテーブルすべてに足すのは、どのサービスが先に起動しても合計を数えられるようにするため。
+// 4 つのテーブルすべてに足すのは、どのサービスが先に起動しても合計を数えられるようにするため。
 // 既存の行は 0 のまま（この仕組みより前の投稿は保存量に数えない）。
+// music は music-api が起動時に作るテーブルなので、まだ無い DB でもエラーにならないよう IF EXISTS を付ける
+// （music には作るときから upload_bytes があるので、ここで足すのは念のため）。
 var SchemaSQL = []string{
 	`ALTER TABLE public.games ADD COLUMN IF NOT EXISTS upload_bytes BIGINT NOT NULL DEFAULT 0`,
 	`ALTER TABLE public.static_sites ADD COLUMN IF NOT EXISTS upload_bytes BIGINT NOT NULL DEFAULT 0`,
 	`ALTER TABLE public.videos ADD COLUMN IF NOT EXISTS upload_bytes BIGINT NOT NULL DEFAULT 0`,
+	`ALTER TABLE IF EXISTS public.music ADD COLUMN IF NOT EXISTS upload_bytes BIGINT NOT NULL DEFAULT 0`,
 }
 
-// UsageSQL はユーザー（$1 = UUID）の保存量の合計を返す SQL。
-const UsageSQL = `SELECT
+// UsageSQL はユーザー（$1 = UUID）の保存量の合計を返す SQL。呼び出し側は QueryUsage を通して使う。
+const UsageSQL = usageSQLBase + ` +
+  COALESCE((SELECT SUM(upload_bytes) FROM public.music WHERE uploader_id = $1), 0)`
+
+// usageSQLBase は public.music を数えない保存量の SQL。public.music は music-api が起動時に作るので、
+// music-api をまだ一度も起動していない既存の DB では UsageSQL が「テーブルが無い」で失敗する。
+// そのときは music を除いて数え直し、ゲーム・静的サイト・動画の保存量の上限が外れないようにする。
+const usageSQLBase = `SELECT
   COALESCE((SELECT SUM(upload_bytes) FROM public.games WHERE user_id = $1), 0) +
   COALESCE((SELECT SUM(upload_bytes) FROM public.static_sites WHERE user_id = $1), 0) +
   COALESCE((SELECT SUM(upload_bytes) FROM public.videos WHERE uploader_id = $1), 0)`
+
+// QueryUsage は query に UsageSQL を渡して保存量を読む。テーブルが無いエラー（SQLSTATE 42P01）なら、
+// music を除いた SQL で読み直す。query は渡された SQL を $1 = ユーザーの UUID で実行し、結果を読み取る関数。
+// pgx・database/sql のどちらでも使えるよう、DB の型には依存しない。
+func QueryUsage(query func(sql string) error) error {
+	err := query(UsageSQL)
+	if err != nil && isUndefinedTable(err) {
+		return query(usageSQLBase)
+	}
+	return err
+}
+
+// isUndefinedTable は「テーブルが無い」エラーかを返す。pgx は "(SQLSTATE 42P01)" を、lib/pq は
+// `relation "..." does not exist` を文言に含める。
+func isUndefinedTable(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "42P01") || (strings.Contains(msg, "relation") && strings.Contains(msg, "does not exist"))
+}
 
 // Rejection は断るときの HTTP ステータスと、利用者に見せる文言。Status が 0 なら通してよい。
 type Rejection struct {

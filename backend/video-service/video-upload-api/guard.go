@@ -55,7 +55,7 @@ func userUsage(ctx context.Context, userID string) (int64, error) {
 		return 0, err
 	}
 	var used int64
-	err = db.QueryRow(ctx, uploadguard.UsageSQL, uid).Scan(&used)
+	err = uploadguard.QueryUsage(func(q string) error { return db.QueryRow(ctx, q, uid).Scan(&used) })
 	return used, err
 }
 

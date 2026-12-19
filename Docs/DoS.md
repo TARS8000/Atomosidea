@@ -9,12 +9,13 @@ Atomosidea に入れてある DoS 対策と、Cloudflare を前に置くとき�
 |---|---|---|
 | nginx の回数・同時接続数の制限 | 連打・大量の接続（超えたら 429） | `frontend/nginx.conf` |
 | nginx のタイムアウト | ゆっくり送り続けて接続を握る攻撃（Slowloris など） | `frontend/nginx.conf` |
-| nginx のキャッシュ | ゲーム・静的サイト・動画・画像へのアクセス集中で MinIO が詰まる | `frontend/nginx.conf`（`proxy_cache`） |
+| nginx のキャッシュ | ゲーム・静的サイト・動画・音楽・画像へのアクセス集中で MinIO が詰まる | `frontend/nginx.conf`（`proxy_cache`） |
 | Go のサーバーのタイムアウト | nginx を通り抜けた遅い接続 | 各サービスの `http.Server` |
 | ユーザーごとの本数・同時数 | 1 人がアップロードを続ける | `backend/shared/ratelimit` |
 | 作ったばかりのアカウントの制限 | アカウントを作り直して制限を逃れる | 同上（JWT の `acctCreated`） |
 | ユーザーごとの保存量 | ディスクを埋める | `backend/shared/uploadguard` |
 | ディスクの空き・処理待ちの確認 | ディスクが埋まる・検査や動画の変換が際限なく溜まる | 同上 |
+| 音楽の変換の同時数・時間 | ffmpeg が CPU を使い切る | music-api（`MUSIC_FFMPEG_MAX_CONCURRENCY` 既定 2・`MUSIC_FFMPEG_TIMEOUT` 既定 1h） |
 | 画像の差し替えの回数 | アイコン・背景・サムネイルの連続変更 | 各サービスの `imageLimitMiddleware` |
 | ログインのロック | パスワード・二段階認証のコードの総当たり（IP を変えながらでも） | `backend/auth/auth-worker`（`login_fail:*`） |
 | 登録の回数 | ユーザー名での登録でアカウントを大量に作る・管理者コードの総当たり | `backend/auth/auth-worker`（`register_rate:*`。IP ごと `REGISTER_LIMIT_PER_HOUR`、サイト全体 `REGISTER_GLOBAL_LIMIT_PER_HOUR`。[Auth.md](Auth.md)） |
@@ -32,7 +33,7 @@ Atomosidea に入れてある DoS 対策と、Cloudflare を前に置くとき�
 | ログイン・二段階認証の 2 段目・登録・Google のコード交換 | IP | 20/分（burst 20） | ― |
 | 大きなアップロード（完了の送信） | IP | 10/分（burst 5） | IP ごと 3・全体 6 |
 | 分割アップロードの各部分 | トークン | 120/分（burst 30） | IP ごと 8 |
-| ゲーム・静的サイト・動画・画像の配信 | IP | 100/秒（burst 500） | IP ごと 100 |
+| ゲーム・静的サイト・動画・音楽・画像の配信 | IP | 100/秒（burst 500） | IP ごと 100 |
 
 Tailscale 経由では deskmini が送信元を書き換えるので、nginx からは全員が `172.16.2.1` に見える。
 そのため「IP ごと」の制限は、いまはサイト全体の上限として働く（値はそれを前提に高めにしてある）。
@@ -42,11 +43,11 @@ nginx は `CF-Connecting-IP` を信じない設定にしてある（プライベ
 
 ### アップロードの判定（既定値）
 
-- 本数：ゲーム・静的サイト・動画の合計で 1 時間 20 本・1 日 50 本・同時 2 本（作って 7 日未満のアカウントは 1 時間 5 本・1 日 10 本）
-- 保存量：1 人 5 GiB（作って 7 日未満は 1 GiB）。アップロードした本体の大きさ（`upload_bytes`）の合計で数える。
+- 本数：ゲーム・静的サイト・動画・音楽の合計で 1 時間 20 本・1 日 50 本・同時 2 本（作って 7 日未満のアカウントは 1 時間 5 本・1 日 10 本）
+- 保存量：1 人 5 GiB（作って 7 日未満は 1 GiB）。アップロードした本体の大きさ（`upload_bytes`。ゲーム・静的サイト・動画・音楽の合計）で数える。
   この仕組みより前の投稿は 0 として数える。削除すれば減る
 - ディスク：空きが 10 GiB ＋ 今回のファイルの 2 倍を下回ったら断る（503）
-- 処理待ち：検査待ち 20 件以上・動画の変換待ち 10 件以上で断る（503）
+- 処理待ち：検査待ち 20 件以上・動画の変換待ち 10 件以上で断る（503）。変換待ちは動画だけを数える（音楽は軽いので数えず、上の同時数で抑える。[Music.md](Music.md) の 5 章）
 - 管理者は本数・保存量の対象外（ディスク・処理待ちは管理者にも効く）
 - Redis・DB に届かず判定できないときは通す（この仕組みの障害でアップロード全体を止めないため）
 
@@ -75,7 +76,7 @@ nginx は `CF-Connecting-IP` を信じない設定にしてある（プライベ
    - Security → WAF → Rate limiting rules：`/api/auth/login` に 1 分 10 回など（無料は 1 ルール。ユーザー名での登録を開けているなら `/api/auth/register` も候補）
    - Security → Bots：Bot Fight Mode を有効にする
    - Security → Settings：Security Level を Medium 以上。攻撃を受けているときは「Under Attack Mode」
-   - Caching → Cache Rules：サブドメイン（ゲーム・静的サイト）と `/api/videos/*/stream/*` を短い時間キャッシュする
+   - Caching → Cache Rules：サブドメイン（ゲーム・静的サイト）と `/api/videos/*/stream/*`・`/api/music/*/stream/*` を短い時間キャッシュする
    - SSL/TLS：Full。HTTP → HTTPS のリダイレクトを有効にする
 5. **アップロード**：1 リクエスト 100 MB までなので、画面からのアップロードは 50 MiB ずつの分割で送る（もう入れてある）。
    画面を通さず API に 100 MB を超えるファイルを直接送ると Cloudflare に 413 で断られる

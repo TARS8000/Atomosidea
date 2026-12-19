@@ -26,7 +26,7 @@ echo This will stop and remove all containers and networks of this project,
 echo all its Docker volumes (ALL DATABASES), and its built images,
 echo and prune the Docker build cache.
 echo.
-echo WARNING: All database data (users, videos, games, sites, teams, SFSP jobs)
+echo WARNING: All database data (users, videos, music, games, sites, teams, SFSP jobs)
 echo          will be PERMANENTLY DELETED.
 echo NOTE:    The MinIO files in 'backend\storage_data' are NOT deleted.
 echo          (Use cleanup_storage.bat / cleanup_sfsp_minio_data.bat for them.)

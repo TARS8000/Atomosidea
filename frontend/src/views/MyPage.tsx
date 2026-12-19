@@ -10,6 +10,7 @@ import TuneIcon from '@mui/icons-material/Tune';
 import VideocamIcon from '@mui/icons-material/Videocam';
 import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';
+import MusicNoteIcon from '@mui/icons-material/MusicNote';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import CopyIcon from '@mui/icons-material/ContentCopy';
 import LinkIcon from '@mui/icons-material/Link';
@@ -21,7 +22,7 @@ interface Content {
   id: string;
   title: string;
   thumbnail_url?: string;
-  type: 'video' | 'game' | 'static-site';
+  type: 'video' | 'game' | 'static-site' | 'music';
   uploader_id?: number;
   uploader_name?: string;
   uploader_icon?: string;
@@ -29,6 +30,8 @@ interface Content {
   description?: string;
   status?: string;
   entry_point_path?: string;
+  // アーティスト名（音楽だけ）
+  artist?: string;
   /** リンク限定（共有リンクを知っている人だけが見られる）か。共有リンクは詳細ページで扱う */
   is_private?: boolean;
 }
@@ -55,6 +58,7 @@ const MyPage = () => {
   const [videos, setVideos] = useState<Content[]>([]);
   const [games, setGames] = useState<Content[]>([]);
   const [staticSites, setStaticSites] = useState<Content[]>([]);
+  const [music, setMusic] = useState<Content[]>([]);
   const [error, setError] = useState('');
   // 所属チームのうち公開チームだけ（非公開チームはプロフィールに出さない）
   const [publicTeams, setPublicTeams] = useState<Team[]>([]);
@@ -73,11 +77,16 @@ const MyPage = () => {
     const fetchData = async () => {
       if (!token || !user || user.userID === undefined) return;
       try {
-        const [profileRes, videosRes, gamesRes, staticSitesRes] = await Promise.all([
+        // 音楽は新しく足した一覧なので、取得に失敗しても空として扱い、ページ全体はエラーにしない
+        const [profileRes, videosRes, gamesRes, staticSitesRes, musicRes] = await Promise.all([
           axios.get(`/api/profile/${user.userID}`),
           axios.get('/api/my/videos', { headers: { Authorization: `Bearer ${token}` } }),
           axios.get('/api/my/games', { headers: { Authorization: `Bearer ${token}` } }),
           axios.get('/api/my/static-sites', { headers: { Authorization: `Bearer ${token}` } }),
+          axios.get('/api/my/music', { headers: { Authorization: `Bearer ${token}` } }).catch((err) => {
+            console.warn('Failed to fetch my music:', err);
+            return { data: [] };
+          }),
         ]);
         setProfile(profileRes.data);
         
@@ -85,8 +94,10 @@ const MyPage = () => {
         const videoData: Content[] = (videosRes.data || []).map((v: any) => ({ ...v, type: 'video' }));
         const gameData: Content[] = (gamesRes.data || []).map((g: any) => ({ ...g, type: 'game' }));
         const staticSiteData: Content[] = (staticSitesRes.data || []).map((s: any) => ({ ...s, type: 'static-site' }));
+        // 音楽の thumbnail_url はジャケット画像（cover_path）
+        const musicData: Content[] = (musicRes.data || []).map((m: any) => ({ ...m, type: 'music' }));
 
-        const combinedContents = [...videoData, ...gameData, ...staticSiteData].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+        const combinedContents = [...videoData, ...gameData, ...staticSiteData, ...musicData].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
         
         // 投稿者名・アイコン（自分のプロフィール）と、サムネが無い場合の既定画像を付ける
         const enrich = (content: Content) => ({
@@ -100,6 +111,7 @@ const MyPage = () => {
         setVideos(videoData.map(enrich));
         setGames(gameData.map(enrich));
         setStaticSites(staticSiteData.map(enrich));
+        setMusic(musicData.map(enrich));
       } catch (err) {
         setError('コンテンツの読み込みに失敗しました。');
         console.error(err);
@@ -152,14 +164,16 @@ const MyPage = () => {
 
   // 確認後にコンテンツを削除し、成功したら各一覧から取り除く。
   // 失敗すると error が設定され、ページ全体がエラー表示に切り替わる。
-  const handleDelete = async (type: 'video' | 'game' | 'static-site', id: string) => {
-    if (window.confirm(`本当にこの${type === 'video' ? '動画' : type === 'game' ? 'ゲーム' : '静的サイト'}を削除しますか？`)) {
+  const handleDelete = async (type: Content['type'], id: string) => {
+    const typeLabel = { video: '動画', game: 'ゲーム', 'static-site': '静的サイト', music: '音楽' }[type];
+    if (window.confirm(`本当にこの${typeLabel}を削除しますか？`)) {
       try {
         // 種別ごとの削除 API（動画だけパスの形が異なる）
-        const urlMap = {
+        const urlMap: Record<Content['type'], string> = {
           video: `/api/videos/delete/${id}`,
           game: `/api/games/${id}`,
           'static-site': `/api/static-sites/${id}`,
+          music: `/api/music/${id}`,
         };
         await axios.delete(urlMap[type], { headers: { Authorization: `Bearer ${token}` } });
         
@@ -167,6 +181,7 @@ const MyPage = () => {
         if (type === 'video') setVideos(prev => prev.filter(v => v.id !== id));
         if (type === 'game') setGames(prev => prev.filter(g => g.id !== id));
         if (type === 'static-site') setStaticSites(prev => prev.filter(s => s.id !== id));
+        if (type === 'music') setMusic(prev => prev.filter(m => m.id !== id));
       } catch (err) {
         console.error(`Failed to delete ${type}`, err);
         setError(`削除に失敗しました。`);
@@ -179,7 +194,7 @@ const MyPage = () => {
   if (!user) return <Alert severity="error">このページを表示するにはログインが必要です。</Alert>;
   if (error) return <Alert severity="error">{error}</Alert>;
 
-  // コンテンツのカードを並べる。静的サイトは公開 URL を新しいタブで開き、それ以外は詳細ページへ遷移する。
+  // コンテンツのカードを並べる。静的サイトは公開 URL を新しいタブで開き、それ以外は詳細ページへ遷移する（音楽は /music/:id）。
   const renderContentCards = (contentArray: Content[]) => (
     <Box sx={CARD_GRID_SX}>
       {contentArray.map((content) => {
@@ -188,7 +203,9 @@ const MyPage = () => {
         // /api/my/static-sites は entry_point_path を返さないため、実際には常に index.html になる。
         const linkUrl = isStaticSite 
           ? `http://${content.id}.${staticSiteDomain}:3001/${content.entry_point_path || 'index.html'}`
-          : `/${content.type}s/${content.id}`;
+          : content.type === 'music'
+            ? `/music/${content.id}`
+            : `/${content.type}s/${content.id}`;
         const CardComponent = isStaticSite ? 'a' : Link;
 
         return (
@@ -212,7 +229,7 @@ const MyPage = () => {
             >
               <CardMedia 
                 image={content.thumbnail_url}
-                sx={{ aspectRatio: '16 / 9', backgroundSize: content.type === 'game' ? 'contain' : 'cover', bgcolor: 'black' }} 
+                sx={{ aspectRatio: '16 / 9', backgroundSize: content.type === 'game' || content.type === 'music' ? 'contain' : 'cover', bgcolor: 'black' }} 
               />
               <CardContent sx={{ flexGrow: 1 }}>
                 <Typography gutterBottom variant="h6" component="div" noWrap>{content.title}</Typography>
@@ -228,7 +245,7 @@ const MyPage = () => {
                 </Box>
               )}
               <Box sx={{ position: 'absolute', top: 8, right: 8, backgroundColor: 'rgba(100, 100, 100, 0.7)', borderRadius: 1, p: '2px 4px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                {content.type === 'video' ? <VideocamIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'game' ? <SportsEsportsIcon sx={{ fontSize: 18, color: 'white' }} /> : <PublicIcon sx={{ fontSize: 18, color: 'white' }} />}
+                {content.type === 'video' ? <VideocamIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'game' ? <SportsEsportsIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'music' ? <MusicNoteIcon sx={{ fontSize: 18, color: 'white' }} /> : <PublicIcon sx={{ fontSize: 18, color: 'white' }} />}
               </Box>
               {/* 操作ボタン。カード全体がリンクのため、preventDefault でカードの遷移を止めてから処理する */}
               <CardActions sx={{ justifyContent: 'flex-end' }}>
@@ -249,6 +266,12 @@ const MyPage = () => {
                   <>
                     <IconButton onClick={(e) => { e.preventDefault(); navigate(`/static-sites/${content.id}`); }} aria-label="詳細"><OpenInNewIcon /></IconButton>
                     <IconButton onClick={(e) => { e.preventDefault(); handleDelete('static-site', content.id); }} aria-label="削除"><DeleteIcon /></IconButton>
+                  </>
+                )}
+                {content.type === 'music' && (
+                  <>
+                    <IconButton onClick={(e) => { e.preventDefault(); navigate(`/edit-music/${content.id}`); }} aria-label="編集"><EditIcon /></IconButton>
+                    <IconButton onClick={(e) => { e.preventDefault(); handleDelete('music', content.id); }} aria-label="削除"><DeleteIcon /></IconButton>
                   </>
                 )}
               </CardActions>
@@ -322,11 +345,11 @@ const MyPage = () => {
       <Typography variant="h5" component="h2" gutterBottom>投稿したコンテンツ</Typography>
       <Box sx={{ borderBottom: 1, borderColor: 'divider' }}>
         <Tabs value={tabIndex} onChange={handleTabChange} aria-label="content tabs" variant="scrollable" scrollButtons={false} sx={{ '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}>
-
           <Tab label="すべて" />
           <Tab label="動画" />
           <Tab label="ゲーム" />
           <Tab label="静的サイト" />
+          <Tab label="音楽" />
         </Tabs>
       </Box>
       <Box sx={{ pt: 3 }}>
@@ -334,6 +357,7 @@ const MyPage = () => {
         {tabIndex === 1 && renderContentCards(videos)}
         {tabIndex === 2 && renderContentCards(games)}
         {tabIndex === 3 && renderContentCards(staticSites)}
+        {tabIndex === 4 && renderContentCards(music)}
       </Box>
     </Container>
   );
