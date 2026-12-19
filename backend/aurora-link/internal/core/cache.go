@@ -82,7 +82,7 @@ func evict[K comparable, V any](m map[K]V, now time.Time, expiry func(V) time.Ti
 	}
 }
 
-// publicCache は動画・ゲーム・静的サイトが公開かどうかを覚える（公開 60 秒・非公開 10 秒、数に上限）。
+// publicCache は動画・ゲーム・静的サイト・チームが公開かどうかを覚える（公開 60 秒・非公開 10 秒、数に上限）。
 type publicCache struct {
 	mu  sync.Mutex
 	m   map[string]pubEntry
@@ -94,7 +94,8 @@ type pubEntry struct {
 	exp    time.Time
 	public bool
 	video  siteclient.SiteVideo
-	app    siteclient.SiteApp // ゲーム・静的サイト（キーは "g:<id>"・"s:<id>"）
+	app    siteclient.SiteApp  // ゲーム・静的サイト（キーは "g:<id>"・"s:<id>"）
+	team   siteclient.SiteTeam // チーム（キーは "t:<token>"）
 }
 
 func newPublicCache(max int, now func() time.Time) *publicCache {

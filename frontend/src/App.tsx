@@ -21,6 +21,7 @@ import SecuritySettingsPage from './views/SecuritySettingsPage';
 import AuroraPage from './views/AuroraPage';
 import AuroraVideoPage from './views/AuroraVideoPage';
 import AuroraGamePage from './views/AuroraGamePage';
+import AuroraTeamPage from './views/AuroraTeamPage';
 import AuroraSitePage from './views/AuroraSitePage';
 import AuroraAdminPage from './views/AuroraAdminPage';
 import AuroraAppDocumentGuard from './components/AuroraAppDocumentGuard';
@@ -69,6 +70,7 @@ function App() {
               <Route path="/aurora/:node/videos/:id" element={<AuroraVideoPage />} />
               <Route path="/aurora/:node/games/:id" element={<AuroraGamePage />} />
               <Route path="/aurora/:node/sites/:id" element={<AuroraSitePage />} />
+              <Route path="/aurora/:node/teams/:token" element={<AuroraTeamPage />} />
               <Route path="/admin/aurora" element={<AuroraAdminPage />} />
             </Routes>
           </Container>

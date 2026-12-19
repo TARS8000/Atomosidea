@@ -54,6 +54,11 @@ func (s *Server) PublicHandler() http.Handler {
 			s.handleAppThumbnail(w, r, kind)
 		})
 	}
+	// チーム（Docs/AuroraLink.md 4.15.5）
+	mux.HandleFunc("GET /api/aurora/teams", s.handleAllTeams)
+	mux.HandleFunc("GET /api/aurora/peers/{node}/teams", s.handlePeerTeams)
+	mux.HandleFunc("GET /api/aurora/peers/{node}/teams/{token}", s.handlePeerTeam)
+	mux.HandleFunc("GET /api/aurora/peers/{node}/teams/{token}/posts", s.handlePeerTeamPosts)
 	// {path...} があると ServeMux は末尾の / の無い形をリダイレクトするので、404 にしておく
 	mux.HandleFunc("/api/aurora/peers/{node}/videos/{id}/hls", notFound)
 	s.registerAdmin(mux)
@@ -77,13 +82,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	st, err := s.status.get(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusOK, struct {
-			Available bool         `json:"available"`
-			Enabled   bool         `json:"enabled"`
-			Apps      appsStatusJS `json:"apps"`
+			Available bool          `json:"available"`
+			Enabled   bool          `json:"enabled"`
+			Apps      appsStatusJS  `json:"apps"`
+			Teams     teamsStatusJS `json:"teams"`
 		}{Apps: appsStatusJS{Configured: s.apps != nil}})
 		return
 	}
-	online, appsOnline := 0, 0
+	online, appsOnline, teamsOnline := 0, 0, 0
 	for _, p := range st.Peers {
 		if p.Online && p.viewable() {
 			online++
@@ -91,16 +97,27 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if p.Online && s.appsViewable(st, p) {
 			appsOnline++
 		}
+		if p.Online && teamsViewable(st, p) {
+			teamsOnline++
+		}
 	}
 	writeJSON(w, http.StatusOK, struct {
-		Available   bool         `json:"available"`
-		Enabled     bool         `json:"enabled"`
-		Isolated    bool         `json:"isolated"`
-		Name        string       `json:"name"`
-		PeersOnline int          `json:"peers_online"`
-		Apps        appsStatusJS `json:"apps"`
+		Available   bool          `json:"available"`
+		Enabled     bool          `json:"enabled"`
+		Isolated    bool          `json:"isolated"`
+		Name        string        `json:"name"`
+		PeersOnline int           `json:"peers_online"`
+		Apps        appsStatusJS  `json:"apps"`
+		Teams       teamsStatusJS `json:"teams"`
 	}{true, st.Settings.Enabled, st.Isolation.Isolated, st.Name, online,
-		appsStatusJS{Configured: s.apps != nil, Enabled: s.appsEnabled(st), PeersOnline: appsOnline}})
+		appsStatusJS{Configured: s.apps != nil, Enabled: s.appsEnabled(st), PeersOnline: appsOnline},
+		teamsStatusJS{Enabled: teamsEnabled(st), PeersOnline: teamsOnline}})
+}
+
+// teamsStatusJS は GET /api/aurora/status の teams（4.15.5）。
+type teamsStatusJS struct {
+	Enabled     bool `json:"enabled"`
+	PeersOnline int  `json:"peers_online"`
 }
 
 // appsStatusJS は GET /api/aurora/status の apps（4.13.7）。
@@ -115,9 +132,11 @@ type publicPeer struct {
 	NodeIDDisplay string `json:"node_id_display"`
 	Name          string `json:"name"`
 	Online        bool   `json:"online"`
-	// Videos はこの相手の動画を見てよいか、Apps はゲーム・静的サイトを見てよいか（4.13.1。オンラインかは問わない）
+	// Videos はこの相手の動画を見てよいか、Apps はゲーム・静的サイトを見てよいか（4.13.1）、Teams はチームを
+	// 見てよいか（4.15.1）。オンラインかは問わない
 	Videos bool `json:"videos"`
 	Apps   bool `json:"apps"`
+	Teams  bool `json:"teams"`
 }
 
 // GET /api/aurora/peers
@@ -130,12 +149,12 @@ func (s *Server) handlePeers(w http.ResponseWriter, r *http.Request) {
 	}
 	peers := make([]publicPeer, 0, len(st.Peers))
 	for _, p := range st.Peers {
-		videos, apps := p.viewable(), s.appsViewable(st, p)
-		if !videos && !apps {
+		videos, apps, teams := p.viewable(), s.appsViewable(st, p), teamsViewable(st, p)
+		if !videos && !apps && !teams {
 			continue
 		}
 		peers = append(peers, publicPeer{p.NodeID, identity.FormatNodeID(p.NodeID), p.Name,
-			p.Online && st.Settings.Enabled && !st.Isolation.Isolated, videos, apps})
+			p.Online && st.Settings.Enabled && !st.Isolation.Isolated, videos, apps, teams})
 	}
 	writeJSON(w, http.StatusOK, map[string][]publicPeer{"peers": peers})
 }
@@ -312,7 +331,7 @@ type listResult struct {
 }
 
 // gatherLists は相手ごとの一覧を、同時に aggregateConcurrency 本ずつ、全体で aggregateTimeout まで集める
-// （kind は "" ＝動画、protocol.AppGame・protocol.AppSite）。
+// （kind は "" ＝動画、protocol.AppGame・protocol.AppSite、listKindTeam）。
 func (s *Server) gatherLists(parent context.Context, kind string, targets []edgePeer, q string) []listResult {
 	results := make([]listResult, len(targets))
 	ctx, cancel := context.WithTimeout(parent, aggregateTimeout)
@@ -453,7 +472,8 @@ func fairMergeBy[T any](per [][]T, max int, newerItem func(a, b T) bool) []T {
 // 中身は書き換えない（分け合う）。
 type listData struct {
 	videos []protocol.Video
-	apps   []protocol.App // ゲーム・静的サイトの一覧のとき（videos は nil）
+	apps   []protocol.App  // ゲーム・静的サイトの一覧のとき（videos は nil）
+	teams  []protocol.Team // チームの一覧のとき（videos は nil）
 	size   int64
 	refs   int // listFlights.mu で守る
 }
@@ -591,8 +611,8 @@ func (s *Server) sharedList(ctx context.Context, node, q string) (*listData, str
 	return s.sharedListOf(ctx, "", node, q)
 }
 
-// sharedListOf は sharedList の種類付き（kind は ""＝動画、protocol.AppGame・protocol.AppSite）。問い合わせと
-// 覚える結果のキーに種類を入れる（動画は前と同じ キー 相手 + "\x00" + ?q=・相手。アプリは先頭に 種類 + "\x00"）。
+// sharedListOf は sharedList の種類付き（kind は ""＝動画、protocol.AppGame・protocol.AppSite、listKindTeam）。問い合わせと
+// 覚える結果のキーに種類を入れる（動画は前と同じ キー 相手 + "\x00" + ?q=・相手。アプリ・チームは先頭に 種類 + "\x00"）。
 func (s *Server) sharedListOf(ctx context.Context, kind, node, q string) (*listData, string) {
 	if err := ctx.Err(); err != nil {
 		_, msg := mapEdgeError(err)
@@ -662,12 +682,16 @@ func (s *Server) runListFlight(ctx context.Context, f *listFlight, key, cacheKey
 	var (
 		vs      []protocol.Video
 		as      []protocol.App
+		ts      []protocol.Team
 		release func()
 		msg     string
 	)
-	if kind == "" {
+	switch kind {
+	case "":
 		vs, release, _, msg = s.fetchList(ctx, node, q)
-	} else {
+	case listKindTeam:
+		ts, release, _, msg = s.fetchTeamList(ctx, node, q)
+	default:
 		as, release, _, msg = s.fetchAppList(ctx, kind, node, q)
 	}
 	if release != nil {
@@ -683,9 +707,12 @@ func (s *Server) runListFlight(ctx context.Context, f *listFlight, key, cacheKey
 	}
 	var d *listData
 	if msg == "" && f.waiters > 0 {
-		if kind == "" {
+		switch kind {
+		case "":
 			d = &listData{videos: vs, size: videosBytes(vs), refs: f.waiters}
-		} else {
+		case listKindTeam:
+			d = &listData{teams: ts, size: teamsBytes(ts), refs: f.waiters}
+		default:
 			d = &listData{apps: as, size: appsBytes(as), refs: f.waiters}
 		}
 		// size は listFlightReserve を超えない（Clean した一覧の最大。listflights_test の TestListBudgetConstants で確かめる）ので、今返した分で足りる。

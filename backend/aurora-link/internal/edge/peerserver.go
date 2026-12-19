@@ -308,12 +308,18 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusForbidden, "not shared")
 				return
 			}
+		} else if route.Kind.IsTeam() {
+			// チームも動画の「見せる」とは別の条件（4.15.1）。見せていなければ 403（点数なし）
+			if !n.teamsShared(snap, peer) {
+				writeError(w, http.StatusForbidden, "not shared")
+				return
+			}
 		} else if !snap.Settings.ShareEnabled || !peer.AllowShare {
 			writeError(w, http.StatusForbidden, "not shared")
 			return
 		}
 		q := ""
-		if route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList {
+		if hasQuery(route.Kind) {
 			vals, err := url.ParseQuery(r.URL.RawQuery)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "bad query")
@@ -392,6 +398,7 @@ func (n *Node) serveHello(w http.ResponseWriter, peer store.Peer, snap store.Sta
 		Status:   status,
 		Time:     n.now().Unix(),
 		Apps:     n.appsShared(snap, peer),
+		Teams:    n.teamsShared(snap, peer),
 		Public:   snap.Settings.PublicMode,
 	})
 }
@@ -443,9 +450,7 @@ func (n *Node) serveSignals(w http.ResponseWriter, r *http.Request, peer store.P
 // 503 unavailable（中身が外に出せないものなら 404）で返す。相手の edge は 502 を返されても点数にしないが、
 // 正しい鯖の不調を「不正」に見せる応答は返さない。
 func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Peer, route protocol.Route, q string) {
-	buffered := route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist ||
-		route.Kind == protocol.KindAppList || route.Kind == protocol.KindAppDetail
-	if buffered {
+	if bufferedJSON(route.Kind) && route.Kind != protocol.KindHello {
 		rel, ok := n.inBuf.acquire(r.Context(), peer.NodeID, bufWait)
 		if !ok {
 			w.Header().Set("Retry-After", "5")
@@ -458,7 +463,7 @@ func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Pe
 	defer cancel()
 	u := *n.coreURL
 	u.Path = "/export/v1/" + route.Rest()
-	if (route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList) && q != "" {
+	if hasQuery(route.Kind) && q != "" {
 		u.RawQuery = "q=" + url.QueryEscape(q)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -503,7 +508,7 @@ func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Pe
 		n.log.Warn("core export response rejected", "kind", route.Kind.String(), "problem", string(kind), "detail", detail)
 	}
 	exp := expect{videoID: route.VideoID}
-	if route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList {
+	if hasQuery(route.Kind) || route.Kind == protocol.KindTeamPosts {
 		exp.maxBytes = coreListMaxBytes // 収まらなければ cleanJSON が後ろの項目を落とす
 	}
 	if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail ||

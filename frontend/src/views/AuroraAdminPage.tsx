@@ -416,6 +416,8 @@ interface SettingsForm {
   share_enabled: boolean;
   apps_view_enabled: boolean;
   apps_share_enabled: boolean;
+  teams_view_enabled: boolean;
+  teams_share_enabled: boolean;
   public_mode: boolean;
   node_name: string;
   alert_policy: AlertPolicy;
@@ -428,6 +430,8 @@ const toForm = (s: AuroraSettings): SettingsForm => ({
   share_enabled: s.share_enabled,
   apps_view_enabled: s.apps_view_enabled,
   apps_share_enabled: s.apps_share_enabled,
+  teams_view_enabled: s.teams_view_enabled,
+  teams_share_enabled: s.teams_share_enabled,
   public_mode: s.public_mode,
   node_name: s.node_name,
   alert_policy: s.alert_policy,
@@ -521,6 +525,20 @@ const SettingsSection = ({
       to: onOff(form.apps_share_enabled),
       risky: form.apps_share_enabled,
     });
+  if (form.teams_view_enabled !== settings.teams_view_enabled)
+    changes.push({
+      label: 'チームを見る',
+      from: onOff(settings.teams_view_enabled),
+      to: onOff(form.teams_view_enabled),
+      risky: form.teams_view_enabled,
+    });
+  if (form.teams_share_enabled !== settings.teams_share_enabled)
+    changes.push({
+      label: 'チームを見せる',
+      from: onOff(settings.teams_share_enabled),
+      to: onOff(form.teams_share_enabled),
+      risky: form.teams_share_enabled,
+    });
   if (form.public_mode !== settings.public_mode)
     changes.push({ label: '自動公開モード', from: onOff(settings.public_mode), to: onOff(form.public_mode), risky: form.public_mode });
   if (name !== settings.node_name) changes.push({ label: '相手に見せるこの鯖の名前', from: settings.node_name || '(なし)', to: name, risky: false });
@@ -566,6 +584,9 @@ const SettingsSection = ({
         // ゲーム・静的サイトの 2 つは、変えたときだけ送る（送らなければ edge は今の値のまま）
         ...(form.apps_view_enabled !== settings.apps_view_enabled ? { apps_view_enabled: form.apps_view_enabled } : {}),
         ...(form.apps_share_enabled !== settings.apps_share_enabled ? { apps_share_enabled: form.apps_share_enabled } : {}),
+        // チームの 2 つも、変えたときだけ送る（古い edge は知らない項目を断る）
+        ...(form.teams_view_enabled !== settings.teams_view_enabled ? { teams_view_enabled: form.teams_view_enabled } : {}),
+        ...(form.teams_share_enabled !== settings.teams_share_enabled ? { teams_share_enabled: form.teams_share_enabled } : {}),
         // 自動公開モードも、変えたときだけ送る（古い edge は知らない項目を 400 で断る）
         ...(publicSupported && form.public_mode !== settings.public_mode ? { public_mode: form.public_mode } : {}),
         node_name: name,
@@ -640,6 +661,26 @@ const SettingsSection = ({
           />
           <FormHelperText sx={{ mt: 0 }}>
             見せるのは、ログインしていない人にも遊べる・見られるもの（公開・チームなし）だけです。相手ごとの「アプリを見せる」も ON のときだけ見せます。
+          </FormHelperText>
+        </Box>
+        <Box>
+          <FormControlLabel
+            control={<Switch checked={form.teams_view_enabled} onChange={(e) => change('teams_view_enabled', e.target.checked)} />}
+            label="チームを見る"
+          />
+          <FormHelperText sx={{ mt: 0 }}>
+            ほかの鯖の公開チーム（名前・説明・メンバーの数・投稿）を、この鯖の利用者が読めるようにします。読むだけで、加入・投稿はできません。
+            相手ごとの「チームを見る」も ON のときだけです。
+          </FormHelperText>
+        </Box>
+        <Box>
+          <FormControlLabel
+            control={<Switch checked={form.teams_share_enabled} onChange={(e) => change('teams_share_enabled', e.target.checked)} />}
+            label="チームを見せる"
+          />
+          <FormHelperText sx={{ mt: 0 }}>
+            見せるのは、ログインしていない人にも見える公開チームの名前・説明・メンバーの数・投稿（新しい 50 件。投稿者は表示名だけ）です。
+            非公開チーム・メンバーの一覧は見せません。相手ごとの「チームを見せる」も ON のときだけ見せます。
           </FormHelperText>
         </Box>
         {publicSupported && (
@@ -728,7 +769,8 @@ const SettingsSection = ({
           publicOn ||
           (settings.enabled && !form.enabled) ||
           (!settings.apps_view_enabled && form.apps_view_enabled) ||
-          (!settings.apps_share_enabled && form.apps_share_enabled)
+          (!settings.apps_share_enabled && form.apps_share_enabled) ||
+          (!settings.teams_share_enabled && form.teams_share_enabled)
             ? 'warning'
             : 'primary'
         }
@@ -763,6 +805,14 @@ const SettingsSection = ({
           )}
           {!settings.apps_share_enabled && form.apps_share_enabled && (
             <Alert severity="warning">相手ごとの「アプリを見せる」が ON の相手に、この鯖の公開ゲーム・静的サイトを見せ始めます。</Alert>
+          )}
+          {!settings.teams_view_enabled && form.teams_view_enabled && (
+            <Alert severity="info">相手ごとの「チームを見る」が ON の相手の公開チームを、この鯖の利用者が読めるようになります。</Alert>
+          )}
+          {!settings.teams_share_enabled && form.teams_share_enabled && (
+            <Alert severity="warning">
+              相手ごとの「チームを見せる」が ON の相手に、この鯖の公開チームと、その投稿（投稿者の表示名を含む）を見せ始めます。
+            </Alert>
           )}
           {weakens && (
             <Alert severity="warning">
@@ -800,7 +850,14 @@ const SettingsSection = ({
 
 // --- 相手の表 ---
 
-type ToggleKey = 'enabled' | 'allow_view' | 'allow_share' | 'allow_apps_view' | 'allow_apps_share';
+type ToggleKey =
+  | 'enabled'
+  | 'allow_view'
+  | 'allow_share'
+  | 'allow_apps_view'
+  | 'allow_apps_share'
+  | 'allow_teams_view'
+  | 'allow_teams_share';
 
 // 相手ごとの切り替え。on / off は、切り替えたときに何が起きるか（確かめのダイアログに出す）
 const TOGGLES: { key: ToggleKey; label: string; help: string; on: string; off: string }[] = [
@@ -842,6 +899,24 @@ const TOGGLES: { key: ToggleKey; label: string; help: string; on: string; off: s
       '相手の鯖に、この鯖の公開ゲーム・静的サイト（ログインしていない人にも見えるもの）を見せます。' +
       '全体の「この鯖のゲーム・静的サイトを見せる」も ON のときだけ見せます。',
     off: '相手の鯖に、この鯖のゲーム・静的サイトを見せなくなります（相手の鯖のキャッシュに 10 分ほど残ることがあります）。',
+  },
+  {
+    key: 'allow_teams_view',
+    label: 'チームを見る',
+    help: 'この鯖の利用者が相手の公開チームを見る',
+    on:
+      'この鯖の利用者が、相手の鯖の公開チーム（名前・説明・メンバーの数・投稿）を読めるようにします。読むだけで、加入・投稿はできません。' +
+      '全体の「チームを見る」も ON のときだけ見られます。',
+    off: 'この鯖の利用者は、相手の鯖のチームを見られなくなります。',
+  },
+  {
+    key: 'allow_teams_share',
+    label: 'チームを見せる',
+    help: '相手にこの鯖の公開チームを見せる',
+    on:
+      '相手の鯖に、この鯖の公開チーム（ログインしていない人にも見えるもの）の名前・説明・メンバーの数・投稿（投稿者の表示名を含む）を見せます。' +
+      '全体の「チームを見せる」も ON のときだけ見せます。',
+    off: '相手の鯖に、この鯖のチームを見せなくなります。',
   },
 ];
 
@@ -983,6 +1058,9 @@ const PeersSection = ({
                       )}
                       <Typography variant="caption" color="text.secondary" display="block">
                         相手はこの鯖にアプリを見せて{p.remote_apps ? 'いる' : 'いない'}
+                      </Typography>
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        相手はこの鯖にチームを見せて{p.remote_teams ? 'いる' : 'いない'}
                       </Typography>
                       {p.remote_public && (
                         <Typography variant="caption" color="text.secondary" display="block">

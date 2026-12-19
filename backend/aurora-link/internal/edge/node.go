@@ -156,6 +156,8 @@ type peerRuntime struct {
 	remoteVersion string
 	// remoteApps は相手が最後の心拍・hello で「この鯖にアプリを見せている」と知らせてきたか（4.13.1。メモリだけ）
 	remoteApps bool
+	// remoteTeams は相手が最後の心拍・hello で「この鯖にチームを見せている」と知らせてきたか（4.15.1。メモリだけ）
+	remoteTeams bool
 	// remotePublic は相手が最後の心拍・hello で「自動公開モードだ」と知らせてきたか（4.14.5。メモリだけ）
 	remotePublic bool
 	// card は相手の公開カード（確かめたもの。紹介で相手に渡す。メモリだけ）と、その期限（Unix 秒）
@@ -506,6 +508,47 @@ func (n *Node) remoteApps(nodeID string) bool {
 func (n *Node) setRemoteApps(nodeID string, v bool) {
 	n.mu.Lock()
 	n.rtLocked(nodeID).remoteApps = v
+	n.mu.Unlock()
+}
+
+// teamsShared は相手 p にこの鯖の公開チームを見せるか（4.15.1）：全体が有効・孤立していない・相手が有効で未隔離・
+// 全体の「見せる」（teams_share_enabled）・その相手の「チームを見せる」（allow_teams_share）。動画・アプリとは独立。
+func (n *Node) teamsShared(snap store.State, p store.Peer) bool {
+	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) &&
+		snap.Settings.TeamsShareEnabled && p.AllowTeamsShare
+}
+
+// teamsViewable はこの鯖の利用者が相手 p の公開チームを見てよいか（edge の側の条件。4.15.1）：全体が有効・
+// 孤立していない・相手が有効で未隔離・全体の「見る」（teams_view_enabled）・その相手の「チームを見る」（allow_teams_view）・
+// 相手が見せていると知らせてきた（remote_teams）。
+func (n *Node) teamsViewable(snap store.State, p store.Peer) bool {
+	if !snap.Settings.Enabled || n.isIsolated(snap) || !n.peerActive(snap, p) || !snap.Settings.TeamsViewEnabled || !p.AllowTeamsView {
+		return false
+	}
+	return n.remoteTeams(p.NodeID)
+}
+
+// remoteTeams は相手が最後に「この鯖にチームを見せている」と知らせてきたか。
+func (n *Node) remoteTeams(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteTeams
+}
+
+// setRemoteTeams は相手の remote_teams を置き換える。
+func (n *Node) setRemoteTeams(nodeID string, v bool) {
+	n.mu.Lock()
+	n.rtLocked(nodeID).remoteTeams = v
+	n.mu.Unlock()
+}
+
+// forgetRemoteShares は相手の「見せている」（remote_apps・remote_teams）を忘れる（隔離・無効にしたとき。
+// つなぎ直したら次の心拍・hello で知る）。
+func (n *Node) forgetRemoteShares(nodeID string) {
+	n.mu.Lock()
+	r := n.rtLocked(nodeID)
+	r.remoteApps, r.remoteTeams = false, false
 	n.mu.Unlock()
 }
 

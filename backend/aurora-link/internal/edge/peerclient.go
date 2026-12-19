@@ -150,8 +150,8 @@ func (n *Node) peerGet(ctx context.Context, p store.Peer, route protocol.Route, 
 		return nil, err
 	}
 	u := peerURL(p, route)
-	// 一覧の検索語（動画・ゲーム・静的サイト。core と edge で CleanQuery 済み）
-	if (route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList) && q != "" {
+	// 一覧の検索語（動画・ゲーム・静的サイト・チーム。core と edge で CleanQuery 済み）
+	if hasQuery(route.Kind) && q != "" {
 		u += "?q=" + url.QueryEscape(q)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -206,15 +206,18 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 		// 自動公開モードか（4.14.5。全員に同じ）
 		Public: snap.Settings.PublicMode,
 	}
-	body, err := json.Marshal(sig)
-	if err != nil {
-		return
-	}
-	// アプリを見せる相手には apps を付けた心拍（相手ごとに違う。4.13.1）
-	sig.Apps = true
-	appsBody, err := json.Marshal(sig)
-	if err != nil {
-		return
+	// アプリ・チームを見せる相手には apps・teams を付けた心拍（相手ごとに違う。4.13.1・4.15.1）。
+	// bodies[apps][teams] の 4 通りを先に作る
+	var bodies [2][2][]byte
+	for i, a := range []bool{false, true} {
+		for j, t := range []bool{false, true} {
+			sig.Apps, sig.Teams = a, t
+			b, err := json.Marshal(sig)
+			if err != nil {
+				return
+			}
+			bodies[i][j] = b
+		}
 	}
 	sem := make(chan struct{}, heartbeatParallel)
 	var wg sync.WaitGroup
@@ -228,10 +231,7 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 			wg.Wait()
 			return
 		}
-		b := body
-		if n.appsShared(snap, p) {
-			b = appsBody
-		}
+		b := bodies[b2i(n.appsShared(snap, p))][b2i(n.teamsShared(snap, p))]
 		wg.Add(1)
 		go func(p store.Peer, b []byte) {
 			defer wg.Done()
@@ -352,4 +352,12 @@ func (n *Node) broadcastIsolating(snap store.State, source string) {
 		}(p)
 	}
 	wg.Wait()
+}
+
+// b2i は false を 0、true を 1 にする（心拍の本文の表を引く）。
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

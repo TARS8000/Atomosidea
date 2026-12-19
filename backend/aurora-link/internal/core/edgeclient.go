@@ -137,7 +137,7 @@ func fetchPath(node string, route protocol.Route) string {
 // fetch は edge の取り次ぎを呼ぶ。q は一覧のときだけ（整えたもの）。
 func (e *edgeClient) fetch(ctx context.Context, node string, route protocol.Route, q string) (*http.Response, error) {
 	var vals url.Values
-	if (route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList) && q != "" {
+	if (route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList || route.Kind == protocol.KindTeamList) && q != "" {
 		vals = url.Values{"q": {q}}
 	}
 	return e.request(ctx, http.MethodGet, fetchPath(node, route), vals, nil)
@@ -151,6 +151,8 @@ type edgeStatus struct {
 		Enabled         bool `json:"enabled"`
 		ShareEnabled    bool `json:"share_enabled"`
 		AppsViewEnabled bool `json:"apps_view_enabled"`
+		// TeamsViewEnabled はこの鯖の利用者がほかの鯖のチームを見るか（4.15.1）
+		TeamsViewEnabled bool `json:"teams_view_enabled"`
 	} `json:"settings"`
 	Isolation struct {
 		Isolated bool `json:"isolated"`
@@ -171,6 +173,9 @@ type edgePeer struct {
 	// ゲーム・静的サイト（4.13.1）
 	AllowAppsView bool `json:"allow_apps_view"`
 	RemoteApps    bool `json:"remote_apps"`
+	// チーム（4.15.1）
+	AllowTeamsView bool `json:"allow_teams_view"`
+	RemoteTeams    bool `json:"remote_teams"`
 }
 
 // active は edge が今やりとりしてよい相手か（active の無い前の版の edge なら真）。

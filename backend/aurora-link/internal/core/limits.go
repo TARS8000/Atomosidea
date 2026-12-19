@@ -74,8 +74,14 @@ const (
 	// 種類（4 バイト）と entry（MaxAppPathBytes）を足したもの。
 	appListReserve = listEntryOverhead +
 		protocol.MaxAppListItems*(2*appHeaderBytes+16+4+4*protocol.MaxTitleRunes+4*protocol.MaxDescRunes+32+protocol.MaxAppPathBytes)
-	// listFlightReserve は問い合わせ中の 1 本ごとに取る枠（動画とアプリの一覧の大きいほう）。
-	listFlightReserve = max(videoListReserve, appListReserve)
+	// teamHeaderBytes は protocol.Team 1 件の、文字列の中身を除いた大きさ（unsafe.Sizeof は 72。余裕をみる）。
+	teamHeaderBytes = 96
+	// teamListReserve は Clean したあとのチームの一覧 1 つの最大の大きさ（約 2.1 MiB。4.15）：100 件、配列は 2 倍、
+	// 文字列はトークン 24 バイト・名前 255 字・説明 5000 字（1 字 4 バイトまで）・created_at（32 バイトとみる）。
+	teamListReserve = listEntryOverhead +
+		protocol.MaxTeamListItems*(2*teamHeaderBytes+24+4*protocol.MaxTeamNameRunes+4*protocol.MaxDescRunes+32)
+	// listFlightReserve は問い合わせ中の 1 本ごとに取る枠（動画・アプリ・チームの一覧のいちばん大きいもの）。
+	listFlightReserve = max(videoListReserve, appListReserve, teamListReserve)
 	// aggItemMaxJSON は集めた一覧の応答の 1 件（nodeVideo）の JSON の最大：題 200 字・説明 5000 字・相手の名前 64 字が
 	// 1 字 6 バイト（"<" は < になる）、ほかに ID・日時・ノード ID・項目名（試験で確かめる）。
 	aggItemMaxJSON = 32 << 10
