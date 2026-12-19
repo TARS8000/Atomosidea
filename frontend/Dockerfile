@@ -4,7 +4,7 @@
 # 画面の HTML・JS は web が返し、nginx は location / をそこへ中継する（frontend/nginx.conf）。
 
 # ---- Build stage（Node.js 24 LTS。版を固定する） ----
-FROM node:24.22.3-alpine AS builder
+FROM node:24.24.0-alpine AS builder
 WORKDIR /app
 
 # Set build arguments
@@ -25,9 +25,12 @@ COPY . .
 RUN npm run build
 
 # ---- Next.js のサーバー ----
-FROM node:24.22.3-alpine AS web
-# alpine の新しいタグが出るまで、ベースに入っている busybox・libssl3 などを修正版に上げる（CVE 監査 2026-12-18）
-RUN apk upgrade --no-cache
+FROM node:24.24.0-alpine AS web
+# alpine の新しいタグが出るまで、ベースに入っている busybox・libssl3 などを修正版に上げる（CVE 監査 2026-12-18）。
+# 動かすのは node server.js だけなので、node に同梱の npm・corepack・yarn は消す（同梱の npm の tar の HIGH を持ち込まない。CVE 監査 2026-12-19）
+RUN apk upgrade --no-cache \
+ && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
 WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
@@ -46,7 +49,7 @@ CMD ["node", "server.js"]
 # ---- nginx（既定の target。compose で target を書かないビルドもこれになる） ----
 # 版を固定する（stable-alpine のままだと、手元・サーバーに残った古いイメージが --build でも使われ続ける）。
 # 1.30.7 以上は NGINX2Root（CVE-2026-123007 ほか 4 件）の修正版。上げるときはこの行を変える
-FROM nginx:1.30.8-alpine AS nginx
+FROM nginx:1.30.9-alpine AS nginx
 # alpine の新しいタグが出るまで、ベースに入っている busybox・libssl3 などを修正版に上げる（CVE 監査 2026-12-18）
 RUN apk upgrade --no-cache
 COPY nginx.conf /etc/nginx/nginx.conf

@@ -1,5 +1,7 @@
 # ベースイメージ
-FROM node:24.22.3-alpine AS builder
+FROM node:24.24.0-alpine AS builder
+# alpine の新しいタグが出るまで、ベースに入っているパッケージを修正版に上げる（CVE 監査 2026-12-19。ビルド用だがコンテナとして動く）
+RUN apk upgrade --no-cache
 
 # 作業ディレクトリを設定
 WORKDIR /app

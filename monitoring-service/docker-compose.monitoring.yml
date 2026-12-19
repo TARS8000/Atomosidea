@@ -2,7 +2,7 @@ services:
   mon-nginx:
     # 版を固定する（nginx:alpine のままだと古いイメージが残っていても pull されない）。
     # 1.31.9 以上は NGINX2Root（CVE-2026-123007 ほか 4 件）の修正版
-    image: nginx:1.31.10-alpine
+    image: nginx:1.31.11-alpine
     container_name: mon-nginx
     restart: always
     ports:

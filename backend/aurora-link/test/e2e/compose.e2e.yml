@@ -268,7 +268,7 @@ services:
   # 動かすよう 0755 で /docker-entrypoint.d/ に写してから入口を呼ぶ（Windows のバインドマウントは実行の印が当てにならない）。
   # 試験だけのコンテナ（本番の守りの対象外。10a の inspect も見ない）。
   web-a:
-    image: nginx:1.30.8-alpine
+    image: nginx:1.30.9-alpine
     entrypoint:
       - /bin/sh
       - -c
