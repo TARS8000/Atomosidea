@@ -2,6 +2,7 @@ import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-d
 import { AuthProvider } from './context/AuthContext';
 import Header from './components/Header';
 import HomePage from './views/HomePage';
+import AboutPage from './views/AboutPage';
 import UnifiedUploadPage from './views/UnifiedUploadPage';
 import LoginPage from './views/LoginPage';
 import RegisterPage from './views/RegisterPage'; // インポートパスを修正済み
@@ -44,6 +45,8 @@ function App() {
           <Container component="main" sx={{ pt: 12, mb: 4 }}>
             <Routes>
               <Route path="/" element={<HomePage />} />
+              {/* Atmosidea でできることの紹介（ログインしていない人には / の一覧の上にも出る） */}
+              <Route path="/about" element={<AboutPage />} />
 {/* 投稿画面は /upload に統一し、旧 URL は type クエリ付きの /upload へリダイレクトする */}
 <Route path="/upload" element={<UnifiedUploadPage />} />
 <Route path="/upload-game" element={<Navigate replace to="/upload?type=game" />} />
