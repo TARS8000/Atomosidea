@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
-import { Container, Typography, Box, Tab, Tabs, Card, CardContent, CardMedia, Grid, CircularProgress, Alert, CardActions, IconButton, Avatar, Paper, Button as MuiButton, Dialog, DialogContent, DialogTitle, DialogActions, useTheme } from '@mui/material';
+import { Container, Typography, Box, Tab, Tabs, Card, CardActionArea, CardContent, CardMedia, Grid, CircularProgress, Alert, CardActions, IconButton, Avatar, Paper, Button as MuiButton, Dialog, DialogContent, DialogTitle, DialogActions, useTheme } from '@mui/material';
 import { Link, useNavigate } from 'react-router-dom';
 import EditIcon from '@mui/icons-material/Edit';
 import DeleteIcon from '@mui/icons-material/Delete';
@@ -11,6 +11,8 @@ import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import CopyIcon from '@mui/icons-material/ContentCopy';
+import GroupIcon from '@mui/icons-material/Group';
+import { teamApi, Team } from '../api/team';
 
 // マイページに表示するコンテンツ 1 件（/api/my/* の結果に種別を付けたもの）。
 interface Content {
@@ -48,6 +50,8 @@ const MyPage = () => {
   const [games, setGames] = useState<Content[]>([]);
   const [staticSites, setStaticSites] = useState<Content[]>([]);
   const [error, setError] = useState('');
+  // 所属チームのうち公開チームだけ（非公開チームはプロフィールに出さない）
+  const [publicTeams, setPublicTeams] = useState<Team[]>([]);
   const [tabIndex, setTabIndex] = useState(0);
   const [isBioDialogOpen, setIsBioDialogOpen] = useState(false);
   // 自己紹介が 3 行分の表示枠からはみ出しているか（「さらに表示」ボタンの表示判定）
@@ -97,6 +101,19 @@ const MyPage = () => {
     };
 
     if (!isAuthLoading && user) fetchData();
+  }, [isAuthLoading, user, token]);
+
+  // 所属チームを取得し、公開チームだけを残す。
+  // 取得に失敗してもページ全体はエラーにせず、チーム欄を出さないだけにする。
+  useEffect(() => {
+    if (isAuthLoading || !token || !user) return;
+    let cancelled = false;
+    teamApi.listMine()
+      .then((res) => {
+        if (!cancelled) setPublicTeams((res.data || []).filter((t) => t.is_public));
+      })
+      .catch((err) => console.error('Failed to load teams', err));
+    return () => { cancelled = true; };
   }, [isAuthLoading, user, token]);
 
   // プロフィール表示後に、自己紹介が表示枠からはみ出しているかを判定する。
@@ -266,6 +283,31 @@ const MyPage = () => {
         <DialogContent><Typography sx={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{profile?.bio}</Typography></DialogContent>
         <DialogActions><MuiButton onClick={() => setIsBioDialogOpen(false)}>閉じる</MuiButton></DialogActions>
       </Dialog>
+      {/* 所属チーム（公開チームのみ）。0 件なら欄ごと出さない */}
+      {publicTeams.length > 0 && (
+        <Box sx={{ mb: 4 }}>
+          <Typography variant="h5" component="h2" gutterBottom>所属チーム</Typography>
+          <Grid container spacing={2}>
+            {publicTeams.map((team) => (
+              <Grid item xs={12} sm={6} md={4} key={team.id}>
+                <Card sx={{ height: '100%' }}>
+                  <CardActionArea component={Link} to={`/teams/${team.token}`} sx={{ height: '100%', p: 2 }}>
+                    <Box sx={{ display: 'flex', alignItems: 'center', mb: team.description ? 1 : 0 }}>
+                      <GroupIcon sx={{ mr: 1, color: 'text.secondary' }} />
+                      <Typography variant="h6" component="h3" noWrap>{team.name}</Typography>
+                    </Box>
+                    {team.description && (
+                      <Typography variant="body2" color="text.secondary" sx={{ wordBreak: 'break-word', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                        {team.description}
+                      </Typography>
+                    )}
+                  </CardActionArea>
+                </Card>
+              </Grid>
+            ))}
+          </Grid>
+        </Box>
+      )}
       <Typography variant="h5" component="h2" gutterBottom>投稿したコンテンツ</Typography>
       <Box sx={{ borderBottom: 1, borderColor: 'divider' }}>
         <Tabs value={tabIndex} onChange={handleTabChange} aria-label="content tabs">
