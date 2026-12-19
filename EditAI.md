@@ -453,6 +453,7 @@ MinIO は **1 インスタンス**（`atmosidea-minio`、`minio:9000`）。デ�
 | `<queue>:processing` | List | `DequeueReliable`（BRPOPLPUSH） | `Ack`（LREM）、`RecoverProcessing`（起動時に元のキューへ戻す） |
 | `sfsp:scan_queue:dead` | List | sfsp-worker（5 回失敗し、`failed` の確定もできなかったジョブ） | 手動確認用 |
 | `account_deleting:<ユーザー ID>` | String（TTL 24 時間） | auth-service（アカウント削除の最初。アカウントを消せなかったら外す） | video / game / static-site の upload-api（投稿の行を作った直後に確認し、付いていれば行を消して 401。Redis に届かなければ 503）。キーの形は `backend/shared/accountdeletion` |
+| `progress:<kind>:<id>` | String（JSON、TTL 1 時間。書くたび延長） | video-upload-api（`video`：順番待ち・取り出し・変換・サムネイル・保存）、game-worker（`game`）、static-site-worker（`static-site`）（取り出し・展開・配置）。処理が終わる・失敗する・削除されると消す。形と書き方は `backend/shared/progress`（2 秒に 1 回だけ書く） | video-worker・game-upload-api・static-site-upload-api の詳細 API（`progress`） |
 | `blocklist:<jti>` | String（TTL = JWT の残り有効期限） | auth-service（ログアウト、セッションの削除、パスワード変更・仮パスワードで切ったセッション、アカウント削除） | JWT を検証する全サービスの `authMiddleware` |
 | `sess_jti:<セッション ID>` | セッションで出したアクセストークンの jti の控え（トークンが切れるころに消える） | auth-service（ログイン・更新のたび） | auth-service（セッションを消すとき、全部 `blocklist:` へ） |
 | `oauth_code:<code>` | String（TTL 60 秒。中身はユーザー ID） | auth-service（Google コールバック） | auth-service `POST /api/auth/oauth/exchange`（GETDEL で 1 回だけ） |
@@ -662,7 +663,7 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 | DELETE | `/delete/:id` | video-upload-api（Nginx が `/api/videos/:id` に書き換え） | 投稿者 | 動画と HLS・サムネイルを削除 |
 | DELETE | `/:id/thumbnail` | video-upload-api（Nginx の専用 location で振り分け） | 投稿者 | サムネイルを MinIO から削除し `thumbnail_path` を NULL に |
 | GET | （ベースパス） | video-worker | — | 一覧（`?q=`、`?team=`）。`status='public'` のみ。`?team=` が無ければ `team_id IS NULL`、あれば `can_view` が必要（無ければ 403） |
-| GET | `/:id` | video-worker | 任意 | 詳細。投稿者・管理者以外は `public` かつ（`team_id` があれば `can_view`）のときだけ。見せられなければ 404 |
+| GET | `/:id` | video-worker | 任意 | 詳細。投稿者・管理者以外は `public` かつ（`team_id` があれば `can_view`）のときだけ。見せられなければ 404。`progress` もる。後処理の進み具合（`progress`）は、`scanning`・`processing` のとき（動画は、公開後に残りの画質を足す段階 `enhancing`・`enhance_uploading` なら `public` でも）だけ `{"stage","label","percent","eta_seconds","done","total","updated_at"}` を返す（`percent` などは分からなければ省く。Redis に読めなければ `progress` を省くだけで詳細は返す。キーは 7.1 の `progress:<kind>:<id>`） |
 | PUT | `/:id` | video-worker | 投稿者 | multipart `title`, `description`, 任意で `thumbnail` |
 | GET | `/:id/stream/<path>` | Nginx → MinIO | — | HLS |
 
@@ -672,7 +673,7 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 |---|---|---|---|
 | POST | `/upload` | JWT | multipart `game`, `thumbnail`, `title`, `description` |
 | GET | （ベースパス） | — | 一覧（`?q=`、`?team=`、`status='public'` のみ。`?team=` は `can_view` が必要） |
-| GET | `/:id` | 任意 | 詳細。投稿者・管理者以外は `public` のみ（それ以外 404）、`team_id` があれば `can_view`（無ければ 403、team-service 不達は 502）。投稿者・管理者にだけ `thumbnail_sfsp_job_id` と `processing_details`（game-worker が書く進捗・失敗理由）を返す。応答に `uploader_name` は無い |
+| GET | `/:id` | 任意 | 詳細。投稿者・管理者以外は `public` のみ（それ以外 404）、`team_id` があれば `can_view`（無ければ 403、team-service 不達は 502）。投稿者・管理者にだけ `thumbnail_sfsp_job_id` と `processing_details`（game-worker が書く進捗・失敗理由）を返す。応答に `uploader_name` は無い。投稿者・管理者には `progress` もる。後処理の進み具合（`progress`）は、`scanning`・`processing` のときだけ `{"stage","label","percent","eta_seconds","done","total","updated_at"}` を返す（`percent` などは分からなければ省く。Redis に読めなければ `progress` を省くだけで詳細は返す。キーは 7.1 の `progress:<kind>:<id>`）。`done`・`total` はバイト数 |
 | PUT | `/:id` | 投稿者本人のみ（管理者でも 403） | multipart `title`, `description`, `thumbnail` |
 | PUT | `/adjust/:id` | 投稿者本人のみ | `{"scale","offset_x","offset_y"}` |
 | DELETE | `/:id` | 投稿者 | ゲームと MinIO のファイルを削除（管理者も可） |
@@ -684,7 +685,7 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 |---|---|---|---|
 | POST | `/upload` | JWT | multipart `file`, `thumbnail`, `title`, `description` |
 | GET | （ベースパス） | — | 一覧（`?q=`、`?team=`。public かつ `team_id IS NULL`、`?team=` は `can_view` が必要（無ければ 403、team-service 不達は 502）） |
-| GET | `/:id` | 任意 | 詳細。投稿者・管理者以外は `public` かつ（`team_id` があれば `can_view`）のときだけ、それ以外 404。team-service 不達は 502 |
+| GET | `/:id` | 任意 | 詳細。投稿者・管理者以外は `public` かつ（`team_id` があれば `can_view`）のときだけ、それ以外 404。team-service 不達は 502。投稿者・管理者には `progress` もる。後処理の進み具合（`progress`）は、`scanning`・`processing` のときだけ `{"stage","label","percent","eta_seconds","done","total","updated_at"}` を返す（`percent` などは分からなければ省く。Redis に読めなければ `progress` を省くだけで詳細は返す。キーは 7.1 の `progress:<kind>:<id>`）。`done`・`total` はバイト数 |
 | PUT | `/:id` | 投稿者 | タイトル・説明 |
 | DELETE | `/:id` | 投稿者 | サイトと MinIO のファイルを削除 |
 | DELETE | `/:id/thumbnail` | 投稿者 | サムネイル削除 |

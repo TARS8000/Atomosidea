@@ -1,12 +1,14 @@
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, Link as RouterLink, useLocation } from 'react-router-dom';
 import axios from 'axios';
-import { Container, Typography, Box, CircularProgress, Alert, Paper, Button, IconButton, Tooltip } from '@mui/material';
+import { Container, Typography, Box, Alert, Paper, Button, IconButton, Tooltip } from '@mui/material';
 import FullscreenIcon from '@mui/icons-material/Fullscreen';
 import FullscreenExitIcon from '@mui/icons-material/FullscreenExit';
 import EditIcon from '@mui/icons-material/Edit';
 import SettingsIcon from '@mui/icons-material/Settings';
 import { useAuth } from '../context/AuthContext';
+import { ContentProgress } from '../api/progress';
+import ProcessingProgress from '../components/ProcessingProgress';
 
 /** GET /api/games/:id が返すゲーム情報。 */
 interface Game {
@@ -26,6 +28,8 @@ interface Game {
   /** ゲーム本来の幅・高さ（px）。未設定なら偽値になる。 */
   native_width: number;
   native_height: number;
+  /** 後処理（スキャン・展開・配置）の進み具合。処理中だけ入る。 */
+  progress?: ContentProgress;
 }
 
 /** GET /api/profile/:id から投稿者名だけを使う。 */
@@ -56,7 +60,7 @@ const GameDetailPage = () => {
   // フルスクリーン時の倍率計算に使うウィンドウサイズ
   const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight });
 
-  // ゲーム情報を取得し、終端状態になるまで 5 秒ごとにポーリングする。
+  // ゲーム情報を取得し、終端状態になるまで 3 秒ごとにポーリングする。
   // currentStatus が変わるたびに effect が再実行され、取得とポーリング設定をやり直す。
   useEffect(() => {
     let pollingInterval: number;
@@ -98,7 +102,7 @@ const GameDetailPage = () => {
 
     // 終端状態でなければポーリングを開始する
     if (!['public', 'rejected', 'error', 'invalid', 'failed', 'quarantined'].includes(currentStatus)) {
-      pollingInterval = window.setInterval(fetchGameStatus, 5000);
+      pollingInterval = window.setInterval(fetchGameStatus, 3000);
     }
 
     return () => clearInterval(pollingInterval);
@@ -142,7 +146,7 @@ const GameDetailPage = () => {
     }
   };
 
-  // 読み込み中・スキャン中・処理中は status に応じた進捗メッセージを表示する
+  // 読み込み中・スキャン中・処理中は進み具合（progress があれば段階と %、無ければ status に応じた文言）を表示する
   if (loading || currentStatus === 'unknown' || currentStatus === 'scanning' || currentStatus === 'processing') {
     let message = 'ゲームを読み込み中...';
     if (currentStatus === 'scanning') {
@@ -151,10 +155,8 @@ const GameDetailPage = () => {
       message = game?.processing_details || 'ゲームファイルを準備中...';
     }
     return (
-        <Container sx={{ textAlign: 'center', mt: 5 }}>
-          <CircularProgress size={60} />
-          <Typography variant="h6" sx={{ mt: 2 }}>{message}</Typography>
-          <Typography variant="body2" color="text.secondary">しばらくお待ちください。</Typography>
+        <Container sx={{ mt: 1 }}>
+          <ProcessingProgress progress={game?.progress} fallback={message} />
         </Container>
     );
   }

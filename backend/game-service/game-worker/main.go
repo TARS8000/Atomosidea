@@ -22,6 +22,7 @@ import (
 
 	"github.com/atmosidea/shared/config"
 	"github.com/atmosidea/shared/event"
+	"github.com/atmosidea/shared/progress"
 	"github.com/atmosidea/shared/queue"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -299,6 +300,10 @@ func processGame(ctx context.Context, event *event.ScanCompletionEvent) error {
 		return nil
 	}
 
+	// 進み具合（progress:game:<id>）は詳細 API が画面に返す。終わったら・失敗したら消す
+	tr := progress.NewTracker(queue.RedisClient, progress.KindGame, gameID)
+	defer tr.Clear(ctx)
+
 	// 2. クリーンでないファイルを処理する
 	// malicious / suspicious は quarantined、invalid はそのまま、それ以外は failed として記録する
 	if event.FinalStatus != "clean" {
@@ -334,17 +339,19 @@ func processGame(ctx context.Context, event *event.ScanCompletionEvent) error {
 	// sfsp はクリーンなファイルを clean-files の <file_id> に保存する
 	objectKey := event.FileID.String()
 
+	tr.Stage(ctx, stageDownloading, labelDownloading)
 	updateGameStatus(ctx, gameID, "processing", "クリーンなゲームファイルをダウンロード中...")
 
 	logger.Infof("[GameID: %s] Downloading key '%s' from SFSP MinIO bucket '%s'...", gameID, objectKey, sfspBucketName)
-	if err := sfspMinioClient.FGetObject(ctx, sfspBucketName, objectKey, localZipPath, minio.GetObjectOptions{}); err != nil {
+	if err := downloadToFile(ctx, sfspBucketName, objectKey, localZipPath, tr); err != nil {
 		return fail("Failed to download clean file from SFSP MinIO", err)
 	}
 
 	// 5. zip を展開し、展開後は zip を消してディスクを空ける
 	logger.Infof("[GameID: %s] Unzipping %s...", gameID, localZipPath)
+	tr.Stage(ctx, stageExtracting, labelExtracting)
 	updateGameStatus(ctx, gameID, "processing", "ゲームファイルを解凍中...")
-	if err := unzip(localZipPath, unzipPath); err != nil {
+	if err := unzip(localZipPath, unzipPath, func(total int64) *byteProgress { return newByteProgress(ctx, tr, total) }); err != nil {
 		return fail("Failed to unzip file", err)
 	}
 	os.Remove(localZipPath)
@@ -385,10 +392,16 @@ func processGame(ctx context.Context, event *event.ScanCompletionEvent) error {
 	domain := hostParts[0]
 	gameURL := fmt.Sprintf("%s://%s.%s:%s/index.html", appURL.Scheme, gameID, domain, appURL.Port())
 	logger.Infof("[GameID: %s] Uploading game files to Game MinIO with prefix %s...", gameID, publicPathPrefix)
+	tr.Stage(ctx, stagePlacing, labelPlacing)
 	updateGameStatus(ctx, gameID, "processing", "ゲームファイルをストレージにアップロード中...")
-	if err := uploadDirectory(ctx, gameRoot, publicPathPrefix); err != nil {
+	placeTotal, err := dirFileBytes(gameRoot)
+	if err != nil {
+		return fail("Failed to measure unzipped files", err)
+	}
+	if err := uploadDirectory(ctx, gameRoot, publicPathPrefix, newByteProgress(ctx, tr, placeTotal)); err != nil {
 		return fail("Failed to upload unzipped files", err)
 	}
+	tr.Stage(ctx, stageFinalizing, labelFinalizing)
 
 	// 10. URL と解像度を保存して公開状態にする
 	logger.Infof("[GameID: %s] Updating game status in DB to 'public'...", gameID)
@@ -536,6 +549,29 @@ func downloadLimited(ctx context.Context, bucket, key string, limit int64) ([]by
 	return data, nil
 }
 
+// downloadToFile は SFSP の clean-files のオブジェクトを localPath に保存し、取得したバイト数を tr に伝える。
+func downloadToFile(ctx context.Context, bucket, key, localPath string, tr *progress.Tracker) error {
+	obj, err := sfspMinioClient.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return err
+	}
+	defer obj.Close()
+	st, err := obj.Stat()
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	bp := newByteProgress(ctx, tr, st.Size)
+	if _, err := io.Copy(io.MultiWriter(f, bp), obj); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 // findGameRoot は展開先から index.html のあるディレクトリを探す。basePath 直下にあればそれを、
 // 直下がディレクトリ 1 つだけでその中にあればそのディレクトリを返す。それ以外はエラー。
 func findGameRoot(basePath string) (string, error) {
@@ -634,7 +670,8 @@ func removeGamePrefix(ctx context.Context, gameID string) {
 // アップロードする。拡張子から Content-Type を決め、Unity の .gz 圧縮ファイルには
 // Content-Encoding: gzip を付けてブラウザがそのまま展開できるようにする。
 // .br 圧縮ファイルは HTTP では展開されないため、gzip に詰め直して Content-Encoding: gzip で保存する。
-func uploadDirectory(ctx context.Context, localPath, remotePathPrefix string) error {
+// 上げたバイト数（元のファイルの大きさで数える）を bp に伝える（nil なら数えない）。
+func uploadDirectory(ctx context.Context, localPath, remotePathPrefix string, bp *byteProgress) error {
 	return filepath.Walk(localPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -682,10 +719,19 @@ func uploadDirectory(ctx context.Context, localPath, remotePathPrefix string) er
 			}
 
 			// Brotli はブラウザが HTTPS でしか展開しないため、gzip に詰め直して保存する（brotli.go）
+			// （詰め直したものは大きさが変わるので、上げ終えてから元の大きさを足す）
 			if contentEncoding == "br" {
-				return uploadBrotliFileAsGzip(ctx, path, remotePath, contentType)
+				if err := uploadBrotliFileAsGzip(ctx, path, remotePath, contentType); err != nil {
+					return err
+				}
+				bp.Add(info.Size())
+				return nil
 			}
-			_, err = gameMinioClient.FPutObject(ctx, gameBucketName, remotePath, path, minio.PutObjectOptions{ContentType: contentType, ContentEncoding: contentEncoding})
+			opts := minio.PutObjectOptions{ContentType: contentType, ContentEncoding: contentEncoding}
+			if bp != nil {
+				opts.Progress = bp
+			}
+			_, err = gameMinioClient.FPutObject(ctx, gameBucketName, remotePath, path, opts)
 			return err
 		}
 		return nil
@@ -698,7 +744,9 @@ func uploadDirectory(ctx context.Context, localPath, remotePathPrefix string) er
 //     （ヘッダーの申告値で先に弾き、実際の展開も io.CopyN で上限までしか読まない）
 //   - 絶対パス・".." を含むパス・dest の外に出るパスは拒否
 //   - シンボリックリンクや特殊ファイルは展開しない
-func unzip(src, dest string) error {
+//
+// newProgress が nil でなければ、ヘッダーの申告値の合計を渡して作った byteProgress に書き出したバイト数を伝える。
+func unzip(src, dest string, newProgress func(total int64) *byteProgress) error {
 	r, err := zip.OpenReader(src)
 	if err != nil {
 		return err
@@ -718,6 +766,11 @@ func unzip(src, dest string) error {
 		if declared > uint64(maxExtractedBytes) {
 			return fmt.Errorf("zip expands to more than %d bytes", maxExtractedBytes)
 		}
+	}
+
+	var bp *byteProgress
+	if newProgress != nil {
+		bp = newProgress(int64(declared))
 	}
 
 	// 2. 展開先を絶対パスにして作成する（後でエントリーのパスが外に出ていないかの比較に使う）
@@ -772,7 +825,7 @@ func unzip(src, dest string) error {
 		if remaining := maxExtractedBytes - total; remaining < limit {
 			limit = remaining
 		}
-		n, err := extractEntry(f, fpath, limit)
+		n, err := extractEntry(f, fpath, limit, bp)
 		if err != nil {
 			return err
 		}
@@ -782,7 +835,8 @@ func unzip(src, dest string) error {
 }
 
 // extractEntry は 1 エントリーを最大 limit バイトまで書き出し、書いたバイト数を返す。
-func extractEntry(f *zip.File, fpath string, limit int64) (int64, error) {
+// 書いたバイト数を bp に伝える（nil なら数えない）。
+func extractEntry(f *zip.File, fpath string, limit int64, bp *byteProgress) (int64, error) {
 	rc, err := f.Open()
 	if err != nil {
 		return 0, err
@@ -796,7 +850,11 @@ func extractEntry(f *zip.File, fpath string, limit int64) (int64, error) {
 		return 0, err
 	}
 	// limit+1 バイトまで読み、limit を超えたかどうかを判定できるようにする（短い場合は io.EOF が返る）
-	n, err := io.CopyN(outFile, rc, limit+1)
+	var w io.Writer = outFile
+	if bp != nil {
+		w = io.MultiWriter(outFile, bp)
+	}
+	n, err := io.CopyN(w, rc, limit+1)
 	closeErr := outFile.Close()
 	if err != nil && err != io.EOF {
 		return n, fmt.Errorf("failed to extract %q: %w", f.Name, err)

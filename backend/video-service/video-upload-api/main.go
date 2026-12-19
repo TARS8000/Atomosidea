@@ -25,6 +25,7 @@ import (
 	"github.com/atmosidea/shared/accountdeletion"
 	"github.com/atmosidea/shared/config"
 	"github.com/atmosidea/shared/event"
+	"github.com/atmosidea/shared/progress"
 	"github.com/atmosidea/shared/queue"
 	"github.com/atmosidea/shared/ratelimit"
 	"github.com/gin-gonic/gin"
@@ -920,9 +921,15 @@ func watchVideoDeleted(jobCtx context.Context, videoID string, cancel context.Ca
 }
 
 // processVideoAsync はクリーンな動画をダウンロードして HLS に変換し、MinIO へ展開する。
+// 進み具合（段階・%・残り時間）は Redis（backend/shared/progress）に書き、詳細 API（video-worker の
+// GET /api/videos/:id）が画面へ返す。processing_details の文言も今までどおり書く（古い画面向け）。
 // 戻り値は「DB が終端状態になった（または動画が削除済み）ためイベントを Ack してよいか」。
 func processVideoAsync(videoID, fileIDStr, filename string) bool {
 	bg := context.Background()
+
+	// 終わったら・失敗したら・削除されたら進み具合を消す（プロセスごと落ちても TTL（1 時間）で消える）。
+	tr := newVideoTracker(videoID)
+	defer tr.Clear(bg)
 
 	jobCtx, cancel := context.WithCancel(bg)
 	defer cancel()
@@ -952,6 +959,7 @@ func processVideoAsync(videoID, fileIDStr, filename string) bool {
 	go watchVideoDeleted(jobCtx, videoID, cancel)
 
 	// 1. ffmpeg の同時実行枠を確保する（待機中に削除されたら後始末して終える）
+	tr.Stage(bg, stageQueued, "変換の順番待ち")
 	_ = updateVideoStatus(bg, videoID, StatusProcessing, "動画変換の順番待ち...")
 	select {
 	case ffmpegSem <- struct{}{}:
@@ -976,8 +984,10 @@ func processVideoAsync(videoID, fileIDStr, filename string) bool {
 
 	tempVideoPath := filepath.Join(workDir, "input"+safeExt(filename))
 
-	// 3. SFSP のクリーン用 MinIO から動画をダウンロードする
+	// 3. SFSP のクリーン用 MinIO から動画をダウンロードする（バイト数で %）
+	tr.Stage(bg, stageDownloading, "動画ファイルを取り出し中")
 	_ = updateVideoStatus(bg, videoID, StatusProcessing, "クリーンな動画ファイルをダウンロード中...")
+	onBytes := func(done, total int64) { tr.Update(bg, done, total) }
 
 	// クリーン用バケット内のキー形式として考えられる候補を順に試し、最初に取得できたものを使う。
 	// どれも無ければバケットを fileID の接頭辞で走査する。これを最大 5 回（5 秒間隔）繰り返す。
@@ -997,7 +1007,7 @@ func processVideoAsync(videoID, fileIDStr, filename string) bool {
 		logger.Infof("[Attempt %d/5] Attempting to download clean file (fileID: %s)...", attempt, fileIDStr)
 
 		for _, objectKey := range candidateKeys {
-			downloadErr = sfspCleanMinioClient.FGetObject(jobCtx, sfspCleanBucketName, objectKey, tempVideoPath, minio.GetObjectOptions{})
+			downloadErr = downloadWithProgress(jobCtx, sfspCleanMinioClient, sfspCleanBucketName, objectKey, tempVideoPath, onBytes)
 			if downloadErr == nil {
 				downloadSuccess = true
 				logger.Infof("Successfully downloaded clean file using key: '%s'", objectKey)
@@ -1014,7 +1024,7 @@ func processVideoAsync(videoID, fileIDStr, filename string) bool {
 					continue
 				}
 				logger.Infof("Found matching clean file key dynamically: '%s'", obj.Key)
-				downloadErr = sfspCleanMinioClient.FGetObject(jobCtx, sfspCleanBucketName, obj.Key, tempVideoPath, minio.GetObjectOptions{})
+				downloadErr = downloadWithProgress(jobCtx, sfspCleanMinioClient, sfspCleanBucketName, obj.Key, tempVideoPath, onBytes)
 				if downloadErr == nil {
 					downloadSuccess = true
 					break
@@ -1046,12 +1056,21 @@ func processVideoAsync(videoID, fileIDStr, filename string) bool {
 		return fail(fmt.Sprintf("HLSディレクトリの作成に失敗しました: %v", err))
 	}
 
-	if err := convertToHLS(jobCtx, tempVideoPath, hlsOutputPath, videoID); err != nil {
+	// 元の動画の高さで作る画質を決め、長さ（% と残り時間の計算に使う）も調べる。
+	// 画質の組ごとに encodeHLS → writeMasterPlaylist → uploadHLSVariants を呼ぶ作り（組を分けて段ごとに呼び直せる）。
+	src := probeSource(jobCtx, tempVideoPath)
+	profiles := selectHLSProfiles(src.height)
+	tr.Stage(bg, stageConverting, profileNames(profiles)+" に変換中")
+	if err := encodeHLS(jobCtx, tempVideoPath, hlsOutputPath, videoID, profiles, src.durationMs, tr); err != nil {
+		return fail(fmt.Sprintf("HLS変換に失敗しました: %v", err))
+	}
+	if err := writeMasterPlaylist(hlsOutputPath, profiles); err != nil {
 		return fail(fmt.Sprintf("HLS変換に失敗しました: %v", err))
 	}
 
 	// 5. サムネイルを生成してアップロードする（失敗しても動画の公開は続ける）
 	// 360p のプレイリストがあればそれを入力にし、無ければ元動画から切り出す。
+	tr.Stage(bg, stageThumbnail, "サムネイルを作成中")
 	_ = updateVideoStatus(bg, videoID, StatusProcessing, "サムネイルを生成中...")
 	thumbnailPath := ""
 	generatedThumbnailPath := filepath.Join(workDir, "thumbnail.jpg")
@@ -1067,8 +1086,10 @@ func processVideoAsync(videoID, fileIDStr, filename string) bool {
 		thumbnailPath = uploadThumbnailToMinIO(jobCtx, videoID, generatedThumbnailPath)
 	}
 
-	// 6. 変換したHLSをMinIOへ展開する。ローカルの作業ディレクトリは defer で削除される。
-	if err := uploadHLSMinIO(jobCtx, videoID, hlsOutputPath); err != nil {
+	// 6. 変換したHLSをMinIOへ展開する（バイト数で %。マスタープレイリストは最後）。ローカルの作業ディレクトリは defer で削除される。
+	tr.Stage(bg, stageUploading, "変換した動画を保存中")
+	_ = updateVideoStatus(bg, videoID, StatusProcessing, "変換した動画を保存中...")
+	if err := uploadHLSVariants(jobCtx, videoID, hlsOutputPath, profiles, tr); err != nil {
 		return fail(fmt.Sprintf("HLSのMinIOアップロードに失敗しました: %v", err))
 	}
 
@@ -1102,13 +1123,40 @@ func processVideoAsync(videoID, fileIDStr, filename string) bool {
 
 // runFFmpeg は FFMPEG_TIMEOUT を上限に ffmpeg を 1 回実行する（ctx のキャンセルでも停止する）。
 func runFFmpeg(ctx context.Context, args ...string) error {
+	return runFFmpegWithProgress(ctx, nil, args...)
+}
+
+// runFFmpegWithProgress は runFFmpeg と同じだが、onOutTime が nil でなければ -progress pipe:1 -nostats を付け、
+// 標準出力に出る進み（変換済みの時間、マイクロ秒）を onOutTime に渡す。標準エラーのログは今までどおり出す
+// （-nostats で 1 秒ごとの統計の行だけ出なくなる）。
+func runFFmpegWithProgress(ctx context.Context, onOutTime func(us int64), args ...string) error {
 	runCtx, cancel := context.WithTimeout(ctx, ffmpegTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "ffmpeg", append([]string{"-nostdin", "-y"}, args...)...)
-	cmd.Stdout = os.Stdout
+	base := []string{"-nostdin", "-y"}
+	if onOutTime != nil {
+		base = append(base, "-progress", "pipe:1", "-nostats")
+	}
+	cmd := exec.CommandContext(runCtx, "ffmpeg", append(base, args...)...)
 	cmd.Stderr = os.Stderr
+	// 止めたあと、パイプが閉じなくても長く待たない
+	cmd.WaitDelay = 10 * time.Second
+	var stdout io.ReadCloser
+	if onOutTime != nil {
+		var err error
+		if stdout, err = cmd.StdoutPipe(); err != nil {
+			return err
+		}
+	} else {
+		cmd.Stdout = os.Stdout
+	}
 	logger.Infof("Executing: %s", cmd.String())
-	err := cmd.Run()
+	err := cmd.Start()
+	if err == nil {
+		if stdout != nil {
+			scanFFmpegProgress(stdout, onOutTime)
+		}
+		err = cmd.Wait()
+	}
 	// 停止理由を区別してエラーにする（タイムアウトか、呼び出し元のキャンセルか）。
 	if err != nil && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf("ffmpeg timed out after %s: %w", ffmpegTimeout, err)
@@ -1154,21 +1202,6 @@ func selectHLSProfiles(sourceHeight int) []hlsProfile {
 		}
 	}
 	return out
-}
-
-// probeDisplayHeight は ffprobe で最初の映像の、表示したときの高さを調べる（縦向きのスマホ動画は回転を考える）。
-// 調べられなければ 0 を返す。
-func probeDisplayHeight(ctx context.Context, inputPath string) int {
-	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(runCtx, "ffprobe", "-v", "error", "-select_streams", "v:0",
-		"-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
-		"-of", "json", inputPath).Output()
-	if err != nil {
-		logger.Warnf("ffprobe failed for %s: %v", inputPath, err)
-		return 0
-	}
-	return displayHeightFromProbe(out)
 }
 
 // displayHeightFromProbe は ffprobe の JSON から表示したときの高さを出す。90 度・270 度回転なら幅が高さになる。
@@ -1245,36 +1278,35 @@ func hlsFFmpegArgs(inputPath, hlsOutputDir string, profiles []hlsProfile) []stri
 	return args
 }
 
-// convertToHLS は入力動画を HLS（H.264 + AAC、10 秒セグメント）に変換し、
-// 各画質のプレイリストを束ねるマスタープレイリスト hlsOutputDir/playlist.m3u8 を書き出す。
-// 画質は 360p / 480p / 720p / 1080p のうち、元の動画の高さ以下のもの（selectHLSProfiles）。
-func convertToHLS(ctx context.Context, inputPath, hlsOutputDir, videoID string) error {
-	profiles := selectHLSProfiles(probeDisplayHeight(ctx, inputPath))
-
-	// 1. 画質ごとの出力先を作り、1 回の ffmpeg で全部の画質を出す
-	names := make([]string, 0, len(profiles))
+// encodeHLS は入力動画を、profiles の画質の HLS（H.264 + AAC、10 秒セグメント）に 1 回の ffmpeg で変換し、
+// hlsOutputDir/<高さ>p/ に書き出す。マスタープレイリストは書かない（writeMasterPlaylist）。
+// 長さ durationMs が分かれば「変換済みの時間 ÷ 長さ」（ミリ秒）を tr に書く。分からなければ段階だけ（% なし）。
+func encodeHLS(ctx context.Context, inputPath, hlsOutputDir, videoID string, profiles []hlsProfile, durationMs int64, tr *progress.Tracker) error {
 	for _, p := range profiles {
 		variantPath := filepath.Join(hlsOutputDir, fmt.Sprintf("%dp", p.height))
 		if err := os.MkdirAll(variantPath, os.ModePerm); err != nil {
 			return fmt.Errorf("failed to create variant directory %s: %w", variantPath, err)
 		}
-		names = append(names, fmt.Sprintf("%dp", p.height))
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_ = updateVideoStatus(context.Background(), videoID, StatusProcessing, fmt.Sprintf("動画を変換中（%s）...", strings.Join(names, " / ")))
+	names := profileNames(profiles)
+	_ = updateVideoStatus(context.Background(), videoID, StatusProcessing, fmt.Sprintf("動画を変換中（%s）...", names))
 	started := time.Now()
-	if err := runFFmpeg(ctx, hlsFFmpegArgs(inputPath, hlsOutputDir, profiles)...); err != nil {
-		return fmt.Errorf("ffmpeg failed (%s): %w", strings.Join(names, ","), err)
+	onOutTime := ffmpegProgressFunc(context.Background(), tr, durationMs)
+	if err := runFFmpegWithProgress(ctx, onOutTime, hlsFFmpegArgs(inputPath, hlsOutputDir, profiles)...); err != nil {
+		return fmt.Errorf("ffmpeg failed (%s): %w", names, err)
 	}
-	logger.Infof("[VideoID: %s] HLS conversion (%s) took %s", videoID, strings.Join(names, ","), time.Since(started).Round(time.Second))
+	logger.Infof("[VideoID: %s] HLS conversion (%s) took %s", videoID, names, time.Since(started).Round(time.Second))
+	return nil
+}
 
-	// 2. マスタープレイリストを書き出す。BANDWIDTH は映像と音声のビットレートの合計、
-	// RESOLUTION は 16:9 を仮定して高さから幅を計算した値。
-	_ = updateVideoStatus(context.Background(), videoID, StatusProcessing, "マスタープレイリストを生成中...")
-	masterPlaylistPath := filepath.Join(hlsOutputDir, "playlist.m3u8")
-	masterPlaylistContent := "#EXTM3U\n#EXT-X-VERSION:3\n"
+// masterPlaylist は profiles の画質を束ねるマスタープレイリストの中身を作る。
+// BANDWIDTH は映像と音声のビットレートの合計、RESOLUTION は 16:9 を仮定して高さから幅を計算した値。
+func masterPlaylist(profiles []hlsProfile) string {
+	var b strings.Builder
+	b.WriteString("#EXTM3U\n#EXT-X-VERSION:3\n")
 	for _, p := range profiles {
 		bandwidth := 0
 		if val, err := strconv.Atoi(strings.TrimSuffix(p.videoBitrate, "k")); err == nil {
@@ -1283,17 +1315,17 @@ func convertToHLS(ctx context.Context, inputPath, hlsOutputDir, videoID string) 
 		if val, err := strconv.Atoi(strings.TrimSuffix(p.audioBitrate, "k")); err == nil {
 			bandwidth += val * 1000
 		}
-
-		variantDir := fmt.Sprintf("%dp", p.height)
 		resolution := fmt.Sprintf("%dx%d", (p.height*16)/9, p.height)
-		masterPlaylistContent += fmt.Sprintf("#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%s\n%s/playlist.m3u8\n", bandwidth, resolution, variantDir)
+		fmt.Fprintf(&b, "#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%s\n%dp/playlist.m3u8\n", bandwidth, resolution, p.height)
 	}
+	return b.String()
+}
 
-	if err := os.WriteFile(masterPlaylistPath, []byte(masterPlaylistContent), 0644); err != nil {
+// writeMasterPlaylist は profiles の画質を束ねるマスタープレイリスト hlsOutputDir/playlist.m3u8 を書く。
+func writeMasterPlaylist(hlsOutputDir string, profiles []hlsProfile) error {
+	if err := os.WriteFile(filepath.Join(hlsOutputDir, "playlist.m3u8"), []byte(masterPlaylist(profiles)), 0644); err != nil {
 		return fmt.Errorf("failed to write master playlist: %w", err)
 	}
-
-	logger.Info("Successfully generated all HLS streams and master playlist.")
 	return nil
 }
 
@@ -1343,6 +1375,9 @@ func deleteHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to delete video record"})
 		return
 	}
+
+	// 進み具合も消す（変換ジョブも終わるときに消すが、ジョブが無いときのため）。
+	newVideoTracker(videoID).Clear(context.Background())
 
 	// 4. HLSはMinIOへ保存しているのでMinIOから削除する（失敗してもログのみで、削除自体は成功として返す）。
 	if err := removeHLSMinIO(context.Background(), videoID); err != nil {
@@ -1546,47 +1581,6 @@ func putObjectWithRetry(ctx context.Context, objectName string, upload func() (m
 		}
 	}
 	return fmt.Errorf("failed to upload %s to MinIO: %w", objectName, lastErr)
-}
-
-// uploadHLSMinIO は localHlsDir 配下のすべてのファイルを動画用 MinIO バケットへアップロードする。
-// オブジェクトキーは "<videoID>/<相対パス>"（バケット名の接頭辞なし）。これは nginx の配信ルートが
-// "/videos/<videoID>/<path>" を bucket=videos として扱うことに合わせている。
-func uploadHLSMinIO(ctx context.Context, videoID, localHlsDir string) error {
-	return filepath.Walk(localHlsDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if info.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(localHlsDir, path)
-		if err != nil {
-			return err
-		}
-		objectName := fmt.Sprintf("%s/%s", videoID, filepath.ToSlash(rel))
-		logger.Infof("[VideoID: %s] Uploading HLS object %s to MinIO", videoID, objectName)
-		f, openErr := os.Open(path)
-		if openErr != nil {
-			return fmt.Errorf("failed to open %s: %w", objectName, openErr)
-		}
-		defer f.Close()
-		stat, statErr := f.Stat()
-		if statErr != nil {
-			return fmt.Errorf("failed to stat %s: %w", objectName, statErr)
-		}
-		if putErr := putObjectWithRetry(ctx, objectName, func() (minio.UploadInfo, error) {
-			if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
-				return minio.UploadInfo{}, seekErr
-			}
-			return videoMinioClient.PutObject(ctx, videoBucketName, objectName, f, stat.Size(), minio.PutObjectOptions{ContentType: contentTypeForHLS(path)})
-		}); putErr != nil {
-			return fmt.Errorf("failed to upload %s to MinIO: %w", objectName, putErr)
-		}
-		return nil
-	})
 }
 
 // removeHLSMinIO は動画用 MinIO バケットから "<videoID>/" 配下のオブジェクトをすべて削除する。

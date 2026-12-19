@@ -1,8 +1,10 @@
 import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
-import { Container, Typography, Box, CircularProgress, Alert, Paper, Button, Slider, Grid } from '@mui/material';
+import { Container, Typography, Box, Alert, Paper, Button, Slider, Grid } from '@mui/material';
 import { useAuth } from '../context/AuthContext';
+import { ContentProgress } from '../api/progress';
+import ProcessingProgress from '../components/ProcessingProgress';
 
 /** GET /api/games/:id が返すゲーム情報のうち、表示調整画面で使う項目。 */
 interface Game {
@@ -22,6 +24,8 @@ interface Game {
   native_width: number;
   /** ゲーム本来の高さ（px）。未設定なら 0 などの偽値になる。 */
   native_height: number;
+  /** 後処理（スキャン・展開・配置）の進み具合。処理中だけ入る。 */
+  progress?: ContentProgress;
 }
 
 /**
@@ -76,7 +80,7 @@ const AdjustGamePage = () => {
           stopPolling();
         } else if (['error', 'failed', 'invalid', 'quarantined'].includes(fetchedGame.status)) {
           // 失敗系の終端状態: エラーを表示して停止する
-          setError(`ゲーム処理に失敗しました: ${fetchedGame.description}`);
+          setError(`ゲーム処理に失敗しました: ${fetchedGame.processing_details || fetchedGame.status}`);
           setLoading(false);
           stopPolling();
         } else {
@@ -114,17 +118,22 @@ const AdjustGamePage = () => {
     }
   };
 
-  // 読み込み中・処理中は進捗表示を出す
+  // 読み込み中・処理中は進み具合を出す（progress があれば段階と %、無ければ processing_details）
   if (loading || (game && game.status === 'processing')) {
+    let message = 'ゲームを準備中です...';
+    if (game?.status === 'scanning') {
+      message = 'セキュリティスキャンを実行中...';
+    } else if (game?.processing_details) {
+      message = game.processing_details;
+    }
     return (
       <Container>
-        <Typography variant="h5" align="center">ゲームを準備中です...</Typography>
-        <Box sx={{ display: 'flex', justifyContent: 'center', my: 4 }}>
-          <CircularProgress />
-        </Box>
-        <Typography align="center" color="text.secondary">
-          {game?.processing_details || 'この処理には数分かかることがあります。ページは自動的に更新されます。'}
-        </Typography>
+        <Typography variant="h5" align="center">ゲームを準備中です</Typography>
+        <ProcessingProgress
+          progress={game?.progress}
+          fallback={message}
+          hint="この処理には数分かかることがあります。終わると自動で調整画面に切り替わります。"
+        />
       </Container>
     );
   }

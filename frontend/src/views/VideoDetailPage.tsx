@@ -1,12 +1,11 @@
 import { useState, useEffect, useRef } from 'react';
-import { useParams, useNavigate, Link as RouterLink, useLocation } from 'react-router-dom';
+import { useParams, useNavigate, Link as RouterLink } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import {
   Container,
   Typography,
   Box,
-  CircularProgress,
   Alert,
   Button,
   IconButton,
@@ -16,6 +15,7 @@ import {
   MenuItem,
   SelectChangeEvent,
   Slider,
+  LinearProgress,
   styled,
 } from '@mui/material';
 import EditIcon from '@mui/icons-material/Edit';
@@ -26,6 +26,8 @@ import VolumeOffIcon from '@mui/icons-material/VolumeOff';
 import FullscreenIcon from '@mui/icons-material/Fullscreen';
 import FullscreenExitIcon from '@mui/icons-material/FullscreenExit';
 import Hls from 'hls.js';
+import { ContentProgress, formatEta, progressPercent } from '../api/progress';
+import ProcessingProgress from '../components/ProcessingProgress';
 
 // --- 独自プレイヤーコントロール用のスタイル付きコンポーネント ---
 // 動画の下端に重ねて表示する半透明のコントロールバー。opacity で表示/非表示を切り替える。
@@ -58,8 +60,10 @@ interface Video {
   created_at: string;
   /** 処理状態（scanning / processing / public / error など） */
   status: string;
-  /** 処理中の進捗説明や失敗理由 */
+  /** 処理中の進捗説明や失敗理由（公開後に一部の画質を作れなかったときもここに入る） */
   processing_details: string | null;
+  /** 後処理の進み具合（処理中だけ。公開後に残りの画質を足している間も入る） */
+  progress?: ContentProgress;
 }
 
 /** GET /api/profile/:id が返す投稿者情報（この画面では名前だけを使う）。 */
@@ -67,8 +71,16 @@ interface Uploader {
   username: string;
 }
 
-// これ以上変化しない状態（ポーリングを止める）。'failed' / 'invalid' はスキャン結果がそのまま入る。
+// これ以上変化しない状態。'failed' / 'invalid' はスキャン結果がそのまま入る。
+// ただし public でも progress があるあいだ（残りの画質を足している間）はポーリングを続ける。
 const TERMINAL_STATUSES = ['public', 'error', 'failed', 'invalid', 'rejected', 'quarantined'];
+
+// 処理中に詳細を取り直す間隔（ミリ秒）と、取得に失敗したときに次を試すまでの間隔
+const POLL_INTERVAL_MS = 3000;
+const POLL_RETRY_MS = 10000;
+
+/** 公開済みで、残りの画質を変換・アップロードしている最中か。 */
+const isEnhancing = (v: Video | null) => !!v && v.status === 'public' && !!v.progress;
 
 // 秒数を「MM:SS」形式の文字列にする（60分以上は分の桁が増える）
 const formatTime = (timeInSeconds: number) => {
@@ -79,21 +91,17 @@ const formatTime = (timeInSeconds: number) => {
 
 /**
  * 動画詳細ページ。
- * 動画情報を取得し、処理が終わるまで 5 秒ごとにポーリングする。公開状態になったら
- * HLS.js で再生し、独自のコントロールバー（再生/シーク/音量/画質/フルスクリーン）を表示する。
+ * 動画情報を取得し、処理が終わるまで 3 秒ごとにポーリングする（段階・% は ProcessingProgress で出す）。
+ * 公開状態になったら HLS.js で再生し、独自のコントロールバー（再生/シーク/音量/画質/フルスクリーン）を表示する。
+ * 公開後に残りの画質を足している間も帯で進み具合を出し、終わったら読み直せるようにする。
  * 投稿者本人または管理者には編集・削除ボタンを表示する。
  */
 const VideoDetailPage = () => {
   const { id } = useParams<{ id: string }>();
-  const location = useLocation();
-  // 遷移元が router の state で渡した初期ステータス（無ければ 'unknown'）
-  const initialStatus = (location.state as { initialStatus?: string })?.initialStatus || 'unknown';
-
   const [video, setVideo] = useState<Video | null>(null);
   const [uploader, setUploader] = useState<Uploader | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [currentStatus, setCurrentStatus] = useState<string>(initialStatus);
   const { user, token } = useAuth();
   const navigate = useNavigate();
 
@@ -101,6 +109,14 @@ const VideoDetailPage = () => {
   const videoContainerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
+  // 一度でも再生したか（高画質が足されたときに黙って読み直してよいかの判断に使う）
+  const hasPlayedRef = useRef(false);
+  // 読み直したあとに戻す再生位置と、再生を続けるか
+  const resumeRef = useRef<{ time: number; play: boolean } | null>(null);
+  // 増やすと HLS を作り直す
+  const [playerKey, setPlayerKey] = useState(0);
+  // 再生中に高画質が足された（読み直しボタンを出す）
+  const [hqReady, setHqReady] = useState(false);
 
   // プレイヤーの状態
   const [isPlaying, setIsPlaying] = useState(false);
@@ -116,82 +132,95 @@ const VideoDetailPage = () => {
   const [currentQuality, setCurrentQuality] = useState<number | 'auto'>('auto');
   const [activeQualityLabel, setActiveQualityLabel] = useState('');
 
-  // --- [1] 動画と投稿者情報の取得 ---
+  // --- [1] 動画情報の取得 ---
+  // 処理中（status が終端でない、または progress がある）のあいだは 3 秒ごとに取り直す。
+  // 前の取得が終わってから次を予約するので、応答が遅くても取得が重ならない。
   useEffect(() => {
     // ID が未確定の場合は API リクエストを発行しない (404防止)
     if (!id) return;
 
-    let pollingInterval: number | null = null;
+    let cancelled = false;
+    let timer: number | null = null;
+    // 一度でも取得できたか（取得できた後の一時的な失敗では画面を消さずに取り直す）
+    let fetchedOnce = false;
 
-    // ポーリング用のタイマーを止める（二重に呼んでも安全）
-    const stopPolling = () => {
-      if (pollingInterval) {
-        clearInterval(pollingInterval);
-        pollingInterval = null;
-      }
+    const schedule = (ms: number) => {
+      if (!cancelled) timer = window.setTimeout(fetchDetails, ms);
     };
 
-    // 動画情報と投稿者情報を取得し、終端ステータスならポーリングを止める
     const fetchDetails = async () => {
       try {
-        // 1. 動画情報を取得する
-        const videoApiUrl = `/api/videos/${id}`;
-        const videoRes = await axios.get(videoApiUrl);
-
-        setVideo(videoRes.data);
-        setCurrentStatus(videoRes.data.status);
-
-        // 2. 終端ステータスならローディングを解除してポーリングを止め、それ以外は待機表示を続ける
-        if (TERMINAL_STATUSES.includes(videoRes.data.status)) {
-          setLoading(false);
-          stopPolling();
-        } else {
-          setLoading(true);
+        const videoRes = await axios.get<Video>(`/api/videos/${id}`);
+        if (cancelled) return;
+        const v = videoRes.data;
+        fetchedOnce = true;
+        setVideo(v);
+        setLoading(false);
+        // 終端の状態で、進み具合も無ければ（残りの画質の追加も終わっていれば）止める
+        if (!TERMINAL_STATUSES.includes(v.status) || v.progress) {
+          schedule(POLL_INTERVAL_MS);
         }
-
-        // 3. 投稿者のプロフィールを取得する（失敗しても動画の表示は続ける）
-        const uploaderId = videoRes.data?.uploader_id;
-        if (uploaderId != null) {
-          try {
-            const profileApiUrl = `/api/profile/${uploaderId}`;
-            const uploaderRes = await axios.get(profileApiUrl);
-            setUploader(uploaderRes.data);
-          } catch (e) {
-            console.error('Failed to fetch uploader details:', e);
-          }
-        }
-
       } catch (err) {
+        if (cancelled) return;
         console.error('Failed to fetch video details:', err);
         // 非公開・チーム限定で閲覧権限が無い動画も 404 になる
         if (axios.isAxiosError(err) && err.response?.status === 404) {
           setError('動画が見つからないか、閲覧する権限がありません。');
+          setLoading(false);
+        } else if (fetchedOnce) {
+          // 表示できている動画は消さず、少し待って取り直す
+          schedule(POLL_RETRY_MS);
         } else {
           setError('詳細の読み込みに失敗しました。');
+          setLoading(false);
         }
-        setLoading(false);
-        stopPolling();
       }
     };
 
-    // 初回取得を行い、続けて 5 秒間隔のポーリングを開始する。
-    // 注: この中の currentStatus は effect 実行時の値（初期ステータス）のまま更新されないため、
-    // 実際の停止は fetchDetails 内の stopPolling に任せている。
     fetchDetails();
-
-    pollingInterval = window.setInterval(() => {
-      if (!TERMINAL_STATUSES.includes(currentStatus)) {
-        fetchDetails();
-      }
-    }, 5000);
 
     // アンマウント時・ID 変更時にタイマーを止める
     return () => {
-      stopPolling();
+      cancelled = true;
+      if (timer) clearTimeout(timer);
     };
-    // ポーリングは動画 ID ごとに 1 回だけ開始する（終端ステータスでは fetchDetails 側で停止する）
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+
+  // 投稿者のプロフィールを取得する（失敗しても動画の表示は続ける）。ポーリングのたびには取らない
+  const uploaderId = video?.uploader_id;
+  useEffect(() => {
+    if (uploaderId == null) return;
+    let cancelled = false;
+    axios.get(`/api/profile/${uploaderId}`)
+      .then((res) => { if (!cancelled) setUploader(res.data); })
+      .catch((e) => console.error('Failed to fetch uploader details:', e));
+    return () => { cancelled = true; };
+  }, [uploaderId]);
+
+  // --- [1.5] 残りの画質の追加が終わったときの扱い ---
+  // hls.js は再生を始めるときにマスタープレイリストを読むだけなので、足された画質は読み直すまで使えない。
+  // まだ再生していなければ黙って読み直し、再生中なら「読み直す」ボタンを出す（勝手に読み直すと再生が途切れる）。
+  const enhancing = isEnhancing(video);
+  const wasEnhancingRef = useRef(false);
+  useEffect(() => {
+    if (wasEnhancingRef.current && !enhancing && video?.status === 'public') {
+      if (hasPlayedRef.current) {
+        setHqReady(true);
+      } else {
+        resumeRef.current = null;
+        setPlayerKey((k) => k + 1);
+      }
+    }
+    wasEnhancingRef.current = enhancing;
+  }, [enhancing, video?.status]);
+
+  /** 今の再生位置を保ったまま、マスタープレイリストを読み直す（高画質が足されたあと用）。 */
+  const reloadWithNewQualities = () => {
+    const el = videoRef.current;
+    resumeRef.current = el ? { time: el.currentTime, play: !el.paused } : null;
+    setHqReady(false);
+    setPlayerKey((k) => k + 1);
+  };
 
   // --- [2] HLS.js のセットアップ ---
   useEffect(() => {
@@ -203,11 +232,15 @@ const VideoDetailPage = () => {
 
     const videoEl = videoRef.current;
     const streamUrl = `/api/videos/${video.id}/stream/playlist.m3u8`;
+    // 読み直しのときは前の再生位置から始める（一度だけ使う）
+    const resume = resumeRef.current;
+    resumeRef.current = null;
 
     // MSE が使えるブラウザでは HLS.js で再生する
     if (Hls.isSupported()) {
-      const hls = new Hls({ debug: true });
+      const hls = new Hls({ debug: true, startPosition: resume ? resume.time : -1 });
       hlsRef.current = hls;
+      setActiveQualityLabel('');
 
       // マニフェスト解析後、利用可能な画質の一覧を作る（先頭に「自動」を加える）
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
@@ -217,6 +250,9 @@ const VideoDetailPage = () => {
         }));
         setAvailableQualities([{ level: -1, label: '自動' }, ...qualities]);
         setCurrentQuality('auto');
+        if (resume?.play) {
+          videoEl.play().catch(() => { /* 自動再生が止められたときは押してもらう */ });
+        }
       });
 
       // 画質が切り替わったら、「自動」の横に出す実際の画質ラベルを更新する
@@ -256,12 +292,21 @@ const VideoDetailPage = () => {
     } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
       // Safari など HLS をネイティブ再生できるブラウザでは src に直接指定する（画質選択は出ない）
       videoEl.src = streamUrl;
+      if (resume) {
+        const onLoaded = () => {
+          videoEl.currentTime = resume.time;
+          if (resume.play) videoEl.play().catch(() => { /* 自動再生が止められたときは押してもらう */ });
+        };
+        videoEl.addEventListener('loadedmetadata', onLoaded, { once: true });
+        return () => videoEl.removeEventListener('loadedmetadata', onLoaded);
+      }
     } else {
       setError('お使いのブラウザはHLS動画の再生に対応していません。');
     }
     // ポーリングで video オブジェクトが更新されるたびに HLS を作り直さないよう、id / status のみを依存にする
+    // （playerKey は高画質が足されたあとの読み直し用）
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, video?.id, video?.status]);
+  }, [loading, video?.id, video?.status, playerKey]);
 
   // --- [3] フルスクリーンハンドリング ---
   // Esc キーなどボタン以外で解除された場合も含め、フルスクリーン状態を document と同期する
@@ -346,8 +391,12 @@ const VideoDetailPage = () => {
     }
   };
 
-  // 読み込み中、またはスキャン・変換処理中は待機画面を表示する
-  if (loading || (video && (video.status === 'scanning' || video.status === 'processing'))) {
+  // 読み込み中、またはスキャン・変換処理中（終端でない状態）は待機画面を表示する。
+  // 進み具合（progress）があれば段階と % を、無ければ今までどおり status・processing_details を出す
+  if (loading || (!error && video && !TERMINAL_STATUSES.includes(video.status))) {
+    if (loading) {
+      return <Container><ProcessingProgress fallback="動画を読み込み中..." hint="" /></Container>;
+    }
     let message = '動画を準備中...';
     if (video?.status === 'scanning') {
       message = 'セキュリティスキャンを実行中...';
@@ -355,10 +404,12 @@ const VideoDetailPage = () => {
       message = video?.processing_details || '動画ファイルを準備中...';
     }
     return (
-        <Container sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', mt: 4 }}>
-          <CircularProgress />
-          <Typography variant="h6" sx={{ mt: 2 }}>{message}</Typography>
-          <Typography color="text.secondary">しばらくお待ちください...</Typography>
+        <Container>
+          <ProcessingProgress
+              progress={video?.progress}
+              fallback={message}
+              hint="ページを開いたままにすると、終わりしだい再生できるようになります。"
+          />
         </Container>
     );
   }
@@ -373,9 +424,53 @@ const VideoDetailPage = () => {
   // 投稿者本人または管理者なら編集・削除ボタンを出す（表示制御のみ。実際の権限判定はバックエンドで行う）
   const canEdit = user && (String(user.userID) === String(video.uploader_id) || user.isAdmin);
 
+  // 公開後に残りの画質を足している間の帯の文言（例: 公開済み（高画質を変換中 60%・あと約3分））
+  let enhanceText = '';
+  const enhancePct = progressPercent(video.progress);
+  if (enhancing && video.progress) {
+    const parts = [video.progress.label + (enhancePct != null ? ` ${enhancePct}%` : '')];
+    const eta = formatEta(video.progress.eta_seconds);
+    if (eta) parts.push(eta);
+    enhanceText = `公開済み（${parts.join('・')}）`;
+  }
+
   return (
       <Container>
         <Typography variant="h4" component="h1" gutterBottom>{video.title}</Typography>
+
+        {/* 公開後に残りの画質を足している間の帯。再生はこのままできる */}
+        {enhancing && (
+            <Alert severity="info" sx={{ mb: 2 }} role="status">
+              <Typography variant="body2">{enhanceText}</Typography>
+              <Typography variant="caption" color="text.secondary" display="block">
+                今は軽い画質で再生できます。高い画質は変換が終わりしだい使えるようになります。
+              </Typography>
+              {enhancePct != null ? (
+                  <LinearProgress variant="determinate" value={enhancePct} sx={{ mt: 1 }} />
+              ) : (
+                  <LinearProgress sx={{ mt: 1 }} />
+              )}
+            </Alert>
+        )}
+
+        {/* 再生中に高画質が足されたとき。押すと今の位置のまま読み直す */}
+        {hqReady && (
+            <Alert
+                severity="success"
+                sx={{ mb: 2 }}
+                action={<Button color="inherit" size="small" onClick={reloadWithNewQualities}>読み直す</Button>}
+                onClose={() => setHqReady(false)}
+            >
+              高画質が使えるようになりました
+            </Alert>
+        )}
+
+        {/* 公開後に一部の画質を作れなかったとき（投稿者・管理者だけに控えめに出す） */}
+        {canEdit && !enhancing && video.processing_details && (
+            <Alert severity="warning" variant="outlined" sx={{ mb: 2, py: 0 }}>
+              <Typography variant="caption">{video.processing_details}</Typography>
+            </Alert>
+        )}
 
         {/* プレイヤー本体。マウスが乗っている間だけコントロールバーを表示する */}
         <Box
@@ -388,7 +483,7 @@ const VideoDetailPage = () => {
               ref={videoRef}
               style={{ width: '100%', height: '100%', objectFit: 'contain' }}
               onClick={togglePlayPause}
-              onPlay={() => setIsPlaying(true)}
+              onPlay={() => { hasPlayedRef.current = true; setIsPlaying(true); }}
               onPause={() => setIsPlaying(false)}
               onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
               onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}

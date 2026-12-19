@@ -9,7 +9,6 @@ import {
   Button,
   Alert,
   CircularProgress,
-  LinearProgress,
   MenuItem,
   Radio,
   RadioGroup,
@@ -27,6 +26,7 @@ import GroupIcon from '@mui/icons-material/Group';
 import axios from 'axios';
 import { teamApi, Team } from '../api/team';
 import { uploadInChunks } from '../api/chunkedUpload';
+import UploadProgress, { useUploadProgress } from '../components/UploadProgress';
 
 // 公開範囲。'public' は全体公開、'team' は選択したチーム限定の投稿。
 type Scope = 'public' | 'team';
@@ -93,7 +93,7 @@ const UnifiedUploadPage = () => {
   const [file, setFile] = useState<File | null>(null);
   const [thumbnail, setThumbnail] = useState<File | null>(null);
   const [thumbnailPreview, setThumbnailPreview] = useState<string | null>(null);
-  const [uploadProgress, setUploadProgress] = useState(0);
+  const upload = useUploadProgress();
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -239,24 +239,24 @@ const UnifiedUploadPage = () => {
     setUploading(true);
     setError('');
     setSuccess('');
-    setUploadProgress(0);
+    // 送る量はファイル本体とサムネイルの合計（フォームの文字項目は小さいので数えない）
+    const thumbnailSize = thumbnail?.size ?? 0;
+    upload.start(file.size + thumbnailSize);
 
     // 4. アップロードし、進捗をプログレスバーへ反映する。
     // ファイル本体は分割して送り（Cloudflare の 1 リクエスト 100 MB 制限への対応）、最後にフォーム項目と
-    // upload_id を送る。進捗はファイル本体の送信を 0〜95%、最後の送信を 95〜100% として表示する
+    // サムネイルと upload_id を送る。バーはバイト数で進め、残り時間は送る速さから出す
+    // （部分の送り直しで axios の値が戻っても、バーは戻さない。UploadProgress の useUploadProgress を参照）
     try {
       const token = localStorage.getItem('token');
-      const uploadId = await uploadInChunks(UPLOAD_TYPES[type].endpoint, file, token, (loaded, total) => {
-        setUploadProgress(Math.round((loaded * 95) / Math.max(total, 1)));
+      const uploadId = await uploadInChunks(UPLOAD_TYPES[type].endpoint, file, token, (loaded) => {
+        upload.report(loaded, file.size + thumbnailSize);
       });
       formData.append('upload_id', uploadId);
       const response = await axios.post(UPLOAD_TYPES[type].endpoint, formData, {
         headers: { Authorization: `Bearer ${token}` },
-        onUploadProgress: (progressEvent) => {
-          // total が取れない場合に 0 除算しないよう 1 で代用する
-          const ratio = progressEvent.loaded / (progressEvent.total ?? 1);
-          setUploadProgress(95 + Math.round(ratio * 5));
-        },
+        // 最後の送信はサムネイルの分として数える
+        onUploadProgress: upload.axiosHandler(file.size, thumbnailSize),
       });
       setSuccess('アップロードが開始されました。処理が完了するまでしばらくお待ちください。');
       // 5. 応答の ID のキー名はサービスごとに異なる（動画: videoID / ゲーム: gameId / サイト: siteId）
@@ -273,6 +273,7 @@ const UnifiedUploadPage = () => {
       }
     } finally {
       setUploading(false);
+      upload.reset();
     }
   };
 
@@ -464,12 +465,7 @@ const UnifiedUploadPage = () => {
           </Box>
 
           {/* アップロード中の進捗表示 */}
-          {uploading && (
-            <Box sx={{ width: '100%', my: 2 }}>
-              <LinearProgress variant="determinate" value={uploadProgress} />
-              <Typography variant="body2" color="text.secondary" align="center">{`${uploadProgress}%`}</Typography>
-            </Box>
-          )}
+          {uploading && <UploadProgress progress={upload.progress} />}
 
           <Button
             type="submit"

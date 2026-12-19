@@ -20,6 +20,7 @@ import (
 
 	"github.com/atmosidea/shared/config"
 	"github.com/atmosidea/shared/event"
+	"github.com/atmosidea/shared/progress"
 	"github.com/atmosidea/shared/queue"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -77,6 +78,9 @@ type Video struct {
 	// ThumbnailSfspJobID はスキャン中のサムネイルの SFSP ジョブ ID。スキャン中でなければ nil。
 	ThumbnailSfspJobID *uuid.UUID `json:"thumbnail_sfsp_job_id,omitempty"`
 	CreatedAt          time.Time  `json:"created_at"`
+	// Progress は後処理（変換など）の進み具合。詳細 API だけが、進み具合が Redis にあるときに返す
+	// （video-upload-api が backend/shared/progress で書く）。
+	Progress *progress.Progress `json:"progress,omitempty"`
 }
 
 // SfspUploadResponse は SFSP の POST /api/v1/files が返す応答のうち、ジョブ ID だけを受け取る構造体。
@@ -464,7 +468,48 @@ func videoDetailsHandler(c *gin.Context) {
 		v.ProcessingDetails = ""
 		v.ThumbnailSfspJobID = nil
 	}
+	// 後処理の進み具合（ここまでの閲覧権限の確かめを通った人だけ）。Redis に問い合わせられなくても詳細は返す。
+	if progressVisible(v.Status, "") {
+		v.Progress = visibleProgress(v.Status, videoProgress(c.Request.Context(), v.ID))
+	}
 	c.JSON(http.StatusOK, v)
+}
+
+// progressVisible は、この status と段階の進み具合を画面に出すかを決める。
+// 変換プロセスごと落ちると Redis のキーが TTL まで残るので、error などの終わった動画には古い段階を出さない。
+// public では、公開後に残りの画質を足す段階（enhancing / enhance_uploading）だけを出す。
+// stage が空のときは「この status で出しうるか」を返す（Redis を読む前の判定）。
+func progressVisible(status, stage string) bool {
+	switch status {
+	case "scanning", "processing":
+		return true
+	case StatusPublic:
+		return stage == "" || stage == "enhancing" || stage == "enhance_uploading"
+	}
+	return false
+}
+
+// visibleProgress は progressVisible に合わない進み具合を nil にする。
+func visibleProgress(status string, p *progress.Progress) *progress.Progress {
+	if p == nil || !progressVisible(status, p.Stage) {
+		return nil
+	}
+	return p
+}
+
+// videoProgress は動画の後処理の進み具合を Redis から読む。無い・読めないときは nil（応答に progress を出さない）。
+func videoProgress(ctx context.Context, videoID string) *progress.Progress {
+	if queue.RedisClient == nil {
+		return nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	p, err := progress.Get(rctx, queue.RedisClient, progress.KindVideo, videoID)
+	if err != nil {
+		logger.Warnf("videoDetailsHandler: failed to read progress for %s: %v", videoID, err)
+		return nil
+	}
+	return p
 }
 
 // ------------------------------------------------------------------
