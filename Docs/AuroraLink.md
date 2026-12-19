@@ -568,7 +568,7 @@ TS とサムネイルは先頭を確かめてから流し、上限を超えた�
   1 秒 20 回よりはっきり小さい）。
 - `{node}` の形が違えば 404（edge に送らない）。本文は 64 KiB まで（超えたら 413 `body_too_large`）、JSON のオブジェクトだけ
   （違えば 400 `body_must_be_json_object`。空なら `{}`）。
-- edge の 2xx・4xx はそのまま返す（4xx で本文が JSON でなければ `edge_error`）。edge の 401（鍵の食い違い）・3xx・5xx は 502 `edge_error`、
+- edge の 2xx・4xx はそのまま返す（4xx で本文が JSON でなければ `edge_error`）。edge の 502・503 のうち理由が決まった 4 つ（`no answer (the peer may not be in public mode)`・`invalid card`・`isolated`・`disabled`。4.14.4）はそのステータスと理由で返す。ほかの edge の 401（鍵の食い違い）・3xx・5xx は 502 `edge_error`、
   edge に届かなければ 502 `edge_unavailable`、20 秒で 504 `timeout`。`events` の `limit` は 1〜500 に丸める（既定 100）。
 
 | メソッドとパス | edge の内部 API |

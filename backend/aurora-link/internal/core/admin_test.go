@@ -72,6 +72,18 @@ func adminEdge(w http.ResponseWriter, r *http.Request) {
 			writeJ(w, 409, `{"error":"public mode is off"}`)
 			return
 		}
+		if strings.Contains(string(b), "silent.example") {
+			writeJ(w, 502, `{"error":"no answer (the peer may not be in public mode)"}`)
+			return
+		}
+		if strings.Contains(string(b), "iso.example") {
+			writeJ(w, 503, `{"error":"isolated"}`)
+			return
+		}
+		if strings.Contains(string(b), "leak.example") {
+			writeJ(w, 502, `{"error":"dial tcp 10.0.0.5:7443: secret detail"}`)
+			return
+		}
 		writeJ(w, 200, `{"node_id":"`+nodeA+`","origin":"public"}`)
 	case r.URL.Path == "/internal/v1/public/blocked/"+nodeA && r.Method == "DELETE":
 		w.WriteHeader(204)
@@ -232,6 +244,10 @@ func TestAdminForwarding(t *testing.T) {
 		{"POST", "/api/aurora/admin/public/join", `{ "endpoint" : "tcp://203.0.113.5:7443" }`, 200, "POST", "/internal/v1/public/join", "", `{"endpoint":"tcp://203.0.113.5:7443"}`, `"origin":"public"`},
 		{"POST", "/api/aurora/admin/public/join", "", 200, "POST", "/internal/v1/public/join", "", "{}", nodeA},
 		{"POST", "/api/aurora/admin/public/join", `{"endpoint":"tcp://off.example:7443"}`, 409, "POST", "/internal/v1/public/join", "", `{"endpoint":"tcp://off.example:7443"}`, "public mode is off"},
+		// edge が決めた 502・503 の理由は渡す。知らない理由は edge_error（中身を漏らさない）
+		{"POST", "/api/aurora/admin/public/join", `{"endpoint":"tcp://silent.example:7443"}`, 502, "POST", "/internal/v1/public/join", "", `{"endpoint":"tcp://silent.example:7443"}`, "no answer (the peer may not be in public mode)"},
+		{"POST", "/api/aurora/admin/public/join", `{"endpoint":"tcp://iso.example:7443"}`, 503, "POST", "/internal/v1/public/join", "", `{"endpoint":"tcp://iso.example:7443"}`, `"isolated"`},
+		{"POST", "/api/aurora/admin/public/join", `{"endpoint":"tcp://leak.example:7443"}`, 502, "POST", "/internal/v1/public/join", "", `{"endpoint":"tcp://leak.example:7443"}`, "edge_error"},
 		{"DELETE", "/api/aurora/admin/public/blocked/" + nodeA, "", 204, "DELETE", "/internal/v1/public/blocked/" + nodeA, "", "", ""},
 		{"GET", "/api/aurora/admin/events?limit=9999&x=1", "", 200, "GET", "/internal/v1/events", "limit=500", "", "events"},
 		{"GET", "/api/aurora/admin/events?limit=abc", "", 200, "GET", "/internal/v1/events", "limit=100", "", "events"},
