@@ -62,6 +62,8 @@ type nodeOptions struct {
 	Now       func() time.Time
 	// SignalLimiter は相手ごとの心拍・孤立の知らせの回数制限（nil なら signalRate・signalBurst の実物）
 	SignalLimiter limiter
+	// DoorDial は相手の扉に依頼を送る（自動公開モード。nil なら扉につなぎに行けない）
+	DoorDial doorDialer
 }
 
 // Node は動いている edge。
@@ -133,6 +135,17 @@ type Node struct {
 	relFails    int
 	relLocked   time.Time
 	tipCache    map[string]netip.Addr
+
+	// 自動公開モード（public.go。Docs/AuroraLink.md 4.14）
+	started      time.Time            // この edge が動き始めた時刻（掃除の「動いてから 24 時間」）
+	doorDial     doorDialer           // 相手の扉に依頼を送る
+	doorOpen     atomic.Bool          // tunnel に扉の関数を置いているか（applyLocked が applyMu の中で替える）
+	doorOpenedAt time.Time            // 最後に扉を開けた時刻（n.mu。掃除・追い出しの時間は扉が閉じていたあいだを数えない）
+	card         cardCache            // 自分の公開カード
+	pruned       map[string]time.Time // 掃除で消したノード ID → 消した時刻（n.mu。紹介では publicPrunedMemory のあいだ足さない）
+	lastExchange atomic.Int64         // 最後に紹介の回りを終えた時刻（Unix 秒）
+	seedKick     chan struct{}        // 扉を開けた（起動・ON にした）：種の回りを publicSeedDelay 後に
+	pexKick      chan struct{}        // 同じく紹介の回りを publicPEXDelay 後に
 }
 
 // peerRuntime は相手ごとの保存しない状態。
@@ -143,6 +156,13 @@ type peerRuntime struct {
 	remoteVersion string
 	// remoteApps は相手が最後の心拍・hello で「この鯖にアプリを見せている」と知らせてきたか（4.13.1。メモリだけ）
 	remoteApps bool
+	// remotePublic は相手が最後の心拍・hello で「自動公開モードだ」と知らせてきたか（4.14.5。メモリだけ）
+	remotePublic bool
+	// card は相手の公開カード（確かめたもの。紹介で相手に渡す。メモリだけ）と、その期限（Unix 秒）
+	card    string
+	cardExp int64
+	// lastOnline はこの edge が最後にこの相手をオンラインと見た時刻（自動の相手の掃除。4.14.7）
+	lastOnline time.Time
 	epIdx      int
 	epSince    time.Time
 }
@@ -228,6 +248,11 @@ func newNode(ctx context.Context, o nodeOptions) (*Node, error) {
 		downAt:      map[string]time.Time{},
 		pacers:      map[string]*bytePacer{},
 		tipCache:    map[string]netip.Addr{},
+		started:     now(),
+		doorDial:    o.DoorDial,
+		pruned:      map[string]time.Time{},
+		seedKick:    make(chan struct{}, 1),
+		pexKick:     make(chan struct{}, 1),
 	}
 	if n.sigRL == nil {
 		n.sigRL = monitor.NewRateLimiter(signalRate, signalBurst)
@@ -343,6 +368,8 @@ func (n *Node) startLoops() {
 	n.goAsync(n.heartbeatLoop)
 	n.goAsync(n.filePollLoop)
 	n.goAsync(n.maintenanceLoop)
+	n.goAsync(n.seedLoop)
+	n.goAsync(n.exchangeLoop)
 }
 
 // kick はトンネルへの反映を頼む（待たない）。
@@ -434,9 +461,14 @@ func (n *Node) isIsolated(snap store.State) bool {
 	return snap.Isolation.Isolated || n.forceIsolated.Load()
 }
 
-// peerActive は相手が有効・未隔離か（保存に失敗した隔離も見る）。
-func (n *Node) peerActive(p store.Peer) bool {
+// peerActive は相手が有効・未隔離か（保存に失敗した隔離も見る）。自動の相手（4.14）は自動公開モードが ON の
+// あいだだけ（OFF にすると WireGuard から外し、依頼にも答えず、こちらからも送らない。消さないので ON に戻せばまた載る）。
+// 相手とやりとりしてよいか（WireGuard に載せる・mTLS を受ける・心拍・取り次ぎ・知らせの票）はすべてこれで決める。
+func (n *Node) peerActive(snap store.State, p store.Peer) bool {
 	if !p.Active() {
+		return false
+	}
+	if p.IsPublic() && !snap.Settings.PublicMode {
 		return false
 	}
 	n.mu.Lock()
@@ -448,7 +480,7 @@ func (n *Node) peerActive(p store.Peer) bool {
 // appsShared は相手 p にこの鯖のゲーム・静的サイトを見せるか（4.13.1）：全体が有効・孤立していない・相手が有効で未隔離・
 // 全体の「見せる」（apps_share_enabled）・その相手の「アプリを見せる」（allow_apps_share）。
 func (n *Node) appsShared(snap store.State, p store.Peer) bool {
-	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(p) &&
+	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) &&
 		snap.Settings.AppsShareEnabled && p.AllowAppsShare
 }
 
@@ -456,7 +488,7 @@ func (n *Node) appsShared(snap store.State, p store.Peer) bool {
 // 孤立していない・相手が有効で未隔離・全体の「見る」（apps_view_enabled）・その相手の「アプリを見る」（allow_apps_view）・
 // 相手が見せていると知らせてきた（remote_apps）。AURORA_APPS_ORIGIN があることは core が見る。
 func (n *Node) appsViewable(snap store.State, p store.Peer) bool {
-	if !snap.Settings.Enabled || n.isIsolated(snap) || !n.peerActive(p) || !snap.Settings.AppsViewEnabled || !p.AllowAppsView {
+	if !snap.Settings.Enabled || n.isIsolated(snap) || !n.peerActive(snap, p) || !snap.Settings.AppsViewEnabled || !p.AllowAppsView {
 		return false
 	}
 	return n.remoteApps(p.NodeID)
@@ -632,6 +664,8 @@ func (n *Node) applyNow(force bool) error {
 // 全体が無効か孤立中なら相手を全部外してポートを閉じる。そうでなければ有効・未隔離の相手を載せてポートを開ける。
 func (n *Node) applyLocked(force bool) error {
 	snap := n.st.Snapshot()
+	// 扉（4.14.2）は相手を外す・ポートを閉じるより先に閉じる（閉じる側に倒す）
+	n.setDoorLocked(snap)
 	if !snap.Settings.Enabled || n.isIsolated(snap) {
 		var errs []error
 		if force || !n.applied.valid || len(n.applied.peers) > 0 {
@@ -669,7 +703,7 @@ func (n *Node) desiredPeers(snap store.State) []tunnel.PeerConfig {
 	out := []tunnel.PeerConfig{}
 	seen := map[netip.Addr]bool{n.id.TunnelIP: true}
 	for _, p := range snap.Peers {
-		if !n.peerActive(p) {
+		if !n.peerActive(snap, p) {
 			continue
 		}
 		ip, key, ok := n.tunnelIPOf(p.WGPub)
@@ -739,14 +773,23 @@ func (n *Node) maintain() {
 			delete(n.usLogged, by)
 		}
 	}
+	for id, t := range n.pruned {
+		if now.Sub(t) >= publicPrunedMemory || now.Before(t) {
+			delete(n.pruned, id)
+		}
+	}
 	n.mu.Unlock()
 	if !snap.Settings.Enabled || n.isIsolated(snap) {
 		return
 	}
 	stats := n.statsByKey()
+	// 自動の相手の掃除（4.14.7。公開モードが ON のときだけ）
+	if n.prunePublic(snap, stats, now) {
+		snap = n.st.Snapshot() // 消した相手の覚えるもの（rt）を下で作り直さない
+	}
 	changed := false
 	for _, p := range snap.Peers {
-		if len(p.Endpoints) < 2 || !n.peerActive(p) {
+		if len(p.Endpoints) < 2 || !n.peerActive(snap, p) {
 			continue
 		}
 		_, key, ok := n.tunnelIPOf(p.WGPub)

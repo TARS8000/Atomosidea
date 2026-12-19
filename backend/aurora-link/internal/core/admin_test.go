@@ -66,6 +66,15 @@ func adminEdge(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/internal/v1/peers/"+nodeD:
 		w.Header().Set("Content-Type", "text/html")
 		io.WriteString(w, "<html>")
+	case r.URL.Path == "/internal/v1/public/join" && r.Method == "POST":
+		b, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(b), "off.example") {
+			writeJ(w, 409, `{"error":"public mode is off"}`)
+			return
+		}
+		writeJ(w, 200, `{"node_id":"`+nodeA+`","origin":"public"}`)
+	case r.URL.Path == "/internal/v1/public/blocked/"+nodeA && r.Method == "DELETE":
+		w.WriteHeader(204)
 	case r.URL.Path == "/internal/v1/release-isolation":
 		writeJ(w, 403, `{"error":"wrong code"}`)
 	case r.URL.Path == "/internal/v1/settings", r.URL.Path == "/internal/v1/isolate":
@@ -220,6 +229,10 @@ func TestAdminForwarding(t *testing.T) {
 		{"PUT", "/api/aurora/admin/settings", `{"enabled":true}`, 200, "PUT", "/internal/v1/settings", "", `{"enabled":true}`, "ok"},
 		{"POST", "/api/aurora/admin/isolate", `{"reason":"test"}`, 200, "POST", "/internal/v1/isolate", "", `{"reason":"test"}`, "ok"},
 		{"POST", "/api/aurora/admin/release-isolation", `{"code":"ABCDE-FGHIJ"}`, 403, "POST", "/internal/v1/release-isolation", "", `{"code":"ABCDE-FGHIJ"}`, "wrong code"},
+		{"POST", "/api/aurora/admin/public/join", `{ "endpoint" : "tcp://203.0.113.5:7443" }`, 200, "POST", "/internal/v1/public/join", "", `{"endpoint":"tcp://203.0.113.5:7443"}`, `"origin":"public"`},
+		{"POST", "/api/aurora/admin/public/join", "", 200, "POST", "/internal/v1/public/join", "", "{}", nodeA},
+		{"POST", "/api/aurora/admin/public/join", `{"endpoint":"tcp://off.example:7443"}`, 409, "POST", "/internal/v1/public/join", "", `{"endpoint":"tcp://off.example:7443"}`, "public mode is off"},
+		{"DELETE", "/api/aurora/admin/public/blocked/" + nodeA, "", 204, "DELETE", "/internal/v1/public/blocked/" + nodeA, "", "", ""},
 		{"GET", "/api/aurora/admin/events?limit=9999&x=1", "", 200, "GET", "/internal/v1/events", "limit=500", "", "events"},
 		{"GET", "/api/aurora/admin/events?limit=abc", "", 200, "GET", "/internal/v1/events", "limit=100", "", "events"},
 		{"GET", "/api/aurora/admin/events?limit=20", "", 200, "GET", "/internal/v1/events", "limit=20", "", "events"},
@@ -278,6 +291,18 @@ func TestAdminForwarding(t *testing.T) {
 			t.Fatalf("%s: want 404 got %d", p, w.Code)
 		}
 	}
+	for _, p := range []string{"/api/aurora/admin/public/blocked/" + strings.ToUpper(nodeA), "/api/aurora/admin/public/blocked/" + nodeA + "%2Fx", "/api/aurora/admin/public/blocked/abc", "/api/aurora/admin/public/blocked/" + nodeA + "/x"} {
+		if w := serve(h.pub, "DELETE", p, "", adm); w.Code != 404 {
+			t.Fatalf("DELETE %s: want 404 got %d", p, w.Code)
+		}
+	}
+	// 決まったメソッドだけ（GET の join・POST の blocked は edge まで送らない）
+	if w := serve(h.pub, "GET", "/api/aurora/admin/public/join", "", adm); w.Code != 405 && w.Code != 404 {
+		t.Fatalf("GET public/join: want 404/405 got %d", w.Code)
+	}
+	if w := serve(h.pub, "POST", "/api/aurora/admin/public/blocked/"+nodeA, "{}", adm); w.Code != 405 && w.Code != 404 {
+		t.Fatalf("POST public/blocked: want 404/405 got %d", w.Code)
+	}
 	if len(h.edge.list()) != before {
 		t.Fatal("invalid node must not reach edge")
 	}
@@ -287,6 +312,20 @@ func TestAdminForwarding(t *testing.T) {
 	}
 	if len(h.edge.list()) != before {
 		t.Fatal("non-admin must not reach edge")
+	}
+	for _, c := range []struct{ method, path, body string }{
+		{"POST", "/api/aurora/admin/public/join", `{"endpoint":"tcp://203.0.113.5:7443"}`},
+		{"DELETE", "/api/aurora/admin/public/blocked/" + nodeA, ""},
+	} {
+		if w := serve(h.pub, c.method, c.path, c.body, bearer("usertoken")); w.Code != 403 {
+			t.Fatalf("non-admin %s %s: want 403 got %d", c.method, c.path, w.Code)
+		}
+		if w := serve(h.pub, c.method, c.path, c.body, nil); w.Code != 401 {
+			t.Fatalf("no auth %s %s: want 401 got %d", c.method, c.path, w.Code)
+		}
+	}
+	if len(h.edge.list()) != before {
+		t.Fatal("non-admin must not reach edge (public)")
 	}
 }
 

@@ -49,6 +49,9 @@ const (
 	KindReportedUs       Kind = "reported_us"
 	KindTripwire         Kind = "tripwire"
 	KindInfo             Kind = "info"
+	// 自動公開モード（Docs/AuroraLink.md 4.14。記録だけ・点数 0・別の記録には残さない）
+	KindPublicAdded  Kind = "public_added"  // 扉・紹介・アドレスで繋ぐで自動の相手を足した
+	KindPublicPruned Kind = "public_pruned" // 掃除で自動の相手を消した
 )
 
 // Weights は種類ごとの点数（既定のしきい値 100）。ここに無い種類は 0 点。

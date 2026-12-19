@@ -24,6 +24,7 @@ import (
 	"aurora-link/internal/invite"
 	"aurora-link/internal/monitor"
 	"aurora-link/internal/store"
+	"aurora-link/internal/tcpbind"
 	"aurora-link/internal/tunnel"
 )
 
@@ -84,6 +85,9 @@ func cloneState(s store.State) store.State {
 	for i, p := range s.Peers {
 		p.Endpoints = append([]string(nil), p.Endpoints...)
 		out.Peers[i] = p
+	}
+	if s.PublicBlocked != nil {
+		out.PublicBlocked = append([]store.BlockedNode(nil), s.PublicBlocked...)
 	}
 	return out
 }
@@ -338,6 +342,8 @@ type fakeTunnel struct {
 	ups      int
 	stats    []tunnel.PeerStats
 	open     bool // true なら相手の確かめをしない（偽の悪い相手用）
+	door     tcpbind.DoorFunc
+	doorSets int
 }
 
 func newFakeTunnel(fn *fakeNet, ip netip.Addr) *fakeTunnel {
@@ -354,6 +360,20 @@ func (t *fakeTunnel) SetPeers(peers []tunnel.PeerConfig) error {
 	t.peers = append([]tunnel.PeerConfig(nil), peers...)
 	t.setCalls++
 	return nil
+}
+
+// SetDoor は扉の関数を覚える（試験は doorFn で取り出して直接呼ぶ）。
+func (t *fakeTunnel) SetDoor(fn tcpbind.DoorFunc) {
+	t.mu.Lock()
+	t.door = fn
+	t.doorSets++
+	t.mu.Unlock()
+}
+
+func (t *fakeTunnel) doorFn() tcpbind.DoorFunc {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.door
 }
 
 func (t *fakeTunnel) Down() error { t.mu.Lock(); t.up = false; t.downs++; t.mu.Unlock(); return nil }
@@ -569,6 +589,8 @@ type nodeOpt struct {
 	internalClients []string
 	allowLoopback   bool
 	peerBytes       int64
+	endpoints       []string // AURORA_PUBLIC_ENDPOINTS（nil なら udp://198.51.100.1:51820）
+	seeds           []string // AURORA_PUBLIC_SEEDS
 }
 
 // fakeCore は core の export API の偽物。
@@ -634,6 +656,10 @@ func newTestNode(t *testing.T, fn *fakeNet, o nodeOpt) *testNode {
 		AllowLoopbackEndpoints: o.allowLoopback,
 		PeerMaxBytesPerSec:     o.peerBytes,
 	}
+	if o.endpoints != nil {
+		cfg.PublicEndpoints = o.endpoints
+	}
+	cfg.PublicSeeds = o.seeds
 	cfg, err = cfg.normalized()
 	if err != nil {
 		t.Fatal(err)

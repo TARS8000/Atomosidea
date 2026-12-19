@@ -22,6 +22,7 @@ import (
 	"aurora-link/internal/monitor"
 	"aurora-link/internal/protocol"
 	"aurora-link/internal/store"
+	"aurora-link/internal/tcpbind"
 	"aurora-link/internal/tunnel"
 )
 
@@ -32,6 +33,8 @@ type Config struct {
 	UDPPort           int           // AURORA_UDP_PORT（既定 51820、0 で使わない）
 	TCPPort           int           // AURORA_TCP_PORT（既定 7443、0 で待ち受けない）
 	PublicEndpoints   []string      // AURORA_PUBLIC_ENDPOINTS（招待に載せる接続先、カンマ区切り）
+	PublicSeeds       []string      // AURORA_PUBLIC_SEEDS（自動公開モードで最初につなぎに行く公開の鯖。tcp:// だけ、8 つまで。4.14.4）
+	PublicExchange    time.Duration // AURORA_PUBLIC_EXCHANGE（自動公開モードの紹介の間隔。既定 5 分、10 秒〜1 時間。4.14.5）
 	InternalListen    string        // AURORA_INTERNAL_LISTEN（既定 ":8080"）
 	InternalKey       string        // AURORA_LINK_KEY（32 文字以上）
 	CoreExportURL     string        // AURORA_CORE_EXPORT_URL（既定 "http://aurora-core:8081"）
@@ -60,6 +63,8 @@ func (c Config) LogValue() slog.Value {
 		slog.Int("udp_port", c.UDPPort),
 		slog.Int("tcp_port", c.TCPPort),
 		slog.Any("public_endpoints", c.PublicEndpoints),
+		slog.Any("public_seeds", c.PublicSeeds),
+		slog.Duration("public_exchange", c.PublicExchange),
 		slog.String("internal_listen", c.InternalListen),
 		slog.String("core_export_url", c.CoreExportURL),
 		slog.Duration("heartbeat", c.HeartbeatInterval),
@@ -82,6 +87,7 @@ const (
 	DefaultCoreExportURL  = "http://aurora-core:8081"
 	DefaultHeartbeat      = 30 * time.Second
 	DefaultMTU            = 1280
+	DefaultPublicExchange = 5 * time.Minute
 
 	// MinKeyLen は AURORA_LINK_KEY の最短の長さ。
 	MinKeyLen = 32
@@ -101,6 +107,10 @@ const (
 
 	// MaxPeers は登録できる相手の数の上限。
 	MaxPeers = 64
+	// MaxPublicPeers は自動の相手（隔離中を除く）の数の上限（4.14.3）。
+	MaxPublicPeers = 32
+	// MaxPublicSeeds は AURORA_PUBLIC_SEEDS の数の上限。
+	MaxPublicSeeds = 8
 
 	// DefaultPeerMaxBytesPerSec は AURORA_PEER_MAX_BYTES_PER_SEC の既定（1 つの相手へ 8 MiB/s）。
 	DefaultPeerMaxBytesPerSec = 8 << 20
@@ -175,6 +185,9 @@ func Run(ctx context.Context, cfg Config) error {
 		Checker:   defaultChecker(),
 		Invite:    inv,
 		Now:       time.Now,
+		DoorDial: func(ctx context.Context, endpoint string, body []byte) ([]byte, error) {
+			return tcpbind.DoorRequest(ctx, endpoint, body, cfg.AllowLoopbackEndpoints)
+		},
 	})
 	if err != nil {
 		return err

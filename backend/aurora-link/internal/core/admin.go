@@ -29,15 +29,18 @@ func fixed(path string) adminTarget {
 	return func(*http.Request) (string, url.Values, bool) { return path, nil, true }
 }
 
-func peerTarget(suffix string) adminTarget {
+// nodeTarget は prefix ＋ {node} ＋ suffix に送る（{node} の形が違えば 404）。
+func nodeTarget(prefix, suffix string) adminTarget {
 	return func(r *http.Request) (string, url.Values, bool) {
 		node, ok := pathNode(r)
 		if !ok {
 			return "", nil, false
 		}
-		return "/internal/v1/peers/" + node + suffix, nil, true
+		return prefix + node + suffix, nil, true
 	}
 }
+
+func peerTarget(suffix string) adminTarget { return nodeTarget("/internal/v1/peers/", suffix) }
 
 func eventsTarget(r *http.Request) (string, url.Values, bool) {
 	limit := defaultEventsLimit
@@ -62,6 +65,8 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/aurora/admin/settings", s.adminProxy(http.MethodPut, fixed("/internal/v1/settings"), true))
 	mux.HandleFunc("POST /api/aurora/admin/isolate", s.adminProxy(http.MethodPost, fixed("/internal/v1/isolate"), true))
 	mux.HandleFunc("POST /api/aurora/admin/release-isolation", s.adminProxy(http.MethodPost, fixed("/internal/v1/release-isolation"), true))
+	mux.HandleFunc("POST /api/aurora/admin/public/join", s.adminProxy(http.MethodPost, fixed("/internal/v1/public/join"), true))
+	mux.HandleFunc("DELETE /api/aurora/admin/public/blocked/{node}", s.adminProxy(http.MethodDelete, nodeTarget("/internal/v1/public/blocked/", ""), false))
 }
 
 // authError は管理者の確認に失敗したときの応答。

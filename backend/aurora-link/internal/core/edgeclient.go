@@ -159,19 +159,25 @@ type edgeStatus struct {
 }
 
 type edgePeer struct {
-	NodeID      string `json:"node_id"`
-	Name        string `json:"name"`
-	Enabled     bool   `json:"enabled"`
-	AllowView   bool   `json:"allow_view"`
-	Quarantined bool   `json:"quarantined"`
-	Online      bool   `json:"online"`
+	NodeID  string `json:"node_id"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	// Active は edge が今やりとりしてよい相手か（有効・未隔離。自動の相手は公開モードが ON のときだけ。4.7）。
+	// 無ければ（前の版の edge）見ない
+	Active      *bool `json:"active"`
+	AllowView   bool  `json:"allow_view"`
+	Quarantined bool  `json:"quarantined"`
+	Online      bool  `json:"online"`
 	// ゲーム・静的サイト（4.13.1）
 	AllowAppsView bool `json:"allow_apps_view"`
 	RemoteApps    bool `json:"remote_apps"`
 }
 
-// viewable はこちらの利用者が見てよい相手か（有効・見る・未隔離）。
-func (p edgePeer) viewable() bool { return p.Enabled && p.AllowView && !p.Quarantined }
+// active は edge が今やりとりしてよい相手か（active の無い前の版の edge なら真）。
+func (p edgePeer) active() bool { return p.Active == nil || *p.Active }
+
+// viewable はこちらの利用者が見てよい相手か（有効・見る・未隔離・active。公開モードを OFF にした自動の相手は見せない）。
+func (p edgePeer) viewable() bool { return p.Enabled && p.AllowView && !p.Quarantined && p.active() }
 
 // appsEnabled はこの鯖の利用者がほかの鯖のアプリを見られるか（4.13.7 の status.apps.enabled）：AURORA_APPS_ORIGIN が
 // ある ∧ 全体が有効 ∧ 孤立していない ∧ apps_view_enabled。
@@ -181,7 +187,7 @@ func (s *Server) appsEnabled(st *edgeStatus) bool {
 
 // appsViewable はこの鯖の利用者が相手 p のアプリを見てよいか（4.13.1 の「見る」条件。オンラインかは問わない）。
 func (s *Server) appsViewable(st *edgeStatus, p edgePeer) bool {
-	return s.appsEnabled(st) && p.Enabled && !p.Quarantined && p.AllowAppsView && p.RemoteApps
+	return s.appsEnabled(st) && p.Enabled && !p.Quarantined && p.active() && p.AllowAppsView && p.RemoteApps
 }
 
 // clean は edge から来た状態を整える（形の違う相手は捨てる）。

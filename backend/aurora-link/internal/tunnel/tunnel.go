@@ -769,6 +769,10 @@ func (t *Tunnel) LocalIP() netip.Addr { return t.cfg.LocalIP }
 // TCPCounters は TCP の守りが働いた回数と今の接続数。
 func (t *Tunnel) TCPCounters() tcpbind.Counters { return t.tcp.Counters() }
 
+// SetDoor は TCP の待ち受けの扉（自動公開モード。Docs/AuroraLink.md 4.14.2）の関数を置く（nil で閉じる）。
+// tcpbind.Bind.SetDoor をそのまま呼ぶ（Up・Down をまたいで残る）。UDP の待ち受けには扉は無い。
+func (t *Tunnel) SetDoor(fn tcpbind.DoorFunc) { t.tcp.SetDoor(fn) }
+
 // Listen はトンネルの中の自分のアドレスで TCP を待ち受ける。
 func (t *Tunnel) Listen(port int) (net.Listener, error) {
 	if t.closed.Load() {

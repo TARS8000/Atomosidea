@@ -908,3 +908,51 @@ func TestAppsListBudget(t *testing.T) {
 		t.Fatalf("aggAppItem %d > %d", sz, aggAppItemBytes)
 	}
 }
+
+// edge が active:false と答えた相手（公開モードを OFF にした自動の相手。4.7）は、有効・見る・未隔離でも利用者に見せない：
+// 一覧・オンラインの数・media-auth（キャッシュの中身）・アプリの配信口。active の無い前の版の edge は今までどおり。
+func TestInactivePeersHidden(t *testing.T) {
+	peer := func(id string, active any) map[string]any {
+		m := map[string]any{"node_id": id, "name": "p-" + id[:1], "enabled": true, "allow_view": true, "quarantined": false,
+			"online": true, "allow_apps_view": true, "remote_apps": true}
+		if active != nil {
+			m["active"] = active
+		}
+		return m
+	}
+	b, _ := json.Marshal(map[string]any{
+		"node_id":   strings.Repeat("z", 32),
+		"name":      "この鯖",
+		"settings":  map[string]any{"enabled": true, "share_enabled": true, "apps_view_enabled": true},
+		"isolation": map[string]any{"isolated": false},
+		"peers":     []any{peer(nodeA, true), peer(nodeB, false), peer(nodeC, nil)},
+	})
+	h := newAppsHarness(t, testAppsOrigin, edgeMux(string(b), edgeAppFile), nil)
+	got := decode[map[string]any](t, serve(h.pub, "GET", "/api/aurora/status", "", nil))
+	apps, _ := got["apps"].(map[string]any)
+	if got["peers_online"] != float64(2) || apps["peers_online"] != float64(2) {
+		t.Fatalf("status: %v", got)
+	}
+	peers := decode[struct {
+		Peers []publicPeer `json:"peers"`
+	}](t, serve(h.pub, "GET", "/api/aurora/peers", "", nil))
+	if len(peers.Peers) != 2 || peers.Peers[0].NodeID != nodeA || peers.Peers[1].NodeID != nodeC {
+		t.Fatalf("peers: %+v", peers)
+	}
+	for node, want := range map[string]int{nodeA: 204, nodeB: 403, nodeC: 204} {
+		for _, uri := range []string{
+			"/api/aurora/peers/" + node + "/videos/abc0000000/hls/360p/segment001.ts",
+			"/api/aurora/peers/" + node + "/games/" + gameID + "/thumbnail",
+		} {
+			if w := serve(h.pub, "GET", "/api/aurora/media-auth", "", map[string]string{"X-Original-URI": uri}); w.Code != want {
+				t.Errorf("media-auth %s: %d want %d", uri, w.Code, want)
+			}
+		}
+		if w := serveHost(h.apps, "GET", appHost(protocol.AppGame, gameID, node), appsAuthPath); w.Code != want {
+			t.Errorf("apps auth %s: %d want %d", node[:1], w.Code, want)
+		}
+	}
+	if h.edge.count("/internal/v1/fetch/"+nodeB) != 0 {
+		t.Fatal("app request for an inactive peer reached edge")
+	}
+}

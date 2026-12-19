@@ -45,6 +45,8 @@ import {
   AuroraPeerStatus,
   AuroraSettings,
   AuroraStatus,
+  AuroraPublicBlocked,
+  MAX_ENDPOINT_LEN,
   MAX_INVITE_LEN,
   MAX_NAME_LEN,
   MAX_REASON_LEN,
@@ -63,6 +65,7 @@ import {
   normalizeInviteCode,
   peerDisplayNames,
   previewInvite,
+  publicEndpointProblem,
   serverErrorCode,
   shortNodeId,
 } from '../api/aurora';
@@ -94,6 +97,8 @@ const EVENT_KINDS: Record<string, { label: string; color: 'default' | 'error' | 
   peer_isolating: { label: '相手が孤立化した', color: 'error' },
   reported_us: { label: 'この鯖が隔離された', color: 'error' },
   tripwire: { label: 'トリップワイヤー', color: 'error' },
+  public_added: { label: '自動の相手を足した', color: 'info' },
+  public_pruned: { label: '自動の相手を消した', color: 'default' },
   info: { label: 'お知らせ', color: 'info' },
 };
 
@@ -123,6 +128,10 @@ const sourceLabel = (s: string): string => {
 
 // 今すぐ孤立する、を確かめるために打ち込ませる言葉
 const ISOLATE_WORD = 'ISOLATE';
+// 自動公開モードを ON にする、を確かめるために打ち込ませる言葉
+const PUBLIC_WORD = 'PUBLIC';
+// 自動の相手の上限（edge の MaxPublicPeers。状態に無いときの表示用）
+const DEFAULT_MAX_PUBLIC_PEERS = 32;
 
 const LOCKED_TEXT = '間違いが続いたので、しばらく受け付けません。10 分ほど待ってからお試しください。';
 
@@ -407,6 +416,7 @@ interface SettingsForm {
   share_enabled: boolean;
   apps_view_enabled: boolean;
   apps_share_enabled: boolean;
+  public_mode: boolean;
   node_name: string;
   alert_policy: AlertPolicy;
   alert_threshold: string;
@@ -418,6 +428,7 @@ const toForm = (s: AuroraSettings): SettingsForm => ({
   share_enabled: s.share_enabled,
   apps_view_enabled: s.apps_view_enabled,
   apps_share_enabled: s.apps_share_enabled,
+  public_mode: s.public_mode,
   node_name: s.node_name,
   alert_policy: s.alert_policy,
   alert_threshold: String(s.alert_threshold),
@@ -426,10 +437,18 @@ const toForm = (s: AuroraSettings): SettingsForm => ({
 
 const SettingsSection = ({
   settings,
+  publicSupported,
+  maxPublicPeers,
+  tcpPort,
   onSaved,
   notify,
 }: {
   settings: AuroraSettings;
+  /** edge が自動公開モードを知っているか（古い edge には public_mode を送らない） */
+  publicSupported: boolean;
+  maxPublicPeers: number;
+  /** TCP の待ち受けのポート（0 は待ち受けていない） */
+  tcpPort: number;
   onSaved: (st: AuroraStatus) => void;
   notify: Notify;
 }) => {
@@ -502,6 +521,8 @@ const SettingsSection = ({
       to: onOff(form.apps_share_enabled),
       risky: form.apps_share_enabled,
     });
+  if (form.public_mode !== settings.public_mode)
+    changes.push({ label: '自動公開モード', from: onOff(settings.public_mode), to: onOff(form.public_mode), risky: form.public_mode });
   if (name !== settings.node_name) changes.push({ label: '相手に見せるこの鯖の名前', from: settings.node_name || '(なし)', to: name, risky: false });
   if (form.alert_policy !== settings.alert_policy)
     changes.push({
@@ -520,6 +541,9 @@ const SettingsSection = ({
     (form.alert_policy === 'off' && settings.alert_policy !== 'off') ||
     (!quarantineError && quarantineThreshold > settings.quarantine_threshold) ||
     (!alertError && form.alert_policy === 'auto' && alertThreshold > settings.alert_threshold);
+  // 自動公開モードを ON にする（知らない鯖とつながる。言葉を打ち込んでから）
+  const publicOn = publicSupported && form.public_mode && !settings.public_mode;
+  const publicOff = publicSupported && !form.public_mode && settings.public_mode;
 
   const askSave = () => {
     if (invalid) return;
@@ -542,6 +566,8 @@ const SettingsSection = ({
         // ゲーム・静的サイトの 2 つは、変えたときだけ送る（送らなければ edge は今の値のまま）
         ...(form.apps_view_enabled !== settings.apps_view_enabled ? { apps_view_enabled: form.apps_view_enabled } : {}),
         ...(form.apps_share_enabled !== settings.apps_share_enabled ? { apps_share_enabled: form.apps_share_enabled } : {}),
+        // 自動公開モードも、変えたときだけ送る（古い edge は知らない項目を 400 で断る）
+        ...(publicSupported && form.public_mode !== settings.public_mode ? { public_mode: form.public_mode } : {}),
         node_name: name,
         alert_policy: form.alert_policy,
         alert_threshold: alertThreshold,
@@ -616,6 +642,23 @@ const SettingsSection = ({
             見せるのは、ログインしていない人にも遊べる・見られるもの（公開・チームなし）だけです。相手ごとの「アプリを見せる」も ON のときだけ見せます。
           </FormHelperText>
         </Box>
+        {publicSupported && (
+          <Box>
+            <FormControlLabel
+              control={<Switch checked={form.public_mode} onChange={(e) => change('public_mode', e.target.checked)} />}
+              label="自動公開モード"
+            />
+            <FormHelperText sx={{ mt: 0 }}>
+              招待コードを交わさずに、自動公開モードの鯖どうしが自動でつながります（自動の相手は {maxPublicPeers} まで）。
+              招待で足した相手の扱いは変わりません。OFF にすると、自動の相手とのトンネルを切ります（登録は消しません）。
+            </FormHelperText>
+            {tcpPort <= 0 && (
+              <FormHelperText sx={{ mt: 0 }} error>
+                この鯖は TCP で待ち受けていないので、相手からはつないでこられません（AURORA_TCP_PORT を設定し、そのポートを開けてください）。
+              </FormHelperText>
+            )}
+          </Box>
+        )}
         <TextField
           label="相手に見せるこの鯖の名前"
           value={form.node_name}
@@ -680,7 +723,16 @@ const SettingsSection = ({
         open={confirmOpen}
         title="設定を変えますか？"
         confirmLabel="変える"
-        color={weakens || (settings.enabled && !form.enabled) || (!settings.apps_view_enabled && form.apps_view_enabled) || (!settings.apps_share_enabled && form.apps_share_enabled) ? 'warning' : 'primary'}
+        color={
+          weakens ||
+          publicOn ||
+          (settings.enabled && !form.enabled) ||
+          (!settings.apps_view_enabled && form.apps_view_enabled) ||
+          (!settings.apps_share_enabled && form.apps_share_enabled)
+            ? 'warning'
+            : 'primary'
+        }
+        typeWord={publicOn ? PUBLIC_WORD : undefined}
         busy={busy}
         error={error}
         disabled={invalid || changes.length === 0}
@@ -715,6 +767,29 @@ const SettingsSection = ({
           {weakens && (
             <Alert severity="warning">
               おかしな相手を自動で隔離しにくくなる変更です。理由があるときだけにしてください。
+            </Alert>
+          )}
+          {publicOn && (
+            <Alert severity="warning">
+              <AlertTitle>自動公開モードを ON にします</AlertTitle>
+              <Box component="ul" sx={{ my: 0, pl: 2.5 }}>
+                <li>招待コードなしで、知らない鯖（自動公開モードの鯖）とつながります。</li>
+                <li>この鯖の名前・ノード ID・接続先が、だれにでも見えるようになります（紹介で知らない鯖にも伝わります）。</li>
+                <li>
+                  この鯖の公開動画を、自動の相手にも見せます（全体の「この鯖の動画を見せる」が ON のとき）。ゲーム・静的サイトは、相手ごとに ON
+                  にしない限り見せません。
+                </li>
+                <li>自動の相手は {maxPublicPeers} までです。つながらない・隔離した自動の相手は自動で消します。</li>
+                <li>
+                  扉（つないでくる口）は TCP の待ち受けだけです。AURORA_TCP_PORT を設定し、ルーター・ファイアウォールでそのポートを開けてください。
+                  {tcpPort > 0 ? `（今は TCP ${tcpPort} で待ち受けています）` : '（今は TCP で待ち受けていません）'}
+                </li>
+              </Box>
+            </Alert>
+          )}
+          {publicOff && (
+            <Alert severity="info">
+              扉を閉じ、紹介をやめ、自動の相手とのトンネルを切ります。自動の相手の登録は残り、ON に戻せばまたつながります。
             </Alert>
           )}
         </Stack>
@@ -786,7 +861,7 @@ const PeersSection = ({
   const [pending, setPending] = useState<Record<string, boolean>>({});
   // 確かめてから行う操作（削除・隔離の解除・切り替え）
   const [confirm, setConfirm] = useState<
-    | { kind: 'delete' | 'release'; peer: AuroraPeerStatus }
+    | { kind: 'delete' | 'release' | 'keep'; peer: AuroraPeerStatus }
     | { kind: 'toggle'; peer: AuroraPeerStatus; key: ToggleKey; on: boolean }
     | null
   >(null);
@@ -815,7 +890,15 @@ const PeersSection = ({
         notify('success', `「${label(peer)}」の「${t?.label ?? key}」を${on ? ' ON ' : ' OFF '}にしました。`);
       } else if (confirm.kind === 'delete') {
         await auroraAdminApi.deletePeer(peer.node_id);
-        notify('success', `「${label(peer)}」を削除しました。`);
+        notify(
+          'success',
+          peer.origin === 'public'
+            ? `「${label(peer)}」を削除し、ブロックの一覧に入れました。`
+            : `「${label(peer)}」を削除しました。`,
+        );
+      } else if (confirm.kind === 'keep') {
+        onPeer(await auroraAdminApi.keepPeer(peer.node_id));
+        notify('success', `「${label(peer)}」を招待の相手に変えました。自動では消されません。`);
       } else {
         onPeer(await auroraAdminApi.releasePeer(peer.node_id));
         notify('success', `「${label(peer)}」の隔離を解きました。`);
@@ -826,7 +909,13 @@ const PeersSection = ({
       setConfirmError(
         auroraErrorText(
           err,
-          confirm.kind === 'delete' ? '削除できませんでした。' : confirm.kind === 'release' ? '隔離を解けませんでした。' : '変えられませんでした。',
+          confirm.kind === 'delete'
+            ? '削除できませんでした。'
+            : confirm.kind === 'release'
+              ? '隔離を解けませんでした。'
+              : confirm.kind === 'keep'
+                ? '残せませんでした。'
+                : '変えられませんでした。',
         ),
       );
     } finally {
@@ -836,6 +925,9 @@ const PeersSection = ({
   };
 
   const toggles = TOGGLES;
+  const publicMode = status.settings.public_mode;
+  // 紹介元の表示（相手の表にいれば表示名、いなければノード ID の頭）
+  const introducerName = (id: string) => (status.peers.some((x) => x.node_id === id) ? nameOf(id) : shortNodeId(id));
   const confirmToggle = confirm?.kind === 'toggle' ? TOGGLES.find((t) => t.key === confirm.key) : undefined;
 
   return (
@@ -868,9 +960,14 @@ const PeersSection = ({
                 return (
                   <TableRow key={p.node_id}>
                     <TableCell sx={{ minWidth: 180 }}>
-                      <Typography variant="body2" fontWeight={700} sx={{ wordBreak: 'break-word' }}>
-                        {p.name || '(名前なし)'}
-                      </Typography>
+                      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+                        <Typography variant="body2" fontWeight={700} sx={{ wordBreak: 'break-word' }}>
+                          {p.name || '(名前なし)'}
+                        </Typography>
+                        {p.origin === 'public' && (
+                          <Chip size="small" color="info" variant="outlined" label="自動" title="自動公開モードで自動に足した相手" />
+                        )}
+                      </Stack>
                       <Typography variant="caption" display="block" sx={{ fontFamily: 'monospace' }}>
                         {formatNodeId(p.node_id)}
                       </Typography>
@@ -887,6 +984,28 @@ const PeersSection = ({
                       <Typography variant="caption" color="text.secondary" display="block">
                         相手はこの鯖にアプリを見せて{p.remote_apps ? 'いる' : 'いない'}
                       </Typography>
+                      {p.remote_public && (
+                        <Typography variant="caption" color="text.secondary" display="block">
+                          相手は自動公開モード
+                        </Typography>
+                      )}
+                      {p.origin === 'public' && (
+                        <>
+                          <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
+                            紹介元：{p.introduced_by ? introducerName(p.introduced_by) : 'なし（アドレス・扉で直接）'}
+                          </Typography>
+                          {!publicMode && (
+                            <Typography variant="caption" color="warning.main" display="block">
+                              自動公開モードが OFF なので、つないでいません
+                            </Typography>
+                          )}
+                          {publicMode && p.verified_at <= 0 && (
+                            <Typography variant="caption" color="text.secondary" display="block">
+                              まだ一度もつながっていません（10 分つながらなければ自動で消えます）
+                            </Typography>
+                          )}
+                        </>
+                      )}
                     </TableCell>
                     <TableCell>
                       <PeerStateChip peer={p} />
@@ -938,6 +1057,17 @@ const PeersSection = ({
                     ))}
                     <TableCell align="right">
                       <Stack direction="row" spacing={1} justifyContent="flex-end">
+                        {p.origin === 'public' && (
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            disabled={busy}
+                            onClick={() => openConfirm({ kind: 'keep', peer: p })}
+                            sx={{ whiteSpace: 'nowrap' }}
+                          >
+                            残す
+                          </Button>
+                        )}
                         {p.quarantined && (
                           <Button
                             size="small"
@@ -969,20 +1099,24 @@ const PeersSection = ({
             ? '相手を削除'
             : confirm?.kind === 'release'
               ? '隔離を解く'
-              : `「${confirmToggle?.label ?? ''}」を ${confirm?.kind === 'toggle' && confirm.on ? 'ON' : 'OFF'} にしますか？`
+              : confirm?.kind === 'keep'
+                ? '自動の相手を残しますか？'
+                : `「${confirmToggle?.label ?? ''}」を ${confirm?.kind === 'toggle' && confirm.on ? 'ON' : 'OFF'} にしますか？`
         }
         confirmLabel={
           confirm?.kind === 'delete'
             ? '削除する'
             : confirm?.kind === 'release'
               ? '隔離を解く'
-              : confirm?.kind === 'toggle' && confirm.on
+              : confirm?.kind === 'keep'
+                ? '残す'
+                : confirm?.kind === 'toggle' && confirm.on
                 ? 'ON にする'
                 : 'OFF にする'
         }
         color={confirm?.kind === 'delete' ? 'error' : confirm?.kind === 'release' ? 'warning' : 'primary'}
         // 削除と隔離の解除は、相手のノード ID の頭を打ち込んでから（別の相手を選んでいないかを確かめる）
-        typeWord={confirm && confirm.kind !== 'toggle' ? shortNodeId(confirm.peer.node_id) : undefined}
+        typeWord={confirm && (confirm.kind === 'delete' || confirm.kind === 'release') ? shortNodeId(confirm.peer.node_id) : undefined}
         busy={confirmBusy}
         error={confirmError}
         onConfirm={runConfirm}
@@ -993,10 +1127,26 @@ const PeersSection = ({
             <Typography sx={{ wordBreak: 'break-word' }}>
               「{label(confirm.peer)}」（{formatNodeId(confirm.peer.node_id)}）
             </Typography>
-            {confirm.kind === 'delete' && (
+            {confirm.kind === 'delete' && confirm.peer.origin !== 'public' && (
               <Typography variant="body2">
                 トンネルを切り、登録を消します。もう一度つなぐには、招待コードをやり取りし直す必要があります。
               </Typography>
+            )}
+            {confirm.kind === 'delete' && confirm.peer.origin === 'public' && (
+              <Typography variant="body2">
+                トンネルを切り、登録を消して、ブロックの一覧に入れます。扉・紹介ではもう自動で足しません（ブロックの一覧で解除できます）。
+              </Typography>
+            )}
+            {confirm.kind === 'keep' && (
+              <>
+                <Typography variant="body2">
+                  この自動の相手を、招待で足した相手（ふつうの相手）に変えます。自動の掃除で消されなくなり、自動公開モードを OFF にしてもつながったままになります。
+                  自動の相手には戻せません。
+                </Typography>
+                <Typography variant="body2" color="warning.main">
+                  この相手からの「隔離した」という知らせも、自動の隔離の票に数えるようになります。信頼できる相手だけを残してください。
+                </Typography>
+              </>
             )}
             {confirm.kind === 'release' && (
               <>
@@ -1209,6 +1359,232 @@ const AddPeerSection = ({ status, reload, notify }: { status: AuroraStatus; relo
               control={<Checkbox checked={checked} disabled={blocked} onChange={(e) => setChecked(e.target.checked)} />}
               label="ノード ID を相手と確かめた"
             />
+          </Stack>
+        )}
+      </ConfirmDialog>
+    </Section>
+  );
+};
+
+// --- 自動公開モード（アドレスで繋ぐ・ブロックの一覧。4.14） ---
+
+const PublicSection = ({
+  status,
+  reload,
+  notify,
+  nameOf,
+}: {
+  status: AuroraStatus;
+  reload: () => void;
+  notify: Notify;
+  nameOf: NameOf;
+}) => {
+  const pub = status.public;
+  const publicMode = status.settings.public_mode;
+  const [endpoint, setEndpoint] = useState('');
+  const [joining, setJoining] = useState(false);
+  const [joinResult, setJoinResult] = useState<{ severity: 'success' | 'info' | 'error'; text: string } | null>(null);
+  const [unblock, setUnblock] = useState<AuroraPublicBlocked | null>(null);
+  const [unblockBusy, setUnblockBusy] = useState(false);
+  const [unblockError, setUnblockError] = useState('');
+
+  const ep = endpoint.trim();
+  const shapeProblem = publicEndpointProblem(ep);
+  const problem = shapeProblem || (ep && status.endpoints.includes(ep) ? 'この鯖自身の接続先です。相手の鯖のアドレスを入れてください。' : '');
+
+  const join = async () => {
+    if (!ep || problem || joining) return;
+    const known = new Set(status.peers.map((p) => p.node_id));
+    setJoining(true);
+    setJoinResult(null);
+    try {
+      const p = await auroraAdminApi.publicJoin(ep);
+      const who = `「${p.name || '(名前なし)'}」（${formatNodeId(p.node_id)}）`;
+      if (known.has(p.node_id)) {
+        setJoinResult({ severity: 'info', text: `${who}は、もう登録されている相手でした（何も変えていません）。` });
+      } else {
+        setJoinResult({
+          severity: 'success',
+          text: `${who}を自動の相手として足しました。数十秒でつながります。知らない相手なら、相手の表で確かめてください。`,
+        });
+        notify('success', '自動の相手を足しました。');
+        setEndpoint('');
+      }
+      reload();
+    } catch (err) {
+      setJoinResult({ severity: 'error', text: auroraErrorText(err, 'つなげませんでした。') });
+    } finally {
+      setJoining(false);
+    }
+  };
+
+  const runUnblock = async () => {
+    if (!unblock) return;
+    setUnblockBusy(true);
+    setUnblockError('');
+    try {
+      await auroraAdminApi.unblockPublic(unblock.node_id);
+      notify('success', `${formatNodeId(unblock.node_id)} をブロックの一覧から外しました。`);
+      setUnblock(null);
+      reload();
+    } catch (err) {
+      setUnblockError(
+        auroraErrorText(err, '解除できませんでした。', { 404: 'ブロックの一覧にありません（もう解除されています）。' }),
+      );
+    } finally {
+      setUnblockBusy(false);
+    }
+  };
+
+  if (!pub) return null;
+  const door = status.door;
+
+  return (
+    <Section title="自動公開モード">
+      <Stack spacing={2}>
+        {publicMode ? (
+          <>
+            {!pub.enabled && (
+              <Alert severity="warning">
+                自動公開モードは ON ですが、扉が開いていません（Aurora-Link が止まっている・孤立中・TCP で待ち受けていない、のどれかです）。
+              </Alert>
+            )}
+            <Box>
+              <InfoRow label="扉">
+                {pub.enabled ? `開いています（TCP ${status.listening.tcp}）` : '閉じています'}
+              </InfoRow>
+              <InfoRow label="自動の相手">
+                {pub.peers} / {pub.max_peers || DEFAULT_MAX_PUBLIC_PEERS}
+              </InfoRow>
+              <InfoRow label="最後の紹介">{formatAgo(pub.last_exchange)}</InfoRow>
+              <InfoRow label="種（AURORA_PUBLIC_SEEDS）">{pub.seeds.length > 0 ? pub.seeds.join('、') : 'なし'}</InfoRow>
+              {door && (
+                <InfoRow label="扉の数（起動から）">
+                  依頼 {door.door_requests}・受け入れ {door.door_accepted}・断り {door.door_refused}・回数の上限で切った {door.door_limited}
+                </InfoRow>
+              )}
+            </Box>
+
+            <Divider />
+            <Box>
+              <Typography variant="subtitle1" fontWeight={700}>
+                アドレスで繋ぐ
+              </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+                自動公開モードの鯖の TCP の接続先を入れると、その鯖とおたがいのカードを交わして、自動の相手として足します。
+                つながった相手の紹介で、ほかの公開の鯖ともつながっていきます。
+              </Typography>
+              <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} alignItems={{ sm: 'flex-start' }}>
+                <TextField
+                  label="相手のアドレス"
+                  placeholder="tcp://example.com:7443"
+                  value={endpoint}
+                  onChange={(e) => {
+                    setEndpoint(e.target.value);
+                    setJoinResult(null);
+                  }}
+                  size="small"
+                  error={!!problem}
+                  helperText={problem || 'tcp://ホスト:ポート（IPv6 は tcp://[2001:db8::1]:7443）'}
+                  inputProps={{ maxLength: MAX_ENDPOINT_LEN + 10, spellCheck: false, autoComplete: 'off' }}
+                  InputProps={{ sx: { fontFamily: 'monospace' } }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') join();
+                  }}
+                  sx={{ flex: 1, maxWidth: 520 }}
+                />
+                <Button variant="contained" onClick={join} disabled={!ep || !!problem || joining} sx={{ whiteSpace: 'nowrap' }}>
+                  {joining ? <CircularProgress size={20} color="inherit" /> : '繋ぐ'}
+                </Button>
+              </Stack>
+              {joinResult && (
+                <Alert severity={joinResult.severity} sx={{ mt: 2, wordBreak: 'break-word' }}>
+                  {joinResult.text}
+                </Alert>
+              )}
+            </Box>
+          </>
+        ) : (
+          <Typography variant="body2" color="text.secondary">
+            自動公開モードは OFF です。アドレスで繋ぐには、設定で ON にしてください。
+          </Typography>
+        )}
+
+        <Divider />
+        <Box>
+          <Typography variant="subtitle1" fontWeight={700}>
+            ブロックの一覧（{pub.blocked.length}）
+          </Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+            管理者が削除した自動の相手・隔離したまま 24 時間たった自動の相手です。扉・紹介では足しません（招待コードでは足せます）。
+          </Typography>
+          {pub.blocked.length === 0 ? (
+            <Typography variant="body2" color="text.secondary">
+              ありません。
+            </Typography>
+          ) : (
+            <TableContainer sx={{ maxHeight: 400 }}>
+              <Table size="small" stickyHeader>
+                <TableHead>
+                  <TableRow>
+                    <TableCell>ノード ID</TableCell>
+                    <TableCell>理由</TableCell>
+                    <TableCell>時刻</TableCell>
+                    <TableCell align="right">操作</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {pub.blocked.map((b) => (
+                    <TableRow key={b.node_id}>
+                      <TableCell sx={{ fontFamily: 'monospace', wordBreak: 'break-all', minWidth: 200 }}>{formatNodeId(b.node_id)}</TableCell>
+                      <TableCell sx={{ wordBreak: 'break-word' }}>{b.reason || '理由なし'}</TableCell>
+                      <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(b.at)}</TableCell>
+                      <TableCell align="right">
+                        <Button
+                          size="small"
+                          onClick={() => {
+                            setUnblockError('');
+                            setUnblock(b);
+                          }}
+                        >
+                          解除
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
+        </Box>
+      </Stack>
+
+      <ConfirmDialog
+        open={!!unblock}
+        title="ブロックを解除しますか？"
+        confirmLabel="解除する"
+        color="warning"
+        busy={unblockBusy}
+        error={unblockError}
+        onConfirm={runUnblock}
+        onClose={() => setUnblock(null)}
+      >
+        {unblock && (
+          <Stack spacing={1.5}>
+            <Typography variant="body2" sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
+              {formatNodeId(unblock.node_id)}
+            </Typography>
+            {status.peers.some((p) => p.node_id === unblock.node_id) && (
+              <Typography variant="body2">（相手の表の「{nameOf(unblock.node_id)}」）</Typography>
+            )}
+            <Typography variant="body2">
+              解除すると、この鯖が扉でつないできたり紹介されたりしたとき、また自動の相手として足すようになります。
+            </Typography>
+            {unblock.reason && (
+              <Typography variant="body2" color="text.secondary" sx={{ wordBreak: 'break-word' }}>
+                ブロックの理由：{unblock.reason}
+              </Typography>
+            )}
           </Stack>
         )}
       </ConfirmDialog>
@@ -1670,9 +2046,19 @@ const AuroraAdminPage = () => {
         )}
 
         <ThisNodeSection status={status} notify={notify} />
-        <SettingsSection settings={status.settings} onSaved={applyStatus} notify={notify} />
+        <SettingsSection
+          settings={status.settings}
+          publicSupported={!!status.public}
+          maxPublicPeers={status.public?.max_peers || DEFAULT_MAX_PUBLIC_PEERS}
+          tcpPort={status.listening.tcp}
+          onSaved={applyStatus}
+          notify={notify}
+        />
         <PeersSection status={status} onPeer={applyPeer} reload={load} notify={notify} nameOf={nameOf} />
         <AddPeerSection status={status} reload={load} notify={notify} />
+        {status.public && (status.settings.public_mode || status.public.blocked.length > 0) && (
+          <PublicSection status={status} reload={load} notify={notify} nameOf={nameOf} />
+        )}
         <EmergencySection status={status} onStatus={applyStatus} notify={notify} />
         <EventsSection events={events} error={eventsError} nameOf={nameOf} />
       </Stack>

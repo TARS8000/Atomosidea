@@ -282,3 +282,60 @@ func TestConfigFromEnvInternalClientsAndPeerBytes(t *testing.T) {
 		}
 	}
 }
+
+// AURORA_PUBLIC_SEEDS・AURORA_PUBLIC_EXCHANGE（自動公開モード。4.14.4・4.14.5）。
+func TestConfigFromEnvPublic(t *testing.T) {
+	cfg, err := ConfigFromEnv(envFrom(map[string]string{"AURORA_LINK_KEY": testKey}))
+	if err != nil || len(cfg.PublicSeeds) != 0 || cfg.PublicExchange != 5*time.Minute {
+		t.Fatalf("defaults seeds=%v exchange=%v err=%v", cfg.PublicSeeds, cfg.PublicExchange, err)
+	}
+	cfg, err = ConfigFromEnv(envFrom(map[string]string{
+		"AURORA_LINK_KEY":        testKey,
+		"AURORA_PUBLIC_SEEDS":    " tcp://seed.example:7443 , tcp://203.0.113.9:7443,tcp://seed.example:7443",
+		"AURORA_PUBLIC_EXCHANGE": "10s",
+	}))
+	if err != nil || strings.Join(cfg.PublicSeeds, ",") != "tcp://seed.example:7443,tcp://203.0.113.9:7443" || cfg.PublicExchange != 10*time.Second {
+		t.Fatalf("values seeds=%v exchange=%v err=%v", cfg.PublicSeeds, cfg.PublicExchange, err)
+	}
+	if cfg, err := ConfigFromEnv(envFrom(map[string]string{"AURORA_LINK_KEY": testKey, "AURORA_PUBLIC_EXCHANGE": "1h"})); err != nil || cfg.PublicExchange != time.Hour {
+		t.Fatalf("1h: %v %v", cfg.PublicExchange, err)
+	}
+	// ループバックは試験の設定（AURORA_ALLOW_LOOPBACK_ENDPOINTS=1）のときだけ
+	if _, err := ConfigFromEnv(envFrom(map[string]string{"AURORA_LINK_KEY": testKey, "AURORA_ALLOW_LOOPBACK_ENDPOINTS": "1", "AURORA_PUBLIC_SEEDS": "tcp://127.0.0.1:7443"})); err != nil {
+		t.Fatalf("loopback seed with allow: %v", err)
+	}
+	nine := []string{}
+	for i := 0; i < 9; i++ {
+		nine = append(nine, "tcp://s"+string(rune('a'+i))+".example:7443")
+	}
+	bad := []map[string]string{
+		{"AURORA_PUBLIC_SEEDS": "udp://seed.example:51820"},
+		{"AURORA_PUBLIC_SEEDS": "seed.example:7443"},
+		{"AURORA_PUBLIC_SEEDS": "tcp://seed.example"},
+		{"AURORA_PUBLIC_SEEDS": "tcp://0.0.0.0:7443"},
+		{"AURORA_PUBLIC_SEEDS": "tcp://127.0.0.1:7443"},
+		{"AURORA_PUBLIC_SEEDS": "tcp://169.254.169.254:80"},
+		{"AURORA_PUBLIC_SEEDS": "tcp://bad host:7443"},
+		{"AURORA_PUBLIC_SEEDS": strings.Join(nine, ",")},
+		{"AURORA_PUBLIC_EXCHANGE": "9s"},
+		{"AURORA_PUBLIC_EXCHANGE": "61m"},
+		{"AURORA_PUBLIC_EXCHANGE": "0s"},
+		{"AURORA_PUBLIC_EXCHANGE": "-1m"},
+		{"AURORA_PUBLIC_EXCHANGE": "often"},
+	}
+	for i, env := range bad {
+		env["AURORA_LINK_KEY"] = testKey
+		if _, err := ConfigFromEnv(envFrom(env)); err == nil {
+			t.Fatalf("case %d accepted: %v", i, env)
+		}
+	}
+	// Config を直接作るとき（試験・Run）も同じ決まり
+	c := Config{InternalKey: testKey, PublicSeeds: []string{"udp://x:1"}}
+	if _, err := c.normalized(); err == nil {
+		t.Fatal("normalized accepted a udp seed")
+	}
+	c = Config{InternalKey: testKey, PublicExchange: time.Second}
+	if _, err := c.normalized(); err == nil {
+		t.Fatal("normalized accepted a 1s exchange")
+	}
+}

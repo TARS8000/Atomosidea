@@ -160,6 +160,7 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を専用
 1. `.env` の `# COMPOSE_PROFILES=aurora` の `#` を外し、`AURORA_LINK_KEY`（`setup.bat` か上のコマンドでランダムに入る）と、`AURORA_NODE_NAME`・`AURORA_PUBLIC_ENDPOINTS`（相手がつなぎに来る先。ループバック・リンクローカルのアドレスは相手の edge が送らないので書かない）を書く
 2. `docker compose up -d --build`（`aurora-edge`・`aurora-core` が増える）。ルーター・クラウドのファイアウォールで UDP 51820（だめなら TCP 7443）を開ける
 3. 管理者でログインし、ヘッダーのメニューの「Aurora-Link の設定」（`/admin/aurora`）で招待コードを作って相手と交換する（表示されたノード ID を相手と確かめる）
+4. （任意）招待なしでつなぐときは、同じ画面で「自動公開モード」を ON にし（既定 OFF。この鯖の名前・ノード ID・接続先と公開動画がほかの公開の鯖に見える）、相手の `tcp://host:port` を「アドレスで繋ぐ」に入れるか、`.env` の `AURORA_PUBLIC_SEEDS` に書く。つながった公開の鯖どうしは紹介し合って広がる（[`Docs/AuroraLink.md`](Docs/AuroraLink.md) 4.14）
 
 外に開くのは `aurora-edge` だけで、Atomosidea のほかのサービスには届きません。どちらのコンテナも FROM scratch・uid 65532・読み取り専用・capability なし・`ipc: none`・専用の seccomp（[`backend/aurora-link/seccomp/README.md`](backend/aurora-link/seccomp/README.md)）で動き、`docker exec atmosidea-aurora-edge /aurora-edge selfcheck`（core は `atmosidea-aurora-core /aurora-core selfcheck`）で守りが効いているかを中から確かめられます。仕組み・緊急時の孤立化と解除・環境変数・既知の制限は [`Docs/AuroraLink.md`](Docs/AuroraLink.md) を見てください。
 
