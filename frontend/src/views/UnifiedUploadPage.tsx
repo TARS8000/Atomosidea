@@ -24,12 +24,14 @@ import UploadIcon from '@mui/icons-material/Upload';
 import PublicIcon from '@mui/icons-material/Public';
 import LockIcon from '@mui/icons-material/Lock';
 import GroupIcon from '@mui/icons-material/Group';
+import LinkIcon from '@mui/icons-material/Link';
 import axios from 'axios';
 import { teamApi, Team } from '../api/team';
 import { uploadInChunks } from '../api/chunkedUpload';
 
-// 公開範囲。'public' は全体公開、'team' は選択したチーム限定の投稿。
-type Scope = 'public' | 'team';
+// 公開範囲。'public' は全体公開、'team' は選択したチーム限定、'link' はリンク限定
+// （一覧に出さず、投稿後に作られる共有リンクを知っている人だけが見られる）。
+type Scope = 'public' | 'team' | 'link';
 
 /** コンテンツ種別ごとのアップロード設定。 */
 interface UploadField {
@@ -231,6 +233,10 @@ const UnifiedUploadPage = () => {
     if (scope === 'team') {
       formData.append('team_id', selectedTeam);
     }
+    // リンク限定。共有リンクは投稿後の詳細ページ（投稿者だけに表示）でコピーできる
+    if (scope === 'link') {
+      formData.append('visibility', 'private');
+    }
     if (thumbnail) {
       formData.append('thumbnail', thumbnail);
     }
@@ -280,7 +286,7 @@ const UnifiedUploadPage = () => {
   const currentType = UPLOAD_TYPES[type];
 
   return (
-    <Container maxWidth="sm" sx={{ py: 6 }}>
+    <Container maxWidth="sm" sx={{ py: { xs: 2, sm: 6 } }}>
       <Typography variant="h4" component="h1" gutterBottom sx={{ display: 'flex', alignItems: 'center' }}>
         <UploadIcon sx={{ mr: 1 }} />
         アップロード
@@ -289,7 +295,7 @@ const UnifiedUploadPage = () => {
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
       {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
 
-      <Paper sx={{ p: 3 }}>
+      <Paper sx={{ p: { xs: 2, sm: 3 } }}>
         {/* コンテンツ種別 */}
         <FormControl component="fieldset" sx={{ mb: 3 }}>
           <FormLabel component="legend">コンテンツ種別</FormLabel>
@@ -327,6 +333,12 @@ const UnifiedUploadPage = () => {
               <Box sx={{ display: 'flex', alignItems: 'center' }}>
                 <LockIcon sx={{ mr: 1, fontSize: 18 }} />
                 チーム限定
+              </Box>
+            } />
+            <FormControlLabel value="link" control={<Radio />} label={
+              <Box sx={{ display: 'flex', alignItems: 'center' }}>
+                <LinkIcon sx={{ mr: 1, fontSize: 18 }} />
+                リンク限定（共有リンクを知っている人だけが閲覧可能）
               </Box>
             } />
           </RadioGroup>
@@ -431,7 +443,7 @@ const UnifiedUploadPage = () => {
               {currentType.label}ファイルを選択
               <input type="file" hidden accept={currentType.accept} onChange={handleFileChange} />
             </Button>
-            {file && <Typography sx={{ ml: 2, display: 'inline' }}>{file.name}</Typography>}
+            {file && <Typography sx={{ ml: 2, display: 'inline', wordBreak: 'break-all' }}>{file.name}</Typography>}
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
               {currentType.hint}
             </Typography>
@@ -443,7 +455,7 @@ const UnifiedUploadPage = () => {
               サムネイル画像を選択
               <input type="file" hidden accept="image/*" onChange={handleThumbnailChange} />
             </Button>
-            {thumbnail && <Typography sx={{ ml: 2, display: 'inline' }}>{thumbnail.name}</Typography>}
+            {thumbnail && <Typography sx={{ ml: 2, display: 'inline', wordBreak: 'break-all' }}>{thumbnail.name}</Typography>}
 {thumbnailPreview && (
                <Box sx={{ mt: 1, display: 'flex', alignItems: 'center' }}>
 <img

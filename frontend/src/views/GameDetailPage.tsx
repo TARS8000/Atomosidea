@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { useParams, useNavigate, Link as RouterLink, useLocation } from 'react-router-dom';
 import axios from 'axios';
 import { Container, Typography, Box, CircularProgress, Alert, Paper, Button, IconButton, Tooltip } from '@mui/material';
@@ -7,6 +7,14 @@ import FullscreenExitIcon from '@mui/icons-material/FullscreenExit';
 import EditIcon from '@mui/icons-material/Edit';
 import SettingsIcon from '@mui/icons-material/Settings';
 import { useAuth } from '../context/AuthContext';
+import ShareLinkPanel from '../components/ShareLinkPanel';
+import { detailApiUrl, shareTokenFromSearch } from '../api/shareLink';
+import { useElementWidth } from '../hooks/useElementWidth';
+import { useFrameFullscreen, PSEUDO_FULLSCREEN_SX } from '../hooks/useFrameFullscreen';
+
+// 投稿者が調整画面で位置・倍率を決めるときの枠の大きさ（保存済みのオフセットはこの座標系の px）
+const FRAME_WIDTH = 800;
+const FRAME_HEIGHT = 450;
 
 /** GET /api/games/:id が返すゲーム情報。 */
 interface Game {
@@ -26,6 +34,10 @@ interface Game {
   /** ゲーム本来の幅・高さ（px）。未設定なら偽値になる。 */
   native_width: number;
   native_height: number;
+  /** リンク限定（共有リンクを知っている人だけが見られる）か */
+  is_private?: boolean;
+  /** 共有リンクのトークン（投稿者本人にだけ返る） */
+  share_token?: string;
 }
 
 /** GET /api/profile/:id から投稿者名だけを使う。 */
@@ -42,6 +54,8 @@ const GameDetailPage = () => {
   const location = useLocation();
   // アップロード直後の遷移では location.state で初期 status が渡される（無ければ 'unknown'）
   const initialStatus = (location.state as { initialStatus?: string })?.initialStatus || 'unknown';
+  // 共有リンク（?share=）で開かれたときのトークン。詳細 API にそのまま渡す
+  const shareToken = shareTokenFromSearch(location.search);
 
   const [game, setGame] = useState<Game | null>(null);
   const [uploader, setUploader] = useState<Uploader | null>(null);
@@ -50,11 +64,11 @@ const GameDetailPage = () => {
   const [currentStatus, setCurrentStatus] = useState<string>(initialStatus);
   const { user, token } = useAuth();
   const navigate = useNavigate();
-  // フルスクリーン表示の対象となるゲーム枠
-  const gameContainerRef = useRef<HTMLDivElement>(null);
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  // フルスクリーン時の倍率計算に使うウィンドウサイズ
-  const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight });
+  // ゲーム枠（実際の表示幅を測る・フルスクリーンにする対象。スマホでは 800px より狭くなる）
+  const [frameEl, setFrameEl] = useState<HTMLDivElement | null>(null);
+  const frameWidth = useElementWidth(frameEl, FRAME_WIDTH);
+  // フルスクリーンの切り替え（使えない iPhone では疑似フルスクリーン）と、その間の倍率計算に使う画面の大きさ
+  const { isFullscreen: fullscreenActive, isPseudoFullscreen, toggleFullscreen: handleToggleFullscreen, windowSize } = useFrameFullscreen(frameEl);
 
   // ゲーム情報を取得し、終端状態になるまで 5 秒ごとにポーリングする。
   // currentStatus が変わるたびに effect が再実行され、取得とポーリング設定をやり直す。
@@ -65,7 +79,7 @@ const GameDetailPage = () => {
     const fetchGameStatus = async () => {
       if (!id) return;
       try {
-        const gameRes = await axios.get(`/api/games/${id}`);
+        const gameRes = await axios.get(detailApiUrl('games', id, shareToken));
         const fetchedGame: Game = gameRes.data;
         setGame(fetchedGame);
         setCurrentStatus(fetchedGame.status);
@@ -102,31 +116,7 @@ const GameDetailPage = () => {
     }
 
     return () => clearInterval(pollingInterval);
-  }, [id, currentStatus]);
-
-  // フルスクリーンの切り替えとウィンドウのリサイズを監視し、表示状態とサイズを更新する。
-  useEffect(() => {
-    const handleStateChange = () => {
-      setIsFullscreen(!!document.fullscreenElement);
-      setWindowSize({ width: window.innerWidth, height: window.innerHeight });
-    };
-    document.addEventListener('fullscreenchange', handleStateChange);
-    window.addEventListener('resize', handleStateChange);
-    return () => {
-      document.removeEventListener('fullscreenchange', handleStateChange);
-      window.removeEventListener('resize', handleStateChange);
-    };
-  }, []);
-
-  /** ゲーム枠のフルスクリーン表示を切り替える。 */
-  const handleToggleFullscreen = () => {
-    if (!gameContainerRef.current) return;
-    if (!document.fullscreenElement) {
-      gameContainerRef.current.requestFullscreen();
-    } else {
-      document.exitFullscreen();
-    }
-  };
+  }, [id, currentStatus, shareToken]);
 
   /** 確認ダイアログの後、DELETE /api/games/:id でゲームを削除してトップページへ遷移する。 */
   const handleDelete = async () => {
@@ -171,6 +161,8 @@ const GameDetailPage = () => {
   // ★ 比較箇所を String() に変換して安全に比較するように修正
   // 投稿者本人または管理者のみ編集・削除できる（UI 上の表示制御。実際の権限はバックエンドで検証される）
   const canEdit = user && (String(user.userID) === String(game.uploader_id) || user.isAdmin);
+  // 共有リンクの設定は投稿者本人だけ
+  const isOwner = Boolean(user && String(user.userID).toLowerCase() === String(game.uploader_id).toLowerCase());
 
   // ゲーム本来のサイズ（未設定時は 960x600 とみなす）
   const nativeWidth = game.native_width || 960;
@@ -178,33 +170,33 @@ const GameDetailPage = () => {
 
   let transformStyle: string;
 
-  if (isFullscreen) {
+  if (fullscreenActive) {
     // フルスクリーン時: 画面に収まる最大倍率で中央表示する（保存済みの調整値は使わない）
     const scale = Math.min(windowSize.width / nativeWidth, windowSize.height / nativeHeight);
     transformStyle = `scale(${scale})`;
   } else {
-    // 通常時: 800x450 の枠に収まる基準倍率に、保存済みの拡大率とオフセットを適用する
-    const targetDisplayWidth = 800;
-    const targetDisplayHeight = 450;
-    const baseScale = Math.min(targetDisplayWidth / nativeWidth, targetDisplayHeight / nativeHeight);
-    const finalScale = baseScale * (game.scale || 1);
-    transformStyle = `translate(${game.offset_x || 0}px, ${game.offset_y || 0}px) scale(${finalScale})`;
+    // 通常時: 800x450 の枠に収まる基準倍率に、保存済みの拡大率とオフセットを適用する。
+    // 枠が 800px より狭い（スマホなど）ときは、見た目が同じになるよう全体を「枠幅 / 800」倍に縮める
+    const fit = frameWidth / FRAME_WIDTH;
+    const baseScale = Math.min(FRAME_WIDTH / nativeWidth, FRAME_HEIGHT / nativeHeight);
+    const finalScale = baseScale * (game.scale || 1) * fit;
+    transformStyle = `translate(${(game.offset_x || 0) * fit}px, ${(game.offset_y || 0) * fit}px) scale(${finalScale})`;
   }
 
   return (
       <Container maxWidth="xl">
-        <Typography variant="h4" component="h1" gutterBottom>
+        <Typography variant="h4" component="h1" gutterBottom sx={{ wordBreak: 'break-word' }}>
           {game.title}
         </Typography>
 
-        {/* ゲーム枠: 通常は 800x450、フルスクリーン時は画面全体に広げる */}
+        {/* ゲーム枠: 通常は最大 800x450（16:9 のまま画面幅に合わせて縮む）、フルスクリーン時は画面全体に広げる */}
         <Paper
-            ref={gameContainerRef}
+            ref={setFrameEl}
             elevation={3}
             sx={{
-              width: '800px',
-              height: '450px',
-              maxWidth: '100%',
+              width: '100%',
+              maxWidth: FRAME_WIDTH,
+              aspectRatio: `${FRAME_WIDTH} / ${FRAME_HEIGHT}`,
               mx: 'auto',
               mb: 3,
               overflow: 'hidden',
@@ -217,9 +209,21 @@ const GameDetailPage = () => {
                 width: '100%',
                 height: '100%',
                 maxWidth: '100%',
+                aspectRatio: 'auto',
               },
+              ...(isPseudoFullscreen && PSEUDO_FULLSCREEN_SX),
             }}
         >
+          {/* 疑似フルスクリーン中はページ側のボタンが隠れるため、枠の中に終了ボタンを出す */}
+          {isPseudoFullscreen && (
+            <IconButton
+              onClick={handleToggleFullscreen}
+              aria-label="フルスクリーンを終了"
+              sx={{ position: 'absolute', top: 8, right: 8, zIndex: 1, color: 'white', bgcolor: 'rgba(0,0,0,0.5)', '&:hover': { bgcolor: 'rgba(0,0,0,0.7)' } }}
+            >
+              <FullscreenExitIcon />
+            </IconButton>
+          )}
           {/* ゲーム本来のサイズで描画し、CSS transform で移動・拡縮する */}
           <Box
               sx={{
@@ -247,8 +251,8 @@ const GameDetailPage = () => {
         </Paper>
 
         {/* 投稿者・投稿日と操作ボタン（編集・表示調整・フルスクリーン・削除） */}
-        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', my: 2 }}>
-          <Typography variant="subtitle1" color="text.secondary">
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 1, my: 2 }}>
+          <Typography variant="subtitle1" color="text.secondary" sx={{ wordBreak: 'break-word' }}>
             投稿者: {uploader?.username || 'Unknown User'} | 投稿日: {new Date(game.created_at).toLocaleDateString()}
           </Typography>
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
@@ -266,8 +270,9 @@ const GameDetailPage = () => {
                   </Tooltip>
                 </>
             )}
-            <IconButton onClick={handleToggleFullscreen} title={isFullscreen ? 'フルスクリーンを終了' : 'フルスクリーン'}>
-              {isFullscreen ? <FullscreenExitIcon /> : <FullscreenIcon />}
+            <IconButton onClick={handleToggleFullscreen} title={fullscreenActive ? 'フルスクリーンを終了' : 'フルスクリーン'}>
+              {fullscreenActive ? <FullscreenExitIcon /> : <FullscreenIcon />}
+
             </IconButton>
             {canEdit && (
                 <Button variant="contained" color="error" onClick={handleDelete}>
@@ -279,6 +284,14 @@ const GameDetailPage = () => {
         <Typography variant="body1" sx={{ mt: 2, whiteSpace: 'pre-wrap' }}>
           {game.description}
         </Typography>
+        {isOwner && (
+            <ShareLinkPanel
+                key={game.id}
+                kind="games"
+                id={game.id}
+                initial={{ is_private: Boolean(game.is_private), share_token: game.share_token }}
+            />
+        )}
       </Container>
   );
 };

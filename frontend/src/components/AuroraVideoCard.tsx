@@ -4,6 +4,7 @@ import { Box, Card, CardContent, CardMedia, Stack, Typography } from '@mui/mater
 import HubIcon from '@mui/icons-material/Hub';
 import VideocamIcon from '@mui/icons-material/Videocam';
 import { AuroraVideo, auroraApi, auroraThumbnailUrl, formatDate } from '../api/aurora';
+import AuroraKindBadge from './AuroraKindBadge';
 
 /**
  * サムネイル。無い・読めないときは動画のアイコンを出す（相手の鯖の画像は /api/aurora/... からだけ読む）。
@@ -117,23 +118,8 @@ const AuroraVideoCard = ({ video, peerName }: { video: AuroraVideo; peerName: st
         </Typography>
       )}
     </CardContent>
-    {/* 右上に「ほかの鯖の動画」の印を出す（トップページでこの鯖の投稿と見分けられるように） */}
-    <Box
-      sx={{
-        position: 'absolute',
-        top: 8,
-        right: 8,
-        backgroundColor: 'rgba(100, 100, 100, 0.7)',
-        borderRadius: 1,
-        p: '2px 4px',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-      }}
-      title="Aurora-Link でつながっている鯖の動画"
-    >
-      <HubIcon sx={{ fontSize: 18, color: 'white' }} />
-    </Box>
+    {/* 右上に種類と「ほかの鯖」の印を出す（種類を混ぜた一覧でも、この鯖の投稿と見分けられるように） */}
+    <AuroraKindBadge kind="video" />
   </Card>
 );
 

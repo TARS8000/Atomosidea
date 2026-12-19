@@ -17,6 +17,7 @@ import {
   SelectChangeEvent,
   Slider,
   styled,
+  useMediaQuery,
 } from '@mui/material';
 import EditIcon from '@mui/icons-material/Edit';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
@@ -26,6 +27,8 @@ import VolumeOffIcon from '@mui/icons-material/VolumeOff';
 import FullscreenIcon from '@mui/icons-material/Fullscreen';
 import FullscreenExitIcon from '@mui/icons-material/FullscreenExit';
 import Hls from 'hls.js';
+import ShareLinkPanel from '../components/ShareLinkPanel';
+import { detailApiUrl, shareTokenFromSearch } from '../api/shareLink';
 
 // --- 独自プレイヤーコントロール用のスタイル付きコンポーネント ---
 // 動画の下端に重ねて表示する半透明のコントロールバー。opacity で表示/非表示を切り替える。
@@ -39,14 +42,28 @@ const ControlBar = styled(Box)(({ theme }) => ({
   padding: theme.spacing(1, 2),
   background: 'rgba(0, 0, 0, 0.6)',
   transition: 'opacity 0.3s',
+  // スマホでは余白を詰めて、狭い幅にボタンとシークバーを収める
+  [theme.breakpoints.down('sm')]: {
+    padding: theme.spacing(0.5, 0.5),
+  },
 }));
 
 // 再生位置・総時間を表示する白文字のテキスト
-const TimeText = styled(Typography)({
+const TimeText = styled(Typography)(({ theme }) => ({
   color: 'white',
   minWidth: '50px',
   textAlign: 'center',
-});
+  [theme.breakpoints.down('sm')]: {
+    minWidth: '40px',
+    fontSize: '0.75rem',
+  },
+}));
+
+// Safari の接頭辞付きフルスクリーン API。iPhone は video 要素の webkitEnterFullscreen だけが使える
+type WebkitDocument = Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => void; webkitFullscreenEnabled?: boolean };
+type WebkitElement = HTMLElement & { webkitRequestFullscreen?: () => void };
+type WebkitVideoElement = HTMLVideoElement & { webkitEnterFullscreen?: () => void };
+const fullscreenElement = () => document.fullscreenElement ?? (document as WebkitDocument).webkitFullscreenElement ?? null;
 
 /** GET /api/videos/:id が返す動画情報（この画面で使う項目のみ）。 */
 interface Video {
@@ -60,6 +77,10 @@ interface Video {
   status: string;
   /** 処理中の進捗説明や失敗理由 */
   processing_details: string | null;
+  /** リンク限定（共有リンクを知っている人だけが見られる）か */
+  is_private?: boolean;
+  /** 共有リンクのトークン（投稿者本人にだけ返る） */
+  share_token?: string;
 }
 
 /** GET /api/profile/:id が返す投稿者情報（この画面では名前だけを使う）。 */
@@ -88,6 +109,8 @@ const VideoDetailPage = () => {
   const location = useLocation();
   // 遷移元が router の state で渡した初期ステータス（無ければ 'unknown'）
   const initialStatus = (location.state as { initialStatus?: string })?.initialStatus || 'unknown';
+  // 共有リンク（?share=）で開かれたときのトークン。詳細 API にそのまま渡す
+  const shareToken = shareTokenFromSearch(location.search);
 
   const [video, setVideo] = useState<Video | null>(null);
   const [uploader, setUploader] = useState<Uploader | null>(null);
@@ -110,6 +133,8 @@ const VideoDetailPage = () => {
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  // タッチ端末（ホバーできない）では、マウスの出入りで隠さずコントロールバーを常に出す
+  const isTouchDevice = useMediaQuery('(hover: none)');
 
   // HLS の画質選択の状態（level -1 は「自動」を表す）
   const [availableQualities, setAvailableQualities] = useState<{ level: number, label: string }[]>([]);
@@ -135,7 +160,7 @@ const VideoDetailPage = () => {
     const fetchDetails = async () => {
       try {
         // 1. 動画情報を取得する
-        const videoApiUrl = `/api/videos/${id}`;
+        const videoApiUrl = detailApiUrl('videos', id, shareToken);
         const videoRes = await axios.get(videoApiUrl);
 
         setVideo(videoRes.data);
@@ -267,10 +292,14 @@ const VideoDetailPage = () => {
   // Esc キーなどボタン以外で解除された場合も含め、フルスクリーン状態を document と同期する
   useEffect(() => {
     const handleFullscreenChange = () => {
-      setIsFullscreen(!!document.fullscreenElement);
+      setIsFullscreen(!!fullscreenElement());
     };
     document.addEventListener('fullscreenchange', handleFullscreenChange);
-    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+    };
   }, []);
 
   // --- プレイヤー操作のハンドラ ---
@@ -313,14 +342,23 @@ const VideoDetailPage = () => {
     }
   };
 
-  // コンテナ（動画とコントロールバー）をフルスクリーン表示にする／解除する
+  // コンテナ（動画とコントロールバー）をフルスクリーン表示にする／解除する。
+  // 要素のフルスクリーンが使えない iPhone では、video 要素の標準フルスクリーン（OS のプレイヤー）を使う
   const toggleFullscreen = () => {
-    if (!videoContainerRef.current) return;
-    if (!isFullscreen) {
-      videoContainerRef.current.requestFullscreen();
-    } else {
-      document.exitFullscreen();
+    const container = videoContainerRef.current as WebkitElement | null;
+    if (!container) return;
+    if (fullscreenElement()) {
+      if (document.exitFullscreen) document.exitFullscreen();
+      else (document as WebkitDocument).webkitExitFullscreen?.();
+      return;
     }
+    const doc = document as WebkitDocument;
+    if ((document.fullscreenEnabled || doc.webkitFullscreenEnabled) && (container.requestFullscreen || container.webkitRequestFullscreen)) {
+      if (container.requestFullscreen) container.requestFullscreen().catch(() => undefined);
+      else container.webkitRequestFullscreen?.();
+      return;
+    }
+    (videoRef.current as WebkitVideoElement | null)?.webkitEnterFullscreen?.();
   };
 
   // 画質を選択する。'auto' は HLS.js の自動切り替え（currentLevel = -1）に対応する
@@ -372,28 +410,32 @@ const VideoDetailPage = () => {
 
   // 投稿者本人または管理者なら編集・削除ボタンを出す（表示制御のみ。実際の権限判定はバックエンドで行う）
   const canEdit = user && (String(user.userID) === String(video.uploader_id) || user.isAdmin);
+  // 共有リンクの設定は投稿者本人だけ
+  const isOwner = Boolean(user && String(user.userID).toLowerCase() === String(video.uploader_id).toLowerCase());
 
   return (
       <Container>
-        <Typography variant="h4" component="h1" gutterBottom>{video.title}</Typography>
+        <Typography variant="h4" component="h1" gutterBottom sx={{ wordBreak: 'break-word' }}>{video.title}</Typography>
 
-        {/* プレイヤー本体。マウスが乗っている間だけコントロールバーを表示する */}
+        {/* プレイヤー本体（最大 800x450、16:9 のまま画面幅に合わせて縮む）。マウスが乗っている間だけコントロールバーを表示する */}
         <Box
             ref={videoContainerRef}
-            sx={{ width: '800px', height: '450px', maxWidth: '100%', mx: 'auto', mb: 3, backgroundColor: 'black', position: 'relative' }}
+            sx={{ width: '100%', maxWidth: 800, aspectRatio: '16 / 9', mx: 'auto', mb: 3, backgroundColor: 'black', position: 'relative' }}
             onMouseEnter={() => setControlsVisible(true)}
             onMouseLeave={() => setControlsVisible(false)}
         >
+          {/* playsInline: iPhone で再生と同時に勝手にフルスクリーンにならないようにする */}
           <video
               ref={videoRef}
-              style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+              playsInline
+              style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
               onClick={togglePlayPause}
               onPlay={() => setIsPlaying(true)}
               onPause={() => setIsPlaying(false)}
               onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
               onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
           />
-          <ControlBar sx={{ opacity: controlsVisible ? 1 : 0 }}>
+          <ControlBar sx={{ opacity: controlsVisible || isTouchDevice ? 1 : 0 }}>
             <IconButton onClick={togglePlayPause} sx={{ color: 'white' }}>
               {isPlaying ? <PauseIcon /> : <PlayArrowIcon />}
             </IconButton>
@@ -402,9 +444,10 @@ const VideoDetailPage = () => {
                 value={currentTime}
                 max={duration || 0}
                 onChange={handleSeek}
-                sx={{ color: 'white', mx: 2 }}
+                sx={{ color: 'white', mx: { xs: 1, sm: 2 }, minWidth: 0 }}
             />
-            <TimeText>{formatTime(duration)}</TimeText>
+            {/* スマホでは幅が足りないため総時間と音量スライダーを省く（音量は端末のボタンで変えられる） */}
+            <TimeText sx={{ display: { xs: 'none', sm: 'block' } }}>{formatTime(duration)}</TimeText>
             <IconButton onClick={toggleMute} sx={{ color: 'white' }}>
               {isMuted || volume === 0 ? <VolumeOffIcon /> : <VolumeUpIcon />}
             </IconButton>
@@ -413,17 +456,17 @@ const VideoDetailPage = () => {
                 max={1}
                 step={0.1}
                 onChange={handleVolumeChange}
-                sx={{ width: 100, color: 'white', mx: 1 }}
+                sx={{ width: 100, color: 'white', mx: 1, display: { xs: 'none', sm: 'inline-block' } }}
             />
             {/* 画質選択（「自動」以外の画質がある場合のみ）。メニューはフルスクリーン中も見えるようコンテナ内に描画する */}
             {availableQualities.length > 1 && (
-                <FormControl variant="standard" size="small" sx={{ minWidth: 120, ml: 1 }}>
+                <FormControl variant="standard" size="small" sx={{ minWidth: { xs: 64, sm: 120 }, ml: 1 }}>
                   <Select
                       value={currentQuality}
                       onChange={handleQualityChange}
                       sx={{ color: 'white', '& .MuiSvgIcon-root': { color: 'white' }, '&:before': { borderColor: 'white' }, '&:hover:not(.Mui-disabled):before': { borderColor: 'white' } }}
                       renderValue={(value) => (
-                          <Typography sx={{ color: 'white' }}>
+                          <Typography noWrap sx={{ color: 'white', fontSize: { xs: '0.75rem', sm: '1rem' } }}>
                             {value === 'auto' ? `自動 ${activeQualityLabel}` : availableQualities.find(q => q.level === value)?.label || ''}
                           </Typography>
                       )}
@@ -446,8 +489,9 @@ const VideoDetailPage = () => {
         </Box>
 
         {/* 投稿者・投稿日と、編集・削除ボタン */}
-        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mt: 2 }}>
-          <Typography variant="subtitle1" color="text.secondary">
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 1, mt: 2 }}>
+          <Typography variant="subtitle1" color="text.secondary" sx={{ wordBreak: 'break-word' }}>
+
             投稿者: {uploader?.username || 'Unknown User'} | 投稿日: {new Date(video.created_at).toLocaleDateString()}
           </Typography>
           {canEdit && (
@@ -462,6 +506,14 @@ const VideoDetailPage = () => {
         <Typography variant="body1" sx={{ mt: 2, whiteSpace: 'pre-wrap' }}>
           {video.description}
         </Typography>
+        {isOwner && (
+            <ShareLinkPanel
+                key={video.id}
+                kind="videos"
+                id={video.id}
+                initial={{ is_private: Boolean(video.is_private), share_token: video.share_token }}
+            />
+        )}
       </Container>
   );
 };

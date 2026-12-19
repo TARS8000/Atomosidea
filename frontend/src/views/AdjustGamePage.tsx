@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { useElementWidth } from '../hooks/useElementWidth';
 import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { Container, Typography, Box, CircularProgress, Alert, Paper, Button, Slider, Grid } from '@mui/material';
@@ -41,6 +42,10 @@ const AdjustGamePage = () => {
   const [scale, setScale] = useState(1.0);
   const [offsetX, setOffsetX] = useState(0);
   const [offsetY, setOffsetY] = useState(0);
+
+  // プレビュー枠の実際の表示幅（スマホでは 800px より狭くなる）
+  const [frameEl, setFrameEl] = useState<HTMLDivElement | null>(null);
+  const frameWidth = useElementWidth(frameEl, 800);
 
   // ゲーム情報を取得し、公開状態（public）になるまで 2 秒ごとにポーリングする。
   useEffect(() => {
@@ -143,24 +148,28 @@ const AdjustGamePage = () => {
     targetDisplayWidth / nativeWidth,
     targetDisplayHeight / nativeHeight
   );
-  const finalIframeScale = baseScale * scale;
+  // 枠が 800px より狭いときは、詳細ページと同じく全体を「枠幅 / 800」倍に縮めて表示する。
+  // スライダーの値（保存する値）は 800x450 の座標系のまま扱う
+  const fit = frameWidth / targetDisplayWidth;
+  const finalIframeScale = baseScale * scale * fit;
 
   return (
     <Container maxWidth="lg">
-      <Typography variant="h4" gutterBottom>
+      <Typography variant="h4" gutterBottom sx={{ wordBreak: 'break-word' }}>
         ゲーム表示の調整: {game.title}
       </Typography>
       <Typography paragraph>
         スライダーを使って、ゲームの表示倍率と位置を調整してください。800x450のフレーム内にゲームが完璧に収まるようにします。
       </Typography>
 
-      {/* プレビュー枠: 800x450 の黒背景。はみ出した部分は overflow: hidden で隠す */}
+      {/* プレビュー枠: 最大 800x450（16:9 のまま画面幅に合わせて縮む）の黒背景。はみ出した部分は overflow: hidden で隠す */}
       <Paper
+        ref={setFrameEl}
         elevation={3}
         sx={{
-          width: '800px',
-          height: '450px',
-          maxWidth: '100%',
+          width: '100%',
+          maxWidth: targetDisplayWidth,
+          aspectRatio: `${targetDisplayWidth} / ${targetDisplayHeight}`,
           mx: 'auto',
           mb: 3,
           overflow: 'hidden',
@@ -176,7 +185,8 @@ const AdjustGamePage = () => {
           sx={{
             width: `${nativeWidth}px`,
             height: `${nativeHeight}px`,
-            transform: `translate(${offsetX}px, ${offsetY}px) scale(${finalIframeScale})`,
+            transform: `translate(${offsetX * fit}px, ${offsetY * fit}px) scale(${finalIframeScale})`,
+
             transformOrigin: 'center center',
             flexShrink: 0,
           }}
