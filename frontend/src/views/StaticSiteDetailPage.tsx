@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { useParams, useLocation, useNavigate } from 'react-router-dom';
 import axios from 'axios';
-import { Box, Typography, Container, Paper, CircularProgress, Alert, Button, Stack } from '@mui/material';
+import { Box, Typography, Container, Paper, Alert, Button, Stack } from '@mui/material';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import EditIcon from '@mui/icons-material/Edit';
 import { useAuth } from '../context/AuthContext';
+import { ContentProgress } from '../api/progress';
+import ProcessingProgress from '../components/ProcessingProgress';
 
 /** GET /api/static-sites/:id が返す静的サイト情報。 */
 interface StaticSite {
@@ -20,6 +22,8 @@ interface StaticSite {
   status: string;
   processing_details: string;
   created_at: string;
+  /** 後処理（スキャン・展開・配置）の進み具合。処理中だけ入る。 */
+  progress?: ContentProgress;
 }
 
 // これらの status になったらポーリングを止める（スキャン・展開の終端状態）
@@ -46,7 +50,7 @@ const StaticSiteDetailPage: React.FC = () => {
   // 公開サイトを配信するドメイン（サイト ID をサブドメインにして配信する）
   const staticSiteDomain = process.env.NEXT_PUBLIC_STATIC_SITE_DOMAIN || 'localhost';
 
-  // サイト情報を取得し、終端状態になるまで 5 秒ごとにポーリングする。
+  // サイト情報を取得し、終端状態になるまで 3 秒ごとにポーリングする。
   // currentStatus が変わるたびに effect が再実行され、取得とポーリング設定をやり直す。
   useEffect(() => {
     let pollingInterval: number;
@@ -78,7 +82,7 @@ const StaticSiteDetailPage: React.FC = () => {
     if (id) {
       fetchStaticSite();
       if (!TERMINAL_STATUSES.includes(currentStatus)) {
-        pollingInterval = window.setInterval(fetchStaticSite, 5000);
+        pollingInterval = window.setInterval(fetchStaticSite, 3000);
       }
 
       return () => {
@@ -95,7 +99,7 @@ const StaticSiteDetailPage: React.FC = () => {
     navigate(`/edit-static-site/${id}`);
   };
 
-  // 読み込み中・スキャン中・処理中は status に応じた進捗メッセージを表示する
+  // 読み込み中・スキャン中・処理中は進み具合（progress があれば段階と %、無ければ status に応じた文言）を表示する
   if (loading || (staticSite && (staticSite.status === 'scanning' || staticSite.status === 'processing'))) {
     let message = 'サイトを準備中...';
     if (staticSite?.status === 'scanning') {
@@ -104,12 +108,8 @@ const StaticSiteDetailPage: React.FC = () => {
       message = staticSite?.processing_details || 'サイトファイルを準備中...';
     }
     return (
-        <Container maxWidth="md" sx={{ mt: 4, mb: 4, textAlign: 'center' }}>
-          <CircularProgress />
-          <Typography variant="h6" sx={{ mt: 2 }}>{message}</Typography>
-          <Typography variant="body2" color="text.secondary">
-            しばらくお待ちください。
-          </Typography>
+        <Container maxWidth="md" sx={{ mb: 4 }}>
+          <ProcessingProgress progress={staticSite?.progress} fallback={message} />
         </Container>
     );
   }

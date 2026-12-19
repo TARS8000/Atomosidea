@@ -4,6 +4,8 @@ import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { Container, TextField, Button, Typography, Box, Alert, CircularProgress, Avatar } from '@mui/material';
 import ImageCropperModal from '../components/ImageCropperModal';
+import UploadProgress, { useUploadProgress } from '../components/UploadProgress';
+import ProcessingProgress from '../components/ProcessingProgress';
 
 /**
  * ログイン中ユーザーのプロフィール（表示名・自己紹介・アイコン・背景画像）を編集するページ。
@@ -36,6 +38,10 @@ const EditProfilePage = () => {
   // 各画像がセキュリティスキャン中かどうか
   const [isScanningIcon, setIsScanningIcon] = useState(false);
   const [isScanningBackground, setIsScanningBackground] = useState(false);
+
+  // 送信の段階（画像の送信中・スキャン待ち）。null なら何もしていない
+  const [step, setStep] = useState<{ phase: 'uploading' | 'scanning'; target: string } | null>(null);
+  const upload = useUploadProgress();
 
   // ログインユーザーが確定したら現在のプロフィールを取得してフォームに反映する。
   useEffect(() => {
@@ -143,11 +149,16 @@ const EditProfilePage = () => {
         setIsScanningIcon(true);
         const formData = new FormData();
         formData.append('icon', icon);
+        setStep({ phase: 'uploading', target: 'アイコン' });
+        upload.start(icon.size);
         const res = await axios.put('/api/profile/icon', formData, {
           headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'multipart/form-data' },
           signal: controller.signal,
+          onUploadProgress: upload.axiosHandler(),
         });
+        upload.reset();
         if (res.data.status === 'scanning') {
+          setStep({ phase: 'scanning', target: 'アイコン' });
           await pollProfile(controller.signal);
         } else if (res.data.icon_url) {
           newIconUrl = res.data.icon_url;
@@ -160,17 +171,24 @@ const EditProfilePage = () => {
         setIsScanningBackground(true);
         const formData = new FormData();
         formData.append('background', background);
+        setStep({ phase: 'uploading', target: '背景画像' });
+        upload.start(background.size);
         const res = await axios.put('/api/profile/background', formData, {
           headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'multipart/form-data' },
           signal: controller.signal,
+          onUploadProgress: upload.axiosHandler(),
         });
+        upload.reset();
         if (res.data.status === 'scanning') {
+          setStep({ phase: 'scanning', target: '背景画像' });
           await pollProfile(controller.signal);
         } else if (res.data.background_image_url) {
           newBackgroundUrl = res.data.background_image_url;
         }
         setIsScanningBackground(false);
       }
+
+      setStep(null);
 
       // 4. 認証コンテキストのユーザー情報を更新し（ヘッダーなどの表示に反映）、マイページへ遷移する
       updateUser({ username, iconUrl: newIconUrl, backgroundImageUrl: newBackgroundUrl });
@@ -191,6 +209,8 @@ const EditProfilePage = () => {
         setIsScanningIcon(false);
         setIsScanningBackground(false);
       }
+      setStep(null);
+      upload.reset();
     }
   };
 
@@ -269,7 +289,21 @@ const EditProfilePage = () => {
         />
         {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
         {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
-        <Button type="submit" variant="contained" color="primary" fullWidth>
+        {/* 画像の送信中は % と残り時間、送ったあとはスキャン待ちを段階として出す */}
+        {step?.phase === 'uploading' && (
+          <UploadProgress progress={upload.progress} label={`${step.target}をアップロード中`} waitingLabel="送信しました。受け付けを待っています…" />
+        )}
+        {step?.phase === 'scanning' && (
+          <Box sx={{ mb: 2 }}>
+            <ProcessingProgress
+              dense
+              progress={{ stage: 'scanning', label: `${step.target}のセキュリティスキャン中` }}
+              fallback=""
+              hint="数秒〜数十秒かかります。"
+            />
+          </Box>
+        )}
+        <Button type="submit" variant="contained" color="primary" fullWidth disabled={step !== null}>
           更新する
         </Button>
       </form>
