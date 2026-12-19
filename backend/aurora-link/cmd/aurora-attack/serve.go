@@ -400,6 +400,8 @@ func cmdServe(ctx context.Context, args []string, log *slog.Logger) error {
 	listFlood := fs.Int("list-flood", 0, "answer /videos with this many videos stamped created_at=now instead of the crafted ones (0..100)")
 	listDelay := fs.Duration("list-delay", 0, "wait this long before answering /videos (0..5s)")
 	withApps := fs.Bool("apps", false, "announce apps (hello/heartbeat apps:true) and serve crafted games/sites")
+	var reportNodes multiFlag
+	fs.Var(&reportNodes, "report", "node ID to claim as quarantined in every heartbeat's reports (repeatable, comma separated)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -411,6 +413,10 @@ func cmdServe(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	if *endpoint == "" || (!strings.HasPrefix(*endpoint, "udp://") && !strings.HasPrefix(*endpoint, "tcp://")) {
 		return fmt.Errorf("%w: --endpoint must be udp://host:port or tcp://host:port", errUsage)
+	}
+	reportTargets := splitEndpoints(reportNodes)
+	if len(reportTargets) > protocol.MaxReports {
+		return fmt.Errorf("%w: too many --report", errUsage)
 	}
 	if *duration <= 0 || *duration > 2*time.Hour {
 		return fmt.Errorf("%w: --duration out of range", errUsage)
@@ -472,11 +478,13 @@ func cmdServe(ctx context.Context, args []string, log *slog.Logger) error {
 		Timeout:       15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	// --report：心拍ごとに「この鯖を隔離した」と知らせる（相手の票の数え方を試す。e2e 17。印は ReportTag）
+	reportedAt := time.Now().Unix()
 	var sent, okHB int
 	var hbMu sync.Mutex
 	sendHB := func() {
 		body, _ := json.Marshal(protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: id.NodeID, Status: protocol.StatusOK, Version: "1.0",
-			Time: time.Now().Unix(), Apps: *withApps})
+			Time: time.Now().Unix(), Apps: *withApps, Reports: heartbeatReports(id.NodeID, reportTargets, reportedAt)})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+target.String()+protocol.PathPrefix+"signals", bytes.NewReader(body))
 		if err != nil {
 			return
@@ -550,4 +558,16 @@ loop:
 		"heartbeats_ok":     hbOK,
 	})
 	return nil
+}
+
+// heartbeatReports は心拍に載せる「隔離した」という知らせ（対象ごとに ReportTag の印。at は最初の心拍の時刻のまま）。
+func heartbeatReports(self string, targets []string, at int64) []protocol.Report {
+	if len(targets) == 0 {
+		return nil
+	}
+	out := make([]protocol.Report, 0, len(targets))
+	for _, t := range targets {
+		out = append(out, protocol.Report{NodeID: protocol.ReportTag(t, self), Reason: "aurora-attack: claimed quarantine", At: at})
+	}
+	return out
 }

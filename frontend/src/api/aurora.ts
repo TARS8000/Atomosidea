@@ -250,7 +250,34 @@ type ErrorText = string | ((code: string) => string);
 
 const INVITE_REMAKE = '相手に招待コードを作り直してもらってください。';
 
+const PUBLIC_REFUSED: Record<string, string> = {
+  full: '相手の鯖の自動の相手の枠がいっぱいなので、断られました。しばらくしてからお試しください。',
+  refused:
+    '相手の鯖に断られました（相手のブロックの一覧にこの鯖が入っている・相手の鯖でこの鯖が隔離中か止められている、など）。相手の管理者に確かめてください。',
+  invalid: '相手の鯖が、この鯖の公開カードを正しくないとして断りました（この鯖か相手の鯖の時計が大きくずれている、など）。',
+  busy: '相手の鯖の扉が混み合っています。少し待ってからお試しください。',
+};
+
 const ERROR_TEXTS: [RegExp, ErrorText][] = [
+  // --- 自動公開モード（4.14。「peer refused: <理由>」の理由は相手の鯖が返したものなので、下のあいまいな言い回しより先に見る） ---
+  [/^peer refused: ?(full|refused|invalid|busy)$/i, (code) => PUBLIC_REFUSED[code.replace(/^peer refused: ?/i, '').toLowerCase()]],
+  [/^peer refused:/i, '相手の鯖に断られました。'],
+  [
+    /^no answer\b/i,
+    '相手の鯖から答えがありませんでした。相手が自動公開モードでない・TCP で待ち受けていない・アドレスかポートが違う、などが考えられます。',
+  ],
+  [/^public mode is off$/i, '自動公開モードが OFF です。設定で ON にしてからお試しください。'],
+  [
+    /^too many public peers$/i,
+    '自動の相手の数が上限（32）に達しています。使っていない自動の相手を削除するか、しばらく待ってください（一度もつながらない自動の相手は 10 分ほどで消えます）。',
+  ],
+  [
+    /^invalid endpoint$/i,
+    'アドレスの形が正しくないか、使えないアドレスです（tcp://ホスト:ポート の形にしてください。ループバック・リンクローカルなどは使えません）。',
+  ],
+  [/^invalid card$/i, '相手の鯖の公開カードが正しくありませんでした（署名・期限の誤り、またはこの鯖自身につないだ、など）。'],
+  [/^origin can only be set to invite$/i, '自動の相手を、招待の相手に変えることだけができます。'],
+
   // --- 招待コードの取り込み・下見（相手の名前が入りうるものを先に） ---
   [
     /^tunnel address collides with peer .*has never connected/i,
@@ -792,6 +819,8 @@ export interface AuroraSettings {
   apps_view_enabled: boolean;
   /** この鯖のゲーム・静的サイトを相手に見せる（全体） */
   apps_share_enabled: boolean;
+  /** 自動公開モード（4.14。古い edge は返さない＝ false） */
+  public_mode: boolean;
   node_name: string;
   alert_policy: AlertPolicy;
   alert_threshold: number;
@@ -818,6 +847,8 @@ export interface AuroraPeerStatus {
   name: string;
   endpoints: string[];
   enabled: boolean;
+  /** 今やりとりしてよい相手か（有効・未隔離。自動の相手は公開モードが ON のときだけ。古い edge は返さない） */
+  active?: boolean;
   allow_view: boolean;
   allow_share: boolean;
   /** この相手のゲーム・静的サイトを見る */
@@ -840,6 +871,45 @@ export interface AuroraPeerStatus {
   score: number;
   reports: AuroraReport[];
   added_at: number;
+  /** 初めてつながった時刻（0 は一度もつながっていない） */
+  verified_at: number;
+  /** 招待で足した相手か、自動公開モードで自動に足した相手か（古い edge は返さない＝招待） */
+  origin: AuroraPeerOrigin;
+  /** 紹介元のノード ID（紹介で足した自動の相手だけ。ほかは空） */
+  introduced_by: string;
+  /** 相手が自動公開モードだと知らせてきたか */
+  remote_public: boolean;
+}
+
+export type AuroraPeerOrigin = 'invite' | 'public';
+
+/** ブロックの一覧の 1 件（4.14.6）。 */
+export interface AuroraPublicBlocked {
+  node_id: string;
+  reason: string;
+  at: number;
+}
+
+/** Status.public（4.14.9）。 */
+export interface AuroraPublicState {
+  /** 公開モードが ON で、扉が開いている */
+  enabled: boolean;
+  /** 今の自動の相手の数と上限 */
+  peers: number;
+  max_peers: number;
+  /** AURORA_PUBLIC_SEEDS */
+  seeds: string[];
+  blocked: AuroraPublicBlocked[];
+  /** 最後に紹介を頼んだ時刻（0 はまだ） */
+  last_exchange: number;
+}
+
+/** Status.tcp のうち、扉（4.14.2）の数。 */
+export interface AuroraDoorCounters {
+  door_requests: number;
+  door_accepted: number;
+  door_refused: number;
+  door_limited: number;
 }
 
 /** Status（4.7）。 */
@@ -854,6 +924,10 @@ export interface AuroraStatus {
   isolation: AuroraIsolation;
   reported_us: AuroraReport[];
   peers: AuroraPeerStatus[];
+  /** 自動公開モードの状態（古い edge は返さない＝ null。そのときは画面に公開モードを出さない） */
+  public: AuroraPublicState | null;
+  /** 扉の数（古い edge・tcp の無い応答は null） */
+  door: AuroraDoorCounters | null;
 }
 
 /** monitor.Event。 */
@@ -895,6 +969,23 @@ export interface AuroraPeerPatch {
   allow_apps_share?: boolean;
 }
 
+/** 管理者が打ち込む「アドレスで繋ぐ」の接続先の形（tcp://ホスト:ポート。ホストは名前・IPv4・[IPv6]）。細かい確かめは edge が行う。 */
+export const PUBLIC_ENDPOINT_RE = /^tcp:\/\/(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):([0-9]{1,5})$/;
+export const MAX_ENDPOINT_LEN = 300;
+
+/** 「アドレスで繋ぐ」に入れた接続先の形の誤り（よければ空）。 */
+export const publicEndpointProblem = (raw: string): string => {
+  const s = raw.trim();
+  if (!s) return '';
+  if (s.length > MAX_ENDPOINT_LEN) return 'アドレスが長すぎます。';
+  if (!/^tcp:\/\//i.test(s)) return 'tcp:// で始めてください（扉は TCP の待ち受けだけです）。';
+  const m = PUBLIC_ENDPOINT_RE.exec(s);
+  if (!m) return 'tcp://ホスト:ポート の形にしてください（例：tcp://example.com:7443、tcp://[2001:db8::1]:7443）。';
+  const port = Number(m[2]);
+  if (!(port >= 1 && port <= 65535)) return 'ポートは 1〜65535 にしてください。';
+  return '';
+};
+
 const toReport = (v: unknown): AuroraReport | null => {
   const o = obj(v);
   if (!isNodeId(o.by)) return null;
@@ -912,6 +1003,7 @@ const toSettings = (v: unknown): AuroraSettings => {
     share_enabled: bool(o.share_enabled),
     apps_view_enabled: bool(o.apps_view_enabled),
     apps_share_enabled: bool(o.apps_share_enabled),
+    public_mode: bool(o.public_mode),
     node_name: cleanText(o.node_name, MAX_NAME_LEN),
     alert_policy: p === 'off' || p === 'warn' || p === 'auto' ? p : 'auto',
     alert_threshold: num(o.alert_threshold, 2),
@@ -946,6 +1038,42 @@ const toPeerStatus = (v: unknown): AuroraPeerStatus | null => {
     score: num(o.score),
     reports: toReports(o.reports),
     added_at: num(o.added_at),
+    verified_at: num(o.verified_at),
+    origin: o.origin === 'public' ? 'public' : 'invite',
+    introduced_by: isNodeId(o.introduced_by) ? o.introduced_by : '',
+    remote_public: bool(o.remote_public),
+  };
+};
+
+const toPublicState = (v: unknown): AuroraPublicState | null => {
+  if (!isObject(v)) return null;
+  const seen = new Set<string>();
+  const blocked: AuroraPublicBlocked[] = [];
+  for (const item of list(v.blocked, 300)) {
+    const b = obj(item);
+    if (!isNodeId(b.node_id) || seen.has(b.node_id)) continue;
+    seen.add(b.node_id);
+    // node_id_display は使わず、確かめたノード ID から画面で作る
+    blocked.push({ node_id: b.node_id, reason: cleanText(b.reason, MAX_REASON_LEN), at: num(b.at) });
+  }
+  return {
+    enabled: bool(v.enabled),
+    peers: Math.max(0, Math.floor(num(v.peers))),
+    max_peers: Math.max(0, Math.floor(num(v.max_peers, 32))),
+    seeds: strings(v.seeds, 8, MAX_ENDPOINT_LEN),
+    blocked,
+    last_exchange: num(v.last_exchange),
+  };
+};
+
+const toDoorCounters = (v: unknown): AuroraDoorCounters | null => {
+  if (!isObject(v) || !('door_requests' in v)) return null;
+  const n = (x: unknown) => Math.max(0, Math.floor(num(x)));
+  return {
+    door_requests: n(v.door_requests),
+    door_accepted: n(v.door_accepted),
+    door_refused: n(v.door_refused),
+    door_limited: n(v.door_limited),
   };
 };
 
@@ -976,6 +1104,8 @@ const toStatus = (data: unknown): AuroraStatus => {
     },
     reported_us: toReports(o.reported_us),
     peers: list(o.peers, 500).map(toPeerStatus).filter((p): p is AuroraPeerStatus => p !== null),
+    public: toPublicState(o.public),
+    door: toDoorCounters(o.tcp),
   };
 };
 
@@ -1052,6 +1182,24 @@ export const auroraAdminApi = {
 
   releasePeer: async (node: string): Promise<AuroraPeerStatus> =>
     needPeerStatus((await axios.post(`/api/aurora/admin/peers/${needNode(node)}/release`, {}, { timeout: ADMIN_TIMEOUT })).data),
+
+  /** 自動の相手を「残す」（招待の相手に変える。4.14.8。戻せない）。 */
+  keepPeer: async (node: string): Promise<AuroraPeerStatus> =>
+    needPeerStatus(
+      (await axios.patch(`/api/aurora/admin/peers/${needNode(node)}`, { origin: 'invite' }, { timeout: ADMIN_TIMEOUT })).data,
+    ),
+
+  /** アドレスで繋ぐ（4.14.4）。扉の往復で最大 10 秒ほどかかる。 */
+  publicJoin: async (endpoint: string): Promise<AuroraPeerStatus> => {
+    const ep = endpoint.trim();
+    if (publicEndpointProblem(ep) || !ep) throw new Error('bad endpoint');
+    return needPeerStatus((await axios.post('/api/aurora/admin/public/join', { endpoint: ep }, { timeout: 30000 })).data);
+  },
+
+  /** ブロックの一覧から外す（4.14.6）。 */
+  unblockPublic: async (node: string): Promise<void> => {
+    await axios.delete(`/api/aurora/admin/public/blocked/${needNode(node)}`, { timeout: ADMIN_TIMEOUT });
+  },
 
   updateSettings: async (settings: Partial<AuroraSettings>): Promise<AuroraStatus> =>
     toStatus((await axios.put('/api/aurora/admin/settings', settings, { timeout: ADMIN_TIMEOUT })).data),

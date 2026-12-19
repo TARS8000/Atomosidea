@@ -9,6 +9,7 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を、**�
 - 見せるもの：**ログインしていない人に見えるもの（公開・チームなしの動画）だけ**。ゲーム・静的サイトも同じ範囲で見せられる
   （既定は OFF。相手のゲーム・静的サイトは、この鯖の画面とは別のサイト（`AURORA_APPS_ORIGIN`）でだけ動かす。4.13）。
 - 相互監視：相手から来る依頼と、相手から返ってくる中身を全部検査し、不正が続く相手は自動で隔離する。
+- 自動公開モード（任意。既定 OFF）：ON にした鯖どうしは招待コードなしでつながる（アドレスで繋ぐ・種・紹介。4.14）。
 - 感染時の孤立化：自分の鯖がおかしいとき（管理者の操作・トリップワイヤー・ホストの検知ツール）、
   全部の相手に「孤立します」と知らせてからトンネルを全部切る。解除はコードかホストの操作が要る。
 
@@ -52,6 +53,7 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を、**�
 | ポートは Atomosidea 同士だけ | WireGuard は鍵を知らない相手のパケットに一切答えない（UDP はスキャンしても閉じて見える）。TCP は接続してから 10 秒のあいだに正しいハンドシェイクが通らなければ、何も返さずに切る（それまでに device へ渡すのは 16 件までで、WireGuard の形でないフレームはその場で切る。未認証の接続の枠が埋まれば古いものから追い出すので、鍵を知らない相手は CPU も接続の枠も奪えない）。外した・隔離した相手の TCP の接続はすぐ切る。登録した相手の公開鍵だけが通る。さらにトンネルの中で mTLS（相手の Ed25519 鍵のピン留め、トンネルのアドレスと鍵の両方が一致すること） |
 | 他鯖の動画を見られる | `/aurora`（一覧）・`/aurora/<ノード>/videos/<ID>`（再生、HLS）・トップページの「ほかの鯖の動画」 |
 | 他鯖のゲーム・静的サイトを遊べる・見られる（4.13） | `/aurora` のタブ・`/aurora/<ノード>/games/<ID>`・`/aurora/<ノード>/sites/<ID>`・トップページ。中身は **この鯖の画面と別のサイト**（`AURORA_APPS_ORIGIN`。自分で持つドメイン。nip.io などは上書きの印があるときだけ）の、アプリごとに違うオリジンで配信し、CSP（と Chrome の `Connection-Allowlist`）で同じオリジンの外へ出させず、この鯖の画面にだけ埋め込ませる（`frame-ancestors`）。画面の `frame-src` はアプリのページではそのアプリのオリジン 1 つだけ。iframe は sandbox（上の画面を替えさせない・ポップアップなし）。パス・種類・大きさを確かめ、相手のヘッダーは渡さない。見る・見せるは全体と相手ごとに既定 OFF |
+| 招待なしでもつながれる（4.14） | 自動公開モード（既定 OFF）。扉は TCP の待ち受けの最初のフレームが `AURJ` ＋ 署名したカードのときだけ答え、OFF なら今までどおり何も返さない。自動の相手は 32 まで、つながらなければ 10 分で消す。自動の相手の知らせは自動の隔離の票に数えない。扉で来た相手の接続先は送信元の IP に絞る |
 | 接続は設定で自由に切り替え | 全体の ON/OFF（OFF でポートも閉じる）、共有の ON/OFF、相手ごとに「つなぐ」「見る」「見せる」 |
 | 感染したら切って孤立化 | 管理者のボタン・`docker exec <edge> /aurora-edge isolate`・トリップワイヤー（内部 API の鍵の誤りが続く、core から決まりにない依頼が来る）。孤立化の前に全員へ `isolating` を送り、受けた側は自動でその鯖を隔離する。解除は解除コード（edge のログ・`status`）か `docker exec <edge> /aurora-edge release` |
 | 他鯖も常に相互監視 | 依頼の検査（決まりにないパス・メソッド・`..`・回数・大きさ）と応答の検査（JSON の形・再生リストの形・TS の同期バイト・画像の種類・大きさ）を点数にし、しきい値で自動隔離。心拍（既定 30 秒ごと）で「最近隔離した相手」を知らせ合い、別々の鯖がしきい値（既定 2）以上同じ相手を知らせたら自分でも隔離（方針 `auto`、既定） |
@@ -82,6 +84,13 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を、**�
 2. 管理画面で「ほかの鯖のゲーム・静的サイトを見られるようにする」「この鯖のゲーム・静的サイトを見せる」と、相手ごとの
    「アプリを見る」「アプリを見せる」を ON にする（どれも既定は OFF。見る側は自分の「見る」と相手の「見せる」の両方が要る）。
 3. `docker logs atmosidea-frontend` に `AURORA_APPS_ORIGIN is invalid` と出ていたら、値の形を直す（4.13.1）。
+
+自動公開モード（任意。4.14）：
+1. `AURORA_TCP_PORT`（既定 7443）を外から届くようにし、`AURORA_PUBLIC_ENDPOINTS` に `tcp://...` を書く（扉は TCP だけ）。
+2. 管理画面で「自動公開モード」を ON にする。ほかの公開の鯖のアドレスを知っていれば「アドレスで繋ぐ」に `tcp://host:port` を入れる。
+   いつも同じ鯖に最初につなぐなら `.env` に `AURORA_PUBLIC_SEEDS=tcp://host:port,...` を書く（自動の相手が 1 つもつながっていないときに使う）。
+3. つながった公開の鯖から、ほかの公開の鯖を紹介されて自動でつながる。相手の表の「自動」の相手は、「残す」で招待の相手に変えられる。
+   消した自動の相手はブロックの一覧に入り、自動ではつながらない（「解除」で戻す）。
 
 緊急時：「今すぐ孤立する」。解除コードは `docker logs atmosidea-aurora-edge` か `docker exec atmosidea-aurora-edge /aurora-edge status` で見られる
 （`status --json` なら `isolation.release_code`）。
@@ -143,6 +152,8 @@ frontend/
 | `AURORA_NODE_NAME` | edge | `Atomosidea` | 最初の状態（`state.json` を作るとき）のノード名。64 文字に整える。あとで画面から変えられる |
 | `AURORA_UDP_PORT` / `AURORA_TCP_PORT` | edge | `51820` / `7443` | コンテナの中の待ち受け。0 でその方式を使わない（両方 0 なら起動時に警告。こちらからの `tcp://` だけになる）。UDP が 0 なら相手の `udp://` の接続先も使わない |
 | `AURORA_PUBLIC_ENDPOINTS` | edge | 空 | 招待に載せる接続先（カンマ区切り、`udp://` か `tcp://`、4 つまで）。形が違えば起動しない |
+| `AURORA_PUBLIC_SEEDS` | edge | 空 | 自動公開モードで最初につなぎに行く公開の鯖（カンマ区切り、`tcp://` だけ、8 つまで。形が違えば起動しない。4.14.4） |
+| `AURORA_PUBLIC_EXCHANGE` | edge | `5m` | 自動公開モードの紹介の間隔（10 秒〜1 時間。範囲の外・形の誤りなら起動しない。compose には書かない。試験用。4.14.5） |
 | `AURORA_DATA_DIR` | edge | `/data` | 鍵と状態（CLI の `isolate`・`release`・`status`・`selfcheck` もここを見る） |
 | `AURORA_INTERNAL_LISTEN` | edge | `:8080` | 内部 API（`healthcheck` もここを見る） |
 | `AURORA_CORE_EXPORT_URL` | edge | `http://aurora-core:8081` | core の export API（`http(s)://host[:port]` だけ） |
@@ -274,6 +285,7 @@ compose は edge・core に `GOMEMLIMIT=200MiB`（コンテナの上限 256m よ
 | `GET /aurora/v1/videos/{id}` | `protocol.Video` | 同上、公開でなければ 404 |
 | `GET /aurora/v1/videos/{id}/thumbnail` | 画像（JPEG・PNG・WebP・GIF） | 同上 |
 | `GET /aurora/v1/videos/{id}/hls/{path}` | 再生リスト・TS | 同上 |
+| `GET /aurora/v1/public/peers` | `protocol.PublicPeers`（4.14.5。edge が自分で答える） | 公開モードが ON（違えば 403、点数なし） |
 | `POST /aurora/v1/signals` | 204 | 本文 `protocol.Signal`（16 KiB まで。超えたら 413 ＋ `KindOversizeReq`。`protocol.DecodeSignal` で `reports` を 32 件まで読みながら確かめ、`Clean()`、`NodeID` が mTLS の相手と同じ。違えば 400 ＋ `KindBadSignal`） |
 | `GET /aurora/v1/{games,sites}?q=` | `protocol.AppList`（100 件まで） | 4.13.1 の「見せる」条件（違えば 403、点数なし）。4.13.4 |
 | `GET /aurora/v1/{games,sites}/{id}`・`.../thumbnail` | `protocol.App`・画像 | 同上、公開でなければ 404 |
@@ -366,7 +378,7 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
 - トリップワイヤー（`AURORA_TRIPWIRES`）：
   - `internal_auth`：内部 API の鍵の誤り（鍵なしを含む。401）が 60 秒に 5 回。
   - `core_violation`：正しい鍵の依頼のうち、決まりにないもの（`/internal/v1/` の外・`..` `%` `\` `//` を含むパス、知らないエンドポイント、
-    メソッド違い（HEAD を含む）、取り次ぎの形の違うノード ID・パス、`signals` への取り次ぎ）が 60 秒に 3 回。
+    メソッド違い（HEAD を含む）、取り次ぎの形の違うノード ID・パス、`signals`・`public/peers` への取り次ぎ）が 60 秒に 3 回。
     未登録・無効・隔離中・`allow_view` が OFF の相手への取り次ぎは 403/404 を返すだけで**数えない**
     （消した相手の動画を利用者が見ていても孤立しないように）。`?q=` の誤り（400）も数えない。
   - `file`：`/data/isolate.request` が置かれた。`file` を外すと edge はこのファイルを読まず、CLI の `isolate` も断る（終了コード 1）。
@@ -383,7 +395,7 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
   解除すると `release-code.txt` を消し、トリップワイヤーの数を消し、`tunnel.Up()` して有効な相手を戻す。
   相手の側でこちらが隔離されている場合は、相手の管理者の解除が要る。
 - `aurora-edge status`：`/data` から読んだ状態（ノード ID・設定・孤立・相手）を出す（書き込まない。オンラインかどうかは出さない）。
-  `--json` なら JSON（`node_id`・`node_id_display`・`tunnel_ip`・`name`・`settings`・`isolation`・`peers`。
+  `--json` なら JSON（`node_id`・`node_id_display`・`tunnel_ip`・`name`・`settings`・`isolation`・`peers`（`origin`・`introduced_by` を含む）・`public_blocked`。
   `isolation.release_code` に解除コード。`release-code.txt` が保存したハッシュと合うときだけ。鍵・ハッシュは出さない）。
 
 ### 4.7 edge の内部 API（core だけ、`X-Aurora-Key` 必須）
@@ -401,13 +413,15 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
 | `GET /internal/v1/events?limit=100&since=N` | `{"events":[monitor.Event...]}`（新しい順。`limit` は 1〜500、数でなければ 400。`since` を付ければ通し番号 `seq` が N より大きいものを古い順に。出来事はメモリにあり、再起動で消える） |
 | `POST /internal/v1/invite` | `{"ttl_hours":168}`（1〜720、省けば 168）→ 200 `{"code","node_id","name","endpoints","expires_at"}` |
 | `POST /internal/v1/invites/inspect` | `{"invite"}` → 200 `{"node_id","node_id_display","name","endpoints","issued_at","expires_at","already_registered","conflict"?}`（登録しない。画面はこのノード ID を相手と別の手段で確かめさせる）。招待の誤りは下と同じ 400 |
-| `POST /internal/v1/peers` | `{"invite","allow_view":true,"allow_share":true,"allow_apps_view"?,"allow_apps_share"?,"expected_node_id"?}`（`allow_view`・`allow_share` は省けば true、`allow_apps_*` は省けば false。`expected_node_id` は inspect で確かめたノード ID。表示の形でもよい）→ 200 `PeerStatus`。断るときは 400（形・期限・署名の誤りは全部 `invalid invite`、ほかに `node id differs from the confirmed one`・`this is our own invite`・`peer already registered`・`tunnel address collides ...`（ぶつかる相手が一度もつながっていなければ「has never connected; if that peer is an impostor, delete it ...」と名前を出す）・`invalid invite endpoint`・`invite endpoint ... is not allowed`（IP で書いたループバック・未指定・マルチキャスト・リンクローカル。ホスト名は送るときに確かめる）・`too many peers`） |
-| `PATCH /internal/v1/peers/{node}` | `{"name"?,"enabled"?,"allow_view"?,"allow_share"?,"allow_apps_view"?,"allow_apps_share"?}` → 200 `PeerStatus`（いなければ 404、空の名前は 400） |
-| `DELETE /internal/v1/peers/{node}` | 204（いなければ 404） |
+| `POST /internal/v1/peers` | `{"invite","allow_view":true,"allow_share":true,"allow_apps_view"?,"allow_apps_share"?,"expected_node_id"?}`（`allow_view`・`allow_share` は省けば true、`allow_apps_*` は省けば false。`expected_node_id` は inspect で確かめたノード ID。表示の形でもよい）→ 200 `PeerStatus`。断るときは 400（形・期限・署名の誤りは全部 `invalid invite`、ほかに `node id differs from the confirmed one`・`this is our own invite`・`peer already registered`・`tunnel address collides ...`（ぶつかる相手が一度もつながっていなければ「has never connected; if that peer is an impostor, delete it ...」と名前を出す）・`invalid invite endpoint`・`invite endpoint ... is not allowed`（IP で書いたループバック・未指定・マルチキャスト・リンクローカル。ホスト名は送るときに確かめる）・`too many peers`）。相手の合計が `MaxPeers`（64）なら自動の相手を 1 つ追い出して足す（隔離中（ブロックの一覧に入れる）→ 一度もつながっていない → 最後にオンラインだったのが古い順。出来事 `public_pruned`）。自動の相手がいなければ `too many peers` |
+| `PATCH /internal/v1/peers/{node}` | `{"name"?,"enabled"?,"allow_view"?,"allow_share"?,"allow_apps_view"?,"allow_apps_share"?,"origin"?}` → 200 `PeerStatus`（いなければ 404、空の名前は 400。`origin` は 4.14.9） |
+| `DELETE /internal/v1/peers/{node}` | 204（いなければ 404。自動の相手ならブロックの一覧に入れる。4.14.6） |
 | `POST /internal/v1/peers/{node}/release` | 隔離を解く → 200 `PeerStatus`（いなければ 404） |
-| `PUT /internal/v1/settings` | `store.Settings` の一部（`enabled`,`share_enabled`,`apps_view_enabled`,`apps_share_enabled`,`node_name`,`alert_policy`（`off`/`warn`/`auto`）,`alert_threshold`（1〜10）,`quarantine_threshold`（10〜10000））→ 200 `Status`（範囲の外は 400） |
+| `PUT /internal/v1/settings` | `store.Settings` の一部（`enabled`,`share_enabled`,`apps_view_enabled`,`apps_share_enabled`,`public_mode`,`node_name`,`alert_policy`（`off`/`warn`/`auto`）,`alert_threshold`（1〜10）,`quarantine_threshold`（10〜10000））→ 200 `Status`（範囲の外は 400） |
 | `POST /internal/v1/isolate` | `{"reason"}` → 200 `Status`（全員への知らせを待つので最大 4 秒ほど） |
 | `POST /internal/v1/release-isolation` | `{"code"}` → 200 `Status`。違えば 403、締め出し中は 429、孤立していなければ 409 |
+| `POST /internal/v1/public/join` | `{"endpoint":"tcp://host:port"}` → 200 `PeerStatus`（4.14.4） |
+| `DELETE /internal/v1/public/blocked/{node}` | 204（無ければ 404。4.14.6） |
 | `GET /internal/v1/fetch/{node}/{rest...}` | 相手の `GET /aurora/v1/{rest}`（一覧だけ `?q=` を渡す）。応答は検査済みの本文と正しい Content-Type |
 
 `Status`：
@@ -429,7 +443,7 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
 ```json
 {
   "node_id": "...", "node_id_display": "...", "name": "...", "endpoints": ["..."],
-  "enabled": true, "allow_view": true, "allow_share": true,
+  "enabled": true, "active": true, "allow_view": true, "allow_share": true,
   "allow_apps_view": false, "allow_apps_share": false, "remote_apps": false,
   "quarantined": false, "quarantine_reason": "", "quarantined_at": 0,
   "online": true, "endpoint": "tcp://...", "last_handshake": 0, "last_heartbeat": 0,
@@ -438,11 +452,13 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
 }
 ```
 `isolation.source` は `admin`・`cli`・`tripwire:<名前>`。`endpoint` は今使っている接続先（トンネルの状態から）。
+`active` は今やりとりしてよい相手か（edge の `peerActive`：有効・未隔離（保存に失敗した隔離も）、自動の相手は公開モードが ON の
+ときだけ）。core は `active` が false の相手を利用者に見せない（4.8。項目が無い前の版の edge なら見ない）。
 `remote_apps` は相手がこの鯖にゲーム・静的サイトを見せていると知らせてきたか（4.13.1。メモリだけ）。`settings` には
 `apps_view_enabled`・`apps_share_enabled` も入る。
 
 取り次ぎ（`/internal/v1/fetch`）の検査：
-- `{node}` が `NodeIDRe` に合い、`{rest}` が `ParsePeerPath` に合い、`KindSignals` でないこと。合わなければ 400 と `core_violation`。
+- `{node}` が `NodeIDRe` に合い、`{rest}` が `ParsePeerPath` に合い、`KindSignals`・`KindPublicPeers` でないこと。合わなければ 400 と `core_violation`。
 - 自分が孤立中なら 503 `isolated`、全体が無効なら 503 `disabled`。未登録の相手は 404、無効・隔離中・`allow_view` が OFF は 403
   （どれもトリップワイヤーにしない）。`?q=` が長すぎれば 400（数えない）。枠（4.4 の送る側の上限）が空かなければ 503 `busy`。
 - 相手に届かない・途中で切れた（通信の誤り）は 502（点数にしない）。時間の上限は JSON 8 秒、ほかは 4.4 と同じ。
@@ -469,14 +485,14 @@ core の 404 と、core の中身が検査で通らない（大きすぎるサ�
 | メソッドとパス | 応答 |
 |---|---|
 | `GET /api/aurora/healthz` | `{"ok":true}`（ヘルスチェック用） |
-| `GET /api/aurora/status` | `{"available":true,"enabled":bool,"isolated":bool,"name":"...","peers_online":n,"apps":{"configured":bool,"enabled":bool,"peers_online":n}}`（`peers_online` は有効・`allow_view`・未隔離でオンラインの相手の数。`apps` は 4.13.7）。edge に届かなければ `{"available":false,"enabled":false,"apps":{...,"enabled":false}}` |
-| `GET /api/aurora/peers` | `{"peers":[{"node_id","node_id_display","name","online","videos","apps"}]}`（動画を見てよい（有効・`allow_view`・未隔離）か、アプリを見てよい（4.13.1）相手だけ。`videos`・`apps` はそれぞれを見てよいか。全体が無効・孤立中なら `online` は false。`apps` は 4.13.7） |
+| `GET /api/aurora/status` | `{"available":true,"enabled":bool,"isolated":bool,"name":"...","peers_online":n,"apps":{"configured":bool,"enabled":bool,"peers_online":n}}`（`peers_online` は有効・`allow_view`・未隔離・`active`（4.7）でオンラインの相手の数。`apps` は 4.13.7）。edge に届かなければ `{"available":false,"enabled":false,"apps":{...,"enabled":false}}` |
+| `GET /api/aurora/peers` | `{"peers":[{"node_id","node_id_display","name","online","videos","apps"}]}`（動画を見てよい（有効・`allow_view`・未隔離・`active`）か、アプリを見てよい（4.13.1）相手だけ。`videos`・`apps` はそれぞれを見てよいか。全体が無効・孤立中なら `online` は false。`apps` は 4.13.7） |
 | `GET /api/aurora/videos?q=` | `{"videos":[{...protocol.Video,"node_id","node_name"}],"errors":[{"node_id","error"}]}`（オンラインの相手に並行で問い合わせ：6 本ずつ、各 8 秒、全体 20 秒まで。相手は 32 まで、ほかは `errors` に `skipped`。200 件を相手ごとに順番に選び（下）、新しい順に並べる。全体が無効・孤立中なら空） |
 | `GET /api/aurora/peers/{node}/videos?q=` | `{"videos":[{...protocol.Video,"node_id","node_name"}]}` |
 | `GET /api/aurora/peers/{node}/videos/{id}` | `protocol.Video` ＋ `node_id`・`node_name` |
 | `GET /api/aurora/peers/{node}/videos/{id}/thumbnail` | 画像（edge の Content-Type が許す画像で、中身もその種類のときだけ。残りに HTML などの印（4.4）があれば接続を切る） |
 | `GET /api/aurora/peers/{node}/videos/{id}/hls/{path...}` | 再生リスト・TS |
-| `GET /api/aurora/media-auth` | nginx の `auth_request` だけが使う（外からは nginx が 404）。`X-Original-URI` の配信の URI の相手が今も見てよい（全体が有効・孤立していない・相手が有効・`allow_view`・未隔離。オンラインかは問わない。アプリのサムネイルは 4.13.1 の「見る」条件）なら 204、ほか（edge の状態が読めないときも）は 403 |
+| `GET /api/aurora/media-auth` | nginx の `auth_request` だけが使う（外からは nginx が 404）。`X-Original-URI` の配信の URI の相手が今も見てよい（全体が有効・孤立していない・相手が有効・`allow_view`・未隔離・`active`（公開モードを OFF にした自動の相手はキャッシュにあっても 403）。オンラインかは問わない。アプリのサムネイルは 4.13.1 の「見る」条件）なら 204、ほか（edge の状態が読めないときも）は 403 |
 | `GET /api/aurora/{games,sites}?q=`・`/api/aurora/peers/{node}/{games,sites}...` | ゲーム・静的サイトの一覧・詳細・サムネイル（4.13.7） |
 
 アプリのファイルはここ（:8080）では返さない。アプリのホストだけを受ける別の待ち受け（:8082、4.13.8）が返す。
@@ -552,7 +568,7 @@ TS とサムネイルは先頭を確かめてから流し、上限を超えた�
   1 秒 20 回よりはっきり小さい）。
 - `{node}` の形が違えば 404（edge に送らない）。本文は 64 KiB まで（超えたら 413 `body_too_large`）、JSON のオブジェクトだけ
   （違えば 400 `body_must_be_json_object`。空なら `{}`）。
-- edge の 2xx・4xx はそのまま返す（4xx で本文が JSON でなければ `edge_error`）。edge の 401（鍵の食い違い）・3xx・5xx は 502 `edge_error`、
+- edge の 2xx・4xx はそのまま返す（4xx で本文が JSON でなければ `edge_error`）。edge の 502・503 のうち理由が決まった 4 つ（`no answer (the peer may not be in public mode)`・`invalid card`・`isolated`・`disabled`。4.14.4）はそのステータスと理由で返す。ほかの edge の 401（鍵の食い違い）・3xx・5xx は 502 `edge_error`、
   edge に届かなければ 502 `edge_unavailable`、20 秒で 504 `timeout`。`events` の `limit` は 1〜500 に丸める（既定 100）。
 
 | メソッドとパス | edge の内部 API |
@@ -568,6 +584,8 @@ TS とサムネイルは先頭を確かめてから流し、上限を超えた�
 | `PUT /api/aurora/admin/settings` | `PUT /internal/v1/settings` |
 | `POST /api/aurora/admin/isolate` | `POST /internal/v1/isolate` |
 | `POST /api/aurora/admin/release-isolation` | `POST /internal/v1/release-isolation` |
+| `POST /api/aurora/admin/public/join` | `POST /internal/v1/public/join`（4.14.4） |
+| `DELETE /api/aurora/admin/public/blocked/{node}` | `DELETE /internal/v1/public/blocked/{node}`（4.14.6） |
 
 **export API**（`:8081`、edge からだけ、`X-Aurora-Key` と `X-Aurora-Peer` 必須、GET だけ）：
 
@@ -755,13 +773,15 @@ location ^~ /api/aurora/ {
   `/proc/self/mem`・execve・書ける場所を試す。`-race` の試験のバイナリは cgo なので全部のスレッドの試験は飛ばす。
   `CGO_ENABLED=0 go test ./internal/sandbox/ ./internal/selfcheck/` で全部動く）、seccomp の形は `internal/selfcheck/profile_test.go`。
 - 通し（`backend/aurora-link/test/e2e/`、`python -I run_e2e.py`。`--keep`・`--no-build`・`--only 2,4,10`・`--self-check`。
-  場面の順は 1〜9・11・12・13・14・15・16・10）：
-  compose のプロジェクト `aurora-e2e`（`compose.e2e.yml`）。偽の Atomosidea 4 つ（公開・非公開・チーム限定の動画、本物の形の HLS。
-  C は細工した中身・壊れた応答（500）・混んでいる応答（429）を返す）と、本物の edge・core を 4 組、攻撃者 1 つ
-  （守った 13 個のコンテナはどれも本番と同じ制限・seccomp。`AURORA_ALLOW_LOOPBACK_ENDPOINTS` は付けない。心拍は 10 秒）：
-  - 接続先：A は `udp://edge-a:51820`、B は `tcp://edge-b:7443`、C は両方、D は `udp://edge-d:51820`。
+  場面の順は 1〜9・11・12・13・14・15・16・17・10）：
+  compose のプロジェクト `aurora-e2e`（`compose.e2e.yml`）。偽の Atomosidea 5 つ（公開・非公開・チーム限定の動画、本物の形の HLS。
+  C は細工した中身・壊れた応答（500）・混んでいる応答（429）を返す）と、本物の edge・core を 5 組、攻撃者 1 つ
+  （守った 16 個のコンテナはどれも本番と同じ制限・seccomp。`AURORA_ALLOW_LOOPBACK_ENDPOINTS` は付けない。心拍は 10 秒、
+  紹介の間隔 `AURORA_PUBLIC_EXCHANGE` は 10 秒）：
+  - 接続先：A は `udp://edge-a:51820`、B は `tcp://edge-b:7443`、C は両方、D は `udp://edge-d:51820`、E は `tcp://edge-e:7443`
+    （E は自動公開モードの場面 17 だけで使う）。
   - ネットワーク：`wan`（edge と攻撃者だけ。インターネットの代わり、`internal`）、ノードごとに `x-int`（edge と core）・`x-site`
-    （core と偽の Atomosidea）・`x-ctl`（core の 8080 を `127.0.0.1:18181〜18184` に出すためだけ）。アドレスは 10.231.0.0/16 に決めてある。
+    （core と偽の Atomosidea）・`x-ctl`（core の 8080 を `127.0.0.1:18181〜18185` に出すためだけ）。アドレスは 10.231.0.0/16 に決めてある。
   - 管理者の確認（なし・誤り 401、利用者・止められた管理者 403、管理者 200）、つなぐ・見る（一覧・詳細・サムネイル・HLS・TS の中身）・
     非公開は 404、集めた一覧、切り替え（見せない・つながない・全体を止める）。
   - C の細工した中身は A に 200 で届かない。混んでいる（503 busy）も、C のサイトの壊れた応答（500。C の edge は 503 unavailable を返す）も
@@ -808,7 +828,7 @@ location ^~ /api/aurora/ {
   - 通しには nginx がいないので、nginx の `auth_request`（隔離・孤立化のあとキャッシュの配信を出さない）・資格情報を core に
     渡さないこと・`/api/aurora/admin/` の IP ごとの上限・`frame-ancestors` は、本物の nginx の設定と偽の core で手で確かめた
     （アプリのホストの nginx だけは場面 16 で本物を動かす。4.13.11）。
-  - ゲーム・静的サイト（場面 14・15・16）は 4.13.11。
+  - ゲーム・静的サイト（場面 14・15・16）は 4.13.11。自動公開モード（場面 17）は 4.14.11。
 
 ### 4.13 ゲーム・静的サイト（アプリ）
 
@@ -876,7 +896,7 @@ location ^~ /api/aurora/ {
 | こと | 条件 |
 |---|---|
 | 相手にアプリを見せる（相手の依頼に答える・心拍と hello の `apps: true`） | 全体が有効 ∧ 孤立していない ∧ 相手が有効・未隔離 ∧ `apps_share_enabled` ∧ その相手の `allow_apps_share` |
-| この鯖の利用者が相手のアプリを見る | 全体が有効 ∧ 孤立していない ∧ 相手が有効・未隔離 ∧ core に `AURORA_APPS_ORIGIN` がある ∧ `apps_view_enabled` ∧ その相手の `allow_apps_view` ∧ その相手の `remote_apps` |
+| この鯖の利用者が相手のアプリを見る | 全体が有効 ∧ 孤立していない ∧ 相手が有効・未隔離（core は `active` も。4.7） ∧ core に `AURORA_APPS_ORIGIN` がある ∧ `apps_view_enabled` ∧ その相手の `allow_apps_view` ∧ その相手の `remote_apps` |
 
 `remote_apps`：相手が最後の心拍・hello で `apps: true` を送ってきたか（edge のメモリだけ。起動したとき・その相手を隔離・無効・削除したとき・
 `apps` の無い心拍（古い版の相手）を受けたときは false）。**こちらから相手にアプリの依頼（`games`・`sites` の下）を送るのは `remote_apps` が
@@ -1618,6 +1638,214 @@ server {
   一緒に足す（ファイルが無いうちに書くと、Docker が同じ名前の空のディレクトリを作り、nginx の include が失敗する）。
 - 値を変えたら `docker compose up -d --build frontend aurora-core`（どちらも起動のときにだけ読む）。
 
+### 4.14 自動公開モード（招待コードなしでつながる）
+
+招待コードを渡し合わずに、**公開モードを ON にした鯖どうし**が自動でつながる仕組み。既定は OFF。
+ON にすると、この鯖は「公開の鯖」になり、次の 3 つでほかの公開の鯖とつながる。
+
+1. **扉（door）**：相手の TCP の接続先（`tcp://host:port`）だけを知っていれば、その鯖に自分の「公開カード」を送り、
+   相手のカードを受け取って、両方が互いを相手に足す（管理者の「アドレスで繋ぐ」と、`AURORA_PUBLIC_SEEDS`）。
+2. **紹介（PEX）**：つながっている公開の鯖どうしで、ほかの公開の鯖のカードを教え合い、知らない公開の鯖に自動でつなぐ。
+3. **掃除**：つながらない自動の相手・隔離した自動の相手を自動で消し、枠を空ける。
+
+招待で足した相手（「招待の相手」）の扱いは何も変わらない。自動で足した相手（「自動の相手」、`origin: "public"`）だけが
+この節の決まりに従う。公開モードを OFF にすると、扉を閉じ、紹介をやめ、自動の相手を WireGuard から外す（消さない。
+ON に戻せばまた載る）。OFF のあいだ自動の相手は `active` が false（4.7）で、この鯖の利用者にも見せない（一覧・`media-auth` で
+キャッシュにある配信も 403）。`remote_apps`・`remote_public` も忘れる（ON に戻したら次の心拍・hello で知る）。
+
+#### 4.14.1 公開カード（`internal/invite`）
+
+- 招待と同じ中身（`Invite` の構造体）を、別の頭と別の署名の文脈で作る：`auroracard1.` ＋ base64url(JSON) ＋ `.` ＋ base64url(Ed25519 署名)。
+  署名の対象は `aurora-link/card/v1\n` ＋ payload の base64url（招待の `aurora-link/invite/v1\n` とは別なので、カードを招待として、
+  招待をカードとして読ませることはできない）。
+- `invite.CreateCard(id, name, endpoints, now)`・`invite.ParseCard(code, now)`。期限は 24 時間ちょうど（`CardTTL`）。
+  ほかの決まり（4096 文字まで、接続先 4 つまで、発行時刻の未来のずれ 5 分まで、ノード ID と鍵の一致、接続先の形）は招待と同じ。
+- edge は自分のカードを 1 時間ごと（と名前・接続先が変わったとき）に作り直して覚える。接続先は `AURORA_PUBLIC_ENDPOINTS`。
+
+#### 4.14.2 扉（`internal/tcpbind`。TCP の待ち受けだけ）
+
+WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた接続の最初のフレーム**が次の形のときだけ扉として扱う。
+
+- 依頼：1 フレーム（2 バイトの長さ＋本体）。本体は `AURJ` ＋ カード（ASCII）。本体は 4100 バイトまで。
+- 応答：1 フレーム。受け入れたら `AURA` ＋ こちらのカード、断ったら `AURN` ＋ 理由（`invalid`・`full`・`refused`・`busy`）。書いたら閉じる。
+- 扉が閉じている（公開モード OFF・全体が無効・孤立中。tcpbind に扉の関数が無い）ときは、今までと同じく WireGuard の形でない
+  フレームとして**何も返さずに**切る（`bad_frames`）。2 つ目以降のフレームの `AURJ` も同じ。
+- 扉の守り：送信元（IPv4 はアドレス、IPv6 は /64）ごとに 10 秒に 1 回・続けて 3 回まで、全体で 1 秒 5 回・続けて 20 回まで
+  （超えたら何も返さずに切る。`door_limited`）。同時に処理するのは 8 本まで（超えたら `AURN busy`）。処理は 5 秒まで。
+  覚える送信元は 4096 まで。TCP の待ち受けのほかの守り（4.3）はそのまま効く（扉の接続も未認証の接続として数える）。
+- 数：`door_requests`（扉の形の依頼）・`door_accepted`・`door_refused`・`door_limited` を `tcpbind.Counters` に足す。
+- つなぎに行く側：`tcpbind.DoorRequest(ctx, endpoint, body, allowLoopback)`。`tcp://` だけ。名前を解決したアドレスを
+  `CheckDestination` で確かめてからつなぎ（`ControlContext`）、全体 10 秒、依頼を書いて応答のフレームを 1 つ（4100 バイトまで）読む。
+  頭が `AURA`・`AURN` でなければ誤り。
+- UDP の待ち受けには扉は無い（知らない鍵には今までどおり何も答えない）。扉を使うには公開の鯖は TCP で待ち受けること。
+
+#### 4.14.3 扉で受けたとき（edge）
+
+確かめる順番：
+1. カードを `ParseCard`（誤り・自分のカード → `invalid`）。
+2. ブロックの一覧（4.14.6）にある、または登録済みで隔離中・無効 → `refused`。
+3. 登録済み（招待・自動どちらでも）で有効 → 何も変えずにこちらのカードを返す。
+4. 新しい相手：自動の相手（**隔離中も数える**）が `MaxPublicPeers`（32）以上か、相手の合計が `MaxPeers`（64）以上なら、自動の相手を
+   1 つ消して空ける。順番は、隔離中のもの（隔離した時刻の古い順。ブロックの一覧に隔離の理由で入れる）、無ければ一度もつながって
+   いない（`verified_at` が 0）・足してから（扉を開けたのがあとならそこから。4.14.7）10 分を過ぎたもの（足した時刻の古い順。4.14.7 と
+   同じく、紹介で足した相手だけ 1 時間は紹介で足さない）。出来事 `public_pruned`。空かなければ `full`。ここでは確かめるだけで、
+   消すのは 7 の保存と同時（足せたときだけ）。隔離中も数えるのは、鍵を替えて扉から入り、自分で「孤立した」と知らせて隔離させるのを
+   繰り返して相手の合計を埋めさせないため（自動の相手は 32 を超えないので、招待の相手には少なくとも 32 が残る）。
+5. 接続先は、カードの接続先のうち**ホストが IP で、扉につないできた送信元の IP と同じもの**だけを残す（ホスト名・ほかの IP は落とす。
+   知らない鯖に、この鯖から内側のアドレスへ送らせないため）。送るときに断る宛先（`checkEndpointPolicy`。送信元がループバックなど）も
+   落とす（確かめの誤りにはしない）。残らなければ接続先なし（相手からつないでくるのを待つ）。
+6. 招待と同じ確かめ（`peerFromInvite`：ノード ID と鍵・自分の鍵・トンネルのアドレスの重なり。誤りは `refused`）。
+7. 保存：`origin: "public"`、`introduced_by: ""`、`enabled`・`allow_view`・`allow_share` は true、`allow_apps_*` は false。
+   出来事 `public_added`（点数 0）を記録し、`AURA` ＋ こちらのカードを返す。扉が開いていること（公開モード ON・全体が有効・
+   孤立していない）・登録済み・ブロック・鍵とトンネルのアドレスの重なり・枠は保存の中で確かめる（閉じていれば保存せず何も返さない。
+   紹介・アドレスで繋ぐも同じ。OFF・孤立のあとに途中の依頼が足さないように）。
+   鍵・トンネルのアドレスが、一度もつながっていない（`verified_at` が 0）・隔離中でない自動の相手と重なれば、それを消して
+   （ブロックせず、「最近消した」にも入れない。出来事 `public_pruned`）新しい相手を足す（他人の WireGuard の鍵を載せたカードで
+   先に登録させても、本物が来れば入れ替わる。§5）。招待の相手・一度でもつながった自動の相手と重なれば今までどおり断る（`refused`）。
+   扉の処理の期限（5 秒）が過ぎていたら保存せず何も返さない（片側だけの登録を作らない。相手がやり直せば 3 で受け取る）。
+   扉の関数は `applyMu` を取らない（反映は後で頼む）。待つのは状態の短い書き込みだけ。
+- 扉を閉じたあと（公開モード OFF・全体が無効・孤立中）に関数まで届いた依頼には何も返さない（閉じた扉と同じ）。
+
+#### 4.14.4 アドレスで繋ぐ（管理者）と種
+
+- 内部 API `POST /internal/v1/public/join {"endpoint":"tcp://host:port"}` → 200 `PeerStatus`。
+  - 公開モードが OFF なら 409 `public mode is off`、孤立中は 503 `isolated`、全体が無効は 503 `disabled`。
+  - `tcp://` でない・`invite.ValidateEndpoint`・`checkEndpointPolicy` を通らない → 400 `invalid endpoint`。
+  - 扉に自分のカードを送る（相手が登録済みに見えても、ノード ID は答えを見るまで分からないので必ず先に送る）。
+    何も返らない・切られた・時間切れ・つなげない・`AURA`/`AURN` でない答え → 502 `no answer (the peer may not be in public mode)`。
+    ホスト名を解決したら送ってはいけない宛先だった（`ErrDestinationNotAllowed`）→ 400 `invalid endpoint`。
+    `AURN <理由>` → 409 `peer refused: <理由>`（理由は `invalid`・`full`・`refused`・`busy` だけをそのまま出し、ほかは `refused`）。
+    返ったカードが読めない・自分・招待と同じ確かめ（`peerFromInvite`）を通らない → 502 `invalid card`。
+  - 返ったカードの相手がすでに登録済みなら、そのまま 200（変えない）。ブロックの一覧にあれば一覧から外して足す（管理者がはっきり選んだので）。
+  - 枠（4.14.3 の 4）が空かなければ 409 `too many public peers`。鍵・トンネルのアドレスがほかの相手と重なれば 409（招待の取り込みと同じ文。
+    一度もつながっていない自動の相手とは 4.14.3 の 7 と同じく入れ替える）。保存のときに扉が閉じていれば、上の 409・503 と同じ。
+  - 接続先は、つないだ接続先を先頭に、カードの接続先（形と `checkEndpointPolicy` を通るものだけ）を 4 つまで。
+  - 足し方は 4.14.3 の 7 と同じ（`introduced_by: ""`）。
+- 種：`AURORA_PUBLIC_SEEDS`（カンマ区切り、`tcp://` だけ、8 つまで。形が違えば起動しない）。公開モードが ON・全体が有効・
+  孤立していないで、オンラインの自動の相手が 1 つも無いとき、起動（か ON にした・全体を有効に戻した・孤立を解いた。扉を開けたとき）10 秒後と、
+  その後 10 分ごとに、種へ順にアドレスで繋ぐのと同じことをする（誤りはログだけ）。ただし種は**ブロックの一覧にある鯖と、
+  最近消した（4.14.7。1 時間）鯖を足さない**（管理者が消した鯖・掃除で消した鯖を、オンラインの自動の相手が無いたびに足し直さないように。
+  ブロックの一覧から外すのは管理者の操作だけ。管理者のアドレスで繋ぐはどちらでも足す）。
+  種は起動時に、IP で書いたものが送るときに断る宛先（ループバック・未指定・マルチキャスト・リンクローカル）でないことも確かめる。
+
+#### 4.14.5 紹介（PEX）
+
+- 相手向けの API `GET /aurora/v1/public/peers` → `protocol.PublicPeers`：
+  `{"self":"<こちらのカード>","cards":["<カード>",...]}`（`cards` は 32 件まで、全体 256 KiB まで（`Route.MaxBytes()`）。`KindPublicPeers`）。
+  edge が自分で答える（core には取り次がない）。公開モードが OFF なら 403（点数なし）。
+  `cards` に入れるのは、こちらの相手のうち有効・未隔離・オンラインで、相手が公開モード（`remote_public`）で、相手のカードを
+  覚えていて期限まで 1 時間以上あり、依頼してきた相手でないもの（最後の心拍の新しい順）。
+- 相手が公開モードかは、心拍（`protocol.Signal.Public`）と hello（`protocol.Hello.Public`）の `public` で知る（メモリだけ。`remote_public`）。
+  古い版の相手は送らない（＝ false）ので、古い版の相手には紹介を頼まない。
+- 紹介の回り（公開モードが ON・全体が有効・孤立していないとき）：起動（か ON にした）5 秒後と、その後 `AURORA_PUBLIC_EXCHANGE`
+  （既定 5 分、10 秒〜1 時間）ごとに、オンラインで `remote_public` の相手（招待・自動どちらでも）全員へ、4 本ずつ並行、各 10 秒まで、
+  `GET /aurora/v1/public/peers` を送る。
+  - 送る側の上限（4.4：429 の待ち・同時の数・回数・本文を溜める枠）は取り次ぎと同じものを使う。応答の状態の扱いも取り次ぎと同じ
+    （403・404・429・503 などの 4xx・5xx は点数にしない。1xx・200 以外の 2xx・3xx は `bad_status`。256 KiB を超えれば `oversize_response`、
+    `DecodePublicPeers` の誤りは `invalid_response`）。
+  - `self` は `ParseCard` が通り、ノード ID がその相手と同じこと（違えば `invalid_response`）。通ればそのカードを覚える（メモリ）。
+    `self` の時刻だけの誤り（期限切れ・発行が 5 分より先）は点数にせず、その相手の `cards` を見ない（カードに書かれた発行時刻で
+    読み直して通れば形と署名は正しい。時計のずれた正しい鯖を隔離しないように）。
+  - **点数にするのは本文（`DecodePublicPeers`）と `self` の誤りだけ**。`cards` の各件の誤り（形・署名・期限・時計のずれ）は飛ばすだけ
+    （ログは Debug。紹介元はほかの鯖のカードを渡しているだけで、版の違う鯖のカードを読めないこともあるので、正しい紹介元を隔離しない）。
+    自分・登録済み・ブロックの一覧・最近消した（4.14.7。1 時間）も飛ばす。自動の相手の枠が空いていない・扉が閉じたら止める。
+    1 回の回りで新しく足すのは全体で 8 件まで。
+  - 足し方：`origin: "public"`、`introduced_by: <教えてくれた相手のノード ID>`、接続先はカードの接続先のうち形と
+    `checkEndpointPolicy` を通るもの、ほかは 4.14.3 の 7 と同じ。出来事 `public_added`。
+  - 紹介された鯖どうしは、お互いが同じ紹介元から相手のカードを受け取って足すまで（紹介の間隔ほど）ハンドシェイクが通らない。
+
+#### 4.14.6 ブロックの一覧
+
+- `state.json` の `public_blocked`：`[{"node_id","reason","at"}]`（256 件まで。超えたら古いものから落とす）。
+- 入る：管理者が自動の相手を消した（理由「管理者が削除」）、隔離した自動の相手を 24 時間後に自動で消した・枠を空けるために
+  追い出した（4.14.3 の 4・4.7 の `POST /internal/v1/peers`。理由は隔離の理由）。
+- 出る：`DELETE /internal/v1/public/blocked/{node}`（204、無ければ 404）、管理者のアドレスで繋ぐ（4.14.4）。
+- 一覧にある鯖は、扉でも紹介でも足さない。招待で足すことはできる（管理者の判断。足したら一覧から外す）。
+
+#### 4.14.7 掃除（edge の 30 秒ごとの見直し。公開モードが ON で扉を開けたあとだけ）
+
+時間は、扉が閉じていたあいだ（公開モード OFF・全体が無効・孤立中。自動の相手はつながれない）を数えない：最後に扉を開けた時刻
+（メモリ。`doorOpenedAt`）より前は数えない（ON に戻してすぐ全部を消さないように）。
+
+- 一度もつながっていない（`verified_at` が 0）で、足してから（扉を開けたのがあとならそこから）10 分を過ぎた自動の相手を消す
+  （出来事 `public_pruned`）。紹介で足した相手（`introduced_by` あり）なら消したノード ID を 1 時間覚え、紹介と種では足さない
+  （扉で来たら足す）。扉で足した相手（`introduced_by` なし。アドレスで繋ぐ・種も）は覚えない（だれでもほかの公開の鯖のカードを
+  扉に送って登録させられるので、それが消えるたびにその鯖の紹介を 1 時間止めさせないように）。
+- この edge が動いてから・足してから・扉を開けてから（いちばん遅いものから）24 時間続けてオフラインの自動の相手を消す
+  （ブロックの一覧には入れない）。
+- 隔離して 24 時間（`quarantined_at` から。閉じていたあいだも数えるが、消すのは開いているときだけ）たった自動の相手を消し、
+  ブロックの一覧に入れる。隔離中の自動の相手は（一度もつながっていなくても）これだけで扱う
+  （先に 1 つ目で消すとブロックの一覧に入らないので）。保存に失敗した（メモリだけの）隔離は時刻が無いので消さない。
+- 全体が無効・孤立中は掃除しない。
+- 招待の相手は消さない。
+
+#### 4.14.8 自動の相手の守り
+
+- **知らせの票**：自動の相手からの「隔離した」という知らせ（`reports`）は記録（`peer_report`）するが、**自動の隔離の票には数えない**
+  （鍵はだれでも作れるので、知らない鯖を 2 つ作って正しい相手を隔離させられないように）。票に数えるのは招待の相手の知らせだけ。
+  自動の相手についての知らせは、招待の相手からのものなら今までどおり数える。
+- 点数・隔離・相手向けの API の検査・回数の上限は招待の相手と同じ。
+- 自動の相手にもこの鯖の公開動画を見せる（`allow_share` が true。全体の「この鯖の動画を見せる」が OFF なら見せない）。
+  アプリ（4.13）は既定で見せない・見ない（相手ごとに管理者が ON にできる）。
+- 管理者は自動の相手を「残す」（`PATCH ... {"origin":"invite"}`）と招待の相手に変えられる（掃除されず、公開モードと関係なくつながる）。
+  招待の相手を自動にはできない。
+
+#### 4.14.9 API・状態の足し算
+
+- 設定：`store.Settings.PublicMode`（`public_mode`、omitempty、既定 false）。`PUT /internal/v1/settings` で変える。
+- `Peer`：`origin`（空＝招待、`"public"`＝自動。omitempty）・`introduced_by`（omitempty）。`State`：`public_blocked`（omitempty）。
+  どれも OFF・空のあいだは `state.json` が前の版と同じ（前の版の edge に戻せる）。自動の相手が残っている・`public_blocked` が空でない・
+  `public_mode` が ON のままだと、前の版の edge は知らない項目で起動しない（戻す前に公開モードを OFF にし、自動の相手を消すか「残す」、
+  ブロックの一覧を空にする）。
+- `Status` に `"public":{"enabled":bool,"peers":n,"max_peers":32,"seeds":[...],"blocked":[{"node_id","node_id_display","reason","at"}],"last_exchange":0}`
+  （`enabled` は公開モードが ON で扉が開いている、`peers` は枠に数える自動の相手（隔離中も数える）の数、`last_exchange` は最後に
+  紹介の回りを終えた時刻（Unix 秒。0 はまだ））、`tcp` に `door_requests`・`door_accepted`・`door_refused`・`door_limited`。
+- `PeerStatus` に `"origin":"invite"|"public"`・`"introduced_by":"<ノード ID か空>"`・`"remote_public":bool`・`"active":bool`（4.7。
+  OFF のあいだの自動の相手は false）。
+- `PATCH /internal/v1/peers/{node}` に `"origin":"invite"`（自動 → 招待だけ。ほかの値は 400 `origin can only be set to invite`。
+  招待の相手に送っても何も変えずに 200）。「残す」と `introduced_by` も消す（前の版と同じ形に戻せるように）。
+- `POST /internal/v1/public/join`・`DELETE /internal/v1/public/blocked/{node}`（どちらも「ほか」の枠）。
+- core の管理者向け：`POST /api/aurora/admin/public/join` → `POST /internal/v1/public/join`、
+  `DELETE /api/aurora/admin/public/blocked/{node}` → `DELETE /internal/v1/public/blocked/{node}`（`{node}` の形が違えば 404）。
+- 出来事の種類：`public_added`・`public_pruned`（どちらも 0 点）。
+- 環境変数：`AURORA_PUBLIC_SEEDS`（edge、空）・`AURORA_PUBLIC_EXCHANGE`（edge、`5m`、10 秒〜1 時間。compose には書かない。試験用）。
+  compose は edge に `AURORA_PUBLIC_SEEDS: ${AURORA_PUBLIC_SEEDS:-}` を渡す。
+
+#### 4.14.10 画面
+
+- `/admin/aurora` の設定に「自動公開モード」のスイッチ。ON にするときは確認の画面で、招待なしで知らない鯖とつながること・
+  この鯖の名前・ノード ID・接続先がだれにでも見えること・公開動画を見せること・自動の相手は 32 まで・扉は TCP の待ち受けだけ、を出す。
+- 「アドレスで繋ぐ」（`tcp://host:port` を入れて押す。公開モードが ON のときだけ出す）。
+- 相手の表に「自動」の印と紹介元（`introduced_by` の名前か ID の先頭）、自動の相手には「残す」のボタン。
+- ブロックの一覧（ノード ID・理由・時刻・「解除」）。
+- 誤りのコードの日本語：`public mode is off`・`no answer ...`・`peer refused: full|refused|invalid|busy`・`too many public peers`・
+  `invalid endpoint`・`invalid card`・`origin can only be set to invite`。
+
+#### 4.14.11 試験
+
+- 単体：`invite`（カードの作成・読み・招待との取り違え・期限・ファズ）、`tcpbind`（扉の往復・扉が無いときは 0 バイトで切る・
+  2 つ目のフレームの扉は切る・送信元と全体の回数・同時の数・DoorRequest の宛先の確かめ）、`protocol`（`public/peers` の経路と
+  `DecodePublicPeers`）、`store`（新しい項目の保存と確かめ・OFF のとき前の版と同じ JSON）、`edge`（扉の受け入れの順番・接続先を
+  送信元の IP に絞る・枠と追い出し（隔離中も数えて先に追い出す・招待の相手を足すときの追い出し）・鍵の重なりの入れ替え・OFF・孤立の
+  あとに足さない・ブロック・紹介（`cards` の誤りは点数にしない）・票に数えない・掃除（閉じていた時間を数えない・扉で足した相手は
+  覚えない）・種は最近消した鯖を足さない・OFF で外れる（`active`・`remote_apps` を忘れる）・残す）、`core`（2 つの取り次ぎ・
+  `active` が false の相手を一覧・数・`media-auth`・アプリの配信口で見せない）。
+- 通し（場面 17。`--only 17` だけでも動く）：B と D と新しいノード E（edge・core・偽の Atomosidea。B・D とは招待を交わさない）。
+  扉は攻撃者の `aurora-attack door`（正しいカード・ごみのカード・`--raw` で受け取ったバイトを数える）で叩く。
+  - 17a〜c：B・D・E を管理者の設定で公開モードにし（A は OFF のまま）、E が B にアドレスで繋ぐ（200）→ 互いに自動の相手
+    （`introduced_by` は空、`remote_public`）としてオンライン。B は E のカードのホスト名の接続先を落とす。B の `door_accepted` が増える。
+  - 17d〜f：D は B とつながる（全部を通すときは場面 9 の招待、17 だけのときは D も B にアドレスで繋ぐ）→ B の紹介で D と E が
+    互いを `introduced_by` B で足してオンラインになり、E の利用者が D の公開動画（公開のものだけ）を一覧・再生できる。
+  - 17g・h：公開モード OFF の A の扉は正しいカードでも 0 バイトで切る（`bad_frames`、`door_requests` は増えない）。B にごみのカードは
+    `AURN invalid`（`door_refused`）。
+  - 17i：攻撃者の鍵 2 つが扉で E の自動の相手になり（`AURA`）、`aurora-attack serve --report <D>` の心拍で「D を隔離した」と
+    知らせ続けても、E（方針 auto・しきい値 2）は知らせを記録するだけで D を隔離しない。
+  - 17j・k：B を OFF にすると自動の相手 E を WireGuard から外し（消さない。両側でオフライン）、扉は 0 バイトで切る（招待の相手は
+    そのまま）。ON に戻すと E がまたつながる。
+  - 17l〜n：B が E を消すとブロックの一覧に入り、E のアドレスで繋ぐは 409 `peer refused: refused`、E の鍵（ボリュームを読み取り専用で
+    付けた攻撃者）の扉は `AURN refused`。ブロックを解く（204、2 回目は 404）と E はまた繋げる。
+  - 17o：最後に B・D・E の公開モードを OFF に戻す（場面 10 はそのあと）。
+
 ## 5. 既知の制限
 
 - **nginx の IP ごとの上限を core が全部で分け合う**：core の匿名の依頼（相手の鯖のための一覧・詳細・HLS）は、この鯖の nginx から見て
@@ -1692,6 +1920,32 @@ server {
   `oversize_response` の点数になる）。Content-Length を返さないサイトで 5 MiB を超えたときは、404 でなく接続を切る。
 - **送る側の上限は相手ごと**：相手の数だけ取り次ぎの枠（全体 256）を分け合う。相手がとても多いと、全体の枠に先に当たる。
 - **ログの段階は変えられない**：相手向け・内部 API の HTTP サーバーの誤り（TLS の失敗など）は Debug なので見えない。
+
+自動公開モード（4.14）：
+- **知らない鯖とつながる**：公開モードの鯖どうしは、招待のときのように管理者がノード ID を確かめない。鍵はだれでも作れるので、
+  悪い鯖も自動の相手になれる（32 まで。点数・隔離・相手向けの API の検査は招待の相手と同じ）。鍵を替えながら何度も来る相手を
+  ブロックの一覧で止めることはできない（扉は送信元ごとに 10 秒に 1 回まで、自動の相手は隔離中も含めて 32 まで）。多くの送信元を持つ
+  攻撃者は 32 の枠を埋め続けられ、そのあいだ正しい公開の鯖は扉で `full` になることがある（招待の相手の枠は埋められない。
+  招待の相手を足せば自動の相手が追い出される）。
+- **他人の WireGuard の鍵で先に登録できる**：カードの WireGuard の鍵は秘密鍵を持つことを確かめないので、攻撃者は自分の Ed25519 の鍵で
+  署名した、他人 X の WireGuard の鍵を載せたカードを扉に送れる。一度もつながっていない自動の相手どうしの重なりは新しく来たほうに
+  入れ替える（4.14.3 の 7）ので、攻撃者と X は扉に来るたびに入れ替わり合える（ping-pong）。X が先に mTLS まで通れば（`verified_at`
+  が付けば）もう入れ替わらず、攻撃者のカードは断る。攻撃者が先につながることはできない（X の秘密鍵が無いのでハンドシェイクが
+  通らない）。招待の相手との重なりは入れ替えない（4.7・下の「WireGuard の鍵を持っていることは確かめない」）。
+- **扉で足した相手は掃除しても覚えない**：消した直後に同じ鯖が扉で来れば足し直す（10 分ごとに消しては足すことがある）。代わりに、
+  ほかの公開の鯖のカードを扉に送り直して、その鯖の紹介を止めさせることはできない。
+- **公開の鯖であることが分かる**：公開モードのあいだ、TCP の待ち受けは `AURJ` の依頼にこちらのカード（名前・ノード ID・WireGuard の
+  公開鍵・接続先）を返すので、ポートを調べれば Aurora-Link の鯖と分かる（UDP は今までどおり何も答えない）。カードは紹介でも広がる。
+- **帯域**：自動の相手にも公開動画を見せる（相手ごとに 8 MiB/s まで、32 の相手で最大 256 MiB/s）。回線が細ければ「この鯖の動画を
+  見せる」を切るか、相手ごとの「見せる」を切る。
+- **紹介で知った接続先へ送る**：紹介で足した相手の接続先はカードの持ち主が書いたもの（扉で来た相手のような送信元の IP の絞りは無い）。
+  ループバック・リンクローカルなどは今までどおり送らないが、プライベートのアドレス（192.168.x.x など）へは WireGuard の
+  ハンドシェイク（中身は選べない 148 バイト）を送りうる。
+- **紹介の偏り**：紹介する相手を選ぶのは紹介元なので、悪い紹介元は悪い鯖ばかりを紹介できる（自動の相手の枠を埋める）。
+  つながらない相手は 10 分で消え、隔離した相手は 24 時間でブロックの一覧に入る。
+- **自動の相手の知らせは票にならない**：そのため、自動の相手だけでつながっている鯖では、ほかの鯖の知らせによる自動の隔離は起きない
+  （自分で点数を付けて隔離するのは同じ）。
+- **時計**：カードの期限は 24 時間で、発行時刻の未来のずれは 5 分まで。時計が大きくずれた鯖のカードは受け取られない。
 
 ゲーム・静的サイト（4.13）：
 - **相手のアプリは自分のオリジンの中では何でもできる**：HTML・JavaScript の中身は確かめられない。偽のログイン画面を出す・

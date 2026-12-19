@@ -4,13 +4,18 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"aurora-link/internal/invite"
 	"aurora-link/internal/protocol"
+	"aurora-link/internal/tcpbind"
+	"aurora-link/internal/tunnel"
 )
 
 // 設定の範囲。
@@ -20,6 +25,9 @@ const (
 	minMTU       = 1280
 	maxMTU       = 9000
 	maxEndpoints = 4 // invite.MaxEndpoints と同じ
+
+	minPublicExchange = 10 * time.Second
+	maxPublicExchange = time.Hour
 )
 
 // ValidateKey は AURORA_LINK_KEY を確かめる（32 文字以上、空白・制御文字・ASCII 以外を含まない）。
@@ -92,6 +100,14 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("edge: AURORA_TCP_PORT: %w", err)
 	}
 	cfg.PublicEndpoints = SplitEndpoints(getenv("AURORA_PUBLIC_ENDPOINTS"))
+	cfg.PublicSeeds = SplitEndpoints(getenv("AURORA_PUBLIC_SEEDS"))
+	if cfg.PublicExchange, err = time.ParseDuration(get("AURORA_PUBLIC_EXCHANGE", DefaultPublicExchange.String())); err != nil {
+		return Config{}, fmt.Errorf("edge: AURORA_PUBLIC_EXCHANGE: %w", err)
+	}
+	if cfg.PublicExchange <= 0 {
+		// 0 は normalized で既定に戻るので、ここで断る（範囲の外は起動しない）
+		return Config{}, fmt.Errorf("edge: AURORA_PUBLIC_EXCHANGE must be %s-%s", minPublicExchange, maxPublicExchange)
+	}
 	cfg.DataDir = get("AURORA_DATA_DIR", DefaultDataDir)
 	cfg.InternalListen = get("AURORA_INTERNAL_LISTEN", DefaultInternalListen)
 	cfg.CoreExportURL = get("AURORA_CORE_EXPORT_URL", DefaultCoreExportURL)
@@ -172,6 +188,15 @@ func (c Config) normalized() (Config, error) {
 		eps = append(eps, ep)
 	}
 	c.PublicEndpoints = eps
+	if err := c.normalizeSeeds(); err != nil {
+		return Config{}, err
+	}
+	if c.PublicExchange == 0 {
+		c.PublicExchange = DefaultPublicExchange
+	}
+	if c.PublicExchange < minPublicExchange || c.PublicExchange > maxPublicExchange {
+		return Config{}, fmt.Errorf("edge: AURORA_PUBLIC_EXCHANGE must be %s-%s", minPublicExchange, maxPublicExchange)
+	}
 	if c.InternalListen == "" {
 		c.InternalListen = DefaultInternalListen
 	}
@@ -242,4 +267,37 @@ func parseCoreURL(s string) (*url.URL, error) {
 	u.Path = ""
 	u.RawPath = ""
 	return u, nil
+}
+
+// normalizeSeeds は AURORA_PUBLIC_SEEDS を確かめる（4.14.4）：tcp:// だけ、MaxPublicSeeds 個まで、
+// invite.ValidateEndpoint の形で、IP で書いたものは送るときに断る宛先（ループバック・未指定・マルチキャスト・
+// リンクローカル。tcpbind.CheckDestination、AllowLoopbackEndpoints ならループバックだけ許す）でないこと。
+// 同じものは 1 つにまとめる。どれかが違えば起動しない（黙って使わないより、設定の誤りに気づけるように）。
+func (c *Config) normalizeSeeds() error {
+	if len(c.PublicSeeds) > MaxPublicSeeds {
+		return fmt.Errorf("edge: AURORA_PUBLIC_SEEDS: at most %d seeds", MaxPublicSeeds)
+	}
+	out := make([]string, 0, len(c.PublicSeeds))
+	for _, ep := range c.PublicSeeds {
+		ep = strings.TrimSpace(ep)
+		shown := protocol.SanitizeText(ep, 80, false)
+		if !strings.HasPrefix(ep, "tcp://") {
+			return fmt.Errorf("edge: AURORA_PUBLIC_SEEDS: %q must start with tcp://", shown)
+		}
+		if err := invite.ValidateEndpoint(ep); err != nil {
+			return fmt.Errorf("edge: AURORA_PUBLIC_SEEDS: %q: %w", shown, err)
+		}
+		_, host, _, err := tunnel.ParseEndpoint(ep)
+		if err != nil {
+			return fmt.Errorf("edge: AURORA_PUBLIC_SEEDS: %q: %w", shown, err)
+		}
+		if ip, err := netip.ParseAddr(host); err == nil && tcpbind.CheckDestination(ip, c.AllowLoopbackEndpoints) != nil {
+			return fmt.Errorf("edge: AURORA_PUBLIC_SEEDS: %q is not allowed (loopback, unspecified, multicast and link-local addresses are refused)", shown)
+		}
+		if !slices.Contains(out, ep) {
+			out = append(out, ep)
+		}
+	}
+	c.PublicSeeds = out
+	return nil
 }

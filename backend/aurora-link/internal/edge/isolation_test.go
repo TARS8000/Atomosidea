@@ -198,7 +198,7 @@ func TestIsolationFailsClosedWhenStateCannotBeSaved(t *testing.T) {
 	}
 	// 隔離も保存できなくてもメモリで続ける
 	b.n.quarantine(a.id.NodeID, "x", kindAdmin, true)
-	if b.n.peerActive(b.peer(a.id.NodeID)) {
+	if b.n.peerActive(b.st.Snapshot(), b.peer(a.id.NodeID)) {
 		t.Fatal("memory quarantine not applied")
 	}
 	code, err := readReleaseCode(b.dir)

@@ -798,8 +798,9 @@ var mediaURIRe = regexp.MustCompile(`^/api/aurora/peers/([a-z2-7]{32})/(videos/[
 //
 // nginx は相手の動画（再生リスト・TS・サムネイル）をキャッシュから返す前に、毎回ここに聞く。
 // 204 なら返してよい、403 なら返さない（キャッシュにあっても）。Aurora-Link が無効・孤立中、相手が無効・
-// 「見る」が切れている・隔離中、相手が登録されていない、edge の状態が読めない、は全部 403
-// （隔離・孤立化したあとにキャッシュの中身を出し続けない）。
+// 「見る」が切れている・隔離中・edge がやりとりしない相手（active が偽。公開モードを OFF にした自動の相手）、
+// 相手が登録されていない、edge の状態が読めない、は全部 403
+// （隔離・孤立化・公開モードを OFF にしたあとにキャッシュの中身を出し続けない）。
 func (s *Server) handleMediaAuth(w http.ResponseWriter, r *http.Request) {
 	deny := func() { writeError(w, http.StatusForbidden, "forbidden") }
 	vals := r.Header.Values("X-Original-URI")

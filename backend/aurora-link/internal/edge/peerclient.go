@@ -203,6 +203,8 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 		Version: peerVersion(n.cfg.Version),
 		Time:    n.now().Unix(),
 		Reports: n.ownReports(snap),
+		// 自動公開モードか（4.14.5。全員に同じ）
+		Public: snap.Settings.PublicMode,
 	}
 	body, err := json.Marshal(sig)
 	if err != nil {
@@ -217,7 +219,7 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 	sem := make(chan struct{}, heartbeatParallel)
 	var wg sync.WaitGroup
 	for _, p := range snap.Peers {
-		if !n.peerActive(p) {
+		if !n.peerActive(snap, p) {
 			continue
 		}
 		select {
@@ -338,7 +340,7 @@ func (n *Node) broadcastIsolating(snap store.State, source string) {
 	}
 	var wg sync.WaitGroup
 	for _, p := range snap.Peers {
-		if !n.peerActive(p) {
+		if !n.peerActive(snap, p) {
 			continue
 		}
 		wg.Add(1)

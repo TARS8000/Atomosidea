@@ -11,6 +11,7 @@ import (
 	"aurora-link/internal/invite"
 	"aurora-link/internal/monitor"
 	"aurora-link/internal/store"
+	"aurora-link/internal/tcpbind"
 	"aurora-link/internal/tunnel"
 )
 
@@ -25,6 +26,8 @@ type tunnelDev interface {
 	Listen(port int) (net.Listener, error)
 	DialContext(ctx context.Context, addr netip.AddrPort) (net.Conn, error)
 	Stats() ([]tunnel.PeerStats, error)
+	// SetDoor は TCP の待ち受けの扉（自動公開モード。4.14.2）の関数を置く（nil で閉じる）
+	SetDoor(fn tcpbind.DoorFunc)
 	Close() error
 }
 
@@ -86,11 +89,14 @@ func defaultChecker() checker {
 	}
 }
 
-// inviteCodec は招待コード（既定は invite）。
+// inviteCodec は招待コードと公開カード（既定は invite）。
 type inviteCodec struct {
 	Create           func(id *identity.Identity, name string, endpoints []string, ttl time.Duration, now time.Time) (string, error)
 	Parse            func(code string, now time.Time) (*invite.Invite, error)
 	ValidateEndpoint func(ep string) error
+	// 公開カード（自動公開モード。4.14.1）
+	CreateCard func(id *identity.Identity, name string, endpoints []string, now time.Time) (string, error)
+	ParseCard  func(code string, now time.Time) (*invite.Invite, error)
 }
 
 func defaultInviteCodec() inviteCodec {
@@ -98,5 +104,11 @@ func defaultInviteCodec() inviteCodec {
 		Create:           invite.Create,
 		Parse:            invite.Parse,
 		ValidateEndpoint: invite.ValidateEndpoint,
+		CreateCard:       invite.CreateCard,
+		ParseCard:        invite.ParseCard,
 	}
 }
+
+// doorDialer は相手の扉に依頼を送る（既定は tcpbind.DoorRequest。試験では偽物）。
+// body は tcpbind.DoorRequestBody の形、答えは頭（AURA・AURN）を含む本体。
+type doorDialer func(ctx context.Context, endpoint string, body []byte) ([]byte, error)

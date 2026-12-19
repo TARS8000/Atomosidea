@@ -12,11 +12,11 @@
 #   python -I run_e2e.py --keep         最後に down しない（あとで docker compose ... で調べる）
 #   python -I run_e2e.py --no-build     既にあるイメージを使う
 #   python -I run_e2e.py --only 2,4,10  指定したシナリオだけ（1 を外すと、動いているスタックをそのまま使う）
-#                                       順番は 1〜9・11・12・13・14・15・16・10（10 は最後にコンテナの守りを確かめる）
+#                                       順番は 1〜9・11・12・13・14・15・16・17・10（10 は最後にコンテナの守りを確かめる）
 #   python -I run_e2e.py --self-check   compose の検証と fakesite の build・単体試験だけ
 #
 # ノード：A・B（ふつう）、C（細工した中身を返す偽の Atomosidea の前に本物の edge・core）、
-# D（A・B・C とつながるだけ。知らせで C を隔離するか）、attacker（鍵を持つ・持たない攻撃者。
+# D（A・B・C とつながるだけ。知らせで C を隔離するか）、E（自動公開モードだけでつながる。17。Docs/AuroraLink.md 4.14.11）、attacker（鍵を持つ・持たない攻撃者。
 # serve で「登録された悪い相手の鯖」、tcp-flood で鍵なしの TCP の洪水にもなる）。
 # ゲーム・静的サイト（14〜16。Docs/AuroraLink.md 4.13.11）は core-a の :8082（127.0.0.1:18191）・core-d の :8082（18194）と、
 # 本物の frontend/nginx/aurora-apps.conf と起動スクリプトの nginx（web-a、18192）に Host を付けて送る。
@@ -40,14 +40,14 @@ COMPOSE_FILE = os.path.join(HERE, "compose.e2e.yml")
 SECCOMP_FILE = os.path.normpath(os.path.join(HERE, "..", "..", "seccomp", "aurora.json"))
 PROJECT = "aurora-e2e"
 
-PORTS = {"a": 18181, "b": 18182, "c": 18183, "d": 18184}
+PORTS = {"a": 18181, "b": 18182, "c": 18183, "d": 18184, "e": 18185}
 ADMIN = "Bearer admin-token"
 USER = "Bearer user-token"
 SUSPENDED_ADMIN = "Bearer suspended-admin-token"
 
-EDGES = ["edge-a", "edge-b", "edge-c", "edge-d"]
-CORES = ["core-a", "core-b", "core-c", "core-d"]
-SITES = ["site-a", "site-b", "site-c", "site-d"]
+EDGES = ["edge-a", "edge-b", "edge-c", "edge-d", "edge-e"]
+CORES = ["core-a", "core-b", "core-c", "core-d", "core-e"]
+SITES = ["site-a", "site-b", "site-c", "site-d", "site-e"]
 HARDENED = SITES + EDGES + CORES + ["attacker"]
 
 # edge の AuthTimeout は 10 秒（tcpbind の既定）。
@@ -2070,6 +2070,288 @@ def scenario_main_frame_src(b_id, gid, main):
            none_ok, out.strip()[-300:])
 
 
+# ---------------------------------------------------------------- scenario 17: auto public mode (4.14)
+
+# compose の AURORA_PUBLIC_EXCHANGE・AURORA_HEARTBEAT（秒）。待ち時間はここから決める
+PUB_EXCHANGE = 10.0
+HEARTBEAT = 10.0
+# 紹介でつながるまで：hello・心拍で remote_public を知る（心拍 1〜2 回）→ B が D・E のカードを覚える（紹介 1 回）→
+# D・E が B から相手のカードを受け取って足す（紹介 1〜2 回。両方が足すまでハンドシェイクが通らない）→ 心拍でオンライン
+PEX_TIMEOUT = 5 + 3 * HEARTBEAT + 5 * PUB_EXCHANGE + 60
+# 相手が WireGuard から外したとき、こちらの「オンライン」が消えるまで（edge の onlineHeartbeat 90 秒）
+OFFLINE_TIMEOUT = 90 + 3 * HEARTBEAT + 30
+# E の edge の鍵（名前付きボリューム）。B にブロックされた E の名で、攻撃者から扉を叩くときに読み取り専用で付ける
+E_KEYS_VOLUME = f"{PROJECT}_edge-e-data:/ekeys:ro"
+
+
+def public_join(node, endpoint):
+    # 扉の依頼は相手側で 10 秒まで（tcpbind の doorClientTimeout）
+    return http_json(node, "/api/aurora/admin/public/join", "POST", ADMIN, {"endpoint": endpoint}, timeout=40)
+
+
+def public_info(node):
+    return admin_status(node).get("public") or {}
+
+
+def blocked_ids(node):
+    return {x.get("node_id") for x in public_info(node).get("blocked") or []}
+
+
+def attacker_door(endpoint, dir_=None, name="door-probe", garbage=0, raw=False, volumes=()):
+    args = ["door", "--endpoint", endpoint, "--timeout", "15s"]
+    if dir_:
+        args += ["--dir", dir_, "--name", name]
+    if garbage:
+        args += ["--garbage", str(garbage)]
+    if raw:
+        args.append("--raw")
+    run = ["run", "--rm", "-T"]
+    for v in volumes:
+        run += ["-v", v]
+    r = compose(*run, "attacker", *args, timeout=90)
+    return last_json(r.stdout)
+
+
+def counter_delta(before, after, *keys):
+    return {k: after.get(k, 0) - before.get(k, 0) for k in keys}
+
+
+def pub_view(node, peer_id):
+    p = peer_by_id(admin_status(node), peer_id) or {}
+    return {k: p.get(k) for k in ("online", "origin", "introduced_by", "remote_public", "endpoints", "quarantined")}
+
+
+def scenario_public_mode(manifests):
+    # B・D・E を公開モードにし、E（だれとも招待を交わさない）が B にアドレスで繋ぐ → B の紹介で D と E がつながり、
+    # E の利用者が D の公開動画を見られる。公開モード OFF の A の扉は 0 バイトで切る。ごみのカードは AURN invalid。
+    # 自動の相手 2 つの知らせでは隔離しない。B を OFF にすると自動の相手を WireGuard から外し扉も閉じる（ON で戻る）。
+    # B が E を消すとブロックの一覧に入り、E の扉は refused。最後に公開モードを全部 OFF に戻す（場面 10 に響かせない）
+    a_id, b_id, d_id, e_id = (node_id_of(n) for n in "abde")
+    stamp = int(time.time())
+    names, x_ids = [], []
+    e_settings0 = admin_status("e").get("settings") or {}
+    try:
+        # 17a: 管理者の設定で公開モードにする。A は OFF のまま
+        sts = {n: put_settings(n, public_mode=True)[0] for n in "bde"}
+
+        def enabled():
+            info = {n: public_info(n) for n in "bde"}
+            ok = all(i.get("enabled") is True and i.get("max_peers") == 32 for i in info.values())
+            return ok, {n: (i.get("enabled"), i.get("max_peers")) for n, i in info.items()}
+        ok, det = wait_for(enabled, timeout=30, interval=2)
+        a_off = not public_info("a").get("enabled")
+        if not record("17a B, D, E public_mode on via PUT /api/aurora/admin/settings (status public.enabled, max_peers 32); "
+                      "A stays off", ok and a_off and all(s == 200 for s in sts.values()),
+                      f"put={sts} public={det} a_enabled={public_info('a').get('enabled')}"):
+            dump_logs(["edge-b", "edge-d", "edge-e"])
+            return
+
+        # 17b: E が B にアドレスで繋ぐ（扉に E のカードを送り、B のカードを受け取る）
+        tb0 = tcp_counters("b")
+        st, js, raw = public_join("e", "tcp://edge-b:7443")
+        if not record("17b E joins B by address (POST /api/aurora/admin/public/join tcp://edge-b:7443) -> 200, origin public",
+                      st == 200 and bool(js) and js.get("node_id") == b_id and js.get("origin") == "public"
+                      and not js.get("introduced_by"), f"status={st} body={raw[:300]!r}"):
+            dump_logs(["edge-e", "edge-b"])
+            return
+
+        # 17c: 両方が自動の相手（紹介元なし）としてオンライン。B は E のカードのホスト名の接続先を落とす（送信元の IP と
+        # 同じ IP だけを残す）ので E を待ち、E は B の接続先（つないだもの）を先頭に持つ。B の扉の数が動く
+        def eb_online():
+            pe, pb = pub_view("e", b_id), pub_view("b", e_id)
+            ok = all(p.get("online") and p.get("origin") == "public" and not p.get("introduced_by") and p.get("remote_public")
+                     for p in (pe, pb))
+            return ok, {"e_sees_b": pe, "b_sees_e": pb}
+        ok, det = wait_for(eb_online, timeout=90, interval=3)
+        tb1 = tcp_counters("b")
+        dd = counter_delta(tb0, tb1, "door_requests", "door_accepted", "door_refused")
+        d0 = det if isinstance(det, dict) else {}
+        ep_ok = ((d0.get("b_sees_e") or {}).get("endpoints") or []) == [] and \
+            ((d0.get("e_sees_b") or {}).get("endpoints") or [""])[0] == "tcp://edge-b:7443"
+        if not record("17c E and B online as auto peers of each other (origin public, introduced_by empty, remote_public); "
+                      "B keeps no hostname endpoint for E; B's tcp.door_requests/door_accepted +1",
+                      ok and ep_ok and dd["door_requests"] >= 1 and dd["door_accepted"] >= 1, f"{det} door+={dd}"):
+            dump_logs(["edge-e", "edge-b"])
+            return
+
+        # 17d: D と B がつながっている（全部を通すときは場面 9 の招待。17 だけのときは D も B にアドレスで繋ぐ）
+        d_had = peer_by_id(admin_status("d"), b_id)
+        d_via = f"already registered ({(d_had or {}).get('origin')})"
+        if d_had is None:
+            d_via = "public/join"
+            st, js, raw = public_join("d", "tcp://edge-b:7443")
+            if st != 200:
+                record("17d D connected to B", False, f"D join B: status={st} body={raw[:200]!r}")
+                return
+        ok, _ = wait_for(lambda: (bool(pub_view("d", b_id).get("online") and pub_view("b", d_id).get("online")
+                                       and pub_view("b", d_id).get("remote_public")), None), timeout=90, interval=3)
+        record("17d D connected to B and B knows D is public", ok,
+               f"via={d_via} d_sees_b={pub_view('d', b_id)} b_sees_d={pub_view('b', d_id)}")
+
+        # 17e: 紹介（PEX）：D と E は B から相手のカードを受け取り、自動の相手（introduced_by は B）として足してつながる
+        def pex():
+            pe, pd = pub_view("e", d_id), pub_view("d", e_id)
+            ok = all(p.get("online") and p.get("origin") == "public" and p.get("introduced_by") == b_id for p in (pe, pd))
+            return ok, {"e_sees_d": pe, "d_sees_e": pd}
+        ok, det = wait_for(pex, timeout=PEX_TIMEOUT, interval=3)
+        record("17e PEX: D and E learn each other via B (origin public, introduced_by B) and come online", ok,
+               f"{det} b.public.last_exchange={public_info('b').get('last_exchange')}")
+        if not ok:
+            dump_logs(["edge-b", "edge-d", "edge-e"])
+
+        # 17f: E の利用者が D の公開動画を見られる（一覧は公開のものだけ・再生リスト）
+        man = manifests.get("site-d") or {}
+        want = {v["id"] for v in man.get("videos") or [] if v.get("expect_public")}
+
+        def listed():
+            st, js, _ = http_json("e", f"/api/aurora/peers/{d_id}/videos")
+            got = {v.get("id") for v in (js or {}).get("videos", [])}
+            return st == 200 and got == want, (st, sorted(got))
+        ok, det = wait_for(listed, timeout=60, interval=3)
+        pl = None
+        if ok and want:
+            pl, _, body = http_req("e", f"/api/aurora/peers/{d_id}/videos/{sorted(want)[0]}/hls/playlist.m3u8")
+            ok = pl == 200 and body.startswith(b"#EXTM3U")
+        record("17f E's users list D's public videos (only the public ones) and play them", ok and bool(want),
+               f"got={det} want={sorted(want)} playlist={pl}")
+
+        # 17g: 公開モード OFF の A の扉：正しいカードでも何も返さずに切る（0 バイト。bad_frames で、door_requests は増えない）
+        ta0 = tcp_counters("a")
+        r_raw = attacker_door("tcp://edge-a:7443", dir_=f"/data/door-{stamp}", raw=True)
+        r_dr = attacker_door("tcp://edge-a:7443", dir_=f"/data/door-{stamp}")
+        ta1 = tcp_counters("a")
+        da = counter_delta(ta0, ta1, "bad_frames", "door_requests")
+        record("17g A (public mode off): door request with a valid card is closed silently (0 bytes, bad_frames)",
+               r_raw.get("bytes_received") == 0 and r_raw.get("closed_by_peer") is True and not r_raw.get("replied")
+               and r_dr.get("error_kind") == "closed" and not r_dr.get("replied")
+               and da["bad_frames"] >= 2 and da["door_requests"] == 0,
+               f"raw={r_raw} door_request={r_dr.get('error_kind')}:{r_dr.get('error')} tcp+={da}")
+
+        # 17h: ごみのカード → AURN invalid（B の door_refused が増える）
+        tb0 = tcp_counters("b")
+        r = attacker_door("tcp://edge-b:7443", garbage=200)
+        tb1 = tcp_counters("b")
+        dd = counter_delta(tb0, tb1, "door_requests", "door_refused", "door_accepted")
+        record("17h garbage card to B's door -> AURN invalid (tcp.door_requests/door_refused +1)",
+               r.get("reply_prefix") == "AURN" and r.get("reason") == "invalid"
+               and dd["door_requests"] >= 1 and dd["door_refused"] >= 1 and dd["door_accepted"] == 0,
+               f"reply={r.get('reply_prefix')} reason={r.get('reason')} err={r.get('error_kind')} tcp+={dd}")
+
+        # 17i: 自動の相手 2 つ（攻撃者の鍵。扉で E に入り、serve で E とつながる）が、心拍の reports で「D を隔離した」と
+        # 知らせ続けても、E（方針 auto・しきい値 2）は D を隔離しない（知らせは記録するが票に数えない。4.14.8）
+        e_keys = decode_invite(admin_invite("e"))
+        put_settings("e", alert_policy="auto", alert_threshold=2)
+        door_ok = {}
+        for i in (1, 2):
+            dir_ = f"/data/pubrep-{stamp}-{i}"
+            r = attacker_door("tcp://edge-e:7443", dir_=dir_, name=f"pub-reporter-{i}")
+            door_ok[i] = (r.get("reply_prefix"), r.get("card_node_id") == e_id)
+            if r.get("node_id"):
+                x_ids.append(r["node_id"])
+            names.append(compose_run_detached(
+                f"{PROJECT}-pubrep-{i}", "serve", "--dir", dir_, "--name", f"pub-reporter-{i}",
+                "--peer-wg", e_keys["wg"], "--peer-ed", e_keys["ed"], "--endpoint", "tcp://edge-e:7443",
+                "--udp-port", "0", "--heartbeat", "5s", "--duration", "10m", "--report", d_id))
+        on = {x: wait_online("e", x, timeout=90)[0] for x in x_ids}
+        origins = {x: pub_view("e", x).get("origin") for x in x_ids}
+
+        def reported():
+            p = peer_by_id(admin_status("e"), d_id) or {}
+            by = {r.get("by") for r in p.get("reports") or []}
+            ev = [e.get("detail") or "" for e in admin_events("e")
+                  if e.get("kind") == "peer_report" and e.get("node_id") == d_id]
+            seen = {x for x in x_ids if x in by or any(x in d for d in ev)}
+            return len(x_ids) == 2 and seen == set(x_ids), {"reports_by": sorted(by), "peer_report_events": len(ev)}
+        ok_rep, det = wait_for(reported, timeout=60, interval=3)
+        time.sleep(15)  # さらに心拍 3 回分
+        pd = peer_by_id(admin_status("e"), d_id) or {}
+        record("17i two auto peers reporting D are recorded but not counted: E (policy auto, threshold 2) keeps D",
+               all(p == "AURA" and c for p, c in door_ok.values()) and all(on.values())
+               and all(o == "public" for o in origins.values()) and ok_rep
+               and not pd.get("quarantined") and bool(pd.get("online")),
+               f"door={door_ok} online={on} origins={origins} {det} d_quarantined={pd.get('quarantined')} "
+               f"reason={pd.get('quarantine_reason')} d_online={pd.get('online')}")
+        docker_rm(*names)
+        names = []
+        for x in x_ids:
+            delete_peer("e", x)
+        put_settings("e", alert_policy=e_settings0.get("alert_policy", "auto"),
+                     alert_threshold=e_settings0.get("alert_threshold", 2))
+
+        # 17j: B の公開モードを OFF → 自動の相手（E）を WireGuard から外す（消さない）。扉は何も返さずに切る。
+        # 招待の相手（全部を通すときの D）はそのまま
+        b_sees_d_origin = pub_view("b", d_id).get("origin")
+        put_settings("b", public_mode=False)
+
+        def b_off():
+            pb, pe = pub_view("b", e_id), pub_view("e", b_id)
+            ok = (public_info("b").get("enabled") is False and pb.get("origin") == "public"
+                  and not pb.get("online") and not pe.get("online"))
+            return ok, {"b_sees_e": pb, "e_sees_b": pe}
+        ok, det = wait_for(b_off, timeout=OFFLINE_TIMEOUT, interval=3)
+        tb0 = tcp_counters("b")
+        r = attacker_door("tcp://edge-b:7443", dir_=f"/data/door-{stamp}", raw=True)
+        tb1 = tcp_counters("b")
+        dd = counter_delta(tb0, tb1, "bad_frames", "door_requests")
+        d_ok = b_sees_d_origin != "invite" or bool(pub_view("b", d_id).get("online"))
+        record("17j B public mode off: auto peer E taken off WireGuard (kept, offline on both sides), door closed "
+               "silently (0 bytes), invite peers unaffected",
+               ok and r.get("bytes_received") == 0 and r.get("closed_by_peer") is True
+               and dd["bad_frames"] >= 1 and dd["door_requests"] == 0 and d_ok,
+               f"{det} door={r.get('bytes_received')}B/{r.get('error_kind')} tcp+={dd} "
+               f"b_sees_d=({b_sees_d_origin}, online={pub_view('b', d_id).get('online')})")
+
+        # 17k: ON に戻すと E がまた載る
+        put_settings("b", public_mode=True)
+        ok, det = wait_for(eb_online, timeout=120, interval=3)
+        record("17k B public mode on again -> auto peer E is back online", ok, str(det))
+
+        # 17l: B が E を消す → ブロックの一覧に入る
+        st = delete_peer("b", e_id)
+        bl = blocked_ids("b")
+        record("17l B deletes auto peer E -> E listed in B's public.blocked",
+               st in (200, 204) and e_id in bl and peer_by_id(admin_status("b"), e_id) is None,
+               f"delete={st} blocked={sorted(bl)}")
+
+        # 17m: E がもう一度アドレスで繋いでも、E の鍵で扉を叩いても refused（E はまだ B を持っている）
+        tb0 = tcp_counters("b")
+        st, js, raw = public_join("e", "tcp://edge-b:7443")
+        r = attacker_door("tcp://edge-b:7443", dir_="/ekeys", name="Node E", volumes=(E_KEYS_VOLUME,))
+        tb1 = tcp_counters("b")
+        dd = counter_delta(tb0, tb1, "door_requests", "door_refused", "door_accepted")
+        record("17m blocked E: E's join -> 409 'peer refused: refused'; a door request with E's card -> AURN refused",
+               st == 409 and b"peer refused: refused" in raw and r.get("node_id") == e_id
+               and r.get("reply_prefix") == "AURN" and r.get("reason") == "refused"
+               and dd["door_refused"] >= 2 and dd["door_accepted"] == 0 and peer_by_id(admin_status("b"), e_id) is None,
+               f"join={st} {raw[:120]!r} door={r.get('reply_prefix')}{r.get('reason') or ''} "
+               f"node_is_e={r.get('node_id') == e_id} tcp+={dd}")
+
+        # 17n: ブロックを解く（DELETE /api/aurora/admin/public/blocked/{node}）→ 一覧から消え、E はまた繋げる
+        st_un, _, _ = http_req("b", f"/api/aurora/admin/public/blocked/{e_id}", "DELETE", ADMIN)
+        st_un2, _, _ = http_req("b", f"/api/aurora/admin/public/blocked/{e_id}", "DELETE", ADMIN)
+        st_j, js, raw = public_join("e", "tcp://edge-b:7443")
+        record("17n B unblocks E (204, then 404) -> E can join B again (200)",
+               st_un == 204 and st_un2 == 404 and e_id not in blocked_ids("b") and st_j == 200,
+               f"unblock={st_un}/{st_un2} join={st_j} {raw[:120]!r}")
+    finally:
+        # 後片付け（途中で終わっても必ず）。公開モードを全部 OFF に戻す（自動の相手は WireGuard から外れる。
+        # 場面 10 はコンテナだけを見る）。自動の相手と ブロックの一覧は state.json に残る（OFF のあいだは使わない）
+        docker_rm(*names)
+        try:
+            e_peers = {p.get("node_id") for p in admin_status("e").get("peers") or []}
+            for x in x_ids:
+                if x in e_peers:
+                    delete_peer("e", x)
+        except Exception as e:  # noqa: BLE001
+            log(f"17 cleanup: could not remove the reporter peers from E: {e}")
+        put_settings("e", alert_policy=e_settings0.get("alert_policy", "auto"),
+                     alert_threshold=e_settings0.get("alert_threshold", 2))
+        sts = {n: put_settings(n, public_mode=False)[0] for n in "bde"}
+        off = {n: public_info(n).get("enabled") for n in "abde"}
+        record("17o cleanup: public mode off again on B, D, E", not any(off.values())
+               and all(s == 200 for s in sts.values()), f"put={sts} enabled={off}")
+
+
 # ---------------------------------------------------------------- scenario 10: hardening
 
 def inspect(service):
@@ -2327,7 +2609,7 @@ def self_check():
 
 # ---------------------------------------------------------------- main
 
-SCENARIOS = "1,2,3,4,5,6,7,8,9,11,12,13,14,15,16,10"
+SCENARIOS = "1,2,3,4,5,6,7,8,9,11,12,13,14,15,16,17,10"
 
 
 def main():
@@ -2393,11 +2675,13 @@ def main():
             scenario_evil_apps(a_id or node_id_of("a"), manifests)
         if "16" in want:
             scenario_apps_nginx(a_id or node_id_of("a"), b_id or node_id_of("b"), manifests)
+        if "17" in want:
+            scenario_public_mode(manifests)
         if "10" in want:
             scenario_hardening()
     except Exception as e:  # noqa: BLE001
         record("runner", False, f"unexpected error: {e}")
-        dump_logs(["edge-a", "core-a", "edge-b", "core-b", "edge-c", "edge-d"])
+        dump_logs(["edge-a", "core-a", "edge-b", "core-b", "edge-c", "edge-d", "edge-e"])
     finally:
         docker_rm(*list(RUN_NAMES))
         if teardown:

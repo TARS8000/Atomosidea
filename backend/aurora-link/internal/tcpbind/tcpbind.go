@@ -23,6 +23,11 @@
 // つなぐ先は名前を解決したあとのアドレスで確かめる（CheckDestination）。ループバック・未指定・マルチキャスト・
 // リンクローカル（169.254.0.0/16 のクラウドのメタデータ、fe80::/10）にはつながない（AllowLoopback は試験だけ）。
 //
+// 扉（自動公開モード。Docs/AuroraLink.md 4.14.2）：SetDoor で扉の関数を置いているときだけ、受け付けた接続の
+// 最初のフレームが WireGuard の形でなく `AURJ` ＋ カード（表示できる ASCII、本体 MaxDoorBody バイトまで）なら、
+// その関数に渡して答えを 1 フレームだけ書いて閉じる（door.go）。扉の接続は認証せず、device には何も渡さない。
+// 扉が無いとき・2 つ目以降のフレームでは、今までと同じく形の誤りとして何も返さずに切る。
+//
 // 補足：
 //   - 待ち受けで受け付けた接続は 1 本ずつ別の Endpoint になる。その Endpoint への Send はその接続にだけ書く。
 //   - device の負荷が高いときに mac1 だけで返す cookie reply（種類 3）は、相手の鍵を確かめた印にしない。
@@ -73,6 +78,11 @@ type Options struct {
 	ConnBurst     int
 	AllowLoopback bool // ループバック（127.0.0.0/8・::1）へもつなぐ（試験だけ。AURORA_ALLOW_LOOPBACK_ENDPOINTS）
 	Logger        *slog.Logger
+
+	// 扉の試験だけで変える（0 なら既定。外からは変えられない）
+	doorTimeout     time.Duration // 扉の関数の処理の上限（既定 doorHandlerTimeout）
+	doorGlobalRate  float64       // 全体の扉の回数（件/秒、既定 doorGlobalRate）
+	doorGlobalBurst int           // 全体で続けて受けられる数（既定 doorGlobalBurst）
 }
 
 const (
@@ -168,6 +178,10 @@ type Counters struct {
 	SendIdle     uint64 // 認証のあと SendIdleTimeout のあいだ device が送らずに切った接続
 	Disconnected uint64 // Disconnect で切った接続
 	RateLimited  uint64 // 送信元ごとの新しい接続の回数（ConnRate）を超えて閉じた接続
+	DoorRequests uint64 // 扉の形の依頼（扉があるときの、最初のフレームの AURJ ＋ ASCII のカード）
+	DoorAccepted uint64 // 扉で AURA を返した数
+	DoorRefused  uint64 // 扉で AURN を返した数（同時の数を超えた busy を含む）
+	DoorLimited  uint64 // 扉の回数（送信元ごと・全体）を超えて、何も返さずに切った数
 	Inbound      int    // 今の受け付けた接続
 	Pending      int    // そのうち未認証のもの
 	Outbound     int    // 今のつなぎに行った接続（つなぎかけを含む）
@@ -195,6 +209,12 @@ type Bind struct {
 	sendIdle     atomic.Uint64
 	disconnected atomic.Uint64
 	rateLimited  atomic.Uint64
+	doorRequests atomic.Uint64
+	doorAccepted atomic.Uint64
+	doorRefused  atomic.Uint64
+	doorLimited  atomic.Uint64
+
+	door atomic.Pointer[DoorFunc] // 扉の関数（nil なら扉は閉じている）。SetDoor で替える
 }
 
 var _ conn.Bind = (*Bind)(nil)
@@ -238,6 +258,15 @@ func New(opts Options) *Bind {
 	if opts.ListenPort > 65535 {
 		opts.ListenPort = 0
 	}
+	if opts.doorTimeout <= 0 {
+		opts.doorTimeout = doorHandlerTimeout
+	}
+	if opts.doorGlobalRate <= 0 {
+		opts.doorGlobalRate = doorGlobalRate
+	}
+	if opts.doorGlobalBurst <= 0 {
+		opts.doorGlobalBurst = doorGlobalBurst
+	}
 	log := opts.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -266,6 +295,9 @@ func (b *Bind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 		connRate: make(map[netip.Addr]*rateLimiter),
 		outbound: make(map[string]*tcpConn),
 		dialFail: make(map[string]time.Time),
+		doorRate: make(map[netip.Addr]*rateLimiter),
+		doorAll:  &rateLimiter{rate: b.opts.doorGlobalRate, burst: float64(b.opts.doorGlobalBurst), tokens: float64(b.opts.doorGlobalBurst)},
+		doorSem:  make(chan struct{}, maxDoorConcurrent),
 	}
 	if b.opts.ListenPort != 0 {
 		port := b.opts.ListenPort
@@ -345,7 +377,8 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	var c *tcpConn
 	if e.c != nil {
 		c = e.c
-		if c.s != s || c.isClosed() {
+		if c.s != s || c.isClosed() || c.door.Load() {
+			// 扉の接続には device から書かせない（扉の答えだけを書いて閉じる。Endpoint は外に出ないので起きないが確かめる）
 			return net.ErrClosed
 		}
 	} else {
@@ -438,6 +471,10 @@ func (b *Bind) Counters() Counters {
 		SendIdle:     b.sendIdle.Load(),
 		Disconnected: b.disconnected.Load(),
 		RateLimited:  b.rateLimited.Load(),
+		DoorRequests: b.doorRequests.Load(),
+		DoorAccepted: b.doorAccepted.Load(),
+		DoorRefused:  b.doorRefused.Load(),
+		DoorLimited:  b.doorLimited.Load(),
 	}
 	b.mu.Lock()
 	s := b.sess
@@ -543,6 +580,10 @@ type session struct {
 	connRate map[netip.Addr]*rateLimiter // 送信元ごとの新しい接続の回数（Options.ConnRate）
 	outbound map[string]*tcpConn
 	dialFail map[string]time.Time
+	doorRate map[netip.Addr]*rateLimiter // 送信元ごとの扉の回数
+	doorAll  *rateLimiter                // 全体の扉の回数
+
+	doorSem chan struct{} // 同時に処理する扉の依頼（maxDoorConcurrent まで）。s.mu の外
 }
 
 // receive は device の受信の流れが呼ぶ。1 件来るまで待ち、続けて来ているぶんもまとめて返す。
@@ -816,23 +857,31 @@ func (s *session) dropInboundLocked(c *tcpConn) {
 // 覚える送信元が maxConnRateEntries を超えるなら、満タンに戻った（しばらく来ていない）ものから忘れる。
 func (s *session) allowConnLocked(key netip.Addr, now time.Time) bool {
 	opts := &s.b.opts
-	l := s.connRate[key]
+	return allowFrom(s.connRate, maxConnRateEntries, key, now, func() *rateLimiter {
+		return newRateLimiter(opts.ConnRate, opts.ConnBurst)
+	})
+}
+
+// allowFrom は送信元 key のトークンバケット（なければ mk で作る）から 1 件ぶん使えるか。
+// 覚える送信元が limit を超えるなら、満タンに戻った（しばらく来ていない）ものから忘れ、それでも多ければ適当に忘れる。
+func allowFrom(m map[netip.Addr]*rateLimiter, limit int, key netip.Addr, now time.Time, mk func() *rateLimiter) bool {
+	l := m[key]
 	if l == nil {
-		if len(s.connRate) >= maxConnRateEntries {
-			for k, v := range s.connRate {
+		if len(m) >= limit {
+			for k, v := range m {
 				if v.tokens+now.Sub(v.last).Seconds()*v.rate >= v.burst {
-					delete(s.connRate, k)
+					delete(m, k)
 				}
 			}
-			for k := range s.connRate {
-				if len(s.connRate) < maxConnRateEntries {
+			for k := range m {
+				if len(m) < limit {
 					break
 				}
-				delete(s.connRate, k)
+				delete(m, k)
 			}
 		}
-		l = newRateLimiter(opts.ConnRate, opts.ConnBurst)
-		s.connRate[key] = l
+		l = mk()
+		m[key] = l
 	}
 	return l.allow(now)
 }
@@ -941,6 +990,10 @@ type tcpConn struct {
 	lastSend atomic.Int64
 	done     chan struct{}
 	once     sync.Once
+	// door は扉の接続の印（最初のフレームが扉の依頼だった。Send はこの接続へ書かない）
+	door atomic.Bool
+	// final は扉の答え（2 バイトの長さ＋本体）。writeLoop がこれを書いたら閉じる。受け付けた接続だけ（つなぎに行く側は nil）
+	final chan []byte
 
 	mu        sync.Mutex
 	nc        net.Conn // つなぎに行く側はつながるまで nil
@@ -955,6 +1008,9 @@ func newConn(s *session, inbound bool, key string) *tcpConn {
 		sendq:   make(chan []byte, sendQueueLen),
 		authCh:  make(chan struct{}),
 		done:    make(chan struct{}),
+	}
+	if inbound {
+		c.final = make(chan []byte, 1)
 	}
 	c.lastSend.Store(time.Now().UnixNano())
 	return c
@@ -1028,6 +1084,16 @@ func (c *tcpConn) writeLoop(nc net.Conn) {
 		case <-c.done:
 			return
 		case first = <-c.sendq:
+		case f := <-c.final:
+			// 扉の答え：これだけを書き、書き終えたら送る側を閉じ（FIN は答えのあとに出る）、接続を閉じる。
+			// 扉の接続へは Send が書かないので、送信の待ち行列は空のまま。書くのはこのゴルーチンだけ
+			_ = nc.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if _, err := nc.Write(f); err == nil {
+				if tc, ok := nc.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			}
+			return
 		}
 		batch = append(batch[:0], first)
 		total := int64(len(first))
@@ -1058,6 +1124,7 @@ func (c *tcpConn) readLoop(nc net.Conn) {
 	payloadTimeout := min(opts.IdleTimeout, frameTimeout)
 	var hdr [headerSize]byte
 	var preFrames, preBytes int
+	first := c.inbound // 扉の依頼を受けるのは、受け付けた接続の最初のフレームだけ
 	lim := newRateLimiter(opts.FrameRate, opts.FrameBurst)
 	for {
 		// 未認証のまま上限まで渡したら、認証するか切られるまで読まない
@@ -1104,11 +1171,19 @@ func (c *tcpConn) readLoop(nc net.Conn) {
 			return
 		}
 		if !validMessage((*buf)[:n]) {
+			if first {
+				if fn, card, ok := c.s.b.doorFor((*buf)[:n]); ok {
+					putBuf(buf)
+					c.serveDoor(fn, card)
+					return
+				}
+			}
 			putBuf(buf)
 			c.s.b.badFrames.Add(1)
 			c.s.b.log.Debug("tcp connection closed (not a wireguard message)", "remote", c.name())
 			return
 		}
+		first = false
 		if !c.authed.Load() {
 			preFrames++
 			preBytes += n
@@ -1138,18 +1213,7 @@ func (c *tcpConn) runOutbound() {
 	s := c.s
 	defer s.wg.Done()
 	ctx, cancel := context.WithTimeout(s.ctx, s.b.opts.DialTimeout)
-	allowLoopback := s.b.opts.AllowLoopback
-	d := net.Dialer{
-		// 名前を解決したあとの、実際につなぐアドレスで確かめる（解決し直しで行き先を替えられないように）。
-		// 複数のアドレスがあれば、断ったものを飛ばして次を試す
-		ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {
-			ap, err := netip.ParseAddrPort(address)
-			if err != nil {
-				return ErrDestinationNotAllowed
-			}
-			return CheckDestination(ap.Addr(), allowLoopback)
-		},
-	}
+	d := net.Dialer{ControlContext: destinationControl(s.b.opts.AllowLoopback)}
 	nc, err := d.DialContext(ctx, "tcp", c.key)
 	cancel()
 	if err != nil {
@@ -1188,6 +1252,18 @@ func (c *tcpConn) runOutbound() {
 	c.writeLoop(nc)
 }
 
+// destinationControl は net.Dialer.ControlContext に置く宛先の確かめ。名前を解決したあとの、実際につなぐアドレスで
+// 確かめる（解決し直しで行き先を替えられないように）。複数のアドレスがあれば、断ったものを飛ばして次を試す。
+func destinationControl(allowLoopback bool) func(context.Context, string, string, syscall.RawConn) error {
+	return func(_ context.Context, _, address string, _ syscall.RawConn) error {
+		ap, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return ErrDestinationNotAllowed
+		}
+		return CheckDestination(ap.Addr(), allowLoopback)
+	}
+}
+
 // ---- フレームの数の上限（トークンバケット） ----
 
 type rateLimiter struct {
@@ -1212,6 +1288,11 @@ func (l *rateLimiter) allow(now time.Time) bool {
 	}
 	l.tokens--
 	return true
+}
+
+// refund は allow で使った 1 件ぶんを返す（burst を超えない）。
+func (l *rateLimiter) refund() {
+	l.tokens = min(l.burst, l.tokens+1)
 }
 
 // take は 1 件ぶん使う。足りなければ、足りるまでの待ち時間を返す（そのぶんは先に使ったことにする）。

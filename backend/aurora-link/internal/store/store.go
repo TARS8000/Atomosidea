@@ -36,7 +36,11 @@ const (
 	MinQuarantineThresh = 10.0 // Settings.QuarantineThreshold の範囲
 	MaxQuarantineThresh = 10000.0
 	DefaultNodeName     = "Atomosidea"
+	MaxBlocked          = 256 // State.PublicBlocked の件数（超えたら古いものから落とす）
 )
+
+// OriginPublic は自動公開モードで自動で足した相手（Peer.Origin。空は招待で足した相手。Docs/AuroraLink.md 4.14）。
+const OriginPublic = "public"
 
 // アラート方針（他の鯖から「このノードを隔離した」と知らされたとき）。
 const (
@@ -57,6 +61,8 @@ type Settings struct {
 	// 保存する中身が前の版と同じ（前の版の edge に戻せる。ON にしたまま戻すと知らない項目で起動しない）
 	AppsViewEnabled  bool `json:"apps_view_enabled,omitempty"`  // この鯖の利用者が、ほかの鯖のアプリを見る（全体）
 	AppsShareEnabled bool `json:"apps_share_enabled,omitempty"` // この鯖のアプリを相手に見せる（全体）
+	// PublicMode は自動公開モード（4.14）。既定は OFF。omitempty なので OFF のあいだは前の版と同じ中身
+	PublicMode bool `json:"public_mode,omitempty"`
 }
 
 // Peer は登録した相手。
@@ -85,7 +91,14 @@ type Peer struct {
 	// VerifiedAt は、この相手と鍵のピン留めの mTLS が初めて通った時刻（0 ならまだ一度も通っていない）
 	VerifiedAt int64 `json:"verified_at,omitempty"`
 	AddedAt    int64 `json:"added_at"`
+	// Origin は相手を足した方法（空＝招待、OriginPublic＝自動公開モードで自動で足した。4.14）
+	Origin string `json:"origin,omitempty"`
+	// IntroducedBy はこの相手のカードを教えてくれた相手のノード ID（紹介で足したとき。扉・アドレスで繋いだときは空）
+	IntroducedBy string `json:"introduced_by,omitempty"`
 }
+
+// IsPublic は自動公開モードで自動で足した相手（自動の相手）か。
+func (p *Peer) IsPublic() bool { return p.Origin == OriginPublic }
 
 // Active は WireGuard に載せてよい相手か（有効・未隔離）。自分の孤立・全体停止は呼び出し側が別に見る。
 func (p *Peer) Active() bool { return p.Enabled && !p.Quarantined }
@@ -126,12 +139,59 @@ type Isolation struct {
 	ReleaseCodeHash string `json:"release_code_hash,omitempty"` // 解除コードの SHA-256（16 進）
 }
 
+// BlockedNode は自動公開モードのブロックの一覧の 1 件（扉でも紹介でも足さない鯖。4.14.6）。
+type BlockedNode struct {
+	NodeID string `json:"node_id"`
+	Reason string `json:"reason,omitempty"`
+	At     int64  `json:"at"`
+}
+
 // State は state.json の中身。
 type State struct {
 	Version   int       `json:"v"` // 1
 	Settings  Settings  `json:"settings"`
 	Peers     []Peer    `json:"peers"`
 	Isolation Isolation `json:"isolation"`
+	// PublicBlocked は自動公開モードのブロックの一覧（足した順。MaxBlocked 件まで。空のあいだは保存しない）
+	PublicBlocked []BlockedNode `json:"public_blocked,omitempty"`
+}
+
+// Block は nodeID をブロックの一覧に入れる（理由は CleanReason で整える）。すでにあれば理由と時刻を
+// 新しくして末尾に移す。MaxBlocked を超えたら古いもの（先頭）から落とす。
+func (st *State) Block(nodeID, reason string, at int64) {
+	if at < 0 {
+		at = 0
+	}
+	b := BlockedNode{NodeID: nodeID, Reason: CleanReason(reason), At: at}
+	st.Unblock(nodeID)
+	st.PublicBlocked = append(st.PublicBlocked, b)
+	if n := len(st.PublicBlocked) - MaxBlocked; n > 0 {
+		st.PublicBlocked = append(st.PublicBlocked[:0:0], st.PublicBlocked[n:]...)
+	}
+}
+
+// Unblock は nodeID をブロックの一覧から外す。無ければ false。
+func (st *State) Unblock(nodeID string) bool {
+	for i := range st.PublicBlocked {
+		if st.PublicBlocked[i].NodeID == nodeID {
+			st.PublicBlocked = append(st.PublicBlocked[:i:i], st.PublicBlocked[i+1:]...)
+			if len(st.PublicBlocked) == 0 {
+				st.PublicBlocked = nil
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// IsBlocked は nodeID がブロックの一覧にあるか。
+func (st *State) IsBlocked(nodeID string) bool {
+	for i := range st.PublicBlocked {
+		if st.PublicBlocked[i].NodeID == nodeID {
+			return true
+		}
+	}
+	return false
 }
 
 // FindPeer は nodeID の相手へのポインタ（State の中を直接指す）を返す。Update の fn の中で使う。
@@ -360,6 +420,9 @@ func (st State) Clone() State {
 			out.Peers[i] = st.Peers[i].Clone()
 		}
 	}
+	if st.PublicBlocked != nil {
+		out.PublicBlocked = append(make([]BlockedNode, 0, len(st.PublicBlocked)), st.PublicBlocked...)
+	}
 	return out
 }
 
@@ -407,7 +470,35 @@ func (st *State) Validate() error {
 		}
 		tunnelIPs[ip] = true
 	}
+	if err := validateBlocked(st.PublicBlocked); err != nil {
+		return err
+	}
 	return st.Isolation.Validate()
+}
+
+// validateBlocked はブロックの一覧を確かめる（件数・ノード ID の形と重複・理由・時刻）。
+func validateBlocked(bs []BlockedNode) error {
+	if len(bs) > MaxBlocked {
+		return fmt.Errorf("store: too many public_blocked (max %d)", MaxBlocked)
+	}
+	seen := make(map[string]bool, len(bs))
+	for i := range bs {
+		b := &bs[i]
+		if !protocol.NodeIDRe.MatchString(b.NodeID) {
+			return fmt.Errorf("store: public_blocked %d: bad node id", i)
+		}
+		if seen[b.NodeID] {
+			return fmt.Errorf("store: public_blocked %d: duplicate node id %s", i, b.NodeID)
+		}
+		seen[b.NodeID] = true
+		if b.Reason != CleanReason(b.Reason) {
+			return fmt.Errorf("store: public_blocked %s: bad reason", b.NodeID)
+		}
+		if b.At < 0 {
+			return fmt.Errorf("store: public_blocked %s: negative time", b.NodeID)
+		}
+	}
+	return nil
 }
 
 // Validate は設定の範囲を確かめる。
@@ -476,6 +567,12 @@ func (p *Peer) validate() ([32]byte, error) {
 	}
 	if p.QuarantinedAt < 0 || p.AddedAt < 0 || p.ReleasedAt < 0 || p.VerifiedAt < 0 {
 		return zero, fmt.Errorf("%s: negative time", p.NodeID)
+	}
+	if p.Origin != "" && p.Origin != OriginPublic {
+		return zero, fmt.Errorf("%s: bad origin", p.NodeID)
+	}
+	if p.IntroducedBy != "" && (!protocol.NodeIDRe.MatchString(p.IntroducedBy) || p.IntroducedBy == p.NodeID) {
+		return zero, fmt.Errorf("%s: bad introduced_by", p.NodeID)
 	}
 	return wg, nil
 }

@@ -29,15 +29,18 @@ func fixed(path string) adminTarget {
 	return func(*http.Request) (string, url.Values, bool) { return path, nil, true }
 }
 
-func peerTarget(suffix string) adminTarget {
+// nodeTarget は prefix ＋ {node} ＋ suffix に送る（{node} の形が違えば 404）。
+func nodeTarget(prefix, suffix string) adminTarget {
 	return func(r *http.Request) (string, url.Values, bool) {
 		node, ok := pathNode(r)
 		if !ok {
 			return "", nil, false
 		}
-		return "/internal/v1/peers/" + node + suffix, nil, true
+		return prefix + node + suffix, nil, true
 	}
 }
+
+func peerTarget(suffix string) adminTarget { return nodeTarget("/internal/v1/peers/", suffix) }
 
 func eventsTarget(r *http.Request) (string, url.Values, bool) {
 	limit := defaultEventsLimit
@@ -62,6 +65,8 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/aurora/admin/settings", s.adminProxy(http.MethodPut, fixed("/internal/v1/settings"), true))
 	mux.HandleFunc("POST /api/aurora/admin/isolate", s.adminProxy(http.MethodPost, fixed("/internal/v1/isolate"), true))
 	mux.HandleFunc("POST /api/aurora/admin/release-isolation", s.adminProxy(http.MethodPost, fixed("/internal/v1/release-isolation"), true))
+	mux.HandleFunc("POST /api/aurora/admin/public/join", s.adminProxy(http.MethodPost, fixed("/internal/v1/public/join"), true))
+	mux.HandleFunc("DELETE /api/aurora/admin/public/blocked/{node}", s.adminProxy(http.MethodDelete, nodeTarget("/internal/v1/public/blocked/", ""), false))
 }
 
 // authError は管理者の確認に失敗したときの応答。
@@ -194,6 +199,15 @@ func (s *Server) adminProxy(method string, target adminTarget, withBody bool) ht
 		defer resp.Body.Close()
 		code := resp.StatusCode
 		// 401 は core と edge の鍵の食い違い（利用者のせいではない）なので 502 にする
+		if code == http.StatusBadGateway || code == http.StatusServiceUnavailable {
+			// edge が自分で決めた理由（アドレスで繋ぐの「応答なし」・孤立中など）だけは、画面が言い分けられるように渡す
+			if msg, ok := knownEdge5xx(resp.Body); ok {
+				writeError(w, code, msg)
+				return
+			}
+			writeError(w, http.StatusBadGateway, "edge_error")
+			return
+		}
 		if code < 200 || code >= 500 || (code >= 300 && code < 400) || code == http.StatusUnauthorized {
 			drain(resp.Body)
 			writeError(w, http.StatusBadGateway, "edge_error")
@@ -223,4 +237,29 @@ func (s *Server) adminProxy(method string, target adminTarget, withBody bool) ht
 		}
 		writeRawJSON(w, code, data)
 	}
+}
+
+// edgeKnown5xx は edge の 502・503 の理由のうち、そのまま利用者（管理者）に返してよいもの（Docs/AuroraLink.md 4.8・4.14.4）。
+// edge の本文はこの一覧と同じ文字列のときだけ渡す（ほかは今までどおり edge_error）。
+var edgeKnown5xx = map[string]bool{
+	"no answer (the peer may not be in public mode)": true,
+	"invalid card": true,
+	"isolated":     true,
+	"disabled":     true,
+}
+
+// knownEdge5xx は edge の 502・503 の本文を 4 KiB まで読み、edgeKnown5xx の理由ならそれを返す。
+func knownEdge5xx(body io.Reader) (string, bool) {
+	data, err := siteclient.ReadCapped(body, 4<<10)
+	drain(body)
+	if err != nil {
+		return "", false
+	}
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(data, &e) != nil || !edgeKnown5xx[e.Error] {
+		return "", false
+	}
+	return e.Error, true
 }

@@ -40,6 +40,8 @@ func (n *Node) handleSignal(peer store.Peer, sig protocol.Signal) {
 	r.remoteVersion = sig.Version
 	// 心拍ごとに置き換える（apps の無い心拍・孤立の知らせは「見せていない」）
 	r.remoteApps = sig.Type == protocol.SignalHeartbeat && sig.Apps
+	// 自動公開モードか（4.14.5。public の無い心拍・孤立の知らせは「公開でない」）
+	r.remotePublic = sig.Type == protocol.SignalHeartbeat && sig.Public
 	n.mu.Unlock()
 
 	switch sig.Type {
@@ -113,7 +115,7 @@ func (n *Node) processReports(by string, reports []protocol.Report) {
 	if policy != store.AlertWarn && policy != store.AlertAuto {
 		return
 	}
-	if rp, ok := findPeer(snap, by); !ok || !n.peerActive(rp) {
+	if rp, ok := findPeer(snap, by); !ok || !n.peerActive(snap, rp) {
 		return
 	}
 	current := map[string]bool{}
@@ -173,11 +175,13 @@ func (n *Node) processReports(by string, reports []protocol.Report) {
 	}
 }
 
-// activeReporters は target を知らせてきた鯖のうち、今つないでいる（登録済み・有効・未隔離の）ものの数。
+// activeReporters は target を知らせてきた鯖のうち、今つないでいる（登録済み・有効・未隔離の）招待の相手の数。
+// 自動の相手（4.14.8）の知らせは記録（peer_report）するが票に数えない：鍵はだれでも作れるので、知らない鯖を
+// いくつも作って扉からつなぎ、正しい相手を隔離させられないように。「残す」で招待の相手にしたら数える。
 func (n *Node) activeReporters(snap store.State, target string) int {
 	c := 0
 	for by := range n.mon.Reports(target) {
-		if p, ok := findPeer(snap, by); ok && n.peerActive(p) {
+		if p, ok := findPeer(snap, by); ok && !p.IsPublic() && n.peerActive(snap, p) {
 			c++
 		}
 	}
@@ -280,6 +284,7 @@ func (n *Node) sendFarewell(ctx context.Context, p store.Peer, reason string, at
 		Version: peerVersion(n.cfg.Version),
 		Time:    n.now().Unix(),
 		Reports: []protocol.Report{{NodeID: protocol.ReportTag(p.NodeID, n.id.NodeID), Reason: reason, At: at}},
+		Public:  snap.Settings.PublicMode,
 	})
 	if err != nil {
 		return

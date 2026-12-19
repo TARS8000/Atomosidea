@@ -26,6 +26,27 @@ type Status struct {
 	Peers         []PeerStatus    `json:"peers"`
 	// TCP は TCP の待ち受けの守りが働いた回数と今の接続数（トンネルが数えられないときは無い）
 	TCP *TCPStatus `json:"tcp,omitempty"`
+	// Public は自動公開モード（4.14.9）
+	Public PublicStatus `json:"public"`
+}
+
+// PublicStatus は自動公開モードの状態。Enabled は公開モードが ON で扉が開いている（全体が有効・孤立していない）。
+// Peers は枠に数える自動の相手（隔離中も数える）の数。
+type PublicStatus struct {
+	Enabled      bool            `json:"enabled"`
+	Peers        int             `json:"peers"`
+	MaxPeers     int             `json:"max_peers"`
+	Seeds        []string        `json:"seeds"`
+	Blocked      []BlockedStatus `json:"blocked"`
+	LastExchange int64           `json:"last_exchange"`
+}
+
+// BlockedStatus はブロックの一覧の 1 件（4.14.6）。
+type BlockedStatus struct {
+	NodeID        string `json:"node_id"`
+	NodeIDDisplay string `json:"node_id_display"`
+	Reason        string `json:"reason"`
+	At            int64  `json:"at"`
 }
 
 // TCPStatus は tcpbind.Counters（管理者が攻撃を見るため。相手には出さない）。
@@ -43,6 +64,11 @@ type TCPStatus struct {
 	SendIdle     uint64 `json:"send_idle"`
 	Disconnected uint64 `json:"disconnected"`
 	RateLimited  uint64 `json:"rate_limited"`
+	// 扉（自動公開モード。4.14.2）
+	DoorRequests uint64 `json:"door_requests"`
+	DoorAccepted uint64 `json:"door_accepted"`
+	DoorRefused  uint64 `json:"door_refused"`
+	DoorLimited  uint64 `json:"door_limited"`
 	Inbound      int    `json:"inbound"`
 	Pending      int    `json:"pending"`
 	Outbound     int    `json:"outbound"`
@@ -58,6 +84,7 @@ func tcpStatus(c tcpbind.Counters) *TCPStatus {
 		Accepted: c.Accepted, Rejected: c.Rejected, AuthTimeouts: c.AuthTimeouts, IdleTimeouts: c.IdleTimeouts,
 		BadFrames: c.BadFrames, DialFailures: c.DialFailures, DialRefused: c.DialRefused, Evicted: c.Evicted,
 		PreAuthHeld: c.PreAuthHeld, Throttled: c.Throttled, SendIdle: c.SendIdle, Disconnected: c.Disconnected, RateLimited: c.RateLimited,
+		DoorRequests: c.DoorRequests, DoorAccepted: c.DoorAccepted, DoorRefused: c.DoorRefused, DoorLimited: c.DoorLimited,
 		Inbound: c.Inbound, Pending: c.Pending, Outbound: c.Outbound,
 	}
 }
@@ -94,15 +121,18 @@ type SettingsStatus struct {
 
 // PeerStatus は相手 1 件の状態。
 type PeerStatus struct {
-	NodeID         string   `json:"node_id"`
-	NodeIDDisplay  string   `json:"node_id_display"`
-	Name           string   `json:"name"`
-	Endpoints      []string `json:"endpoints"`
-	Enabled        bool     `json:"enabled"`
-	AllowView      bool     `json:"allow_view"`
-	AllowShare     bool     `json:"allow_share"`
-	AllowAppsView  bool     `json:"allow_apps_view"`
-	AllowAppsShare bool     `json:"allow_apps_share"`
+	NodeID        string   `json:"node_id"`
+	NodeIDDisplay string   `json:"node_id_display"`
+	Name          string   `json:"name"`
+	Endpoints     []string `json:"endpoints"`
+	Enabled       bool     `json:"enabled"`
+	// Active は今やりとりしてよい相手か（有効・未隔離。自動の相手は公開モードが ON のときだけ。edge の peerActive）。
+	// core はこれが偽の相手を利用者に見せない（無い＝前の版の edge なら見ない）
+	Active         bool `json:"active"`
+	AllowView      bool `json:"allow_view"`
+	AllowShare     bool `json:"allow_share"`
+	AllowAppsView  bool `json:"allow_apps_view"`
+	AllowAppsShare bool `json:"allow_apps_share"`
 	// RemoteApps は相手が最後の心拍・hello で「この鯖にアプリを見せている」と知らせてきたか（メモリだけ）
 	RemoteApps       bool         `json:"remote_apps"`
 	Quarantined      bool         `json:"quarantined"`
@@ -121,6 +151,11 @@ type PeerStatus struct {
 	AddedAt          int64        `json:"added_at"`
 	// VerifiedAt は鍵のピン留めの mTLS が初めて通った時刻（0 ならまだ一度もつながっていない）
 	VerifiedAt int64 `json:"verified_at"`
+	// 自動公開モード（4.14.9）：Origin は "invite"（招待で足した）か "public"（自動で足した）、
+	// IntroducedBy は紹介で足したときに教えてくれた相手のノード ID、RemotePublic は相手が公開モードと知らせてきたか（メモリだけ）
+	Origin       string `json:"origin"`
+	IntroducedBy string `json:"introduced_by"`
+	RemotePublic bool   `json:"remote_public"`
 }
 
 // PeerReport はほかの鯖からの「この相手を隔離した」という知らせ。
@@ -165,6 +200,19 @@ func (n *Node) status() Status {
 		},
 		ReportedUs: []ReportedUs{},
 		Peers:      []PeerStatus{},
+		Public: PublicStatus{
+			Enabled:      n.doorOpen.Load() && n.publicOpen(snap),
+			MaxPeers:     MaxPublicPeers,
+			Seeds:        append([]string{}, n.cfg.PublicSeeds...),
+			Blocked:      []BlockedStatus{},
+			LastExchange: n.lastExchange.Load(),
+		},
+	}
+	st.Public.Peers = countPublic(&snap)
+	for _, b := range snap.PublicBlocked {
+		st.Public.Blocked = append(st.Public.Blocked, BlockedStatus{
+			NodeID: b.NodeID, NodeIDDisplay: identity.FormatNodeID(b.NodeID), Reason: b.Reason, At: b.At,
+		})
 	}
 	n.mu.Lock()
 	for by, r := range n.reportedUs {
@@ -173,7 +221,7 @@ func (n *Node) status() Status {
 	n.mu.Unlock()
 	sort.Slice(st.ReportedUs, func(i, j int) bool { return st.ReportedUs[i].At > st.ReportedUs[j].At })
 	for _, p := range snap.Peers {
-		st.Peers = append(st.Peers, n.peerStatus(p, stats, now))
+		st.Peers = append(st.Peers, n.peerStatus(snap, p, stats, now))
 	}
 	if tc, ok := n.tun.(tcpCounters); ok {
 		st.TCP = tcpStatus(tc.TCPCounters())
@@ -182,13 +230,14 @@ func (n *Node) status() Status {
 }
 
 // peerStatus は相手 1 件の状態をまとめる。
-func (n *Node) peerStatus(p store.Peer, stats map[[32]byte]tunnel.PeerStats, now time.Time) PeerStatus {
+func (n *Node) peerStatus(snap store.State, p store.Peer, stats map[[32]byte]tunnel.PeerStats, now time.Time) PeerStatus {
 	ps := PeerStatus{
 		NodeID:           p.NodeID,
 		NodeIDDisplay:    identity.FormatNodeID(p.NodeID),
 		Name:             p.Name,
 		Endpoints:        append([]string{}, p.Endpoints...),
 		Enabled:          p.Enabled,
+		Active:           n.peerActive(snap, p),
 		AllowView:        p.AllowView,
 		AllowShare:       p.AllowShare,
 		AllowAppsView:    p.AllowAppsView,
@@ -200,6 +249,11 @@ func (n *Node) peerStatus(p store.Peer, stats map[[32]byte]tunnel.PeerStats, now
 		Score:            finite(n.mon.Score(p.NodeID)),
 		Reports:          []PeerReport{},
 		AddedAt:          p.AddedAt,
+		Origin:           originInvite,
+		IntroducedBy:     p.IntroducedBy,
+	}
+	if p.IsPublic() {
+		ps.Origin = store.OriginPublic
 	}
 	n.mu.Lock()
 	if reason, ok := n.memQuar[p.NodeID]; ok && !p.Quarantined {
@@ -215,6 +269,7 @@ func (n *Node) peerStatus(p store.Peer, stats map[[32]byte]tunnel.PeerStats, now
 		ps.RemoteStatus = r.remoteStatus
 		ps.RemoteVersion = r.remoteVersion
 		ps.RemoteApps = r.remoteApps
+		ps.RemotePublic = r.remotePublic
 	}
 	n.mu.Unlock()
 	ps.LastHeartbeat = unixOrZero(hb)
@@ -224,13 +279,11 @@ func (n *Node) peerStatus(p store.Peer, stats map[[32]byte]tunnel.PeerStats, now
 			ps.LastHandshake = unixOrZero(s.LastHandshake)
 			ps.RxBytes = s.RxBytes
 			ps.TxBytes = s.TxBytes
-			// 心拍の間隔を長くしている（AURORA_HEARTBEAT）ときは、その 3 倍までをオンラインとみなす
-			hbWindow := max(onlineHeartbeat, 3*n.cfg.HeartbeatInterval)
-			ps.Online = !ps.Quarantined && p.Enabled &&
-				!s.LastHandshake.IsZero() && now.Sub(s.LastHandshake) <= onlineHandshake &&
-				!hb.IsZero() && now.Sub(hb) <= hbWindow
 		}
 	}
+	// 心拍の間隔を長くしている（AURORA_HEARTBEAT）ときは、その 3 倍までをオンラインとみなす。
+	// 公開モードを OFF にした自動の相手はオンラインでない（peerActive）
+	ps.Online = n.peerOnline(snap, p, stats, now)
 	for by, reason := range n.mon.Reports(p.NodeID) {
 		ps.Reports = append(ps.Reports, PeerReport{By: by, Reason: reason})
 	}

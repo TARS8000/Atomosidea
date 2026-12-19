@@ -159,6 +159,16 @@ func (n *Node) routeInternal(w http.ResponseWriter, r *http.Request, rest string
 			n.handleReleaseIsolation(w, r)
 			return
 		}
+	case rest == "public/join":
+		if want = http.MethodPost; m == want {
+			n.handlePublicJoin(w, r)
+			return
+		}
+	case strings.HasPrefix(rest, "public/blocked/") && !strings.Contains(rest[len("public/blocked/"):], "/"):
+		if want = http.MethodDelete; m == want {
+			n.handleUnblock(w, rest[len("public/blocked/"):])
+			return
+		}
 	case strings.HasPrefix(rest, "peers/"):
 		parts := strings.Split(rest[len("peers/"):], "/")
 		switch {
@@ -322,10 +332,12 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 	p.AllowAppsShare = req.AllowAppsShare != nil && *req.AllowAppsShare
 	p.AddedAt = now.Unix()
 	newIP, _, _ := n.tunnelIPOf(p.WGPub)
+	// 相手の合計が埋まっていれば自動の相手を 1 つ追い出す（4.14.3 の 4・4.14.9）ための材料
+	snap := n.st.Snapshot()
+	mq, seen := n.memQuarSet(), n.lastSeenMap(snap)
+	var removed []removedPeer
 	err = n.st.Update(func(s *store.State) error {
-		if len(s.Peers) >= MaxPeers {
-			return addPeerError("too many peers")
-		}
+		removed = removed[:0]
 		for _, q := range s.Peers {
 			if q.NodeID == p.NodeID || q.EdPub == p.EdPub {
 				return addPeerError("peer already registered")
@@ -335,6 +347,17 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 				return collisionError(q)
 			}
 		}
+		if len(s.Peers) >= MaxPeers {
+			// 招待の相手は自動の相手より先：隔離中（ブロックする）→ 一度もつながっていない → 最後にオンラインだった
+			// 時刻の古い順に 1 つ追い出す。自動の相手がいなければ断る
+			e, ok := pickEvictee(s, mq, now, 0, seen)
+			if !ok {
+				return addPeerError("too many peers")
+			}
+			removed = append(removed, evictLocked(s, e, max(now.Unix(), 0)))
+		}
+		// 自動公開モードのブロックの一覧にあっても、招待で足すのは管理者の判断（一覧から外す。4.14.6）
+		s.Unblock(p.NodeID)
 		s.Peers = append(s.Peers, p)
 		return nil
 	})
@@ -348,6 +371,7 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid peer")
 		return
 	}
+	n.afterRemoved(removed, now)
 	n.mon.Log(p.NodeID, monitor.KindInfo, "peer added: "+p.Name)
 	n.log.Info("peer added", "peer", p.NodeID, "name", p.Name, "endpoints", p.Endpoints)
 	n.applyAfterAdmin()
@@ -510,6 +534,8 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		// ゲーム・静的サイト（4.13.1）
 		AllowAppsView  *bool `json:"allow_apps_view"`
 		AllowAppsShare *bool `json:"allow_apps_share"`
+		// Origin は "invite" だけ（自動の相手を「残す」＝招待の相手にする。4.14.8。招待の相手を自動にはできない）
+		Origin *string `json:"origin"`
 	}
 	if err := decodeBody(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -523,6 +549,11 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 			return
 		}
 	}
+	if req.Origin != nil && *req.Origin != originInvite {
+		writeError(w, http.StatusBadRequest, "origin can only be set to invite")
+		return
+	}
+	kept := false
 	err := n.st.Update(func(s *store.State) error {
 		for i := range s.Peers {
 			if s.Peers[i].NodeID != nodeID {
@@ -546,6 +577,12 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 			if req.AllowAppsShare != nil {
 				s.Peers[i].AllowAppsShare = *req.AllowAppsShare
 			}
+			if req.Origin != nil && s.Peers[i].IsPublic() {
+				// 紹介元も消す（招待の相手は前の版の state.json と同じ形になり、前の版の edge に戻せる）
+				s.Peers[i].Origin = ""
+				s.Peers[i].IntroducedBy = ""
+				kept = true
+			}
 			return nil
 		}
 		return errNotFound
@@ -564,6 +601,10 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		// 無効にした相手の「見せている」は忘れる（つなぎ直したら次の心拍・hello で知る）
 		n.setRemoteApps(nodeID, false)
 	}
+	if kept {
+		n.mon.Log(nodeID, monitor.KindInfo, "public peer kept (now an invite peer)")
+		n.log.Info("public peer kept", "peer", nodeID)
+	}
 	n.applyAfterAdmin()
 	n.writePeerStatus(w, nodeID)
 }
@@ -573,10 +614,16 @@ func (n *Node) handleDeletePeer(w http.ResponseWriter, nodeID string) {
 		writeError(w, http.StatusBadRequest, "bad node id")
 		return
 	}
+	at := max(n.now().Unix(), 0)
 	err := n.st.Update(func(s *store.State) error {
 		for i := range s.Peers {
 			if s.Peers[i].NodeID == nodeID {
+				public := s.Peers[i].IsPublic()
 				s.Peers = append(s.Peers[:i], s.Peers[i+1:]...)
+				if public {
+					// 管理者が消した自動の相手は、扉でも紹介でも足し直さない（4.14.6）
+					s.Block(nodeID, reasonAdminDeleted, at)
+				}
 				return nil
 			}
 		}
@@ -625,6 +672,8 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 		AlertPolicy         *string  `json:"alert_policy"`
 		AlertThreshold      *int     `json:"alert_threshold"`
 		QuarantineThreshold *float64 `json:"quarantine_threshold"`
+		// PublicMode は自動公開モード（4.14）
+		PublicMode *bool `json:"public_mode"`
 	}
 	if err := decodeBody(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -678,6 +727,9 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.QuarantineThreshold != nil {
 			s.Settings.QuarantineThreshold = *req.QuarantineThreshold
+		}
+		if req.PublicMode != nil {
+			s.Settings.PublicMode = *req.PublicMode
 		}
 		return nil
 	})
@@ -742,11 +794,11 @@ func (n *Node) writePeerStatus(w http.ResponseWriter, nodeID string) {
 		writeError(w, http.StatusNotFound, "peer not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, n.peerStatus(p, n.statsByKey(), n.now()))
+	writeJSON(w, http.StatusOK, n.peerStatus(n.st.Snapshot(), p, n.statsByKey(), n.now()))
 }
 
 // handleFetch は core の依頼を相手の GET /aurora/v1/{rest} に取り次ぎ、応答を検査して返す。
-// 形の違う依頼（ノード ID・パス・signals）は core_violation。未登録・無効・隔離中・見ないは 403/404 だけ。
+// 形の違う依頼（ノード ID・パス・signals・public/peers）は core_violation。未登録・無効・隔離中・見ないは 403/404 だけ。
 // 相手に送る依頼は相手ごとの回数・同時の数（limits.go）の中だけ。超えた分は送らずにすぐ 503 busy を返す
 // （この鯖の利用者がどれだけ依頼しても、相手にこの鯖を「回数の上限を超えた」と数えさせない）。
 func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) {
@@ -757,7 +809,8 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		return
 	}
 	route, ok := protocol.ParsePeerPath(prest)
-	if !ok || route.Kind == protocol.KindSignals {
+	// signals と紹介（public/peers。4.14.5）は edge どうしのもので、core が取り次がせることはない
+	if !ok || route.Kind == protocol.KindSignals || route.Kind == protocol.KindPublicPeers {
 		n.coreViolation("fetch: bad path: " + prest)
 		writeError(w, http.StatusBadRequest, "bad path")
 		return
@@ -791,7 +844,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 	if route.Kind.IsApp() {
 		// ゲーム・静的サイトは動画の「見る」とは別の条件（4.13.1・4.13.5）。相手が「見せている」と知らせてきて
 		// いなければ送らない（古い版の相手に送ると unknown_path の点数にされる）
-		if !n.peerActive(peer) {
+		if !n.peerActive(snap, peer) {
 			writeError(w, http.StatusForbidden, "peer not available")
 			return
 		}
@@ -804,7 +857,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 			writeError(w, http.StatusForbidden, "app too large")
 			return
 		}
-	} else if !n.peerActive(peer) || !peer.AllowView {
+	} else if !n.peerActive(snap, peer) || !peer.AllowView {
 		writeError(w, http.StatusForbidden, "peer not available")
 		return
 	}
@@ -943,6 +996,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		rt.remoteStatus = hello.Status
 		rt.remoteVersion = hello.Version
 		rt.remoteApps = hello.Apps
+		rt.remotePublic = hello.Public
 		n.mu.Unlock()
 		if hello.Status == protocol.StatusIsolating {
 			n.mon.Log(node, monitor.KindPeerIsolating, "hello status isolating")

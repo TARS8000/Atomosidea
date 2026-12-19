@@ -47,6 +47,13 @@ const (
 	MaxReports        = 32
 	MaxVersionRunes   = 64
 
+	// MaxPublicPeersBytes は public/peers の応答の大きさの上限（4.14.5）。
+	MaxPublicPeersBytes = 256 << 10
+	// MaxPublicCards は public/peers の cards の件数の上限。
+	MaxPublicCards = 32
+	// MaxCardLen は公開カード 1 つの長さの上限（invite.MaxCodeLen と同じ。protocol は invite を読み込めないので別に持つ）。
+	MaxCardLen = 4096
+
 	// MaxFutureSkew は動画の created_at が今より先でもよい幅。これより先の日付の項目は一覧から落とし
 	// （「すべての鯖」の並びの先頭を取らせない）、詳細では今の時刻に直す。
 	MaxFutureSkew = 24 * time.Hour
@@ -84,6 +91,8 @@ const (
 	KindAppDetail
 	KindAppThumbnail
 	KindAppFile
+	// 自動公開モードの紹介（Docs/AuroraLink.md 4.14.5。edge が自分で答え、core には取り次がない）
+	KindPublicPeers
 )
 
 func (k Kind) String() string {
@@ -110,6 +119,8 @@ func (k Kind) String() string {
 		return "app_thumbnail"
 	case KindAppFile:
 		return "app_file"
+	case KindPublicPeers:
+		return "public_peers"
 	}
 	return "invalid"
 }
@@ -151,6 +162,8 @@ func ParsePeerPath(rest string) (Route, bool) {
 		return Route{Kind: KindAppList, App: AppGame}, true
 	case "sites":
 		return Route{Kind: KindAppList, App: AppSite}, true
+	case "public/peers":
+		return Route{Kind: KindPublicPeers}, true
 	}
 	if r, ok, isApp := parseAppRoute(rest); isApp {
 		return r, ok
@@ -207,6 +220,8 @@ func (r Route) Rest() string {
 		return "videos"
 	case KindSignals:
 		return "signals"
+	case KindPublicPeers:
+		return "public/peers"
 	case KindVideoDetail:
 		return "videos/" + r.VideoID
 	case KindThumbnail:
@@ -241,6 +256,8 @@ func (r Route) MaxBytes() int64 {
 		return MaxPlaylistBytes
 	case KindSegment:
 		return MaxSegmentBytes
+	case KindPublicPeers:
+		return MaxPublicPeersBytes
 	}
 	return 0
 }
@@ -250,7 +267,7 @@ func (r Route) MaxBytes() int64 {
 // （印のあるときは AppFileType(path, true)）。
 func (r Route) ContentType() string {
 	switch r.Kind {
-	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail:
+	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail, KindPublicPeers:
 		return "application/json; charset=utf-8"
 	case KindAppFile:
 		return AppFileType(r.FilePath, false)
@@ -273,6 +290,8 @@ type Hello struct {
 	Time     int64  `json:"time"`
 	// Apps はいま呼び出し元にゲーム・静的サイトを見せているか（4.13.1。古い版の相手は送らない＝false）
 	Apps bool `json:"apps,omitempty"`
+	// Public はこの鯖が自動公開モードか（4.14.5。古い版の相手は送らない＝false）
+	Public bool `json:"public,omitempty"`
 }
 
 // Video は外に見せてよい動画の項目だけ（投稿者 ID・チーム・ファイル名・処理の詳細は出さない）。
@@ -300,6 +319,15 @@ type Signal struct {
 	Reports []Report `json:"reports,omitempty"` // 送り手が最近隔離した相手
 	// Apps は送り手がこの受け手にゲーム・静的サイトを見せているか（心拍。4.13.1。古い版の相手は送らない＝false）
 	Apps bool `json:"apps,omitempty"`
+	// Public は送り手が自動公開モードか（心拍。4.14.5。古い版の相手は送らない＝false）
+	Public bool `json:"public,omitempty"`
+}
+
+// PublicPeers は GET /aurora/v1/public/peers の応答（4.14.5）。Self は答えた鯖の公開カード、
+// Cards はその鯖が知っているほかの公開の鯖のカード（MaxPublicCards 件まで）。カードの中身は edge が invite.ParseCard で確かめる。
+type PublicPeers struct {
+	Self  string   `json:"self"`
+	Cards []string `json:"cards"`
 }
 
 // reportTagEncoding はノード ID と同じ字（小文字 base32、パディングなし）。
@@ -473,11 +501,12 @@ func DecodeSignal(body []byte) (Signal, error) {
 		Time    int64           `json:"time"`
 		Reports json.RawMessage `json:"reports"`
 		Apps    bool            `json:"apps"`
+		Public  bool            `json:"public"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return Signal{}, errors.New("protocol: bad json")
 	}
-	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps}
+	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Public: raw.Public}
 	if r := bytes.TrimSpace(raw.Reports); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(r))
 		reps, err := decodeObjects[Report](dec, MaxReports, "reports")
@@ -490,6 +519,106 @@ func DecodeSignal(body []byte) (Signal, error) {
 		s.Reports = reps
 	}
 	return s, nil
+}
+
+// DecodePublicPeers は public/peers の応答を読む（cards は 1 つずつ読み、MaxPublicCards を超えるか、
+// 文字列でない・MaxCardLen バイトを超える要素があればその場で誤り）。self は空でない MaxCardLen バイトまでの文字列。
+// "self"・"cards" 以外の項目は読み飛ばし、同じ項目が 2 度あれば誤り。cards が無い・null なら空。
+func DecodePublicPeers(body []byte) (PublicPeers, error) {
+	if len(body) > MaxPublicPeersBytes {
+		return PublicPeers{}, errors.New("protocol: public peers too large")
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return PublicPeers{}, errors.New("protocol: public peers is not an object")
+	}
+	var p PublicPeers
+	var haveSelf, haveCards bool
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return PublicPeers{}, errors.New("protocol: bad json")
+		}
+		k, _ := t.(string)
+		switch k {
+		case "self":
+			if haveSelf {
+				return PublicPeers{}, errors.New("protocol: duplicate self")
+			}
+			haveSelf = true
+			t, err := dec.Token()
+			if err != nil {
+				return PublicPeers{}, errors.New("protocol: bad json")
+			}
+			v, ok := t.(string)
+			if !ok || v == "" || len(v) > MaxCardLen {
+				return PublicPeers{}, errors.New("protocol: bad self")
+			}
+			p.Self = v
+		case "cards":
+			if haveCards {
+				return PublicPeers{}, errors.New("protocol: duplicate cards")
+			}
+			haveCards = true
+			cs, err := decodeStrings(dec, MaxPublicCards, MaxCardLen, "cards")
+			if err != nil {
+				return PublicPeers{}, err
+			}
+			p.Cards = cs
+		default:
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return PublicPeers{}, errors.New("protocol: bad json")
+			}
+		}
+	}
+	if err := endObject(dec); err != nil {
+		return PublicPeers{}, err
+	}
+	if !haveSelf {
+		return PublicPeers{}, errors.New("protocol: missing self")
+	}
+	if p.Cards == nil {
+		p.Cards = []string{}
+	}
+	return p, nil
+}
+
+// decodeStrings は dec の次の値（文字列の配列か null）を 1 つずつ読む。max 件を超えるか、文字列でない・
+// maxLen バイトを超える要素があればその場で誤り。
+func decodeStrings(dec *json.Decoder, max, maxLen int, what string) ([]string, error) {
+	t, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("protocol: bad json")
+	}
+	if t == nil {
+		return nil, nil
+	}
+	if t != json.Delim('[') {
+		return nil, fmt.Errorf("protocol: %s is not an array", what)
+	}
+	out := []string{}
+	for dec.More() {
+		if len(out) >= max {
+			return nil, fmt.Errorf("protocol: too many %s", what)
+		}
+		t, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("protocol: bad json")
+		}
+		v, ok := t.(string)
+		if !ok {
+			return nil, fmt.Errorf("protocol: %s item is not a string", what)
+		}
+		if len(v) > maxLen {
+			return nil, fmt.Errorf("protocol: %s item too long", what)
+		}
+		out = append(out, v)
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim(']') {
+		return nil, errors.New("protocol: bad json")
+	}
+	return out, nil
 }
 
 // decodeObjects は dec の次の値（オブジェクトの配列）を 1 つずつ読む。max を超えるか、オブジェクトでない

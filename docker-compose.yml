@@ -1230,6 +1230,9 @@ services:
       AURORA_NODE_NAME: ${AURORA_NODE_NAME:-Atomosidea}
       # 招待コードに載せる接続先（相手がつなぎに来る先。カンマ区切り、udp://host:port か tcp://host:port。NAT の内側なら空）
       AURORA_PUBLIC_ENDPOINTS: ${AURORA_PUBLIC_ENDPOINTS:-}
+      # 自動公開モード（既定 OFF。画面で ON にする）のときに、つながる公開の鯖が無ければつなぎに行く先
+      # （カンマ区切り、tcp://host:port だけ、8 つまで。形が違えば起動しない。空なら使わない）
+      AURORA_PUBLIC_SEEDS: ${AURORA_PUBLIC_SEEDS:-}
       # コンテナの中の待ち受け（0 でその方式を使わない。ほかの番号にはしない。ホスト側の番号は AURORA_*_PUBLISH で変える）
       AURORA_UDP_PORT: ${AURORA_UDP_PORT:-51820}
       AURORA_TCP_PORT: ${AURORA_TCP_PORT:-7443}

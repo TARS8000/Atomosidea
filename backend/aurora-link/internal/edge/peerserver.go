@@ -132,7 +132,7 @@ func (n *Node) configForClient(hello *tls.ClientHelloInfo) (*tls.Config, error) 
 		return nil, errors.New("edge: not serving")
 	}
 	p, ok := n.peerByTunnelIP(snap, ip)
-	if !ok || !n.peerActive(p) {
+	if !ok || !n.peerActive(snap, p) {
 		return nil, errors.New("edge: unknown peer")
 	}
 	want, err := identity.DecodeEdPub(p.EdPub)
@@ -298,6 +298,9 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 		n.serveHello(w, peer, snap)
 	case protocol.KindSignals:
 		n.serveSignals(w, r, peer)
+	case protocol.KindPublicPeers:
+		// 紹介（4.14.5）は edge が自分で答える（core には取り次がない）
+		n.servePublicPeers(w, peer, snap)
 	default:
 		if route.Kind.IsApp() {
 			// ゲーム・静的サイトは動画の「見せる」とは別の条件（4.13.1）。見せていなければ 403（点数なし）
@@ -369,7 +372,7 @@ func (n *Node) peerFromRequest(r *http.Request) (store.Peer, bool) {
 		n.score(p.NodeID, monitor.KindIdentityMismatch, "request tls key differs from registered key")
 		return store.Peer{}, false
 	}
-	if !n.peerActive(p) {
+	if !n.peerActive(snap, p) {
 		return store.Peer{}, false
 	}
 	return p, true
@@ -389,6 +392,7 @@ func (n *Node) serveHello(w http.ResponseWriter, peer store.Peer, snap store.Sta
 		Status:   status,
 		Time:     n.now().Unix(),
 		Apps:     n.appsShared(snap, peer),
+		Public:   snap.Settings.PublicMode,
 	})
 }
 
