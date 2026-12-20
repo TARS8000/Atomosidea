@@ -167,6 +167,9 @@ services:
       MONITOR_PASSWORD: ${MONITOR_PASSWORD:-}
       MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
       AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
+      AURORA_AUTH_KEY: ${AURORA_AUTH_KEY:-}
+      AURORA_LOGIN_SIGNING_KEY: ${AURORA_LOGIN_SIGNING_KEY:-}
+      AURORA_LOGIN_ENABLED: ${AURORA_LOGIN_ENABLED:-false}
     volumes:
       - ./backend/secret-check/check-secrets.sh:/secret-check/check-secrets.sh:ro
 
@@ -654,9 +657,26 @@ services:
       MINIO_USE_SSL: ${MINIO_USE_SSL}
       <<: [*redis-env, *internal-api-env]
       TEAM_SERVICE_URL: http://team-service:8080
+      # Aurora-Link の共通ログイン（Docs/AuroraLogin.md）。true にすると、ログイン共有をオンにした相手の鯖のアカウントで
+      # この鯖に入れる（と、この鯖のアカウントでほかの鯖に入るのを許可できる）。COMPOSE_PROFILES=aurora も要る
+      AURORA_LOGIN_ENABLED: ${AURORA_LOGIN_ENABLED:-false}
+      # aurora-core との鍵（32 文字以上。AURORA_LINK_KEY と違う値）と、ログインの証明に署名する鍵（16 進 64 文字の種）
+      AURORA_AUTH_KEY: ${AURORA_AUTH_KEY:-}
+      AURORA_LOGIN_SIGNING_KEY: ${AURORA_LOGIN_SIGNING_KEY:-}
+      AURORA_CORE_AUTH_URL: http://aurora-core:8083
+      AURORA_LOGIN_LISTEN: ":8090"
+      AURORA_LOGIN_CODE_TTL_MINUTES: ${AURORA_LOGIN_CODE_TTL_MINUTES:-10}
+      AURORA_LOGIN_ASSERTION_TTL_SECONDS: ${AURORA_LOGIN_ASSERTION_TTL_SECONDS:-120}
+      AURORA_LOGIN_REAUTH_MINUTES: ${AURORA_LOGIN_REAUTH_MINUTES:-10}
+      AURORA_LOGIN_SESSION_MAX_DAYS: ${AURORA_LOGIN_SESSION_MAX_DAYS:-30}
+      AURORA_LOGIN_OFFLINE_GRACE_DAYS: ${AURORA_LOGIN_OFFLINE_GRACE_DAYS:-7}
+      AURORA_LOGIN_GRANT_CACHE_SECONDS: ${AURORA_LOGIN_GRANT_CACHE_SECONDS:-60}
+      AURORA_LOGIN_MAX_NEW_PER_DAY: ${AURORA_LOGIN_MAX_NEW_PER_DAY:-20}
+      AURORA_LOGIN_MAX_ACCOUNTS: ${AURORA_LOGIN_MAX_ACCOUNTS:-1000}
     networks:
       - atmosidea-network
       - backend-db-network
+      - aurora-auth # aurora-core だけ（共通ログインの中継。:8090 は core からだけ使う）
 
   profile-service:
     build:
@@ -1372,6 +1392,10 @@ services:
       AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS: ${AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS:-}
       AURORA_MAIN_ORIGIN: ${APP_URL:-http://localhost:3001}
       AURORA_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}
+      # 共通ログイン（Docs/AuroraLogin.md）の中継。:8083 は auth-service からだけ。AURORA_AUTH_KEY が空なら無い
+      AURORA_AUTH_KEY: ${AURORA_AUTH_KEY:-}
+      AURORA_AUTH_LISTEN: ":8083"
+      AURORA_AUTH_URL: http://auth-service:8090
       GOMEMLIMIT: 200MiB
       # 起動の直後に自分を Landlock で閉じ込める（どこにも書けない・何も実行できない）
       AURORA_LANDLOCK: ${AURORA_LANDLOCK:-required}
@@ -1386,6 +1410,7 @@ services:
     networks:
       - aurora-internal # aurora-edge
       - aurora-site # frontend（nginx）だけ
+      - aurora-auth # auth-service だけ（共通ログイン）
 
 # ==========================================
 # Networks & Volumes
@@ -1437,6 +1462,11 @@ networks:
   aurora-site:
     driver: bridge
     name: aurora-site
+    internal: true
+  # Aurora-Link の共通ログイン：auth-service と aurora-core だけ（Docs/AuroraLogin.md 2.2）
+  aurora-auth:
+    driver: bridge
+    name: aurora-auth
     internal: true
   # 画面の Next.js（frontend-web）と nginx（frontend）だけ。frontend-web は外へ出られず、ほかのサービスにも届かない
   frontend-web-net:

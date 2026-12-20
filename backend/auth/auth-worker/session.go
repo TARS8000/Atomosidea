@@ -90,7 +90,10 @@ CREATE TABLE IF NOT EXISTS auth_password_state (
 
 // ensureAuthSchema は起動時に一度呼ぶ。
 func ensureAuthSchema(ctx context.Context) error {
-	_, err := dbAuth.Exec(ctx, authSchemaSQL)
+	if _, err := dbAuth.Exec(ctx, authSchemaSQL); err != nil {
+		return err
+	}
+	_, err := dbAuth.Exec(ctx, auroraSchemaSQL)
 	return err
 }
 
@@ -176,6 +179,9 @@ type sessionUser struct {
 	Username  string
 	IsAdmin   bool
 	CreatedAt time.Time
+	// Home・GrantID は共通ログイン（aurora_b.go）で入ったときだけ。JWT に home を入れ、isAdmin は必ず false にする
+	Home    string
+	GrantID uuid.UUID
 }
 
 // ---- セッションで出したアクセストークンの控え（消すときに全部ブロックリストへ入れる） ----
@@ -262,34 +268,60 @@ func revokeSessions(ctx context.Context, where string, args ...any) (int, error)
 }
 
 // issueTokens は新しいセッションを作り、更新用 Cookie を付けて、アクセストークンを返す。
-func issueTokens(c *gin.Context, u sessionUser) (string, error) {
+// 共通ログインのセッション（u.Home がある）は、ログインからの最長を AURORA_LOGIN_SESSION_MAX_DAYS（既定 30 日）にし、
+// auth_aurora_sessions にも控える（更新のたびに鯖A に許可を聞くため）。
+func issueTokens(c *gin.Context, u sessionUser) (string, uuid.UUID, error) {
 	ctx := c.Request.Context()
 	sid, err := uuid.NewRandom()
 	if err != nil {
-		return "", err
+		return "", uuid.Nil, err
 	}
 	secret, err := randomURLToken(32)
 	if err != nil {
-		return "", err
+		return "", uuid.Nil, err
 	}
 	now := time.Now()
-	absolute := now.Add(sessionMaxAge())
+	maxAge := sessionMaxAge()
+	if u.Home != "" && aurora.sessMax < maxAge {
+		maxAge = aurora.sessMax
+	}
+	absolute := now.Add(maxAge)
 	expires := minTime(now.Add(refreshIdleTTL()), absolute)
 
-	token, jti, accessExp, err := generateJWT(u.ID, u.Username, u.IsAdmin, sid, u.CreatedAt)
-	if err != nil {
-		return "", err
+	var token, jti string
+	var accessExp time.Time
+	if u.Home != "" {
+		token, jti, accessExp, err = generateAuroraJWT(u.ID, u.Username, sid, u.CreatedAt, u.Home)
+	} else {
+		token, jti, accessExp, err = generateJWT(u.ID, u.Username, u.IsAdmin, sid, u.CreatedAt)
 	}
-	_, err = dbAuth.Exec(ctx,
+	if err != nil {
+		return "", uuid.Nil, err
+	}
+	tx, err := dbAuth.Begin(ctx)
+	if err != nil {
+		return "", uuid.Nil, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // コミット後の Rollback は何もしない
+	_, err = tx.Exec(ctx,
 		`INSERT INTO auth_sessions (id, user_id, token_hash, access_jti, access_expires_at, expires_at, absolute_expires_at, user_agent)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		sid, u.ID, hashSecret(secret), jti, accessExp, expires, absolute, clientUserAgent(c))
 	if err != nil {
-		return "", fmt.Errorf("insert session: %w", err)
+		return "", uuid.Nil, fmt.Errorf("insert session: %w", err)
+	}
+	if u.Home != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO auth_aurora_sessions (session_id, user_id, home_node_id, grant_id) VALUES ($1, $2, $3, $4)`,
+			sid, u.ID, u.Home, u.GrantID); err != nil {
+			return "", uuid.Nil, fmt.Errorf("insert aurora session: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", uuid.Nil, err
 	}
 	trackSessionJTI(ctx, sid, jti)
 	setRefreshCookie(c, sid.String()+"."+secret, time.Until(expires))
-	return token, nil
+	return token, sid, nil
 }
 
 func minTime(a, b time.Time) time.Time {
@@ -301,7 +333,7 @@ func minTime(a, b time.Time) time.Time {
 
 // respondWithLogin はログイン（登録・Google・二段階認証のあと）を終えて、アクセストークンを返す。
 func respondWithLogin(c *gin.Context, status int, u sessionUser, extra gin.H) {
-	token, err := issueTokens(c, u)
+	token, _, err := issueTokens(c, u)
 	if err != nil {
 		log.Printf("ERROR: failed to issue session for %s: %v", u.ID, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログインの処理に失敗しました。"})
@@ -348,6 +380,13 @@ func refreshHandler(c *gin.Context) {
 	ctx := c.Request.Context()
 	failed := func() {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログイン状態の更新に失敗しました。"})
+	}
+	// 共通ログインのセッションなら、先に鯖A に許可を聞く（ネットワーク越しなので、行ロックを取る前に。aurora_b.go）
+	verdict, err := auroraRefreshVerdict(ctx, sid)
+	if err != nil {
+		log.Printf("ERROR: refresh aurora check: %v", err)
+		failed()
+		return
 	}
 	tx, err := dbAuth.Begin(ctx)
 	if err != nil {
@@ -421,6 +460,14 @@ func refreshHandler(c *gin.Context) {
 		endSession("ログインの有効期限が切れました。もう一度ログインしてください。")
 		return
 	}
+	if verdict.revoke != "" {
+		// ホーム鯖で許可が無効になった・ログイン共有が止まった。このアカウントのセッションを消す
+		_ = tx.Rollback(ctx)
+		endAuroraUser(ctx, sid, verdict)
+		clearRefreshCookie(c)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "ホーム鯖でのログインの許可が無くなりました。もう一度ログインしてください。"})
+		return
+	}
 
 	// ユーザーの今の状態から作る（管理者を外された・アカウントを止められた、がすぐ効くように）
 	var (
@@ -446,7 +493,13 @@ func refreshHandler(c *gin.Context) {
 		failed()
 		return
 	}
-	token, jti, accessExp, err := generateJWT(userID, username.String, isAdmin, sid, createdAt)
+	var token, jti string
+	var accessExp time.Time
+	if verdict.aurora {
+		token, jti, accessExp, err = generateAuroraJWT(userID, username.String, sid, createdAt, verdict.home)
+	} else {
+		token, jti, accessExp, err = generateJWT(userID, username.String, isAdmin, sid, createdAt)
+	}
 	if err != nil {
 		failed()
 		return
@@ -553,6 +606,8 @@ func revokeOtherSessionsHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログアウトさせられませんでした。"})
 		return
 	}
+	// ほかの鯖へのログインの許可も取り消す（共通ログイン。ほかの鯖のログインも次の確かめで切れる）
+	revokeAuroraGrants(c.Request.Context(), userID, "revoke others")
 	c.JSON(http.StatusOK, gin.H{"revoked": n})
 }
 
@@ -565,6 +620,9 @@ func deleteAuthExtras(ctx context.Context, userID uuid.UUID) error {
 		"DELETE FROM auth_mfa WHERE user_id = $1",
 		"DELETE FROM auth_recovery_codes WHERE user_id = $1",
 		"DELETE FROM auth_password_state WHERE user_id = $1",
+		"DELETE FROM auth_aurora_sessions WHERE user_id = $1",
+		// 鯖A として出した許可は取り消した印を残す（鯖B が聞いたとき「gone」と答えるため、行は消さない）
+		"UPDATE auth_aurora_grants SET revoked_at = COALESCE(revoked_at, now()), revoked_reason = COALESCE(revoked_reason, 'deleted') WHERE user_id = $1",
 	} {
 		if _, err := dbAuth.Exec(ctx, q, userID); err != nil {
 			return err

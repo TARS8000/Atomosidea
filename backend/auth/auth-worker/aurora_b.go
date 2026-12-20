@@ -1,0 +1,714 @@
+package main
+
+// 共通ログインの、鯖B（入る鯖）の側：ホーム鯖を選んで要求を送り、許可を待ってログインを出す。
+// ログインのあとの確かめ（更新のたび）もここ（auroraRefreshVerdict）。
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+const auroraLoginCookie = "atm_aurora_login"
+const auroraLoginCookiePath = "/api/auth/aurora"
+
+// bReq は鯖B が覚える待ちの要求（aurora_login_b:<rid>）。
+type bReq struct {
+	Home       string `json:"home"`
+	HomeName   string `json:"home_name"`
+	CookieHash string `json:"cookie_hash"` // Cookie の乱数の SHA-256（16 進）
+	Exp        int64  `json:"exp"`
+	State      string `json:"state"` // pending | denied
+}
+
+func bReqKey(rid string) string      { return "aurora_login_b:" + rid }
+func bPollKey(rid string) string     { return "aurora_login_b_poll:" + rid }
+func bPollRLKey(rid string) string   { return "aurora_login_b_poll_rl:" + rid }
+func bPendingKey(home string) string { return "aurora_login_b_pending:" + home }
+func bJTIKey(jti string) string      { return "aurora_login_jti:" + jti }
+func bGrantOKKey(gid string) string  { return "aurora_grant_ok:" + gid }
+
+func setAuroraLoginCookie(c *gin.Context, value string, maxAge time.Duration) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name: auroraLoginCookie, Value: value, Path: auroraLoginCookiePath, MaxAge: int(maxAge.Seconds()),
+		HttpOnly: true, Secure: cookieSecure, SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func clearAuroraLoginCookie(c *gin.Context) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name: auroraLoginCookie, Value: "", Path: auroraLoginCookiePath, MaxAge: -1,
+		HttpOnly: true, Secure: cookieSecure, SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// homeBlocked は鯖B の管理者がそのホーム鯖からのログインをまとめて止めているか。
+func homeBlocked(ctx context.Context, home string) (bool, error) {
+	var blocked bool
+	err := dbAuth.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM auth_aurora_home_blocks WHERE node_id = $1)", home).Scan(&blocked)
+	return blocked, err
+}
+
+// availableHomes は今このブラウザーが選べるホーム鯖（両方オン・鍵が変わっていない・止めていない）。
+func availableHomes(ctx context.Context) (loginPeers, []loginPeer, error) {
+	lp, err := auroraLoginPeers(ctx)
+	if err != nil {
+		return lp, nil, err
+	}
+	bad := map[string]bool{}
+	rows, err := dbAuth.Query(ctx, `SELECT node_id FROM auth_aurora_peer_keys WHERE pending_kid IS NOT NULL
+		UNION SELECT node_id FROM auth_aurora_home_blocks`)
+	if err != nil {
+		return lp, nil, err
+	}
+	for rows.Next() {
+		var n string
+		if rows.Scan(&n) == nil {
+			bad[n] = true
+		}
+	}
+	rows.Close()
+	out := []loginPeer{}
+	for _, p := range lp.Peers {
+		if p.RemoteLogin && !bad[p.NodeID] {
+			out = append(out, p)
+		}
+	}
+	return lp, out, nil
+}
+
+// homesHandler: GET /api/auth/aurora/homes
+func homesHandler(c *gin.Context) {
+	if !aurora.enabled {
+		c.JSON(http.StatusOK, gin.H{"enabled": false, "homes": []any{}})
+		return
+	}
+	_, homes, err := availableHomes(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"enabled": true, "homes": []any{}, "unavailable": true})
+		return
+	}
+	out := make([]gin.H, 0, len(homes))
+	for _, p := range homes {
+		out = append(out, gin.H{"node_id": p.NodeID, "node_id_display": p.NodeIDDisplay, "name": p.Name, "online": p.Online})
+	}
+	c.JSON(http.StatusOK, gin.H{"enabled": true, "homes": out})
+}
+
+// fetchHomeKey は鯖A のログインの鍵を聞き、控えと比べる（初めてなら控える）。
+// 戻り値：控えた鍵（使える鍵）、画面のオリジン、鍵が変わっていたら changed=true。
+func fetchHomeKey(ctx context.Context, home string) (pub ed25519.PublicKey, kid, webOrigin string, changed bool, err error) {
+	st, data, err := auroraCore(ctx, http.MethodGet, home+"/key", nil)
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	if st != http.StatusOK {
+		return nil, "", "", false, fmt.Errorf("key: status %d %s", st, coreErrorCode(data))
+	}
+	var resp struct {
+		Kid       string `json:"kid"`
+		Pub       string `json:"pub"`
+		WebOrigin string `json:"web_origin"`
+	}
+	if json.Unmarshal(data, &resp) != nil {
+		return nil, "", "", false, errCoreUnreachable
+	}
+	raw, err := base64.StdEncoding.DecodeString(resp.Pub)
+	if err != nil || len(raw) != ed25519.PublicKeySize || kidOf(raw) != resp.Kid {
+		return nil, "", "", false, errors.New("key: malformed")
+	}
+	webOrigin = cleanOrigin(resp.WebOrigin)
+
+	var pinnedKid string
+	var pinnedPub []byte
+	err = dbAuth.QueryRow(ctx, "SELECT kid, pub FROM auth_aurora_peer_keys WHERE node_id = $1", home).Scan(&pinnedKid, &pinnedPub)
+	if errors.Is(err, pgx.ErrNoRows) {
+		tag, err := dbAuth.Exec(ctx, "INSERT INTO auth_aurora_peer_keys (node_id, kid, pub) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", home, resp.Kid, raw)
+		if err != nil {
+			return nil, "", "", false, err
+		}
+		if tag.RowsAffected() == 1 {
+			auroraAudit(ctx, "key_pinned", home, nil, "kid "+resp.Kid)
+			return raw, resp.Kid, webOrigin, false, nil
+		}
+		// 同時に控えられた。控えを読み直す
+		if err := dbAuth.QueryRow(ctx, "SELECT kid, pub FROM auth_aurora_peer_keys WHERE node_id = $1", home).Scan(&pinnedKid, &pinnedPub); err != nil {
+			return nil, "", "", false, err
+		}
+	} else if err != nil {
+		return nil, "", "", false, err
+	}
+	if pinnedKid == resp.Kid && subtle.ConstantTimeCompare(pinnedPub, raw) == 1 {
+		return pinnedPub, pinnedKid, webOrigin, false, nil
+	}
+	tag, _ := dbAuth.Exec(ctx, `UPDATE auth_aurora_peer_keys SET pending_kid = $2, pending_pub = $3, pending_seen_at = now()
+		WHERE node_id = $1 AND (pending_kid IS DISTINCT FROM $2)`, home, resp.Kid, raw)
+	if tag.RowsAffected() > 0 {
+		log.Printf("WARN: Aurora-Link login: the login key of %s changed; an admin must accept it", home)
+		auroraAudit(ctx, "key_changed", home, nil, "pinned "+pinnedKid+" new "+resp.Kid)
+	}
+	return nil, "", "", true, nil
+}
+
+// cleanOrigin は http(s)://host[:port] の形だけを通す。
+func cleanOrigin(s string) string {
+	if len(s) > 200 {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// startHandler: POST /api/auth/aurora/start {home}
+func startHandler(c *gin.Context) {
+	ctx := c.Request.Context()
+	if !aurora.enabled {
+		c.JSON(http.StatusNotFound, gin.H{"error": "この鯖では、ほかの鯖のアカウントでのログインは使えません。"})
+		return
+	}
+	var req struct {
+		Home string `json:"home"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || !nodeIDRe.MatchString(req.Home) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ホーム鯖を選んでください。"})
+		return
+	}
+	busy := func() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは受け付けられません。しばらくしてからお試しください。"})
+	}
+	// 回数の上限：接続元ごと・ホーム鯖ごと・待ちの数
+	now := time.Now()
+	if msg, err := startAllowed(ctx, fmt.Sprintf("%x", hashSecret(clientIP(c))), req.Home, now); err != nil {
+		busy()
+		return
+	} else if msg != "" {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": msg})
+		return
+	}
+
+	lp, homes, err := availableHomes(ctx)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "Aurora-Link に届きません。"})
+		return
+	}
+	var home loginPeer
+	found := false
+	for _, p := range homes {
+		if p.NodeID == req.Home {
+			home, found = p, true
+		}
+	}
+	if !found {
+		c.JSON(http.StatusForbidden, gin.H{"error": "その鯖とは、いまログインを共有していません。"})
+		return
+	}
+	_, _, webOrigin, changed, err := fetchHomeKey(ctx, req.Home)
+	if changed {
+		c.JSON(http.StatusForbidden, gin.H{"error": "その鯖のログインの鍵が変わったため、この鯖の管理者が確かめるまで使えません。"})
+		return
+	}
+	if err != nil {
+		auroraAudit(ctx, "request_failed", req.Home, nil, "key: "+err.Error())
+		c.JSON(http.StatusBadGateway, gin.H{"error": "その鯖に届きません。しばらくしてからお試しください。"})
+		return
+	}
+
+	rid := uuid.NewString()
+	secret, err := randomURLToken(32)
+	if err != nil {
+		busy()
+		return
+	}
+	exp := now.Add(aurora.codeTTL)
+	var code string
+	for attempt := 0; ; attempt++ {
+		code, err = newLoginCode()
+		if err != nil {
+			busy()
+			return
+		}
+		st, data, err := auroraCore(ctx, http.MethodPost, req.Home+"/requests", map[string]any{
+			"v": 1, "rid": rid, "code_hash": loginCodeHash(code), "exp": exp.Unix(),
+		})
+		if err != nil {
+			auroraAudit(ctx, "request_failed", req.Home, nil, "unreachable")
+			c.JSON(http.StatusBadGateway, gin.H{"error": "その鯖に届きません。しばらくしてからお試しください。"})
+			return
+		}
+		if st == http.StatusCreated {
+			break
+		}
+		if st == http.StatusConflict && attempt < 2 {
+			continue
+		}
+		e := coreErrorCode(data)
+		auroraAudit(ctx, "request_failed", req.Home, nil, fmt.Sprintf("status %d %s", st, e))
+		switch {
+		case st == http.StatusTooManyRequests:
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "その鯖が混み合っています。しばらくしてからお試しください。"})
+		case st == http.StatusForbidden:
+			c.JSON(http.StatusForbidden, gin.H{"error": "その鯖とは、いまログインを共有していません。"})
+		default:
+			c.JSON(http.StatusBadGateway, gin.H{"error": "その鯖に届きません。しばらくしてからお試しください。"})
+		}
+		return
+	}
+	v, _ := json.Marshal(bReq{Home: req.Home, HomeName: home.Name, CookieHash: fmt.Sprintf("%x", hashSecret(secret)), Exp: exp.Unix(), State: "pending"})
+	if err := redisClient.Set(ctx, bReqKey(rid), v, aurora.codeTTL).Err(); err != nil {
+		busy()
+		return
+	}
+	redisClient.ZAdd(ctx, bPendingKey(req.Home), &redis.Z{Score: float64(exp.Unix()), Member: rid})
+	redisClient.Expire(ctx, bPendingKey(req.Home), aurora.codeTTL+time.Hour)
+	auroraAudit(ctx, "request_started", req.Home, nil, "")
+	setAuroraLoginCookie(c, rid+"."+secret, aurora.codeTTL)
+	resp := gin.H{"code": formatLoginCode(code), "expires_in": int(aurora.codeTTL.Seconds()), "home_name": home.Name,
+		"home_node_id_display": home.NodeIDDisplay, "self_name": lp.Name}
+	if webOrigin != "" {
+		resp["home_url"] = webOrigin
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+// startAllowed は start の回数の上限（Docs/AuroraLogin.md 4.4）。超えていたら利用者に見せる文を返す。
+func startAllowed(ctx context.Context, ipHash, home string, now time.Time) (string, error) {
+	n, err := incrWithTTL(ctx, "aurora_start_rate:"+ipHash, 10*time.Minute)
+	if err != nil {
+		return "", err
+	}
+	if n > aurora.startIP {
+		return "続けて試しすぎです。10 分ほどしてからお試しください。", nil
+	}
+	n, err = incrWithTTL(ctx, "aurora_start_rate:"+home, time.Hour)
+	if err != nil {
+		return "", err
+	}
+	if n > aurora.startHome {
+		return "その鯖からのログインが混み合っています。しばらくしてからお試しください。", nil
+	}
+	pending, err := countPending(ctx, bPendingKey(home), now)
+	if err != nil {
+		return "", err
+	}
+	if pending >= aurora.pendingHome {
+		return "その鯖からのログインが混み合っています。しばらくしてからお試しください。", nil
+	}
+	return "", nil
+}
+
+// claimAssertionJTI は証明の jti を覚える。もう使われていたら false（証明は 1 回だけ使える）。
+func claimAssertionJTI(ctx context.Context, jti string, exp time.Time) (bool, error) {
+	ttl := time.Until(exp) + 5*time.Minute
+	if ttl < 5*time.Minute {
+		ttl = 5 * time.Minute
+	}
+	return redisClient.SetNX(ctx, bJTIKey(jti), 1, ttl).Result()
+}
+
+// loadBReq は Cookie から待ちの要求を引く（Cookie の乱数を確かめる）。
+func loadBReq(c *gin.Context) (string, bReq, bool) {
+	raw, err := c.Cookie(auroraLoginCookie)
+	if err != nil || len(raw) > 200 {
+		return "", bReq{}, false
+	}
+	rid, secret, ok := strings.Cut(raw, ".")
+	if !ok || !uuidRe.MatchString(rid) || secret == "" {
+		return "", bReq{}, false
+	}
+	data, err := redisClient.Get(c.Request.Context(), bReqKey(rid)).Bytes()
+	if err != nil {
+		return "", bReq{}, false
+	}
+	var v bReq
+	if json.Unmarshal(data, &v) != nil {
+		return "", bReq{}, false
+	}
+	if subtle.ConstantTimeCompare([]byte(v.CookieHash), []byte(fmt.Sprintf("%x", hashSecret(secret)))) != 1 {
+		return "", bReq{}, false
+	}
+	return rid, v, true
+}
+
+func dropBReq(ctx context.Context, rid string, v bReq) {
+	redisClient.Del(ctx, bReqKey(rid), bPollKey(rid))
+	redisClient.ZRem(ctx, bPendingKey(v.Home), rid)
+}
+
+// pollHandler: POST /api/auth/aurora/poll（Cookie）
+func pollHandler(c *gin.Context) {
+	ctx := c.Request.Context()
+	gone := func() {
+		clearAuroraLoginCookie(c)
+		c.JSON(http.StatusGone, gin.H{"error": "ログインの要求の期限が切れました。もう一度はじめからお試しください。"})
+	}
+	if !aurora.enabled {
+		gone()
+		return
+	}
+	rid, v, ok := loadBReq(c)
+	if !ok {
+		gone()
+		return
+	}
+	pending := func() { c.JSON(http.StatusOK, gin.H{"state": "pending"}) }
+	if v.State == "denied" {
+		c.JSON(http.StatusOK, gin.H{"state": "denied"})
+		return
+	}
+	// このブラウザーからは 1 秒に 1 回、鯖A へは 2 秒に 1 回
+	if ok, err := redisClient.SetNX(ctx, bPollRLKey(rid), 1, aurora.pollInterval).Result(); err != nil || !ok {
+		c.JSON(http.StatusTooManyRequests, gin.H{"state": "pending"})
+		return
+	}
+	if ok, err := redisClient.SetNX(ctx, bPollKey(rid), 1, aurora.peerPollEvery).Result(); err != nil || !ok {
+		pending()
+		return
+	}
+	st, data, err := auroraCore(ctx, http.MethodGet, v.Home+"/requests/"+rid, nil)
+	if err != nil || st == http.StatusServiceUnavailable || st == http.StatusBadGateway {
+		pending() // 届かない。期限まで待つ
+		return
+	}
+	if st == http.StatusNotFound || st == http.StatusGone {
+		dropBReq(ctx, rid, v)
+		gone()
+		return
+	}
+	if st == http.StatusForbidden {
+		dropBReq(ctx, rid, v)
+		clearAuroraLoginCookie(c)
+		c.JSON(http.StatusForbidden, gin.H{"error": "その鯖とは、いまログインを共有していません。"})
+		return
+	}
+	if st != http.StatusOK {
+		pending()
+		return
+	}
+	var resp struct {
+		State     string `json:"state"`
+		Assertion string `json:"assertion"`
+	}
+	if json.Unmarshal(data, &resp) != nil {
+		pending()
+		return
+	}
+	switch resp.State {
+	case "denied":
+		v.State = "denied"
+		b, _ := json.Marshal(v)
+		redisClient.Set(ctx, bReqKey(rid), b, time.Until(time.Unix(v.Exp, 0)))
+		redisClient.ZRem(ctx, bPendingKey(v.Home), rid)
+		auroraAudit(ctx, "request_denied", v.Home, nil, "")
+		c.JSON(http.StatusOK, gin.H{"state": "denied"})
+		return
+	case "approved":
+	default:
+		pending()
+		return
+	}
+	// 証明は 1 回しか来ない。ここから先で失敗したら、この要求は終わり
+	dropBReq(ctx, rid, v)
+	clearAuroraLoginCookie(c)
+	fail := func(status int, msg string) { c.JSON(status, gin.H{"error": msg}) }
+	a, err := acceptAssertion(ctx, v, rid, resp.Assertion)
+	if err != nil {
+		var ae *assertionRefusal
+		if errors.As(err, &ae) {
+			fail(ae.status, ae.msg)
+			return
+		}
+		log.Printf("ERROR: aurora assertion: %v", err)
+		fail(http.StatusInternalServerError, "ログインの処理に失敗しました。")
+		return
+	}
+	u, err := findOrCreateAuroraAccount(ctx, v, a)
+	if err != nil {
+		var ae *assertionRefusal
+		if errors.As(err, &ae) {
+			fail(ae.status, ae.msg)
+			return
+		}
+		log.Printf("ERROR: aurora account: %v", err)
+		fail(http.StatusInternalServerError, "ログインの処理に失敗しました。")
+		return
+	}
+	token, _, err := issueTokens(c, u)
+	if err != nil {
+		log.Printf("ERROR: aurora issue session for %s: %v", u.ID, err)
+		fail(http.StatusInternalServerError, "ログインの処理に失敗しました。")
+		return
+	}
+	auroraAudit(ctx, "login", v.Home, &u.ID, "")
+	c.JSON(http.StatusOK, gin.H{"state": "done", "token": token, "must_change_password": false})
+}
+
+// assertionRefusal は利用者に見せる断り。
+type assertionRefusal struct {
+	status int
+	msg    string
+}
+
+func (e *assertionRefusal) Error() string { return e.msg }
+
+// acceptAssertion は証明を控えた鍵で確かめ、1 回だけ使えるように jti を覚える。
+func acceptAssertion(ctx context.Context, v bReq, rid, tok string) (auroraAssertion, error) {
+	lp, err := auroraLoginPeers(ctx)
+	if err != nil {
+		return auroraAssertion{}, &assertionRefusal{http.StatusBadGateway, "Aurora-Link に届きません。"}
+	}
+	var kid string
+	var pub []byte
+	if err := dbAuth.QueryRow(ctx, "SELECT kid, pub FROM auth_aurora_peer_keys WHERE node_id = $1", v.Home).Scan(&kid, &pub); err != nil {
+		return auroraAssertion{}, err
+	}
+	a, err := verifyAssertion(tok, pub, assertionExpect{Iss: v.Home, Aud: lp.Self, Rid: rid, Kid: kid}, time.Now())
+	if err != nil {
+		reason := err.Error()
+		kind := "assertion_rejected"
+		if errors.Is(err, errAssertionAdmin) {
+			kind = "assertion_admin"
+		}
+		log.Printf("WARN: Aurora-Link login: rejected assertion from %s: %s", v.Home, reason)
+		auroraAudit(ctx, kind, v.Home, nil, reason)
+		if errors.Is(err, errAssertionKid) {
+			// 鍵が変わった。次の start で控えと比べて管理者に知らせる
+			return a, &assertionRefusal{http.StatusForbidden, "その鯖のログインの鍵が変わったため、この鯖の管理者が確かめるまで使えません。"}
+		}
+		return a, &assertionRefusal{http.StatusForbidden, "その鯖からの証明を確かめられませんでした。"}
+	}
+	ok, err := claimAssertionJTI(ctx, a.Jti, time.Unix(a.Exp, 0))
+	if err != nil {
+		return a, err
+	}
+	if !ok {
+		auroraAudit(ctx, "assertion_rejected", v.Home, nil, "jti reused")
+		return a, &assertionRefusal{http.StatusForbidden, "その証明はもう使われています。"}
+	}
+	return a, nil
+}
+
+// findOrCreateAuroraAccount はひもづいたアカウントを探すか作る（is_admin は必ず FALSE）。
+func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion) (sessionUser, error) {
+	homeUser, _ := uuid.Parse(a.Sub)
+	gid, _ := uuid.Parse(a.Gid)
+	if blocked, err := homeBlocked(ctx, v.Home); err != nil {
+		return sessionUser{}, err
+	} else if blocked {
+		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "この鯖では、その鯖からのログインを止めています。"}
+	}
+	var (
+		userID    uuid.UUID
+		username  sql.NullString
+		status    string
+		createdAt time.Time
+	)
+	err := dbAuth.QueryRow(ctx, `SELECT u.id, u.username, u.status, u.created_at FROM auth_aurora_accounts a JOIN users u ON u.id = a.user_id
+		WHERE a.home_node_id = $1 AND a.home_user_id = $2`, v.Home, homeUser).Scan(&userID, &username, &status, &createdAt)
+	if err == nil {
+		switch {
+		case status == "deleted_data":
+			auroraAudit(ctx, "login_refused", v.Home, &userID, "account deleted")
+			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では消されています。"}
+		case !isLoginAllowedStatus(status):
+			auroraAudit(ctx, "login_refused", v.Home, &userID, "account suspended")
+			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では止められています。"}
+		}
+		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_accounts SET last_login_at = now(), home_state = 'ok' WHERE user_id = $1", userID)
+		return sessionUser{ID: userID, Username: username.String, CreatedAt: createdAt, Home: v.Home, GrantID: gid}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return sessionUser{}, err
+	}
+
+	// 新しく作る：数の上限
+	var total int64
+	if err := dbAuth.QueryRow(ctx, "SELECT count(*) FROM auth_aurora_accounts").Scan(&total); err != nil {
+		return sessionUser{}, err
+	}
+	dayKey := "aurora_new_acct:" + v.Home + ":" + time.Now().UTC().Format("2006-01-02")
+	today, err := redisClient.Get(ctx, dayKey).Int64()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return sessionUser{}, err
+	}
+	if total >= aurora.maxAccts || today >= aurora.newDay {
+		auroraAudit(ctx, "new_account_limit", v.Home, nil, fmt.Sprintf("total %d today %d", total, today))
+		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "この鯖では今、新しいアカウントを作れません。"}
+	}
+	providerID, err := auroraProviderID(v.Home, a.Sub)
+	if err != nil {
+		return sessionUser{}, err
+	}
+	name := auroraDisplayName(a.Name, v.HomeName)
+	newID, err := uuid.NewV7()
+	if err != nil {
+		return sessionUser{}, err
+	}
+	tx, err := dbAuth.Begin(ctx)
+	if err != nil {
+		return sessionUser{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	err = tx.QueryRow(ctx, `INSERT INTO users (id, username, email, provider, provider_id, is_admin, status)
+		VALUES ($1, $2, $3, 'aurora', $3, FALSE, 'active') ON CONFLICT DO NOTHING RETURNING created_at`,
+		newID, name, providerID).Scan(&createdAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// provider_id の行はあるのにひもづきが無い（消したアカウント、または同時に作った）
+		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では使えません。"}
+	}
+	if err != nil {
+		return sessionUser{}, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO auth_aurora_accounts (user_id, home_node_id, home_user_id, home_name) VALUES ($1, $2, $3, $4)`,
+		newID, v.Home, homeUser, cleanDisplayText(v.HomeName, 64)); err != nil {
+		return sessionUser{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return sessionUser{}, err
+	}
+	if _, err := incrWithTTL(ctx, dayKey, 25*time.Hour); err != nil {
+		log.Printf("WARN: aurora new account count: %v", err)
+	}
+	if err := createProfile(ctx, newID.String(), name); err != nil {
+		log.Printf("ERROR: Failed to create profile for aurora account %s: %v", newID, err)
+	}
+	auroraAudit(ctx, "account_created", v.Home, &newID, "")
+	return sessionUser{ID: newID, Username: name, CreatedAt: createdAt, Home: v.Home, GrantID: gid}, nil
+}
+
+// cancelHandler: POST /api/auth/aurora/cancel（Cookie）
+func cancelHandler(c *gin.Context) {
+	ctx := c.Request.Context()
+	if aurora.enabled {
+		if rid, v, ok := loadBReq(c); ok {
+			dropBReq(ctx, rid, v)
+			if _, _, err := auroraCore(ctx, http.MethodDelete, v.Home+"/requests/"+rid, nil); err != nil {
+				log.Printf("INFO: aurora cancel: home unreachable (the request expires by itself)")
+			}
+		}
+	}
+	clearAuroraLoginCookie(c)
+	c.Status(http.StatusNoContent)
+}
+
+// ---- ログインのあと：更新のたびに許可がまだ有効か鯖A に聞く（Docs/AuroraLogin.md 5 章） ----
+
+// auroraVerdict は更新の前の確かめの結果。
+type auroraVerdict struct {
+	aurora bool   // このセッションは共通ログインのもの
+	home   string // ホーム鯖
+	revoke string // 空でなければ切る（理由）
+}
+
+// auroraRefreshVerdict はセッションが共通ログインのものなら、鯖A に許可を聞く（60 秒覚える）。
+// 届かなければ、最後に確かめられてから aurora.grace を過ぎるまでは続ける。
+func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, error) {
+	var (
+		home    string
+		gid     uuid.UUID
+		lastOK  time.Time
+		v       auroraVerdict
+		userID  uuid.UUID
+		blocked bool
+	)
+	err := dbAuth.QueryRow(ctx, `SELECT s.home_node_id, s.grant_id, s.last_check_ok_at, s.user_id,
+		EXISTS (SELECT 1 FROM auth_aurora_home_blocks b WHERE b.node_id = s.home_node_id)
+		FROM auth_aurora_sessions s WHERE s.session_id = $1`, sid).Scan(&home, &gid, &lastOK, &userID, &blocked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return v, nil
+	}
+	if err != nil {
+		return v, err
+	}
+	v.aurora, v.home = true, home
+	if blocked {
+		v.revoke = "home blocked here"
+		return v, nil
+	}
+	if !aurora.enabled {
+		v.revoke = "login sharing disabled here"
+		return v, nil
+	}
+	if n, _ := redisClient.Exists(ctx, bGrantOKKey(gid.String())).Result(); n > 0 {
+		return v, nil
+	}
+	st, data, err := auroraCore(ctx, http.MethodGet, home+"/grants/"+gid.String(), nil)
+	reachable := err == nil
+	if reachable {
+		code := coreErrorCode(data)
+		switch {
+		case st == http.StatusOK:
+			var r struct {
+				Active bool   `json:"active"`
+				Reason string `json:"reason"`
+			}
+			if json.Unmarshal(data, &r) != nil {
+				reachable = false
+				break
+			}
+			if !r.Active {
+				v.revoke = "home: " + r.Reason
+				return v, nil
+			}
+			redisClient.Set(ctx, bGrantOKKey(gid.String()), 1, aurora.cacheOK)
+			_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_sessions SET last_check_ok_at = now(), last_check_at = now() WHERE grant_id = $1", gid)
+			return v, nil
+		case st == http.StatusNotFound:
+			v.revoke = "grant not found (" + code + ")"
+			return v, nil
+		case st == http.StatusForbidden:
+			v.revoke = "not shared (" + code + ")"
+			return v, nil
+		case st == http.StatusServiceUnavailable && code == "isolated":
+			v.revoke = "isolated"
+			return v, nil
+		default:
+			reachable = false
+		}
+	}
+	_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_sessions SET last_check_at = now() WHERE session_id = $1", sid)
+	if time.Since(lastOK) > aurora.grace {
+		v.revoke = "home unreachable for too long"
+	}
+	return v, nil
+}
+
+// endAuroraUser は鯖A が許可を無効にしたとき、そのアカウントのセッションを全部消す。
+func endAuroraUser(ctx context.Context, sid uuid.UUID, v auroraVerdict) {
+	var userID uuid.UUID
+	if err := dbAuth.QueryRow(ctx, "SELECT user_id FROM auth_aurora_sessions WHERE session_id = $1", sid).Scan(&userID); err != nil {
+		return
+	}
+	state := "revoked"
+	if strings.Contains(v.revoke, "gone") || strings.Contains(v.revoke, "not found") {
+		state = "gone"
+	}
+	if strings.HasPrefix(v.revoke, "home:") || strings.HasPrefix(v.revoke, "grant not found") {
+		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_accounts SET home_state = $2 WHERE user_id = $1", userID, state)
+		if _, err := revokeSessions(ctx, "user_id = $1", userID); err != nil {
+			log.Printf("WARN: aurora revoke sessions: %v", err)
+		}
+	} else if _, err := revokeSessions(ctx, "id = $1", sid); err != nil {
+		log.Printf("WARN: aurora revoke session: %v", err)
+	}
+	_, _ = dbAuth.Exec(ctx, "DELETE FROM auth_aurora_sessions s WHERE NOT EXISTS (SELECT 1 FROM auth_sessions a WHERE a.id = s.session_id)")
+	auroraAudit(ctx, "session_revoked", v.home, &userID, v.revoke)
+}

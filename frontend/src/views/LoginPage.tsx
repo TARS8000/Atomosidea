@@ -3,6 +3,8 @@ import { Link as RouterLink, useNavigate, useSearchParams } from 'react-router-d
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { setMustChangePassword } from '../api/session';
+import { AuroraStartResult } from '../api/auroraLogin';
+import { AuroraHomePicker, AuroraLoginWait } from '../components/AuroraLoginPanel';
 import {
   Container,
   Button,
@@ -58,6 +60,8 @@ const LoginPage = () => {
     ? oauthErrorMessages[oauthError] || 'Google ログインに失敗しました。'
     : '';
   const [error, setError] = useState('');
+  // ほかの鯖のアカウントで入る（確認コードを出して、ホーム鯖での許可を待っているあいだ）
+  const [auroraStart, setAuroraStart] = useState<AuroraStartResult | null>(null);
   const navigate = useNavigate();
   const { login } = useAuth();
 
@@ -122,6 +126,26 @@ const LoginPage = () => {
       setSubmitting(false);
     }
   };
+
+  if (auroraStart) {
+    return (
+      <Container maxWidth="xs">
+        <Box sx={{ mt: 8, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+          <Typography variant="h4" component="h1" gutterBottom>
+            ログイン
+          </Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ alignSelf: 'stretch', mb: 2 }}>
+            ほかの鯖のアカウントで入ります。
+          </Typography>
+          <AuroraLoginWait
+            start={auroraStart}
+            onDone={(data) => finishLogin(data)}
+            onBack={() => setAuroraStart(null)}
+          />
+        </Box>
+      </Container>
+    );
+  }
 
   if (mfaToken) {
     return (
@@ -219,6 +243,8 @@ const LoginPage = () => {
             アカウントがない方は <Link component={RouterLink} to="/register">新規登録</Link>
           </Typography>
         </Box>
+
+        <AuroraHomePicker onStart={setAuroraStart} />
       </Box>
     </Container>
   );

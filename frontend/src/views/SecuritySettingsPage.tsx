@@ -22,12 +22,14 @@ import {
 } from '@mui/material';
 import { useAuth } from '../context/AuthContext';
 import { setMustChangePassword } from '../api/session';
+import { AuroraGrant, auroraLoginApi, loginErrorText } from '../api/auroraLogin';
 
 /**
  * セキュリティ設定（auth-worker の account.go / mfa.go / session.go）。
  *  - パスワードの変更（ユーザー名で登録したアカウントだけ。Google のアカウントは Google で）
  *  - 二段階認証（認証アプリの 6 桁のコードと予備コード。同上）
  *  - ログイン中の端末（一覧と、ほかの端末のログアウト）
+ *  - ほかの鯖へのログイン（共通ログインで許可した鯖の一覧と取り消し。Docs/AuroraLogin.md 8.4）
  *  - 管理者だけ：パスワードを忘れた人への仮パスワードの発行
  */
 
@@ -420,6 +422,80 @@ const SessionsSection = ({ sessions, reload }: { sessions: SessionItem[]; reload
   );
 };
 
+const formatUnixDate = (unix: number) => new Date(unix * 1000).toLocaleDateString('ja-JP');
+
+/** ほかの鯖へのログイン（共通ログインで許可した鯖）。取り消すと、その鯖のログインは 15 分ほどで切れる。 */
+const AuroraGrantsSection = () => {
+  const [grants, setGrants] = useState<AuroraGrant[] | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+  const [message, setMessage] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      setGrants((await auroraLoginApi.grants()).grants);
+    } catch (err) {
+      setError(loginErrorText(err, '読み込めませんでした。'));
+    }
+  }, []);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const revoke = async (g: AuroraGrant) => {
+    setError('');
+    setMessage('');
+    setBusy(g.id);
+    try {
+      await auroraLoginApi.revokeGrant(g.id);
+      setMessage(`「${g.name || g.node_id_display}」への許可を取り消しました。その鯖のログインは 15 分ほどで切れます。`);
+      load();
+    } catch (err) {
+      setError(loginErrorText(err, '取り消せませんでした。'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  return (
+    <Box>
+      <Typography variant="h6" gutterBottom>ほかの鯖へのログイン</Typography>
+      <Typography variant="body2" color="text.secondary" gutterBottom>
+        このアカウントで入るのを許可した、Aurora-Link でつながっている鯖です。覚えのない鯖があれば取り消してください。
+      </Typography>
+      {grants === null && !error && <CircularProgress size={20} />}
+      {grants && grants.length === 0 && (
+        <Typography variant="body2" color="text.secondary">まだどの鯖にも許可していません。</Typography>
+      )}
+      {grants && grants.length > 0 && (
+        <List dense disablePadding>
+          {grants.map((g) => (
+            <ListItem
+              key={g.id}
+              disableGutters
+              secondaryAction={
+                <Button size="small" color="error" onClick={() => revoke(g)} disabled={!!busy}
+                  aria-label={`${g.name || g.node_id_display} への許可を取り消す`}>
+                  取り消す
+                </Button>
+              }
+            >
+              <ListItemText
+                primary={g.name || '(名前なし)'}
+                secondary={`許可した日 ${formatUnixDate(g.created_at)} / 最後に使った日 ${formatUnixDate(g.last_used_at)} / ${g.node_id_display}`}
+                secondaryTypographyProps={{ sx: { wordBreak: 'break-all' } }}
+                sx={{ pr: 12 }}
+              />
+            </ListItem>
+          ))}
+        </List>
+      )}
+      {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
+      {message && <Alert severity="success" sx={{ mt: 1 }}>{message}</Alert>}
+    </Box>
+  );
+};
+
 const AdminTempPasswordSection = ({ isLocal, mfaEnabled }: { isLocal: boolean; mfaEnabled: boolean }) => {
   const [target, setTarget] = useState('');
   const [resetMfa, setResetMfa] = useState(false);
@@ -580,12 +656,18 @@ const SecuritySettingsPage = () => {
           {isLocal && !force && (
             <MfaSection status={status} reload={load} recoveryUsed={searchParams.get('recovery') === '1'} />
           )}
-          {!isLocal && (
+          {!isLocal && status.provider !== 'aurora' && (
             <Typography variant="body2" color="text.secondary">
               Google でログインしているので、パスワードと二段階認証は Google アカウントの設定で管理してください。
             </Typography>
           )}
+          {status.provider === 'aurora' && (
+            <Typography variant="body2" color="text.secondary">
+              このアカウントは「{user?.home?.name || 'ほかの鯖'}」のアカウントで入っています。パスワードと二段階認証は、その鯖で変えてください。
+            </Typography>
+          )}
           {!force && <SessionsSection sessions={sessions} reload={load} />}
+          {!force && user?.auroraCanApprove && <AuroraGrantsSection />}
           {!force && user?.isAdmin && <AdminTempPasswordSection isLocal={isLocal} mfaEnabled={status.enabled} />}
         </Stack>
       </Paper>

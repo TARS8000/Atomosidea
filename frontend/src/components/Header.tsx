@@ -178,6 +178,9 @@ const Header = () => {
                 <ListItemText>プロフィールを編集</ListItemText>
               </MenuItem>
               <MenuItem onClick={handleOpenAccountModal}>アカウント管理</MenuItem>
+              {user.auroraCanApprove && (
+                <MenuItem component={RouterLink} to="/aurora/login-approve" onClick={handleClose}>ほかの鯖へのログインを許可</MenuItem>
+              )}
               {user.isAdmin && (
                 <MenuItem component={RouterLink} to="/admin/aurora" onClick={handleClose}>Aurora-Link の設定</MenuItem>
               )}

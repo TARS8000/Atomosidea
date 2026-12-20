@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -470,6 +471,25 @@ func updateProfileHandler(c *gin.Context) {
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
 		return
+	}
+
+	// 共通ログイン（Docs/AuroraLogin.md 4.3）：ほかの鯖のアカウント（JWT に home がある）は表示名を変えられない。
+	// ふつうのアカウントは「@」を含む表示名に変えられない（「名前@鯖の名前」のなりすましを防ぐ）。今の名前はそのまま使える
+	var current sql.NullString
+	if err := db.QueryRow(c.Request.Context(), "SELECT username FROM users WHERE id = $1", userID).Scan(&current); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		log.Printf("Error reading profile: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update profile"})
+		return
+	}
+	if req.Username != current.String {
+		if c.GetString("home") != "" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "ほかの鯖のアカウントの表示名は、この鯖では変えられません。"})
+			return
+		}
+		if strings.ContainsAny(req.Username, "@＠") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "表示名に「@」は使えません。"})
+			return
+		}
 	}
 
 	// ユーザー名、bio を更新し、ステータスを 'active' に変更
@@ -1022,6 +1042,10 @@ func authMiddleware() gin.HandlerFunc {
 		c.Set("userID", userID)
 		if username, ok := claims["username"].(string); ok {
 			c.Set("username", username)
+		}
+		// home はほかの鯖のアカウント（共通ログイン）にだけある
+		if home, ok := claims["home"].(string); ok {
+			c.Set("home", home)
 		}
 		c.Next()
 	}

@@ -276,6 +276,12 @@ const EditProfilePage = () => {
           required
           value={username}
           onChange={(e) => setUsername(e.target.value)}
+          disabled={!!user?.home}
+          helperText={
+            user?.home
+              ? `「${user.home.name || 'ホーム鯖'}」のアカウントで入っているので、表示名はこの鯖では変えられません。`
+              : '「@」は使えません（ほかの鯖のアカウントの名前と見分けるため）。'
+          }
           sx={{ mb: 2 }}
         />
         <TextField
