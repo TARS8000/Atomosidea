@@ -186,7 +186,7 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 | B | POST `/api/auth/aurora/poll` | Cookie `atm_aurora_login` | → 200 `{"state": "pending"}` / 200 `{"state": "done", "token", "must_change_password": false}` ＋ Cookie `atm_refresh` / 200 `{"state": "denied"}` / 410（期限切れ・Cookie が無い・違う）/ 403（この鯖ではそのアカウントを止めている・アカウントの上限）|
 | B | POST `/api/auth/aurora/cancel` | Cookie | 204。鯖A の要求も消しに行く（届かなくても期限で消える） |
 | A | POST `/api/auth/aurora/approve/lookup` | JWT | `{"code"}` → 200 `{"node_id", "node_id_display", "name", "requested_at", "already_granted": bool}` / 400（形）/ 404（無い・期限切れ。数える）/ 403（管理者・この鯖はホームになれない）/ 429（間違いが多い） |
-| A | POST `/api/auth/aurora/approve` | JWT | `{"code", "decision": "allow"|"deny", "password"?, "mfa_code"?}` → 200 `{"state"}` / 400（パスワード・コードが違う）/ 403 `reauth_required` / 404 / 409（もう決めた）/ 429 |
+| A | POST `/api/auth/aurora/approve` | JWT | `{"code", "decision": "allow"\|"deny", "password"?, "mfa_code"?}` → 200 `{"state"}` / 400（パスワード・コードが違う）/ 403 `reauth_required` / 404 / 409（もう決めた）/ 429 |
 | A | GET `/api/auth/aurora/grants` | JWT | `{"grants": [{"id", "node_id", "node_id_display", "name", "created_at", "last_used_at"}]}`（取り消したものは出さない） |
 | A | DELETE `/api/auth/aurora/grants/:id` | JWT | 204。鯖B のセッションは次の確かめ（最長 15 分）で切れる |
 | B | GET/PATCH/DELETE `/api/auth/admin/aurora/...` | JWT（管理者。DB の `is_admin` で確かめる） | ひもづいたアカウントの一覧・止める・戻す・消す、鍵の控えの一覧・新しい鍵を認める（3.5） |
@@ -209,7 +209,7 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 | `POST /aurora/v1/login/requests` | `{"v":1, "rid", "code_hash", "exp"}` → 201 / 409（同じ `code_hash` がある：鯖B は作り直す）/ 429（その相手の待ちが 50 件）| 1 秒 1 回・最大 10 回 |
 | `GET /aurora/v1/login/requests/{rid}` | → `{"state":"pending"}` / `{"state":"approved","assertion"}`（渡したら要求を消す）/ `{"state":"denied"}` / 404 | 1 秒 5 回・最大 20 回 |
 | `DELETE /aurora/v1/login/requests/{rid}` | → 204 / 404 | 上と同じ枠 |
-| `GET /aurora/v1/login/grants/{gid}` | → `{"active": bool, "reason"?: "revoked"|"gone"|"admin"|"disabled"}` / 404 | 1 秒 5 回・最大 50 回 |
+| `GET /aurora/v1/login/grants/{gid}` | → `{"active": bool, "reason"?: "revoked"\|"gone"\|"admin"\|"disabled"}` / 404 | 1 秒 5 回・最大 50 回 |
 
 - 形：`rid`・`gid` は UUID（小文字、`^[0-9a-f-]{36}$`）。`code_hash` は 16 進 64 文字。`exp` は今から 10 分以内（先なら 400）。
   形の違いは 400 ＋ `KindBadSignal`（20 点）。知らない項目は 400。
