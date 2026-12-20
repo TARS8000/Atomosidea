@@ -209,3 +209,76 @@ func TestRegrantKeepsNewSession(t *testing.T) {
 		t.Errorf("home_state = %q, want gone", s)
 	}
 }
+
+// TestHomeEndSessions：ホーム鯖からの「ログインを終える」知らせ（DELETE /aurora/v1/peer/login/sessions。Docs/AuroraLogin.md 5.1）は、
+// 送り手（X-Aurora-Peer）を家にする人のセッションだけを消す。ほかのホーム鯖の人と、アカウントそのものは残す。
+// この鯖がホーム鯖になれなくても（署名の鍵が無くても）受ける。
+func TestHomeEndSessions(t *testing.T) {
+	ctx := testDB(t)
+	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40)} // 署名の鍵なし
+	h := peerHandlerAny(peerEndSessions)
+
+	mkUser := func(home string) (uuid.UUID, uuid.UUID) {
+		userID, homeUser := uuid.New(), uuid.New()
+		pid, err := auroraProviderID(home, homeUser.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dbAuth.Exec(ctx, `INSERT INTO users (id, username, email, provider, provider_id) VALUES ($1, 'u', $2, 'aurora', $2)`, userID, pid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_accounts (user_id, home_node_id, home_user_id) VALUES ($1, $2, $3)`, userID, home, homeUser); err != nil {
+			t.Fatal(err)
+		}
+		sid := uuid.New()
+		now := time.Now()
+		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_sessions (id, user_id, token_hash, access_jti, access_expires_at, expires_at, absolute_expires_at, user_agent)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, 'test')`, sid, userID, []byte(sid.String()), uuid.NewString(), now.Add(15*time.Minute), now.Add(24*time.Hour), now.Add(30*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_sessions (session_id, user_id, home_node_id, grant_id) VALUES ($1, $2, $3, $4)`, sid, userID, home, uuid.New()); err != nil {
+			t.Fatal(err)
+		}
+		return userID, sid
+	}
+	count := func(q string, args ...any) int {
+		var n int
+		if err := dbAuth.QueryRow(ctx, q, args...).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	u1, s1 := mkUser(testHome)
+	_, s2 := mkUser(testHome)
+	u3, s3 := mkUser(testEvil)
+
+	// 鍵が違えば何もしない
+	r := httptest.NewRequest("DELETE", "/aurora/v1/peer/login/sessions", nil)
+	r.Header.Set("X-Aurora-Auth-Key", "wrong")
+	r.Header.Set("X-Aurora-Peer", testHome)
+	w := httptest.NewRecorder()
+	h(w, r)
+	if w.Code != http.StatusUnauthorized || count("SELECT count(*) FROM auth_sessions WHERE id = ANY($1)", []uuid.UUID{s1, s2, s3}) != 3 {
+		t.Fatalf("bad key: %d", w.Code)
+	}
+
+	// testHome からの知らせ：testHome の人のセッションだけが消える
+	if w := peerCall(h, "DELETE", "/aurora/v1/peer/login/sessions", testHome, nil); w.Code != http.StatusNoContent {
+		t.Fatalf("end: %d %s", w.Code, w.Body)
+	}
+	if n := count("SELECT count(*) FROM auth_sessions WHERE id = ANY($1)", []uuid.UUID{s1, s2}); n != 0 {
+		t.Errorf("home's sessions left: %d", n)
+	}
+	if n := count("SELECT count(*) FROM auth_sessions WHERE id = $1", s3); n != 1 {
+		t.Error("another home's session was ended")
+	}
+	if n := count("SELECT count(*) FROM users WHERE id = ANY($1)", []uuid.UUID{u1, u3}); n != 2 {
+		t.Error("accounts must stay")
+	}
+	if n := count("SELECT count(*) FROM auth_aurora_sessions WHERE home_node_id = $1", testHome); n != 0 {
+		t.Errorf("aurora session rows left: %d", n)
+	}
+	if n := count("SELECT count(*) FROM auth_aurora_audit WHERE kind = 'home_ended_sessions' AND peer_node_id = $1", testHome); n != 1 {
+		t.Errorf("audit rows: %d", n)
+	}
+}

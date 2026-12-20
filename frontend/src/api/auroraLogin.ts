@@ -156,6 +156,7 @@ export const LOGIN_EVENT_LABELS: Record<string, string> = {
   login: 'ログインした',
   login_refused: 'ログインを断った',
   session_revoked: 'ログインを切った',
+  home_ended_sessions: 'つながりを切ったので、その鯖の人のログインを切った',
   account_suspended: 'アカウントを止めた',
   account_resumed: 'アカウントを戻した',
   account_deleted: 'アカウントを消した',

@@ -722,3 +722,32 @@ func endAuroraUser(ctx context.Context, sid uuid.UUID, v auroraVerdict) {
 	_, _ = dbAuth.Exec(ctx, "DELETE FROM auth_aurora_sessions s WHERE NOT EXISTS (SELECT 1 FROM auth_sessions a WHERE a.id = s.session_id)")
 	auroraAudit(ctx, "session_revoked", v.home, &userID, v.revoke)
 }
+
+// peerEndSessions: DELETE /aurora/v1/peer/login/sessions（Docs/AuroraLogin.md 5.1）。
+// 送り手（X-Aurora-Peer。edge が mTLS で確かめた相手、またはこの鯖の edge が相手を外したときに入れたその相手）を
+// ホーム鯖にするアカウントのセッションだけを消す。アカウントと作品は残す。ほかのホーム鯖の人には触れない。
+func peerEndSessions(w http.ResponseWriter, r *http.Request, peer string) {
+	n, err := endHomeSessions(r.Context(), peer)
+	if err != nil {
+		log.Printf("ERROR: aurora end sessions of home %s: %v", peer, err)
+		peerJSON(w, http.StatusServiceUnavailable, gin.H{"error": "busy"})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+	if n > 0 {
+		log.Printf("INFO: aurora: ended %d session(s) of home %s", n, peer)
+	}
+}
+
+// endHomeSessions は home を家にする人のセッションを消し（アクセストークンもブロックリストへ）、記録に残す。消した数を返す。
+func endHomeSessions(ctx context.Context, home string) (int, error) {
+	n, err := revokeSessions(ctx, "id IN (SELECT session_id FROM auth_aurora_sessions WHERE home_node_id = $1)", home)
+	if err != nil {
+		return n, err
+	}
+	_, _ = dbAuth.Exec(ctx, `DELETE FROM auth_aurora_sessions s WHERE s.home_node_id = $1
+		AND NOT EXISTS (SELECT 1 FROM auth_sessions a WHERE a.id = s.session_id)`, home)
+	auroraAudit(ctx, "home_ended_sessions", home, nil, fmt.Sprintf("%d sessions", n))
+	return n, nil
+}

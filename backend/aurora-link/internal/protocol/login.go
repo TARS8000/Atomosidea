@@ -50,6 +50,8 @@ const (
 	LoginRequest
 	// LoginGrant：GET login/grants/{gid}（許可がまだ有効か）
 	LoginGrant
+	// LoginSessions：DELETE login/sessions（送り手を家にする人の、こちらのセッションを消す。つながりを切る前の知らせ。5.1）
+	LoginSessions
 )
 
 func (k LoginKind) String() string {
@@ -62,6 +64,8 @@ func (k LoginKind) String() string {
 		return "login_request"
 	case LoginGrant:
 		return "login_grant"
+	case LoginSessions:
+		return "login_sessions"
 	}
 	return "invalid"
 }
@@ -89,6 +93,8 @@ func ParseLoginPath(rest string) (LoginRoute, bool) {
 		return LoginRoute{Kind: LoginKey}, true
 	case "requests":
 		return LoginRoute{Kind: LoginRequests}, true
+	case "sessions":
+		return LoginRoute{Kind: LoginSessions}, true
 	}
 	if id, ok := strings.CutPrefix(tail, "requests/"); ok && UUIDRe.MatchString(id) {
 		return LoginRoute{Kind: LoginRequest, ID: id}, true
@@ -110,6 +116,8 @@ func (r LoginRoute) Rest() string {
 		return "login/requests/" + r.ID
 	case LoginGrant:
 		return "login/grants/" + r.ID
+	case LoginSessions:
+		return "login/sessions"
 	}
 	return ""
 }
@@ -123,6 +131,8 @@ func (r LoginRoute) Allows(method string) bool {
 		return method == "POST"
 	case LoginRequest:
 		return method == "GET" || method == "DELETE"
+	case LoginSessions:
+		return method == "DELETE"
 	}
 	return false
 }
@@ -134,6 +144,8 @@ func (r LoginRoute) AllowHeader() string {
 		return "POST"
 	case LoginRequest:
 		return "GET, DELETE"
+	case LoginSessions:
+		return "DELETE"
 	}
 	return "GET"
 }
