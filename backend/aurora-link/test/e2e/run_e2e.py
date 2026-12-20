@@ -22,9 +22,9 @@
 # ゲーム・静的サイト（14〜16。Docs/AuroraLink.md 4.13.11）は core-a の :8082（127.0.0.1:18191）・core-d の :8082（18194）と、
 # 本物の frontend/nginx/aurora-apps.conf と起動スクリプトの nginx（web-a、18192）に Host を付けて送る。
 # チーム（18。Docs/AuroraLink.md 4.15）は A の利用者が B の公開チームと投稿を読む（偽の Atomosidea の /api/teams）。
-# 印（19。Docs/AuroraLink.md 4.16・4.17）は「ほかの鯖に見せる」印（aurora_share）の付いた作品だけが A に見え、外すとすぐ
-# 見えなくなること（動画・ゲーム・サイト・チーム）と、音楽（偽の Atomosidea の /api/music）を確かめる。印は偽の Atomosidea の
-# 試験だけの入口（/_test/aurora-share、ループバックだけ）で付け外しする。
+# 公開するコンテンツ（19。Docs/AuroraLink.md 4.16・4.17）は、B のジャンルの ✓（動画・音楽・ゲーム・静的サイト・チーム）を
+# 切るとそのジャンルだけが A から 10 秒ほどで見えなくなり、作品ごとの印（aurora_share）は見ないこと（偽の Atomosidea の試験だけの
+# 入口 /_test/aurora-share で印を外しても見える）と、音楽（偽の Atomosidea の /api/music）を確かめる。
 import argparse
 import base64
 import datetime
@@ -2684,9 +2684,9 @@ def scenario_teams(manifests):
     return True
 
 
-# ---------------------------------------------------------------- scenario 19: aurora_share（ほかの鯖に見せる印）と音楽
+# ---------------------------------------------------------------- scenario 19: 公開するコンテンツ（ジャンルの ✓）と音楽
 
-# 印を外してから相手の一覧・詳細・HLS から消えるまでの上限（Docs/AuroraLink.md 4.17.2：見せる側の core の覚え 5 秒 ＋
+# ジャンルの ✓ を外してから相手の一覧・詳細・HLS から消えるまでの上限（Docs/AuroraLink.md 4.17：見せる側の core の覚え 5 秒 ＋
 # 見る側の一覧の覚え 5 秒）。測るときは問い合わせの間隔の分だけ余裕を足す
 SHARE_HIDE_LIMIT = 10.0
 SHARE_HIDE_SLACK = 2.5
@@ -2722,23 +2722,23 @@ def measure_hidden(check, limit=SHARE_HIDE_LIMIT + SHARE_HIDE_SLACK):
 
 
 def scenario_aurora_share(manifests):
-    # 4.17：B の作品のうち「ほかの鯖に見せる」印（aurora_share）が付いたものだけが A に見える。印の無い公開作品は
-    # 一覧に出ず、ID を知っていても 404。印を外すと 10 秒ほどで一覧・詳細・HLS から消える（動画・ゲーム・サイト・チーム）。
-    # 4.16：B の印の付いた曲は A から一覧・詳細・ジャケット・HLS が取れ、印の無い・非公開・チームの曲は一覧に無く 404。
-    # 最後に印と、ここで ON にしたアプリ・チームのスイッチを元に戻す
+    # 4.17：B のジャンルの ✓（share_enabled・music_share_enabled・apps_share_enabled・sites_share_enabled・teams_share_enabled）を
+    # 切ると、そのジャンルだけが A から 10 秒ほどで見えなくなり、戻すとまた見える。作品ごとの印（aurora_share）は見ない。
+    # 4.16：B の公開の曲は A から一覧・詳細・ジャケット・HLS が取れ、非公開・チームの曲は一覧に無く 404。
+    # 最後に印と、ここで変えた設定を元に戻す
     man = manifests["site-b"]
     try:
-        pub1, nosv = manifest_slot(man, "pub1"), manifest_slot(man, "noshare")
-        gpub, gnos, snos = (manifest_app(man, s) for s in ("gpub", "gnoshare", "snoshare"))
-        tpub, tnos = manifest_team(man, "tpub"), manifest_team(man, "tnoshare")
-        mpub, mpub2, mnos, mpriv, mteam = (manifest_music(man, s) for s in ("mpub", "mpub2", "mnoshare", "mpriv", "mteam"))
+        pub1 = manifest_slot(man, "pub1")
+        gpub, spub = manifest_app(man, "gpub"), manifest_app(man, "spub")
+        tpub = manifest_team(man, "tpub")
+        mpub, mpub2, mpriv, mteam = (manifest_music(man, s) for s in ("mpub", "mpub2", "mpriv", "mteam"))
     except RuntimeError as e:
-        record("19 fakesite has aurora_share items and music", False, str(e))
+        record("19 fakesite has the items and music", False, str(e))
         return False
     a_id, b_id = ensure_pair_ab()
     ok, _ = wait_online("a", b_id, timeout=120)
     if not ok:
-        record("19 B is online at A before the aurora_share check", False)
+        record("19 B is online at A before the genre check", False)
         return False
     pa0, pb0 = peer_by_id(admin_status("a"), b_id) or {}, peer_by_id(admin_status("b"), a_id) or {}
     sa0, sb0 = admin_status("a").get("settings") or {}, admin_status("b").get("settings") or {}
@@ -2749,130 +2749,107 @@ def scenario_aurora_share(manifests):
         toggled.append((kind, slot, orig))
 
     vbase = f"/api/aurora/peers/{b_id}/videos"
+    mbase = f"/api/aurora/peers/{b_id}/music"
+
+    def v_ids():
+        st, js, _ = http_json("a", vbase)
+        return st, {v.get("id") for v in (js or {}).get("videos", [])}
+
+    def app_ids(kind):
+        st, js, _ = http_json("a", f"/api/aurora/peers/{b_id}/{kind}")
+        return st, {x.get("id") for x in (js or {}).get("apps", [])}
+
+    def team_tokens():
+        st, js, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams")
+        return st, [t.get("token") for t in (js or {}).get("teams", [])]
+
+    def m_ids():
+        st, js, raw = http_json("a", mbase)
+        return st, [m.get("id") for m in (js or {}).get("music", [])], js, raw
+
     try:
-        # 19a 動画：印のある公開動画は見え、印の無い公開動画は一覧に無く詳細・HLS・サムネイルが 404
-        def v_ids():
-            st, js, _ = http_json("a", vbase)
-            return st, {v.get("id") for v in (js or {}).get("videos", [])}
-        st_l, ids = v_ids()
-        st_agg, js_agg, _ = http_json("a", "/api/aurora/videos")
-        agg = {(v.get("node_id"), v.get("id")) for v in (js_agg or {}).get("videos", [])}
-        hid = {
-            "detail": http_req("a", f"{vbase}/{nosv['id']}")[0],
-            "master": http_req("a", f"{vbase}/{nosv['id']}/hls/playlist.m3u8")[0],
-            "segment": http_req("a", f"{vbase}/{nosv['id']}/hls/360p/segment000.ts")[0],
-            "thumbnail": http_req("a", f"{vbase}/{nosv['id']}/thumbnail")[0],
+        # 見る側・見せる側をすべて ON にする（B は 5 つのジャンルを公開）
+        put_settings("a", apps_view_enabled=True, teams_view_enabled=True)
+        st_on = put_settings("b", share_enabled=True, music_share_enabled=True, apps_share_enabled=True,
+                             sites_share_enabled=True, teams_share_enabled=True)[0]
+        patch_peer("a", b_id, allow_view=True, allow_apps_view=True, allow_teams_view=True)
+        patch_peer("b", a_id, allow_share=True, allow_apps_share=True, allow_teams_share=True)
+        ok_ra, _ = wait_remote_apps("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        ok_rt, _ = wait_remote_teams("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        ok_rm, rm = wait_remote_music("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        sb1 = admin_status("b").get("settings") or {}
+        record("19a B publishes all 5 genres (status has music_share_enabled/sites_share_enabled); A sees remote apps/teams/music",
+               st_on == 200 and all(sb1.get(k) is True for k in ("share_enabled", "music_share_enabled", "apps_share_enabled",
+                                                                 "sites_share_enabled", "teams_share_enabled"))
+               and ok_ra and ok_rt and ok_rm,
+               f"put={st_on} settings={sb1} remote_apps={ok_ra} remote_teams={ok_rt} remote_music={rm}")
+
+        # 19b 印（aurora_share）は見ない：B の偽の Atomosidea で動画・ゲーム・サイト・チーム・曲の印を外しても、A から見えたまま
+        ok_l, _ = wait_for(lambda: (pub1["id"] in v_ids()[1] and gpub["id"] in app_ids("games")[1] and spub["id"] in app_ids("sites")[1]
+                                    and tpub["token"] in team_tokens()[1] and mpub["id"] in m_ids()[1], None), timeout=30, interval=1)
+        for kind, slot in (("video", "pub1"), ("game", "gpub"), ("site", "spub"), ("team", "tpub"), ("music", "mpub")):
+            flip(kind, slot, False, True)
+        time.sleep(SHARE_HIDE_LIMIT + SHARE_HIDE_SLACK)
+        still = {
+            "video": pub1["id"] in v_ids()[1] and http_req("a", f"{vbase}/{pub1['id']}")[0] == 200
+            and http_req("a", f"{vbase}/{pub1['id']}/hls/playlist.m3u8")[0] == 200,
+            "game": gpub["id"] in app_ids("games")[1] and http_req("a", f"/api/aurora/peers/{b_id}/games/{gpub['id']}")[0] == 200,
+            "site": spub["id"] in app_ids("sites")[1] and http_req("a", f"/api/aurora/peers/{b_id}/sites/{spub['id']}")[0] == 200,
+            "team": tpub["token"] in team_tokens()[1] and http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")[0] == 200,
+            "music": mpub["id"] in m_ids()[1] and http_req("a", f"{mbase}/{mpub['id']}")[0] == 200,
         }
-        record("19a B's public video without aurora_share is not in A's lists and 404s (detail/HLS/thumbnail); "
-               "a marked one is listed",
-               st_l == 200 and pub1["id"] in ids and nosv["id"] not in ids and (b_id, nosv["id"]) not in agg
-               and (b_id, pub1["id"]) in agg and all(s == 404 for s in hid.values())
-               and nosv.get("aurora_share") is False and pub1.get("aurora_share") is True,
-               f"list={st_l}:{sorted(ids)} agg_has_noshare={(b_id, nosv['id']) in agg} hidden={hid}")
+        for kind, slot, orig in toggled:
+            site_share("site-b", kind, slot, orig)
+        toggled.clear()
+        record("19b marks (aurora_share) are ignored: unmarking B's video/game/site/team/song on B's site keeps them visible at A",
+               ok_l and all(still.values()), f"listed={ok_l} still={still}")
 
-        # 19b 動画：印を外すと 10 秒ほどで一覧・詳細・HLS から消え、付け直すと戻る
-        st_m0 = http_req("a", f"{vbase}/{pub1['id']}/hls/playlist.m3u8")[0]
-        flip("video", "pub1", False, True)
-
-        def v_gone():
+        # 19c〜19g ジャンルごとに切る：そのジャンルだけが 10 秒ほどで消え、ほかのジャンルは見えたまま。戻すとまた見える
+        def gone_video():
             st, got = v_ids()
             d = http_req("a", f"{vbase}/{pub1['id']}")[0]
-            m = http_req("a", f"{vbase}/{pub1['id']}/hls/playlist.m3u8")[0]
-            s = http_req("a", f"{vbase}/{pub1['id']}/hls/360p/segment000.ts")[0]
-            return st == 200 and pub1["id"] not in got and d == 404 and m == 404 and s == 404, (st, d, m, s)
-        ok_g, secs, det = measure_hidden(v_gone)
-        site_share("site-b", "video", "pub1", True)
-        ok_b, _ = wait_for(lambda: (pub1["id"] in v_ids()[1] and http_req("a", f"{vbase}/{pub1['id']}")[0] == 200, None),
-                           timeout=30, interval=1)
-        record(f"19b unmarking B's video hides it from A's list/detail/HLS within {SHARE_HIDE_LIMIT:.0f}s; re-marking brings it back",
-               st_m0 == 200 and ok_g and secs <= SHARE_HIDE_LIMIT + SHARE_HIDE_SLACK and ok_b,
-               f"before={st_m0} hidden={ok_g} after {secs}s last={det} back={ok_b}")
+            return pub1["id"] not in got and d in (403, 404), (st, d)
 
-        # 19c ゲーム・サイト：A が見る・B が見せるを ON にして、印の無いものは一覧に無く 404、印を外すとすぐ消える
-        put_settings("a", apps_view_enabled=True)
-        put_settings("b", apps_share_enabled=True)
-        patch_peer("a", b_id, allow_apps_view=True)
-        patch_peer("b", a_id, allow_apps_share=True)
-        ok_ra, _ = wait_remote_apps("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        def gone_music():
+            st, got, _, _ = m_ids()
+            d = http_req("a", f"{mbase}/{mpub['id']}")[0]
+            return mpub["id"] not in got and d in (403, 404), (st, d)
 
-        def app_ids(kind):
-            st, js, _ = http_json("a", f"/api/aurora/peers/{b_id}/{kind}")
-            return st, {x.get("id") for x in (js or {}).get("apps", [])}
-        ok_l, _ = wait_for(lambda: (gpub["id"] in app_ids("games")[1], None), timeout=30, interval=1)
-        g_ids, s_ids = app_ids("games")[1], app_ids("sites")[1]
-        a_hid = {
-            "game-detail": http_req("a", f"/api/aurora/peers/{b_id}/games/{gnos['id']}")[0],
-            "site-detail": http_req("a", f"/api/aurora/peers/{b_id}/sites/{snos['id']}")[0],
-            "game-thumb": http_req("a", f"/api/aurora/peers/{b_id}/games/{gnos['id']}/thumbnail")[0],
-            "game-file": app_req(APPS_PORT["a"], app_host("g", gnos["id"], b_id), "/index.html").status,
-            "site-file": app_req(APPS_PORT["a"], app_host("s", snos["id"], b_id), "/index.html").status,
-        }
-        g_host = app_host("g", gpub["id"], b_id)
-        f0 = app_req(APPS_PORT["a"], g_host, "/index.html").status
-        record("19c B's game/site without aurora_share: not listed, detail/thumbnail/files 404 through A; marked game is listed",
-               ok_ra and ok_l and gnos["id"] not in g_ids and snos["id"] not in s_ids
-               and all(s == 404 for s in a_hid.values()) and f0 == 200,
-               f"remote_apps={ok_ra} games={sorted(g_ids)} sites={sorted(s_ids)} hidden={a_hid} gpub_file={f0}")
+        def gone_app(kind, item):
+            def check():
+                st, got = app_ids(kind)
+                d = http_req("a", f"/api/aurora/peers/{b_id}/{kind}/{item['id']}")[0]
+                return item["id"] not in got and d in (403, 404), (st, d)
+            return check
 
-        flip("game", "gpub", False, True)
-
-        def g_gone():
-            st, got = app_ids("games")
-            d = http_req("a", f"/api/aurora/peers/{b_id}/games/{gpub['id']}")[0]
-            f = app_req(APPS_PORT["a"], g_host, "/index.html").status
-            return st == 200 and gpub["id"] not in got and d == 404 and f in (403, 404), (st, d, f)
-        ok_g, secs, det = measure_hidden(g_gone)
-        site_share("site-b", "game", "gpub", True)
-        ok_b, _ = wait_for(lambda: (gpub["id"] in app_ids("games")[1], None), timeout=30, interval=1)
-        record(f"19d unmarking B's game hides it from A's list/detail/files within {SHARE_HIDE_LIMIT:.0f}s; re-marking brings it back",
-               ok_g and secs <= SHARE_HIDE_LIMIT + SHARE_HIDE_SLACK and ok_b,
-               f"hidden={ok_g} after {secs}s last={det} back={ok_b}")
-
-        # 19e チーム：同じく ON にして、印の無い公開チームは一覧に無く詳細・投稿が 404、印を外すとすぐ消える
-        put_settings("a", teams_view_enabled=True)
-        put_settings("b", teams_share_enabled=True)
-        patch_peer("a", b_id, allow_teams_view=True)
-        patch_peer("b", a_id, allow_teams_share=True)
-        ok_rt, _ = wait_remote_teams("a", b_id, True, timeout=3 * HEARTBEAT + 15)
-
-        def team_tokens():
-            st, js, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams")
-            return st, [t.get("token") for t in (js or {}).get("teams", [])]
-        ok_l, (st_t, toks) = wait_for(lambda: (tpub["token"] in team_tokens()[1], team_tokens()), timeout=30, interval=1)
-        t_hid = {
-            "detail": http_req("a", f"/api/aurora/peers/{b_id}/teams/{tnos['token']}")[0],
-            "posts": http_req("a", f"/api/aurora/peers/{b_id}/teams/{tnos['token']}/posts")[0],
-        }
-        st_q, js_q, raw_q = http_json("a", f"/api/aurora/teams?q={urllib.parse.quote('見せない')}")
-        no_content = [o for o in team_site_requests("site-b", tnos["token"]) if (o.get("path") or "").endswith("/content")]
-        record("19e B's public team without aurora_share: not listed (nor by ?q=), detail/posts 404 and its posts never read; "
-               "marked teams listed",
-               ok_rt and ok_l and toks == [tpub["token"], tpub2_token(man)] and all(s == 404 for s in t_hid.values())
-               and st_q == 200 and not [t for t in (js_q or {}).get("teams", []) if t.get("node_id") == b_id]
-               and tnos["name"].encode() not in (raw_q or b"") and not no_content,
-               f"remote_teams={ok_rt} tokens={toks} hidden={t_hid} q={st_q} content_reads={len(no_content)}")
-
-        flip("team", "tpub", False, True)
-
-        def t_gone():
+        def gone_team():
             st, got = team_tokens()
             d = http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")[0]
-            p = http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}/posts")[0]
-            return st == 200 and tpub["token"] not in got and d == 404 and p == 404, (st, d, p)
-        ok_g, secs, det = measure_hidden(t_gone)
-        site_share("site-b", "team", "tpub", True)
-        ok_b, _ = wait_for(lambda: (tpub["token"] in team_tokens()[1], None), timeout=30, interval=1)
-        record(f"19f unmarking B's team hides it from A's list/detail/posts within {SHARE_HIDE_LIMIT:.0f}s; re-marking brings it back",
-               ok_g and secs <= SHARE_HIDE_LIMIT + SHARE_HIDE_SLACK and ok_b,
-               f"hidden={ok_g} after {secs}s last={det} back={ok_b}")
+            return tpub["token"] not in got and d in (403, 404), (st, d)
 
-        # 19g 音楽：動画のスイッチ（ON のまま）に従う。B は心拍で music を知らせ、A の /api/aurora/peers の B に music:true
-        ok_rm, rm = wait_remote_music("a", b_id, True, timeout=3 * HEARTBEAT + 15)
-        mbase = f"/api/aurora/peers/{b_id}/music"
+        visible = {
+            "video": lambda: pub1["id"] in v_ids()[1],
+            "music": lambda: mpub["id"] in m_ids()[1],
+            "game": lambda: gpub["id"] in app_ids("games")[1],
+            "site": lambda: spub["id"] in app_ids("sites")[1],
+            "team": lambda: tpub["token"] in team_tokens()[1],
+        }
+        cases = [("19c", "video", "share_enabled", gone_video), ("19d", "music", "music_share_enabled", gone_music),
+                 ("19e", "game", "apps_share_enabled", gone_app("games", gpub)),
+                 ("19f", "site", "sites_share_enabled", gone_app("sites", spub)), ("19g", "team", "teams_share_enabled", gone_team)]
+        for name, genre, key, gone in cases:
+            st_off = put_settings("b", **{key: False})[0]
+            ok_g, secs, det = measure_hidden(gone)
+            others = {g: f() for g, f in visible.items() if g != genre}
+            st_back = put_settings("b", **{key: True})[0]
+            ok_b, _ = wait_for(lambda: (visible[genre](), None), timeout=3 * HEARTBEAT + 30, interval=1)
+            record(f"{name} B unchecks the {genre} genre -> gone from A within {SHARE_HIDE_LIMIT:.0f}s while the other genres stay; "
+                   "checking it again brings it back",
+                   st_off == 200 and ok_g and secs <= SHARE_HIDE_LIMIT + SHARE_HIDE_SLACK and all(others.values())
+                   and st_back == 200 and ok_b,
+                   f"put={st_off}/{st_back} hidden={ok_g} after {secs}s last={det} others={others} back={ok_b}")
 
-        def m_ids():
-            st, js, raw = http_json("a", mbase)
-            return st, [m.get("id") for m in (js or {}).get("music", [])], js, raw
+        # 19h 音楽：B は心拍で music を知らせ、A の /api/aurora/peers の B に music:true。公開の曲が新しい順に並ぶ
         want = [m["id"] for m in man["music"] if m.get("expect_shared")]
         ok_ml, (st_ml, got, js_ml, raw_ml) = wait_for(lambda: ((r := m_ids())[1] == want, r), timeout=30, interval=1)
         st_pl, js_pl, _ = http_json("a", "/api/aurora/peers")
@@ -2882,16 +2859,16 @@ def scenario_aurora_share(manifests):
         st_q, js_q, _ = http_json("a", f"/api/aurora/music?q={urllib.parse.quote('sunset')}")
         q_ids = [m.get("id") for m in (js_q or {}).get("music", []) if m.get("node_id") == b_id]
         leaked = sorted(json_keys(js_ml) & set(MUSIC_LEAK_KEYS)) if js_ml is not None else ["(no json)"]
-        record("19g A lists B's marked public songs (newest first) on the peer and all-servers lists, ?q= matches the artist, "
-               "peers[B].music=true; unmarked/private/team songs absent; no internal fields",
-               ok_rm and ok_ml and st_ml == 200 and want == [mpub["id"], mpub2["id"]]
+        record("19h A lists B's public songs (newest first) on the peer and all-servers lists, ?q= matches the artist, "
+               "peers[B].music=true; private/team songs absent; no internal fields",
+               ok_ml and st_ml == 200 and want == [mpub["id"], mpub2["id"]]
                and st_pl == 200 and b_item.get("music") is True
                and st_agg == 200 and [x for x in agg if x[0] == b_id] == [(b_id, i) for i in want]
                and (js_agg or {}).get("errors") == [] and st_q == 200 and q_ids == [mpub2["id"]] and not leaked,
-               f"remote_music={rm} list={st_ml}:{got} want={want} peers.music={b_item.get('music')} "
+               f"list={st_ml}:{got} want={want} peers.music={b_item.get('music')} "
                f"agg={st_agg}:{len(agg)} errors={(js_agg or {}).get('errors')} q={st_q}:{q_ids} leaked={leaked}")
 
-        # 19h 音楽：詳細（項目）・ジャケット（JPEG・同じバイト）・HLS（マスター → 64k → セグメントが同じバイト）
+        # 19i 音楽：詳細（項目）・ジャケット（JPEG・同じバイト）・HLS（マスター → 64k → セグメントが同じバイト）
         st_d, js_d, _ = http_json("a", f"{mbase}/{mpub['id']}")
         js_d = js_d or {}
         d_ok = (st_d == 200 and js_d.get("id") == mpub["id"] and js_d.get("title") == mpub["title"]
@@ -2912,16 +2889,16 @@ def scenario_aurora_share(manifests):
                 and "sandbox" in (hm.get("Content-Security-Policy") or "")
                 and st_v == 200 and b"#EXTINF" in variant and b"segment000.ts" in variant
                 and st_s == 200 and hashlib.sha256(seg).hexdigest() == seg_want.get("sha256"))
-        record("19h B's marked song through A: detail (title/artist/duration/has_cover/node), cover JPEG with the same bytes "
+        record("19i B's public song through A: detail (title/artist/duration/has_cover/node), cover JPEG with the same bytes "
                "(song without cover 404), HLS master -> 64k -> segment with the same bytes",
                d_ok and c_ok and st_c2 == 404 and h_ok,
                f"detail={st_d}:{js_d} cover={st_c}:{hc.get('Content-Type')} nocover={st_c2} master={st_ms} variant={st_v} "
                f"segment={st_s}:{len(seg)}")
 
-        # 19i 音楽：印の無い・非公開・チームの曲は ID を知っていても 404（詳細・ジャケット・HLS）。形の違う ID は 404/400。
+        # 19j 音楽：非公開・チームの曲は ID を知っていても 404（詳細・ジャケット・HLS）。形の違う ID は 404/400。
         #      B の偽の Atomosidea に届いた /api/music の依頼には Cookie・Authorization が無い
         m_hid = {}
-        for m in (mnos, mpriv, mteam):
+        for m in (mpriv, mteam):
             m_hid[m["slot"]] = (http_req("a", f"{mbase}/{m['id']}")[0], http_req("a", f"{mbase}/{m['id']}/cover")[0],
                                 http_req("a", f"{mbase}/{m['id']}/hls/playlist.m3u8")[0],
                                 http_req("a", f"{mbase}/{m['id']}/hls/64k/segment000.ts")[0])
@@ -2932,45 +2909,30 @@ def scenario_aurora_share(manifests):
         }
         mreqs = [o for o in site_log_requests("site-b") if (o.get("path") or "").startswith("/api/music")]
         creds = [o for o in mreqs if o.get("auth") or o.get("cookie")]
-        record("19i B's unmarked/private/team songs 404 through A (detail/cover/HLS/segment); malformed ids and paths 404/400; "
+        record("19j B's private/team songs 404 through A (detail/cover/HLS/segment); malformed ids and paths 404/400; "
                "B's site sees /api/music without cookies/auth",
                all(all(s == 404 for s in v) for v in m_hid.values()) and all(s in (400, 404) for s in bad.values())
                and bool(mreqs) and not creds,
                f"hidden={m_hid} bad={bad} site_requests={len(mreqs)} with_creds={len(creds)}")
 
-        # 19j 音楽：印を外すと 10 秒ほどで一覧・詳細・HLS から消え、付け直すと戻る
-        flip("music", "mpub", False, True)
-
-        def m_gone():
-            st, ids2, _, _ = m_ids()
-            d = http_req("a", f"{mbase}/{mpub['id']}")[0]
-            ms = http_req("a", f"{mbase}/{mpub['id']}/hls/playlist.m3u8")[0]
-            s = http_req("a", f"{mbase}/{mpub['id']}/hls/64k/segment001.ts")[0]
-            return st == 200 and mpub["id"] not in ids2 and d == 404 and ms == 404 and s == 404, (st, d, ms, s)
-        ok_g, secs, det = measure_hidden(m_gone)
-        site_share("site-b", "music", "mpub", True)
-        ok_b, _ = wait_for(lambda: (mpub["id"] in m_ids()[1], None), timeout=30, interval=1)
-        record(f"19j unmarking B's song hides it from A's list/detail/HLS within {SHARE_HIDE_LIMIT:.0f}s; re-marking brings it back",
-               ok_g and secs <= SHARE_HIDE_LIMIT + SHARE_HIDE_SLACK and ok_b,
-               f"hidden={ok_g} after {secs}s last={det} back={ok_b}")
-
-        # 19k 音楽は動画のスイッチに従う：B が A への allow_share を切ると remote_music が false、一覧から消え 403/404
-        patch_peer("b", a_id, allow_share=False)
+        # 19k 音楽のジャンルを切ると remote_music が false、一覧から消え 403/404。動画は見えたまま。戻すとまた見える
+        put_settings("b", music_share_enabled=False)
         ok_off, _ = wait_remote_music("a", b_id, False, timeout=3 * HEARTBEAT + 15)
         time.sleep(4)
         st_off = http_req("a", mbase)[0]
         st_doff = http_req("a", f"{mbase}/{mpub['id']}")[0]
         st_aoff, js_aoff, _ = http_json("a", "/api/aurora/music")
-        patch_peer("b", a_id, allow_share=True)
+        v_still = pub1["id"] in v_ids()[1]
+        put_settings("b", music_share_enabled=True)
         ok_on, _ = wait_remote_music("a", b_id, True, timeout=3 * HEARTBEAT + 15)
-        record("19k B stops sharing videos with A -> remote_music false, peer music 403/404, all-servers list has no B songs "
-               "(no errors); sharing again -> back",
+        record("19k B unchecks music -> remote_music false, peer music 403/404, all-servers list has no B songs (no errors), "
+               "videos still visible; checking it again -> back",
                ok_off and st_off in (403, 404) and st_doff in (403, 404) and st_aoff == 200
                and not [m for m in (js_aoff or {}).get("music", []) if m.get("node_id") == b_id]
-               and (js_aoff or {}).get("errors") == [] and ok_on,
-               f"remote_music_off={ok_off} list={st_off} detail={st_doff} agg={st_aoff}:{js_aoff} on={ok_on}")
+               and (js_aoff or {}).get("errors") == [] and v_still and ok_on,
+               f"remote_music_off={ok_off} list={st_off} detail={st_doff} agg={st_aoff}:{js_aoff} videos={v_still} on={ok_on}")
     finally:
-        # 後片付け（途中で終わっても必ず）：印を元に戻し、アプリ・チームのスイッチを始めの値に戻す
+        # 後片付け（途中で終わっても必ず）：印を元に戻し、ここで変えた設定を始めの値に戻す
         errs = []
         for kind, slot, orig in toggled:
             try:
@@ -2979,19 +2941,18 @@ def scenario_aurora_share(manifests):
                 errs.append(str(e))
         sts = [put_settings("a", apps_view_enabled=bool(sa0.get("apps_view_enabled")),
                             teams_view_enabled=bool(sa0.get("teams_view_enabled")))[0],
-               put_settings("b", apps_share_enabled=bool(sb0.get("apps_share_enabled")),
+               put_settings("b", share_enabled=sb0.get("share_enabled", True) is not False,
+                            music_share_enabled=sb0.get("music_share_enabled", sb0.get("share_enabled", True)) is not False,
+                            apps_share_enabled=bool(sb0.get("apps_share_enabled")),
+                            sites_share_enabled=bool(sb0.get("sites_share_enabled", sb0.get("apps_share_enabled"))),
                             teams_share_enabled=bool(sb0.get("teams_share_enabled")))[0],
-               patch_peer("a", b_id, allow_apps_view=bool(pa0.get("allow_apps_view")),
+               patch_peer("a", b_id, allow_view=pa0.get("allow_view", True) is not False, allow_apps_view=bool(pa0.get("allow_apps_view")),
                           allow_teams_view=bool(pa0.get("allow_teams_view")))[0],
                patch_peer("b", a_id, allow_share=pb0.get("allow_share", True) is not False, allow_apps_share=bool(pb0.get("allow_apps_share")),
                           allow_teams_share=bool(pb0.get("allow_teams_share")))[0]]
-        record("19l cleanup: marks restored on B's site, app/team switches back to their previous values",
+        record("19l cleanup: marks restored on B's site, genres and app/team switches back to their previous values",
                not errs and all(s == 200 for s in sts), f"errors={errs} status={sts}")
     return True
-
-
-def tpub2_token(man):
-    return manifest_team(man, "tpub2")["token"]
 
 
 # ---------------------------------------------------------------- scenario 10: hardening
@@ -3247,20 +3208,18 @@ def self_check():
         except Exception as e:  # noqa: BLE001
             record("fakesite manifest has 1 listed game and 1 listed site", False, str(e))
         try:
-            pubs = sorted(t["slot"] for t in man["teams"] if t["is_public"] and t["aurora_share"])
+            pubs = sorted(t["slot"] for t in man["teams"] if t["is_public"])
             privs = sorted(t["slot"] for t in man["teams"] if not t["is_public"])
-            noshare = sorted(t["slot"] for t in man["teams"] if t["is_public"] and not t["aurora_share"])
-            record("fakesite manifest has 2 marked public teams, 1 unmarked public team and 1 private team",
-                   pubs == ["tpub", "tpub2"] and privs == ["tpriv"] and noshare == ["tnoshare"],
-                   f"public={pubs} private={privs} unmarked={noshare}")
+            record("fakesite manifest has 2 public teams and 1 private team",
+                   pubs == ["tpub", "tpub2"] and privs == ["tpriv"], f"public={pubs} private={privs}")
         except Exception as e:  # noqa: BLE001
-            record("fakesite manifest has 2 marked public teams, 1 unmarked public team and 1 private team", False, str(e))
+            record("fakesite manifest has 2 public teams and 1 private team", False, str(e))
         try:
             shared = [m["slot"] for m in man["music"] if m["expect_shared"]]
-            record("fakesite manifest has 2 shared songs (mpub, mpub2) out of 5", shared == ["mpub", "mpub2"] and len(man["music"]) == 5,
+            record("fakesite manifest has 2 shared songs (mpub, mpub2) out of 4", shared == ["mpub", "mpub2"] and len(man["music"]) == 4,
                    f"shared={shared} n={len(man['music'])}")
         except Exception as e:  # noqa: BLE001
-            record("fakesite manifest has 2 shared songs (mpub, mpub2) out of 5", False, str(e))
+            record("fakesite manifest has 2 shared songs (mpub, mpub2) out of 4", False, str(e))
         subprocess.run(["docker", "image", "rm", "-f", img], capture_output=True, timeout=60)
 
 

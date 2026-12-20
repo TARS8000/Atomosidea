@@ -833,7 +833,7 @@ location ^~ /api/aurora/ {
     渡さないこと・`/api/aurora/admin/` の IP ごとの上限・`frame-ancestors` は、本物の nginx の設定と偽の core で手で確かめた
     （アプリのホストの nginx だけは場面 16 で本物を動かす。4.13.11）。
   - ゲーム・静的サイト（場面 14・15・16）は 4.13.11。自動公開モード（場面 17）は 4.14.11。チーム（場面 18）は 4.15.7。
-    ほかの鯖に見せる印と音楽（場面 19）は 4.16.6・4.17.2。
+    公開するコンテンツ（ジャンルの ✓）と音楽（場面 19）は 4.16.6・4.17.2。
 
 ### 4.13 ゲーム・静的サイト（アプリ）
 
@@ -1979,11 +1979,11 @@ WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた�
 
 #### 4.16.1 見せる範囲と、見せる・見る条件・古い版の相手
 
-- 出すのは「その鯖にログインしていない人に見えて（`status = 'public'` ∧ `team_id` なし）、投稿者か管理者が印（`aurora_share`）を付けた曲」
-  だけ（4.17）。項目は ID・題・アーティスト・説明・投稿日・長さ（秒）・ジャケットの有無。`uploader_id`・`team_id`・`processing_details`・
+- 出すのは「その鯖にログインしていない人に見える（`status = 'public'` ∧ `team_id` なし）曲」で、公開するコンテンツの「音楽」に ✓ が
+  付いているときだけ（4.17）。項目は ID・題・アーティスト・説明・投稿日・長さ（秒）・ジャケットの有無。`uploader_id`・`team_id`・`processing_details`・
   `playlist_path`・`cover_path`（ファイル名）・`cover_scanning` は出さない。
-- 音楽は**動画のスイッチに従う**（新しい設定・状態の項目は無い）：見せるのは動画と同じ条件（全体が有効 ∧ 孤立していない ∧ 相手が有効・未隔離 ∧
-  `share_enabled` ∧ その相手の `allow_share`）、見るのは動画の「見る」（`allow_view`）∧ `remote_music`。
+- 見せるのは、全体が有効 ∧ 孤立していない ∧ 相手が有効・未隔離 ∧ 音楽のジャンル（`music_share_enabled`。4.17）∧ その相手の
+  `allow_share`（相手ごとは動画と同じ）。見るのは動画の「見る」（`allow_view`）∧ `remote_music`。
 - `remote_music`：相手が最後の心拍・hello で `music: true` を送ってきたか（edge のメモリだけ。扱いは `remote_apps`・`remote_teams` と同じ：
   起動時・隔離・無効・削除・`music` の無い心拍・孤立の知らせで false、公開モードを OFF にしたら自動の相手のものを忘れる）。
   `music: true` は「音楽の口（`music...`）を持ち、いま相手に音楽を見せている」という印で、見せる条件（上）と同じ値。
@@ -2065,34 +2065,45 @@ WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた�
 - 単体：`protocol/music_test.go`（パス・Clean・読み書き・hello と心拍の `music`）、`hls/music_test.go`（音楽のマスター・メディア）、
   `siteclient/share_test.go`（`ListMusic`・`PublicMusic`・ジャケットと HLS のパス）、`edge/music_test.go`（見せる条件・`remote_music`・
   古い版の相手に送らない・中身の検査）、`core/share_test.go`（export の形・利用者 API・media-auth・古い版の相手・メモリの見積もり）。
-- 通し（場面 19。`--only 1,19` でも動く）：偽の Atomosidea（B）は曲を 5 つ持つ（印ありの公開 2 つ・印なしの公開・非公開・チーム。
+- 通し（場面 19。`--only 1,19` でも動く）：偽の Atomosidea（B）は曲を 4 つ持つ（公開 2 つ・非公開・チーム）。
   HLS は music-api と同じ 64k・128k の形で、中身は本物の音（`fakesite/tone/`。8 秒・32 kbps のトーン。ブラウザで鳴らせる）。
-  - 19g：A の相手ごと・すべての鯖の一覧は印ありの 2 曲だけ（新しい順、`?q=` はアーティストにも当たる）。`/api/aurora/peers` の B は
+  - 19h：A の相手ごと・すべての鯖の一覧は公開の 2 曲だけ（新しい順、`?q=` はアーティストにも当たる）。`/api/aurora/peers` の B は
     `music: true`。中の項目（`uploader_id`・`cover_path`・`aurora_share` など）は出ない。
-  - 19h：詳細の項目、ジャケット（JPEG・同じバイト。ジャケットの無い曲は 404）、HLS（マスター → `64k/playlist.m3u8` → セグメントが同じバイト）。
-  - 19i：印なし・非公開・チームの曲は ID を知っていても詳細・ジャケット・HLS が 404。形の違う ID・音質のパスは 404/400。
+  - 19i：詳細の項目、ジャケット（JPEG・同じバイト。ジャケットの無い曲は 404）、HLS（マスター → `64k/playlist.m3u8` → セグメントが同じバイト）。
+  - 19j：非公開・チームの曲は ID を知っていても詳細・ジャケット・HLS が 404。形の違う ID・音質のパスは 404/400。
     B の偽の Atomosidea に届く `/api/music` には Cookie・Authorization が無い。
-  - 19j：印を外すと 10 秒ほど（測って 12.5 秒まで）で一覧・詳細・HLS から消え、付け直すと戻る。
-  - 19k：B が A への `allow_share` を切ると `remote_music` が false、相手ごとは 403/404、すべての鯖の一覧から消える（errors は空）。
+  - 19k：B が音楽のジャンルを切ると `remote_music` が false、相手ごとは 403/404、すべての鯖の一覧から消える（errors は空）。動画は見えたまま。
 
-### 4.17 ほかの鯖に見せる印（`aurora_share`）
+### 4.17 公開するコンテンツ（ジャンルの ✓）
 
-#### 4.17.1 絞り込み
+#### 4.17.1 ジャンルで決める
 
-公開（ログインしていない人に見える）であることに加えて、投稿者か管理者が作品ごとに付ける印（`aurora_share`。DB は既定 false。
-付け外しはサイトの `PUT /api/my/aurora-share`、チームは `PATCH /api/teams/{token}`）が true のものだけをほかの鯖に出す。
-動画・ゲーム・静的サイト・曲・チームのすべて。チームは今までの全体・相手ごとのスイッチ（`teams_share_enabled`・`allow_teams_share`）に加えて、
-この印も見る（印の無いチームは siteclient の段で落ちる）。
+ほかの鯖に何を見せるかは、管理画面（`/admin/aurora` の設定）の表「公開するコンテンツ」で、ジャンルごとに ✓ で決める。
+✓ を付けたジャンルの「ログインしていない人に見える」作品（公開・チームなし・リンク限定でない。チームは公開チーム）をすべて見せる。
+作品ごと・チームごとには選ばない。
 
-| 読むもの | siteclient |
-|---|---|
-| 一覧 | `GET /api/videos?aurora=1&q=`・`/api/games?aurora=1&q=`・`/api/static-sites?aurora=1&q=`・`/api/music?aurora=1&q=`・`/api/teams?aurora=1`（サイトが印のあるものだけを返す）。そのうえで各項目の `aurora_share` が true であることを確かめる（項目が無い・false・古い版の API は落とす） |
-| 詳細 | `GET /api/videos/{id}` など（サイトは印が無くても公開なら 200 と `aurora_share:false` を返す）。`aurora_share` が true でなければ `ErrNotFound`（`IsPublic()`・`SiteTeam.Shared()` に組み込む） |
-| 中身 | HLS・サムネイル・ジャケット・アプリのファイル・チームの投稿は、今までどおり先に詳細で確かめる（`publicCache`）ので、印が無ければ 404 |
+| ジャンル | edge の設定（`PUT /internal/v1/settings`・状態の `settings`） | 相手ごと |
+|---|---|---|
+| 動画 | `share_enabled` | `allow_share` |
+| 音楽 | `music_share_enabled` | `allow_share` |
+| ゲーム | `apps_share_enabled` | `allow_apps_share` |
+| 静的サイト | `sites_share_enabled` | `allow_apps_share` |
+| チーム | `teams_share_enabled` | `allow_teams_share` |
+
+- 前の版では、音楽は動画と、静的サイトはゲームと 1 つの切り替えだった。前の版の `state.json`（`music_share_enabled`・`sites_share_enabled`
+  が無い）は今の値を引き継ぐ（動画が ON なら音楽も ON）。設定を保存したとき（`Settings.SplitGenres`）に値を書くので、そのあと動画・ゲームを
+  変えても音楽・静的サイトは一緒に変わらない。状態にはいつも 5 つとも載る（画面は 2 つが無ければ古い edge として、音楽・静的サイトを
+  動画・ゲームと同じ値で見せ、変えさせない）。
+- 切ったジャンルへの相手の依頼は 403（点数なし）。hello・心拍の `apps` はゲームか静的サイトのどちらかを見せていれば true（見る側は
+  見せていないほうの一覧を 403 で受け、黙って飛ばす）、`music` は音楽のジャンルに従う。
+- 作品ごとの印（`aurora_share` の列と `PUT /api/my/aurora-share`・`PATCH /api/teams/{token}` の `aurora_share`。前の版で足したもの）は
+  DB と API に残すが、Aurora-Link は**見ない**：siteclient は一覧に `?aurora=1` を付けず、各項目の `aurora_share` も確かめない
+  （`IsPublic()`・`SiteTeam.Shared()` は公開かどうかだけ）。画面から印の ✓ は外した。
 
 #### 4.17.2 外したらすぐ見えなくなる（キャッシュの長さ）
 
-印を外して（または非公開にして）から、相手の鯖で一覧・詳細・HLS が 404 になるまで **10 秒以内** になるよう、覚える長さを決める：
+ジャンルの ✓ を外して（または作品を非公開にして）から、相手の鯖で一覧・詳細・HLS が見えなくなるまで **10 秒以内** になるよう、
+覚える長さを決める（ジャンルを切ったときは edge が次の依頼から 403 を返すので、実際はもっと早い）：
 
 | どこ | 覚えるもの | 長さ |
 |---|---|---|
@@ -2112,18 +2123,18 @@ WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた�
   ので、同じ動画を何人もが少しずつずらして見ると、そのぶん相手の鯖へトンネル越しに取りに行く（同時に開いたものは
   `proxy_cache_lock` で 1 本にまとめる）。再生リストは小さく、1 回の再生で数回しか読まないので、覚えなくても負荷はほとんど変わらない。
   帯域・同時の数の上限（`AURORA_PEER_MAX_BYTES_PER_SEC`・`mediaPool`）はそのまま効く。
-- 試験：単体は `core/share_test.go`（`TestExportOnlyAuroraShared`：印なしは一覧に無く詳細・HLS・サムネイル・ジャケット・投稿が 404、
-  外すと一覧・詳細はすぐ、中身は `publicOKTTL` のうちに 404、付け直すと戻る）と `siteclient/share_test.go`。
-  通しは場面 19：偽の Atomosidea の試験だけの入口 `GET /_test/aurora-share?kind=video|game|site|team|music&slot=…&on=0|1`
-  （ループバックだけ。`docker compose exec site-b /fakesite fetch …` で呼ぶ）で印を付け外しし、
-  - 19a・19c・19e：印なしの公開動画・ゲーム・サイト・チームは A の一覧に無く、詳細・HLS・サムネイル・ファイル・投稿が 404
-    （印なしのチームの投稿は B の team-service に読みに行かない）。
-  - 19b・19d・19f：印を外すと 10 秒ほど（測って 12.5 秒まで）で A の一覧・詳細・HLS・ファイル・投稿から消え、付け直すと戻る。
-  - 19l：最後に印とアプリ・チームのスイッチを始めの値に戻す。
+- 試験：単体は `edge/genres_test.go`（`TestGenreSettingsSplit`：前の版の値の引き継ぎと保存、`TestGenreSharePerKind`：ジャンルごとの 403 と
+  hello の `apps`・`music`）、`core/share_test.go`（`TestExportIgnoresAuroraShare`：印の無い作品・チームも出す、`?aurora=` を送らない）、
+  `siteclient/share_test.go`。通しは場面 19：
+  - 19a：B が 5 つのジャンルを公開し、状態に `music_share_enabled`・`sites_share_enabled` が載る。
+  - 19b：偽の Atomosidea の試験だけの入口 `GET /_test/aurora-share?kind=…&slot=…&on=0|1`（ループバックだけ）で印を外しても、A から見えたまま。
+  - 19c〜19g：動画・音楽・ゲーム・静的サイト・チームのそれぞれを切ると、そのジャンルだけが 10 秒ほど（測って 12.5 秒まで）で A から消え、
+    ほかのジャンルは見えたまま。戻すとまた見える。
+  - 19l：最後に印と設定を始めの値に戻す。
 
 ## 5. 既知の制限
 
-- **チーム：非公開にした・印を外したチームが数秒見える**：export の公開の確認（`t:<トークン>`）は 5 秒、見る側の core の集めた一覧は 5 秒覚える
+- **チーム：非公開にした・ジャンルを切ったチームが数秒見える**：export の公開の確認（`t:<トークン>`）は 5 秒、見る側の core の集めた一覧は 5 秒覚える
   （4.17.2）。外してから 10 秒ほどは、相手の鯖の利用者がその投稿を読めることがある（一覧と詳細は 5 秒）。
 - **チーム：本文に書かれた個人情報は消さない**：team-service が持たない個人情報（メールなど）は出さないが、利用者が公開チームの
   説明・投稿の本文に書いたメールアドレスなどは、この鯖でログインしていない人に見えるのと同じく相手にも見える。
@@ -2131,7 +2142,7 @@ WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた�
 - **nginx の IP ごとの上限を core が全部で分け合う**：core の匿名の依頼（相手の鯖のための一覧・詳細・HLS）は、この鯖の nginx から見て
   全部 core の 1 つの IP から来る。`req_ip`（200 回/秒）・`req_static`（100 回/秒）・`req_api`（Authorization がないので IP ごとの 30 回/秒）・
   `conn_ip` に当たると、export は 503 `busy` を返す（相手の edge は点数にしない）。相手の利用者には「混み合っています」と出る。
-- **非公開にした・印を外した動画・曲が数秒見える**：export の公開の確認は 5 秒覚える。見る側の nginx は配信（TS・サムネイル・ジャケット）の
+- **非公開にした動画・曲が数秒見える**：export の公開の確認は 5 秒覚える。見る側の nginx は配信（TS・サムネイル・ジャケット）の
   200 を 5 秒覚え（再生リストは覚えない）、ブラウザーにも `private, max-age=300` を返す。外してから 10 秒ほどは、相手の鯖で新しく
   再生を始められることがあり、すでに再生リストを読んだブラウザーは自分で覚えた分を再生し続けられる（隔離・孤立化・停止・
   「見る」を切ったときは nginx の auth_request で 3 秒ほどで止まるが、ブラウザーがすでに持っているものは消せない。4.17.2）。
