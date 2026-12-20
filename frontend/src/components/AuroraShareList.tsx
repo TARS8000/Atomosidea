@@ -71,16 +71,9 @@ interface Props {
   intro?: ReactNode | null;
   /** 一度に出す件数 */
   pageSize?: number;
-  /** 上の項目が OFF：✓ は変えられるが、今は見せていないので薄く出す */
+  /** 上の項目が OFF：✓ は変えられるが、今は見せていないので薄く出す（そのわけは呼び出し側で書く） */
   inactive?: boolean;
 }
-
-/** 上の項目が OFF のときの一言（✓ は残り、ON にすると効く） */
-const InactiveNote = () => (
-  <Typography variant="caption" color="text.secondary" component="p" sx={{ mb: 1 }}>
-    上の項目が OFF なので、今はどれもほかの鯖に見せていません。✓ は残り、ON にすると効きます。
-  </Typography>
-);
 
 /** OFF のときに一覧を薄くする */
 const inactiveSx = (inactive: boolean) => (inactive ? { opacity: 0.55 } : {});
@@ -221,8 +214,6 @@ const AuroraShareList = ({ all = false, kinds, filters = false, emptyText, intro
           {error}
         </Alert>
       )}
-
-      {inactive && items.length > 0 && <InactiveNote />}
 
       {items.length === 0 ? (
         <Typography variant="body2" color="text.secondary">
@@ -427,7 +418,6 @@ export const AuroraShareTeamList = ({ pageSize = PAGE, inactive = false }: { pag
           {error}
         </Alert>
       )}
-      {inactive && <InactiveNote />}
       {shown.length === 0 ? (
         <Typography variant="body2" color="text.secondary">
           条件に合うチームはありません。

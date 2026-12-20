@@ -155,14 +155,17 @@ const Section = ({ title, action, children }: { title: string; action?: ReactNod
 /**
  * 設定の項目に属するもの（作品・チーム）を ✓ で選ぶ一覧。項目の下に字下げして並べる。
  * ✓ は設定の「保存」を待たずにその場で保存する（aurora_share の印）。
+ * 項目が OFF のあいだは一覧を薄くし（✓ は変えられる）、今はどれも見せていないことを書く。
  */
-const SettingItems = ({ title, children }: { title: string; children: ReactNode }) => (
-  <Box sx={{ mt: 1.5, ml: { xs: 1, sm: 5.5 }, pl: { xs: 1.5, sm: 2 }, borderLeft: 2, borderColor: 'divider' }}>
+const SettingItems = ({ title, inactive, children }: { title: string; inactive: boolean; children: ReactNode }) => (
+  <Box sx={{ mt: 1.5, ml: { xs: 1, sm: 5.5 }, pl: { xs: 1.5, sm: 2 }, borderLeft: 2, borderColor: inactive ? 'divider' : 'primary.light' }}>
     <Typography variant="body2" fontWeight="bold">
       {title}
     </Typography>
-    <Typography variant="caption" color="text.secondary" component="p" sx={{ mb: 1 }}>
-      ✓ を付けたものだけを見せます。✓ はその場で保存します（下の「保存」は要りません）。
+    <Typography variant="caption" color={inactive ? 'warning.dark' : 'text.secondary'} component="p" sx={{ mb: 0.5 }}>
+      {inactive
+        ? 'OFF のあいだは、どれもほかの鯖に見せません。チェックは残り、ON にして保存すると効きます。'
+        : 'チェックを入れたものだけを見せます。チェックはその場で保存します（下の「保存」は要りません）。'}
     </Typography>
     {children}
   </Box>
@@ -621,7 +624,7 @@ const SettingsSection = ({
           <FormHelperText sx={{ mt: 0 }}>
             見せるのは、ログインしていない人にも見える動画・曲（公開・チームなし）だけです。相手ごとの「見せる」も ON のときだけ見せます。
           </FormHelperText>
-          <SettingItems title="見せる動画・曲">
+          <SettingItems title="見せる動画・曲" inactive={!form.share_enabled}>
             <AuroraShareList
               all
               kinds={['video', 'music']}
@@ -663,7 +666,7 @@ const SettingsSection = ({
           <FormHelperText sx={{ mt: 0 }}>
             見せるのは、ログインしていない人にも遊べる・見られるもの（公開・チームなし）だけです。相手ごとの「アプリを見せる」も ON のときだけ見せます。
           </FormHelperText>
-          <SettingItems title="見せるゲーム・静的サイト">
+          <SettingItems title="見せるゲーム・静的サイト" inactive={!form.apps_share_enabled}>
             <AuroraShareList
               all
               kinds={['game', 'static-site']}
@@ -694,7 +697,7 @@ const SettingsSection = ({
             見せるのは、ログインしていない人にも見える公開チームの名前・説明・メンバーの数・投稿（新しい 50 件。投稿者は表示名だけ）です。
             非公開チーム・メンバーの一覧は見せません。相手ごとの「チームを見せる」も ON のときだけ見せます。
           </FormHelperText>
-          <SettingItems title="見せる公開チーム">
+          <SettingItems title="見せる公開チーム" inactive={!form.teams_share_enabled}>
             <AuroraShareTeamList pageSize={SETTING_ITEMS_PAGE} inactive={!form.teams_share_enabled} />
           </SettingItems>
         </Box>
