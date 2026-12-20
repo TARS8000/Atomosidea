@@ -8,7 +8,7 @@ import AccountDeletionModal from './AccountDeletionModal';
 import axios from 'axios';
 
 /**
- * 画面上部に固定表示するヘッダー。ログイン状態に応じて、ナビゲーションとユーザーメニュー、
+ * 画面上部に固定表示するヘッダー（ランディングページ以外。App.tsx の AppShell）。ログイン状態に応じて、ナビゲーションとユーザーメニュー、
  * またはログイン・新規登録ボタンを表示する。
  */
 const Header = () => {
@@ -181,6 +181,9 @@ const Header = () => {
               {user.isAdmin && (
                 <MenuItem component={RouterLink} to="/admin/aurora" onClick={handleClose}>Aurora-Link の設定</MenuItem>
               )}
+              <Divider />
+              {/* 紹介ページ（ログイン前の / と同じランディング。ログイン済みなら自動では出さないので、ここから開く） */}
+              <MenuItem component={RouterLink} to="/about" onClick={handleClose}>Atmosidea について</MenuItem>
               <MenuItem onClick={handleLogout}>ログアウト</MenuItem>
             </Menu>
           </Box>

@@ -1,10 +1,11 @@
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
-import { AuthProvider } from './context/AuthContext';
+import type { ReactNode } from 'react';
+import { BrowserRouter as Router, Routes, Route, Navigate, Outlet } from 'react-router-dom';
+import { AuthProvider, useAuth } from './context/AuthContext';
 import { MusicPlayerProvider } from './context/MusicPlayerContext';
 import MusicMiniPlayer from './components/MusicMiniPlayer';
 import Header from './components/Header';
 import HomePage from './views/HomePage';
-import AboutPage from './views/AboutPage';
+import LandingPage from './views/LandingPage';
 import UnifiedUploadPage from './views/UnifiedUploadPage';
 import LoginPage from './views/LoginPage';
 import RegisterPage from './views/RegisterPage'; // インポートパスを修正済み
@@ -34,6 +35,44 @@ import { Container, CssBaseline, ThemeProvider } from '@mui/material';
 import theme from './theme';
 
 /**
+ * ふつうのページの外枠（固定ヘッダーと、本文の Container）。作品一覧・詳細・投稿などはこの中に描く。
+ * ランディングページ（LandingPage）だけは専用のデザインなので、この枠に乗せない。
+ */
+function AppShell({ children }: { children?: ReactNode }) {
+  return (
+    <>
+      <Header />
+      {/* ヘッダーは position="fixed" で本文に重なるため、上側に余白を取る（スマホはヘッダーが低いので少なめ）。
+          各ページも Container を使うため、スマホでは内側の Container の左右余白を 0 にして二重の余白を避ける */}
+      <Container
+        component="main"
+        sx={{
+          pt: { xs: 9, sm: 12 },
+          mb: 4,
+          '& .MuiContainer-root': { px: { xs: 0, sm: 3 } },
+        }}
+      >
+        {children ?? <Outlet />}
+      </Container>
+    </>
+  );
+}
+
+/**
+ * トップ（/）。ログインしていない人にはランディングページ、ログイン済みの人には今までどおり作品一覧を出す。
+ * 作品一覧はログインしていなくても /explore で見られる。
+ */
+function TopPage() {
+  const { isAuthenticated } = useAuth();
+  if (!isAuthenticated) return <LandingPage />;
+  return (
+    <AppShell>
+      <HomePage />
+    </AppShell>
+  );
+}
+
+/**
  * アプリのルートコンポーネント。テーマ・ルーター・認証コンテキストを組み立て、URL ごとのページを割り当てる。
  * AuthProvider は内部で useNavigate を使うため、Router の内側に置く必要がある。
  */
@@ -47,21 +86,14 @@ function App() {
           <MusicPlayerProvider>
             {/* ほかの鯖のアプリのページは、SPA の中の移動でなく読み直して開く（CSP の frame-src。Docs/AuroraLink.md 4.13.10） */}
             <AuroraAppDocumentGuard />
-            <Header />
-            {/* ヘッダーは position="fixed" で本文に重なるため、上側に余白を取る（スマホはヘッダーが低いので少なめ）。
-                各ページも Container を使うため、スマホでは内側の Container の左右余白を 0 にして二重の余白を避ける */}
-            <Container
-              component="main"
-              sx={{
-                pt: { xs: 9, sm: 12 },
-                mb: 4,
-                '& .MuiContainer-root': { px: { xs: 0, sm: 3 } },
-              }}
-            >
-              <Routes>
-                <Route path="/" element={<HomePage />} />
-                {/* Atmosidea でできることの紹介（ログインしていない人には / の一覧の上にも出る） */}
-                <Route path="/about" element={<AboutPage />} />
+            <Routes>
+              {/* トップ：ログイン前はランディング、ログイン後は作品一覧 */}
+              <Route path="/" element={<TopPage />} />
+              {/* Atmosidea でできることの紹介。ランディングと同じページ（ログインしていても見られる） */}
+              <Route path="/about" element={<LandingPage />} />
+              <Route element={<AppShell />}>
+                {/* 作品一覧（ログインしていなくても見られる。ログイン後の / と同じ中身） */}
+                <Route path="/explore" element={<HomePage />} />
   {/* 投稿画面は /upload に統一し、旧 URL は type クエリ付きの /upload へリダイレクトする */}
   <Route path="/upload" element={<UnifiedUploadPage />} />
   <Route path="/upload-game" element={<Navigate replace to="/upload?type=game" />} />
@@ -92,8 +124,8 @@ function App() {
                 <Route path="/aurora/:node/sites/:id" element={<AuroraSitePage />} />
                 <Route path="/aurora/:node/teams/:token" element={<AuroraTeamPage />} />
                 <Route path="/admin/aurora" element={<AuroraAdminPage />} />
-              </Routes>
-            </Container>
+              </Route>
+            </Routes>
             {/* 再生中の曲のバー（画面の下） */}
             <MusicMiniPlayer />
           </MusicPlayerProvider>

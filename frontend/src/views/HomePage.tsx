@@ -1,15 +1,13 @@
 import { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import { Container, Typography, Card, CardContent, CardMedia, Box, CircularProgress, Alert, Avatar, Tabs, Tab, useTheme, TextField } from '@mui/material';
-import { Link, useLocation } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { CARD_GRID_SX } from '../components/cardGrid';
 import VideocamIcon from '@mui/icons-material/Videocam';
 import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';
 import MusicNoteIcon from '@mui/icons-material/MusicNote';
 import AuroraHomeSection from '../components/AuroraHomeSection';
-import FeatureIntro from '../components/FeatureIntro';
-import { useAuth } from '../context/AuthContext';
 
 // 一覧に表示するコンテンツ 1 件（動画・ゲーム・静的サイト・音楽を共通の形にそろえたもの）。
 interface Content {
@@ -32,9 +30,8 @@ interface Content {
 
 
 /**
- * トップページ。動画・ゲーム・静的サイト・音楽の一覧をまとめて取得し、
+ * 作品一覧（ログイン後のトップ / と、ログインしていなくても見られる /explore）。動画・ゲーム・静的サイト・音楽の一覧をまとめて取得し、
  * タブ（すべて / 種別ごと）とキーワード検索で表示する。
- * ログインしていない人には、一覧の上に Atmosidea でできることの紹介（FeatureIntro）を出す。
  */
 const HomePage = () => {
   const [allNewContents, setAllNewContents] = useState<Content[]>([]);
@@ -51,8 +48,6 @@ const HomePage = () => {
   // 入力が 500ms 止まった時点で確定する検索語（API 呼び出しに使う）
   const [debouncedSearchTerm, setDebouncedSearchTerm] = useState('');
   const theme = useTheme();
-  const { isAuthenticated } = useAuth();
-  const location = useLocation();
   // staticSiteDomainはHomePageでは直接使わないため削除
 
   // 検索語の入力をデバウンスし、入力のたびに API を呼ばないようにする。
@@ -147,17 +142,8 @@ const HomePage = () => {
     return `${url}${sep}v=${encodeURIComponent(url)}`;
   }, []);
 
-  // /#contents で来たら（紹介ページの「作品を見る」など）、読み込み後に一覧の見出しへスクロールする。
-  useEffect(() => {
-    if (loading || location.hash !== '#contents') return;
-    document.getElementById('contents')?.scrollIntoView({ block: 'start' });
-  }, [loading, location.hash]);
-
-  // 未ログインの人に出す紹介（一覧の読み込み中も出す）
-  const intro = isAuthenticated ? null : <FeatureIntro variant="home" />;
-
-  // 初回読み込みが終わるまではスピナーのみ表示する（未ログインなら紹介は先に出す）。
-  if (loading) return intro ? <Container maxWidth="lg"><Box sx={{ my: 4 }}>{intro}<CircularProgress /></Box></Container> : <CircularProgress />;
+  // 初回読み込みが終わるまではスピナーのみ表示する。
+  if (loading) return <CircularProgress />;
 
   // コンテンツのカードをグリッド表示する。カード全体が詳細ページへのリンクになる。
   const renderContentGrid = (contentArray: Content[]) => (
@@ -206,9 +192,7 @@ const HomePage = () => {
   return (
     <Container maxWidth="lg">
       <Box sx={{ my: { xs: 2, sm: 4 } }}>
-        {intro}
-        {/* id="contents" は紹介の「作品を見る」の飛び先。固定ヘッダーに隠れないよう上に余白を取る */}
-        <Typography id="contents" variant="h4" component={intro ? 'h2' : 'h1'} gutterBottom sx={{ scrollMarginTop: 96 }}>コンテンツ一覧</Typography>
+        <Typography variant="h4" component="h1" gutterBottom>コンテンツ一覧</Typography>
         <TextField label="検索" variant="outlined" fullWidth value={searchTerm} onChange={handleSearchChange} sx={{ mb: 3 }} />
         {isSearching && <Box sx={{ display: 'flex', justifyContent: 'center', my: 2 }}><CircularProgress size={24} /></Box>}
         <Box sx={{ borderBottom: 1, borderColor: 'divider', mb: 3 }}>
