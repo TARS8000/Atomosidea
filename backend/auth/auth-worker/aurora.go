@@ -337,6 +337,8 @@ func startAuroraPeerServer() {
 	mux.HandleFunc("GET /aurora/v1/peer/login/requests/{rid}", peerHandler(peerGetRequest))
 	mux.HandleFunc("DELETE /aurora/v1/peer/login/requests/{rid}", peerHandler(peerDeleteRequest))
 	mux.HandleFunc("GET /aurora/v1/peer/login/grants/{gid}", peerHandler(peerGrantStatus))
+	// 相手（ホーム鯖）がつながりを切る前の知らせ・この鯖が相手を外したとき（5.1）。鯖B の役目なので、署名の鍵は要らない
+	mux.HandleFunc("DELETE /aurora/v1/peer/login/sessions", peerHandlerAny(peerEndSessions))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		peerJSON(w, http.StatusNotFound, gin.H{"error": "not_found"})
 	})
@@ -371,6 +373,15 @@ func peerJSON(w http.ResponseWriter, status int, v any) {
 
 // peerHandler は鍵（X-Aurora-Auth-Key）と相手（X-Aurora-Peer）を確かめてから呼ぶ。
 func peerHandler(h func(w http.ResponseWriter, r *http.Request, peer string)) http.HandlerFunc {
+	return peerHandlerOpt(h, true)
+}
+
+// peerHandlerAny は peerHandler と同じだが、この鯖がホーム鯖になれなくても（署名の鍵が無くても）受ける。
+func peerHandlerAny(h func(w http.ResponseWriter, r *http.Request, peer string)) http.HandlerFunc {
+	return peerHandlerOpt(h, false)
+}
+
+func peerHandlerOpt(h func(w http.ResponseWriter, r *http.Request, peer string), needHome bool) http.HandlerFunc {
 	want := sha256.Sum256([]byte(aurora.authKey))
 	return func(w http.ResponseWriter, r *http.Request) {
 		vals := r.Header.Values("X-Aurora-Auth-Key")
@@ -389,7 +400,7 @@ func peerHandler(h func(w http.ResponseWriter, r *http.Request, peer string)) ht
 			peerJSON(w, http.StatusBadRequest, gin.H{"error": "bad_peer"})
 			return
 		}
-		if !aurora.homeCapable() {
+		if needHome && !aurora.homeCapable() {
 			peerJSON(w, http.StatusForbidden, gin.H{"error": "not_home"})
 			return
 		}

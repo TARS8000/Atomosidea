@@ -573,6 +573,21 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		return
 	}
 	kept := false
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：停止するなら、外す前に相手へ知らせる（少し待つことがある）。
+	// ログイン共有をオフにするなら、この鯖にいる相手の人のログインをその場で切る
+	var plan loginEndPlan
+	if cur, ok := n.st.Peer(nodeID); ok && n.peerActive(n.st.Snapshot(), cur) {
+		switch {
+		case req.Enabled != nil && !*req.Enabled:
+			plan = n.planLoginEnd(cur)
+		case req.AllowLogin != nil && !*req.AllowLogin && cur.AllowLogin:
+			plan = loginEndPlan{peer: cur, local: true}
+		}
+	}
+	if plan.remote {
+		n.endPeerLogins(r.Context(), plan.peer, "停止")
+		plan.remote = false
+	}
 	errLoginPublic := errors.New("login sharing requires an invited peer")
 	err := n.st.Update(func(s *store.State) error {
 		for i := range s.Peers {
@@ -631,6 +646,13 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		writeError(w, http.StatusBadRequest, "invalid change")
 		return
 	}
+	if plan.local {
+		why := "停止"
+		if req.Enabled == nil || *req.Enabled {
+			why = "ログイン共有をオフ"
+		}
+		plan.run(r.Context(), n, why)
+	}
 	if req.Enabled != nil && !*req.Enabled {
 		n.dropClient(nodeID)
 		n.forgetVotesBy(nodeID)
@@ -649,6 +671,15 @@ func (n *Node) handleDeletePeer(w http.ResponseWriter, nodeID string) {
 	if !protocol.NodeIDRe.MatchString(nodeID) {
 		writeError(w, http.StatusBadRequest, "bad node id")
 		return
+	}
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：消す前に相手へ知らせる（少し待つことがある）
+	var plan loginEndPlan
+	if cur, ok := n.st.Peer(nodeID); ok && n.peerActive(n.st.Snapshot(), cur) {
+		plan = n.planLoginEnd(cur)
+		if plan.remote {
+			n.endPeerLogins(n.ctx, plan.peer, "削除")
+			plan.remote = false
+		}
 	}
 	at := max(n.now().Unix(), 0)
 	err := n.st.Update(func(s *store.State) error {
@@ -674,6 +705,7 @@ func (n *Node) handleDeletePeer(w http.ResponseWriter, nodeID string) {
 		return
 	}
 	n.forgetPeer(nodeID)
+	plan.run(n.ctx, n, "削除")
 	n.mon.Log(nodeID, monitor.KindInfo, "peer deleted")
 	n.log.Info("peer deleted", "peer", nodeID)
 	n.applyAfterAdmin()

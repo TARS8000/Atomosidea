@@ -14,6 +14,7 @@ func TestParseLoginPath(t *testing.T) {
 		"login/requests":        {Kind: LoginRequests},
 		"login/requests/" + rid: {Kind: LoginRequest, ID: rid},
 		"login/grants/" + rid:   {Kind: LoginGrant, ID: rid},
+		"login/sessions":        {Kind: LoginSessions},
 	}
 	for p, want := range ok {
 		got, ok := ParseLoginPath(p)
@@ -30,6 +31,13 @@ func TestParseLoginPath(t *testing.T) {
 	r, _ := ParseLoginPath("login/requests/" + rid)
 	if !r.Allows("GET") || !r.Allows("DELETE") || r.Allows("POST") {
 		t.Fatal("request methods")
+	}
+	r, _ = ParseLoginPath("login/sessions")
+	if !r.Allows("DELETE") || r.Allows("GET") || r.Allows("POST") || r.AllowHeader() != "DELETE" {
+		t.Fatal("sessions methods")
+	}
+	if _, ok := ParseLoginPath("login/sessions/x"); ok {
+		t.Fatal("login/sessions/x should fail")
 	}
 }
 

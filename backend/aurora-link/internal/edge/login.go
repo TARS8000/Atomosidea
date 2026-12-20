@@ -38,6 +38,7 @@ var loginLimits = map[protocol.LoginKind]struct {
 	protocol.LoginRequests: {1, 10},
 	protocol.LoginRequest:  {5, 20},
 	protocol.LoginGrant:    {5, 50},
+	protocol.LoginSessions: {1, 5},
 }
 
 // loginLimiter は口ごとの回数の上限（相手ごと）。
@@ -249,6 +250,12 @@ func (n *Node) handleLoginRelay(w http.ResponseWriter, r *http.Request, rest str
 	route, ok := protocol.ParseLoginPath(protocol.LoginPathPrefix + tail)
 	if !ok {
 		n.coreViolation("login: bad path: " + tail)
+		writeError(w, http.StatusBadRequest, "bad_path")
+		return
+	}
+	if route.Kind == protocol.LoginSessions {
+		// 相手へのログインの終わりの知らせは edge が自分で送る（5.1）。core・auth-service からは送らせない
+		n.coreViolation("login: sessions via relay")
 		writeError(w, http.StatusBadRequest, "bad_path")
 		return
 	}

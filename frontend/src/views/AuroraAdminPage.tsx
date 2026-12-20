@@ -109,6 +109,8 @@ const EVENT_KINDS: Record<string, { label: string; color: 'default' | 'error' | 
   tripwire: { label: 'トリップワイヤー', color: 'error' },
   public_added: { label: '自動の相手を足した', color: 'info' },
   public_pruned: { label: '自動の相手を消した', color: 'default' },
+  login_end: { label: 'ログインを切った（共通ログイン）', color: 'info' },
+  login_end_failed: { label: 'ログインを切れなかった（共通ログイン）', color: 'warning' },
   info: { label: 'お知らせ', color: 'info' },
 };
 
