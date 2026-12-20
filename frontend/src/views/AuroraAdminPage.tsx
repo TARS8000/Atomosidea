@@ -2203,7 +2203,8 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
         </Typography>
       ) : (
         <TableContainer sx={{ maxHeight: 360 }}>
-          <Table size="small" stickyHeader>
+          {/* スマホでは横にスクロールさせる（列が細くなって 1 文字ずつ折り返さないように） */}
+          <Table size="small" stickyHeader sx={{ minWidth: 720 }}>
             <TableHead>
               <TableRow>
                 <TableCell>時刻</TableCell>
@@ -2217,8 +2218,8 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
               {events.map((e) => (
                 <TableRow key={e.id}>
                   <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(e.at)}</TableCell>
-                  <TableCell>{LOGIN_EVENT_LABELS[e.kind] ?? e.kind}</TableCell>
-                  <TableCell sx={{ wordBreak: 'break-word' }}>{e.peer_node_id ? homeName(e.peer_node_id) : '—'}</TableCell>
+                  <TableCell sx={{ minWidth: 120 }}>{LOGIN_EVENT_LABELS[e.kind] ?? e.kind}</TableCell>
+                  <TableCell sx={{ wordBreak: 'break-word', minWidth: 140 }}>{e.peer_node_id ? homeName(e.peer_node_id) : '—'}</TableCell>
                   <TableCell sx={{ wordBreak: 'break-word' }}>{e.username || (e.user_id ? '(消したアカウント)' : '—')}</TableCell>
                   <TableCell sx={{ wordBreak: 'break-word', color: 'text.secondary' }}>{e.detail}</TableCell>
                 </TableRow>

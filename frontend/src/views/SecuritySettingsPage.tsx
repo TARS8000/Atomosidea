@@ -482,8 +482,14 @@ const AuroraGrantsSection = () => {
             >
               <ListItemText
                 primary={g.name || '(名前なし)'}
-                secondary={`許可した日 ${formatUnixDate(g.created_at)} / 最後に使った日 ${formatUnixDate(g.last_used_at)} / ${g.node_id_display}`}
-                secondaryTypographyProps={{ sx: { wordBreak: 'break-all' } }}
+                secondary={
+                  <>
+                    {`許可した日 ${formatUnixDate(g.created_at)} / 最後に使った日 ${formatUnixDate(g.last_used_at)}`}
+                    <Box component="span" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.75rem', wordBreak: 'break-all' }}>
+                      {g.node_id_display}
+                    </Box>
+                  </>
+                }
                 sx={{ pr: 12 }}
               />
             </ListItem>
