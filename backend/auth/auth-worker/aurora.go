@@ -812,7 +812,7 @@ func approveHandler(c *gin.Context) {
 	if req.Decision == "deny" {
 		t.req.State = "denied"
 		if err := saveAReq(ctx, t.req); err != nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは受け付けられません。"})
+			saveAReqFailed(c, err)
 			return
 		}
 		redisClient.Del(ctx, aCodeKey(t.req.CodeHash))
@@ -857,7 +857,7 @@ func approveHandler(c *gin.Context) {
 	}
 	t.req.State, t.req.Assertion = "approved", tok
 	if err := saveAReq(ctx, t.req); err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは受け付けられません。"})
+		saveAReqFailed(c, err)
 		return
 	}
 	redisClient.Del(ctx, aCodeKey(t.req.CodeHash))
@@ -865,14 +865,43 @@ func approveHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"state": "approved", "name": t.peer.Name})
 }
 
-// saveAReq は要求を書き直す（期限はそのまま）。
+// errAReqDecided は、書こうとした要求が、もう待ちでない（決まった・消えた）こと。
+var errAReqDecided = errors.New("aurora: request no longer pending")
+
+// saveAReqScript は、要求がまだ待ち（pending）のときだけ書き直す。取り消し（DELETE）や、
+// 同時に押された 2 回目の許可・拒否と競り合っても、先に決まったほうだけが残るようにする。
+var saveAReqScript = redisScript(`local cur = redis.call('GET', KEYS[1])
+if not cur then return 0 end
+local ok, v = pcall(cjson.decode, cur)
+if not ok or type(v) ~= 'table' or v.state ~= 'pending' then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return 1`)
+
+// saveAReq は待ちの要求を書き直す（期限はそのまま）。もう待ちでなければ errAReqDecided。
 func saveAReq(ctx context.Context, v aReq) error {
 	data, _ := json.Marshal(v)
 	ttl := time.Until(time.Unix(v.Exp, 0)) + time.Minute
 	if ttl <= 0 {
-		return errors.New("expired")
+		return errAReqDecided
 	}
-	return redisClient.Set(ctx, aReqKey(v.Peer, v.RID), data, ttl).Err()
+	n, err := saveAReqScript.Run(ctx, redisClient, []string{aReqKey(v.Peer, v.RID)}, data, ttl.Milliseconds()).Int64()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return errAReqDecided
+	}
+	return nil
+}
+
+// saveAReqFailed は saveAReq の失敗を画面に返す。
+func saveAReqFailed(c *gin.Context, err error) {
+	if errors.Is(err, errAReqDecided) {
+		c.JSON(http.StatusConflict, gin.H{"error": "このコードの要求は、もう決まっています。"})
+		return
+	}
+	log.Printf("ERROR: aurora save request: %v", err)
+	c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは受け付けられません。"})
 }
 
 // listGrantsHandler: GET /api/auth/aurora/grants → 許可した鯖の一覧（取り消したものは出さない）

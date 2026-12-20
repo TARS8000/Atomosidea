@@ -187,6 +187,19 @@ func TestLoginRelayToPeer(t *testing.T) {
 	if !strings.Contains(string(list), mid) || !strings.Contains(string(list), b.id.NodeID) {
 		t.Fatalf("peer not listed: %s", list)
 	}
+	// 相手から hello・心拍をまだ聞いていない（起動の直後）→ 届かない扱い（503）。送らない
+	if resp, body := b.call("GET", keyPath, "", testKey); resp.StatusCode != 503 || !strings.Contains(string(body), "peer_unknown") {
+		t.Fatalf("not heard yet: %d %s", resp.StatusCode, body)
+	}
+	// login を名乗らない相手（オフ・共通ログインを知らない古い版）→ 403。送らない（古い版は知らないパスとして点数にするため）
+	b.n.handleSignal(b.peer(mid), protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: mid, Status: "ok", Version: "old"})
+	if resp, body := b.call("GET", keyPath, "", testKey); resp.StatusCode != 403 || !strings.Contains(string(body), "remote_off") {
+		t.Fatalf("remote off: %d %s", resp.StatusCode, body)
+	}
+	if m.hitCount("/aurora/v1/login/key") != 0 {
+		t.Fatal("sent to a peer that did not announce login")
+	}
+	b.n.handleSignal(b.peer(mid), protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: mid, Status: "ok", Version: "new", Login: true})
 	if resp, body := b.call("GET", keyPath, "", testKey); resp.StatusCode != 200 || string(body) != loginKey {
 		t.Fatalf("key: %d %s", resp.StatusCode, body)
 	}

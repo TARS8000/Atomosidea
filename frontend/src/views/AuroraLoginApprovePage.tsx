@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link as RouterLink, useNavigate } from 'react-router-dom';
 import axios from 'axios';
-import { Alert, Box, Button, CircularProgress, Container, Divider, Paper, Stack, TextField, Typography } from '@mui/material';
+import { Alert, Box, Button, CircularProgress, Container, Divider, Link, Paper, Stack, TextField, Typography } from '@mui/material';
 import { useAuth } from '../context/AuthContext';
 import { AuroraApproveLookup, auroraLoginApi, loginErrorText } from '../api/auroraLogin';
 
@@ -24,7 +24,7 @@ const shapeCode = (raw: string): string => {
 const agoText = (unix: number): string => {
   const sec = Math.max(0, Math.round(Date.now() / 1000 - unix));
   if (sec < 60) return 'いま';
-  return `${Math.floor(sec / 60)} 分前`;
+  return `${Math.floor(sec / 60)} 分前に`;
 };
 
 const AuroraLoginApprovePage = () => {
@@ -122,7 +122,7 @@ const AuroraLoginApprovePage = () => {
           <Alert severity="info">拒否しました。「{result.name || 'ほかの鯖'}」にはログインしません。</Alert>
         )}
         <Typography variant="body2" color="text.secondary">
-          許可した鯖は <RouterLink to="/settings/security">セキュリティ設定</RouterLink> の「ほかの鯖へのログイン」で見られ、いつでも取り消せます。
+          許可した鯖は <Link component={RouterLink} to="/settings/security">セキュリティ設定</Link> の「ほかの鯖へのログイン」で見られ、いつでも取り消せます。
         </Typography>
         <Box>
           <Button onClick={reset}>別のコードを入れる</Button>
@@ -168,7 +168,7 @@ const AuroraLoginApprovePage = () => {
             {found.node_id_display}
           </Typography>
           <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-            {agoText(found.requested_at)}に始まったログインです
+            {agoText(found.requested_at)}始まったログインです
             {found.already_granted && '（この鯖には前にも許可しています）'}
           </Typography>
         </Box>

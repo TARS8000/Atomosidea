@@ -263,11 +263,13 @@ func cleanDisplayText(s string, maxRunes int) string {
 
 // auroraDisplayName は鯖B でのひもづいたアカウントの表示名：<鯖A での表示名>@<鯖B が付けた鯖A の名前>。
 func auroraDisplayName(name, home string) string {
-	name = cleanDisplayText(name, displayUserNameRunes)
+	// 「@」は名前と鯖の区切りなので、どちらの側にも入れない（全角の「＠」も、見分けにくいので消す）
+	noAt := strings.NewReplacer("@", "", "＠", "")
+	name = strings.TrimSpace(noAt.Replace(cleanDisplayText(name, displayUserNameRunes)))
 	if name == "" {
 		name = "user"
 	}
-	home = strings.ReplaceAll(cleanDisplayText(home, displayHomeNameRunes), "@", "")
+	home = strings.TrimSpace(noAt.Replace(cleanDisplayText(home, displayHomeNameRunes)))
 	if home == "" {
 		home = "aurora"
 	}
