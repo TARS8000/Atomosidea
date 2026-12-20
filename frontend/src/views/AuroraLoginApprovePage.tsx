@@ -1,0 +1,248 @@
+import { useEffect, useState } from 'react';
+import { Link as RouterLink, useNavigate } from 'react-router-dom';
+import axios from 'axios';
+import { Alert, Box, Button, CircularProgress, Container, Divider, Link, Paper, Stack, TextField, Typography } from '@mui/material';
+import { useAuth } from '../context/AuthContext';
+import { AuroraApproveLookup, auroraLoginApi, loginErrorText } from '../api/auroraLogin';
+
+/**
+ * ほかの鯖へのログインを許可する（共通ログインのホーム鯖の側。Docs/AuroraLogin.md 8.2）。
+ * ほかの鯖のログイン画面に出ている確認コードを入れ、どの鯖かを確かめてから許可・拒否する。
+ * ログインから時間がたっていれば、パスワード（と二段階認証のコード）を入れ直してもらう。
+ */
+
+/** 入力中のコードを「XXXX-XXXX」に整える（打ちやすさのため。サーバーも全角・小文字・区切りを問わない）。 */
+const shapeCode = (raw: string): string => {
+  const s = raw
+    .normalize('NFKC')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 8);
+  return s.length > 4 ? `${s.slice(0, 4)}-${s.slice(4)}` : s;
+};
+
+const agoText = (unix: number): string => {
+  const sec = Math.max(0, Math.round(Date.now() / 1000 - unix));
+  if (sec < 60) return 'いま';
+  return `${Math.floor(sec / 60)} 分前に`;
+};
+
+const AuroraLoginApprovePage = () => {
+  const { isAuthenticated, isLoading, user } = useAuth();
+  const navigate = useNavigate();
+  const [code, setCode] = useState('');
+  const [found, setFound] = useState<AuroraApproveLookup | null>(null);
+  const [password, setPassword] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
+  const [needMfa, setNeedMfa] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ state: 'approved' | 'denied'; name: string } | null>(null);
+
+  useEffect(() => {
+    if (!isLoading && !isAuthenticated) navigate('/login', { replace: true });
+  }, [isLoading, isAuthenticated, navigate]);
+
+  useEffect(() => {
+    if (!found?.reauth_required) return;
+    axios
+      .get<{ enabled: boolean }>('/api/auth/mfa')
+      .then((r) => setNeedMfa(!!r.data.enabled))
+      .catch(() => setNeedMfa(false));
+  }, [found]);
+
+  if (!isAuthenticated || !user) return null;
+
+  const lookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setError('');
+    setBusy(true);
+    try {
+      setFound(await auroraLoginApi.lookup(code));
+    } catch (err) {
+      setError(loginErrorText(err, 'コードを確かめられませんでした。'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const decide = async (decision: 'allow' | 'deny') => {
+    if (!found || busy) return;
+    setError('');
+    setBusy(true);
+    try {
+      const r = await auroraLoginApi.approve({
+        code,
+        decision,
+        password: decision === 'allow' && found.reauth_required ? password : undefined,
+        mfa_code: decision === 'allow' && found.reauth_required && needMfa ? mfaCode : undefined,
+      });
+      setResult({ state: r.state === 'approved' ? 'approved' : 'denied', name: found.name });
+    } catch (err) {
+      setError(loginErrorText(err, decision === 'allow' ? '許可できませんでした。' : '拒否できませんでした。'));
+      // 要求がもう無い・決まったなら、コードの入力に戻す
+      if (axios.isAxiosError(err) && (err.response?.status === 404 || err.response?.status === 409)) setFound(null);
+    } finally {
+      setPassword('');
+      setMfaCode('');
+      setBusy(false);
+    }
+  };
+
+  const reset = () => {
+    setFound(null);
+    setResult(null);
+    setCode('');
+    setError('');
+  };
+
+  let body;
+  if (user.isAdmin) {
+    body = (
+      <Alert severity="info">
+        管理者のアカウントは、ほかの鯖へのログインに使えません（管理者の権限をほかの鯖に持ち出さないため）。
+        ほかの鯖に入りたいときは、管理者でないアカウントを使ってください。
+      </Alert>
+    );
+  } else if (user.home) {
+    body = (
+      <Alert severity="info">
+        いまは「{user.home.name || 'ほかの鯖'}」のアカウントで入っています。許可はホーム鯖（そのアカウントを作った鯖）でしてください。
+      </Alert>
+    );
+  } else if (result) {
+    body = (
+      <Stack spacing={2}>
+        {result.state === 'approved' ? (
+          <Alert severity="success">
+            許可しました。「{result.name || 'ほかの鯖'}」の画面に戻ってください。数秒でログインできます。
+          </Alert>
+        ) : (
+          <Alert severity="info">拒否しました。「{result.name || 'ほかの鯖'}」にはログインしません。</Alert>
+        )}
+        <Typography variant="body2" color="text.secondary">
+          許可した鯖は <Link component={RouterLink} to="/settings/security">セキュリティ設定</Link> の「ほかの鯖へのログイン」で見られ、いつでも取り消せます。
+        </Typography>
+        <Box>
+          <Button onClick={reset}>別のコードを入れる</Button>
+        </Box>
+      </Stack>
+    );
+  } else if (!found) {
+    body = (
+      <Box component="form" onSubmit={lookup}>
+        <Typography variant="body2" color="text.secondary">
+          ほかの鯖のログイン画面に出ている 8 文字のコードを入れてください。
+        </Typography>
+        <TextField
+          margin="normal"
+          fullWidth
+          required
+          autoFocus
+          label="確認コード"
+          placeholder="XXXX-XXXX"
+          autoComplete="off"
+          value={code}
+          onChange={(e) => setCode(shapeCode(e.target.value))}
+          inputProps={{ inputMode: 'text', autoCapitalize: 'characters', spellCheck: false, maxLength: 9 }}
+          InputProps={{ sx: { fontFamily: 'monospace', fontSize: '1.4rem', letterSpacing: '0.12em' } }}
+        />
+        {error && <Alert severity="error" sx={{ mb: 1 }}>{error}</Alert>}
+        <Button type="submit" variant="contained" disabled={busy || code.replace('-', '').length !== 8}>
+          {busy ? <CircularProgress size={22} color="inherit" /> : '次へ'}
+        </Button>
+      </Box>
+    );
+  } else {
+    body = (
+      <Stack spacing={2}>
+        <Box>
+          <Typography variant="body2" color="text.secondary">
+            ログインしようとしている鯖
+          </Typography>
+          <Typography variant="h5" component="p" sx={{ wordBreak: 'break-word', mt: 0.5 }}>
+            {found.name || '(名前なし)'}
+          </Typography>
+          <Typography variant="body2" sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
+            {found.node_id_display}
+          </Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+            {agoText(found.requested_at)}始まったログインです
+            {found.already_granted && '（この鯖には前にも許可しています）'}
+          </Typography>
+        </Box>
+        <Alert severity="warning">
+          あなたが今、自分でこの鯖にログインしようとしているときだけ許可してください。人に頼まれたコードなら、拒否してください。
+          許可すると、その鯖にあなたの表示名で入れます（管理者の権限は渡りません）。
+        </Alert>
+        {found.reauth_required && (
+          <Box>
+            <Typography variant="body2" sx={{ mb: 0.5 }}>
+              確かめのため、
+              {user.provider === 'local' ? 'パスワードをもう一度入れてください。' : 'この鯖にログインし直してから、もう一度お試しください。'}
+            </Typography>
+            {user.provider === 'local' && (
+              <>
+                <input type="text" name="username" autoComplete="username" value="" readOnly hidden />
+                <TextField
+                  margin="dense"
+                  fullWidth
+                  type="password"
+                  label="パスワード"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+                {needMfa && (
+                  <TextField
+                    margin="dense"
+                    fullWidth
+                    label="6 桁のコード または 予備コード"
+                    autoComplete="one-time-code"
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                  />
+                )}
+              </>
+            )}
+          </Box>
+        )}
+        {error && <Alert severity="error">{error}</Alert>}
+        <Stack direction="row" spacing={1} justifyContent="space-between">
+          <Button color="inherit" onClick={() => decide('deny')} disabled={busy}>
+            拒否
+          </Button>
+          <Button
+            variant="contained"
+            onClick={() => decide('allow')}
+            disabled={busy || (found.reauth_required && user.provider === 'local' && (!password || (needMfa && !mfaCode)))}
+          >
+            {busy ? <CircularProgress size={22} color="inherit" /> : '許可する'}
+          </Button>
+        </Stack>
+      </Stack>
+    );
+  }
+
+  return (
+    <Container maxWidth="sm" sx={{ py: { xs: 2, sm: 4 } }}>
+      <Typography variant="h4" component="h1" gutterBottom>
+        ほかの鯖へのログインを許可
+      </Typography>
+      <Paper sx={{ p: { xs: 2, sm: 3 } }}>
+        {body}
+        {!user.isAdmin && !user.home && !result && (
+          <>
+            <Divider sx={{ my: 2.5 }} />
+            <Typography variant="body2" color="text.secondary">
+              Aurora-Link でつながっている鯖に、この鯖のアカウントで入るための画面です。コードは 10 分で使えなくなります。
+            </Typography>
+          </>
+        )}
+      </Paper>
+    </Container>
+  );
+};
+
+export default AuroraLoginApprovePage;

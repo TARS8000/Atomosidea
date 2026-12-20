@@ -193,6 +193,15 @@ func (n *Node) routeInternal(w http.ResponseWriter, r *http.Request, rest string
 			n.handleFetch(w, r, rest[len("fetch/"):])
 			return
 		}
+	case rest == "login/peers":
+		if want = http.MethodGet; m == want {
+			n.handleLoginPeers(w)
+			return
+		}
+	case strings.HasPrefix(rest, "login/"):
+		// 共通ログインの取り次ぎ（login.go）。形・メソッドの違いは中でトリップワイヤーに数える
+		n.handleLoginRelay(w, r, rest[len("login/"):])
+		return
 	}
 	if want != "" {
 		n.coreViolation(fmt.Sprintf("bad method %s for %s", m, rest))
@@ -544,6 +553,8 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		AllowTeamsShare *bool `json:"allow_teams_share"`
 		// Origin は "invite" だけ（自動の相手を「残す」＝招待の相手にする。4.14.8。招待の相手を自動にはできない）
 		Origin *string `json:"origin"`
+		// AllowLogin はログイン共有（Docs/AuroraLogin.md）。招待の相手だけ
+		AllowLogin *bool `json:"allow_login"`
 	}
 	if err := decodeBody(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -562,6 +573,23 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		return
 	}
 	kept := false
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：停止するなら、外す前に相手へ知らせる（少し待つことがある）。
+	// ログイン共有をオフにするなら、この鯖にいる相手の人のログインをその場で切る
+	var plan loginEndPlan
+	if cur, ok := n.st.Peer(nodeID); ok && n.peerActive(n.st.Snapshot(), cur) {
+		switch {
+		case req.Enabled != nil && !*req.Enabled:
+			plan = n.planLoginEnd(cur)
+		case req.AllowLogin != nil && !*req.AllowLogin && cur.AllowLogin:
+			plan = loginEndPlan{peer: cur, local: true}
+		}
+	}
+	// 管理者が画面を閉じても（依頼の ctx が取り消されても）知らせと切断は続ける（削除と同じく n.ctx）
+	if plan.remote {
+		n.endPeerLogins(n.ctx, plan.peer, "停止")
+		plan.remote = false
+	}
+	errLoginPublic := errors.New("login sharing requires an invited peer")
 	err := n.st.Update(func(s *store.State) error {
 		for i := range s.Peers {
 			if s.Peers[i].NodeID != nodeID {
@@ -597,6 +625,12 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 				s.Peers[i].IntroducedBy = ""
 				kept = true
 			}
+			if req.AllowLogin != nil {
+				if *req.AllowLogin && s.Peers[i].IsPublic() {
+					return errLoginPublic
+				}
+				s.Peers[i].AllowLogin = *req.AllowLogin
+			}
 			return nil
 		}
 		return errNotFound
@@ -605,9 +639,20 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		writeError(w, http.StatusNotFound, "peer not found")
 		return
 	}
+	if errors.Is(err, errLoginPublic) {
+		writeError(w, http.StatusBadRequest, errLoginPublic.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid change")
 		return
+	}
+	if plan.local {
+		why := "停止"
+		if req.Enabled == nil || *req.Enabled {
+			why = "ログイン共有をオフ"
+		}
+		plan.run(n.ctx, n, why)
 	}
 	if req.Enabled != nil && !*req.Enabled {
 		n.dropClient(nodeID)
@@ -627,6 +672,15 @@ func (n *Node) handleDeletePeer(w http.ResponseWriter, nodeID string) {
 	if !protocol.NodeIDRe.MatchString(nodeID) {
 		writeError(w, http.StatusBadRequest, "bad node id")
 		return
+	}
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：消す前に相手へ知らせる（少し待つことがある）
+	var plan loginEndPlan
+	if cur, ok := n.st.Peer(nodeID); ok && n.peerActive(n.st.Snapshot(), cur) {
+		plan = n.planLoginEnd(cur)
+		if plan.remote {
+			n.endPeerLogins(n.ctx, plan.peer, "削除")
+			plan.remote = false
+		}
 	}
 	at := max(n.now().Unix(), 0)
 	err := n.st.Update(func(s *store.State) error {
@@ -652,6 +706,7 @@ func (n *Node) handleDeletePeer(w http.ResponseWriter, nodeID string) {
 		return
 	}
 	n.forgetPeer(nodeID)
+	plan.run(n.ctx, n, "削除")
 	n.mon.Log(nodeID, monitor.KindInfo, "peer deleted")
 	n.log.Info("peer deleted", "peer", nodeID)
 	n.applyAfterAdmin()
@@ -722,6 +777,13 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "quarantine_threshold must be 10-10000")
 		return
 	}
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：Aurora-Link 全体をオフにするなら、外す前に相手全員へ知らせ、
+	// あとでこの鯖にいる相手の人のログインも切る
+	before := n.st.Snapshot()
+	turningOff := req.Enabled != nil && !*req.Enabled && before.Settings.Enabled && !n.isIsolated(before)
+	if turningOff {
+		n.endAllLogins(n.ctx, before, "Aurora-Link をオフ", true, false)
+	}
 	err := n.st.Update(func(s *store.State) error {
 		if req.Enabled != nil {
 			s.Settings.Enabled = *req.Enabled
@@ -776,6 +838,9 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	n.mon.Log("", monitor.KindInfo, "settings changed")
 	n.applyAfterAdmin()
+	if turningOff {
+		n.endAllLogins(n.ctx, before, "Aurora-Link をオフ", false, true)
+	}
 	writeJSON(w, http.StatusOK, n.status())
 }
 
@@ -1054,6 +1119,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		rt.remoteTeams = hello.Teams
 		rt.remoteMusic = hello.Music
 		rt.remotePublic = hello.Public
+		rt.remoteLogin = hello.Login
 		n.mu.Unlock()
 		if hello.Status == protocol.StatusIsolating {
 			n.mon.Log(node, monitor.KindPeerIsolating, "hello status isolating")

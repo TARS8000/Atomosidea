@@ -1206,6 +1206,10 @@ export interface AuroraPeerStatus {
   allow_teams_share: boolean;
   /** 相手が最後の心拍・hello で「この鯖にチームを見せている」と知らせてきたか */
   remote_teams: boolean;
+  /** この相手とログインを共有する（共通ログイン。招待の相手だけ。Docs/AuroraLogin.md） */
+  allow_login: boolean;
+  /** 相手もこの鯖とのログイン共有をオンにしていると知らせてきたか */
+  remote_login: boolean;
   quarantined: boolean;
   quarantine_reason: string;
   quarantined_at: number;
@@ -1318,6 +1322,7 @@ export interface AuroraPeerPatch {
   allow_apps_share?: boolean;
   allow_teams_view?: boolean;
   allow_teams_share?: boolean;
+  allow_login?: boolean;
 }
 
 /** 管理者が打ち込む「アドレスで繋ぐ」の接続先の形（tcp://ホスト:ポート。ホストは名前・IPv4・[IPv6]）。細かい確かめは edge が行う。 */
@@ -1383,6 +1388,8 @@ const toPeerStatus = (v: unknown): AuroraPeerStatus | null => {
     allow_teams_view: bool(o.allow_teams_view),
     allow_teams_share: bool(o.allow_teams_share),
     remote_teams: bool(o.remote_teams),
+    allow_login: bool(o.allow_login),
+    remote_login: bool(o.remote_login),
     quarantined: bool(o.quarantined),
     quarantine_reason: cleanText(o.quarantine_reason, MAX_REASON_LEN),
     quarantined_at: num(o.quarantined_at),

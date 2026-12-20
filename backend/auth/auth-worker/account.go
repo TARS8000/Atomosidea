@@ -115,6 +115,10 @@ func usernameProblem(name string) string {
 	if n > maxUsernameRunes {
 		return fmt.Sprintf("表示名は %d 文字までにしてください。", maxUsernameRunes)
 	}
+	// 「@」はほかの鯖のアカウント（名前@鯖の名前）と見分けるために使わせない（Docs/AuroraLogin.md 4.3）
+	if strings.ContainsAny(name, "@＠") {
+		return "表示名に「@」は使えません。"
+	}
 	for _, r := range name {
 		// 制御文字・書式文字（ゼロ幅スペース、文字の向きを変える U+202E、BOM など）・行区切り・私用領域は使えない
 		if r == utf8.RuneError || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs, unicode.Zl, unicode.Zp) {
@@ -169,6 +173,7 @@ func configHandler(c *gin.Context) {
 		"local_registration": localRegistrationEnabled(),
 		"google_login":       googleOauthConfig != nil,
 		"mfa_available":      mfaAvailable(),
+		"aurora_login":       auroraConfigInfo(),
 	})
 }
 
@@ -487,6 +492,7 @@ func changePasswordHandler(c *gin.Context) {
 	if err != nil {
 		log.Printf("WARN: revoke sessions after password change: %v", err)
 	}
+	revokeAuroraGrants(ctx, userID, "password changed")
 	log.Printf("INFO: password changed for %s (other sessions revoked: %d)", userID, n)
 	c.JSON(http.StatusOK, gin.H{"message": "パスワードを変えました。", "revoked_sessions": n})
 }
@@ -690,6 +696,7 @@ func adminTempPasswordHandler(c *gin.Context) {
 	if _, err := revokeSessions(ctx, "user_id = $1", target); err != nil {
 		log.Printf("WARN: revoke sessions after temp password: %v", err)
 	}
+	revokeAuroraGrants(ctx, target, "temp password")
 	if req.ResetMFA {
 		if err := disableMFA(ctx, target); err != nil {
 			log.Printf("ERROR: reset mfa: %v", err)

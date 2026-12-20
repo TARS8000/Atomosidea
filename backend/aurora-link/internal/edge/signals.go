@@ -46,6 +46,8 @@ func (n *Node) handleSignal(peer store.Peer, sig protocol.Signal) {
 	r.remoteMusic = sig.Type == protocol.SignalHeartbeat && sig.Music
 	// 自動公開モードか（4.14.5。public の無い心拍・孤立の知らせは「公開でない」）
 	r.remotePublic = sig.Type == protocol.SignalHeartbeat && sig.Public
+	// ログイン共有（Docs/AuroraLogin.md。表示だけ）
+	r.remoteLogin = sig.Type == protocol.SignalHeartbeat && sig.Login
 	n.mu.Unlock()
 
 	switch sig.Type {
@@ -257,15 +259,29 @@ func (n *Node) quarantineGen(nodeID, reason, kind string, notify bool, gen uint6
 		n.mu.Unlock()
 	}
 	n.quarMu.Unlock()
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：外す前に、相手にいるこの鯖の人・この鯖にいる相手の人のログインを切る。
+	// remote_login は下で忘れるので先に読む。相手が自分で孤立化を知らせてきた（もう依頼を受けない）・
+	// 鍵が食い違う（相手が本物か分からない）ときは、相手には送らない
+	var plan loginEndPlan
+	if target.NodeID == nodeID {
+		plan = n.planLoginEnd(target)
+		if kind == kindIsolating || kind == string(monitor.KindIdentityMismatch) {
+			plan.remote = false
+		}
+	}
 	// 隔離した鯖の票はもう数えない。「アプリ・チームを見せている」も忘れる（4.13.1・4.15.1）
 	n.forgetVotesBy(nodeID)
 	n.forgetRemoteShares(nodeID)
 	n.mon.Log(nodeID, monitor.KindQuarantine, reason)
 	n.log.Warn("peer quarantined", "peer", nodeID, "reason", reason)
-	if notify && target.NodeID == nodeID {
-		// 知らせが済むまで（最大 3 秒）WireGuard には残すが、依頼にはもう答えない（peerActive が偽）
+	if (notify || plan.remote || plan.local) && target.NodeID == nodeID {
+		// 知らせが済むまで（ログインの知らせは最長 約 12 秒、心拍は最大 3 秒）WireGuard には残すが、
+		// 依頼にはもう答えない（peerActive が偽）
 		n.goAsync(func(ctx context.Context) {
-			n.sendFarewell(ctx, target, reason, at)
+			plan.run(ctx, n, "隔離")
+			if notify {
+				n.sendFarewell(ctx, target, reason, at)
+			}
 			n.dropClient(nodeID)
 			n.kick()
 		})

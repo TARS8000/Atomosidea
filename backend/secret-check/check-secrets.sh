@@ -74,6 +74,30 @@ if [ -n "${AURORA_LINK_KEY:-}" ]; then
   done
 fi
 
+# Aurora-Link の共通ログイン（Docs/AuroraLogin.md）：core との鍵と、証明に署名する鍵（16 進 64 文字）。
+# AURORA_LOGIN_ENABLED=true なら AURORA_AUTH_KEY は要る。どちらもほかの秘密値（AURORA_LINK_KEY も）と違う値にする
+if [ "${AURORA_LOGIN_ENABLED:-false}" = "true" ] && [ -z "${AURORA_AUTH_KEY:-}" ]; then
+  bad AURORA_AUTH_KEY "AURORA_LOGIN_ENABLED=true なのに空です"
+fi
+for k in AURORA_AUTH_KEY AURORA_LOGIN_SIGNING_KEY; do
+  eval "v=\${$k:-}"
+  [ -n "$v" ] || continue
+  check "$k" 32
+  for n in $secret_names $minio_key_names MONITOR_PASSWORD MFA_ENCRYPTION_KEY AURORA_LINK_KEY AURORA_AUTH_KEY AURORA_LOGIN_SIGNING_KEY; do
+    [ "$n" = "$k" ] && continue
+    eval "o=\${$n:-}"
+    if [ -n "$o" ] && [ "$o" = "$v" ]; then
+      bad "$k" "$n と同じ値です（使い回さない）"
+    fi
+  done
+done
+if [ -n "${AURORA_LOGIN_SIGNING_KEY:-}" ]; then
+  case "$AURORA_LOGIN_SIGNING_KEY" in
+    *[!0-9a-f]*) bad AURORA_LOGIN_SIGNING_KEY "16 進（0-9a-f）の 64 文字にしてください" ;;
+  esac
+  [ "${#AURORA_LOGIN_SIGNING_KEY}" -eq 64 ] || bad AURORA_LOGIN_SIGNING_KEY "16 進の 64 文字にしてください"
+fi
+
 if [ "$ng" -ne 0 ]; then
   echo "secret-check: .env を直してください。新しく始めるなら setup.sh（Windows は setup.bat）で全部ランダムに作れます。" >&2
   echo "secret-check: すでにデータがあるなら、README の「秘密値を替える」の手順で替えてください（.env を作り直すだけだと DB に入れなくなります）。" >&2

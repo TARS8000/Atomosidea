@@ -267,6 +267,7 @@ func mfaEnableHandler(c *gin.Context) {
 	if err != nil {
 		log.Printf("WARN: revoke sessions after enabling mfa: %v", err)
 	}
+	revokeAuroraGrants(ctx, userID, "mfa enabled")
 	log.Printf("INFO: mfa enabled for %s (other sessions revoked: %d)", userID, n)
 	c.JSON(http.StatusOK, gin.H{"enabled": true, "recovery_codes": codes, "revoked_sessions": n})
 }

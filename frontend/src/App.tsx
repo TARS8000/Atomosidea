@@ -31,6 +31,7 @@ import AuroraGamePage from './views/AuroraGamePage';
 import AuroraTeamPage from './views/AuroraTeamPage';
 import AuroraSitePage from './views/AuroraSitePage';
 import AuroraAdminPage from './views/AuroraAdminPage';
+import AuroraLoginApprovePage from './views/AuroraLoginApprovePage';
 import AuroraAppDocumentGuard from './components/AuroraAppDocumentGuard';
 import { Box, Container, CssBaseline, ThemeProvider } from '@mui/material';
 import theme from './theme';
@@ -131,6 +132,7 @@ function App() {
                 <Route path="/teams/:token" element={<TeamDetailPage />} />
                 {/* Aurora-Link（つながっている他の鯖の動画と、管理者の設定） */}
                 <Route path="/aurora" element={<AuroraPage />} />
+                <Route path="/aurora/login-approve" element={<AuroraLoginApprovePage />} />
                 <Route path="/aurora/:node/videos/:id" element={<AuroraVideoPage />} />
                 <Route path="/aurora/:node/music/:id" element={<AuroraMusicPage />} />
                 <Route path="/aurora/:node/games/:id" element={<AuroraGamePage />} />

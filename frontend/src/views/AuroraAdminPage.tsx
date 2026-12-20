@@ -70,6 +70,15 @@ import {
   shortNodeId,
 } from '../api/aurora';
 import { copyText } from '../utils/clipboard';
+import {
+  AuroraLinkedAccount,
+  AuroraLoginEvent,
+  AuroraLoginInfo,
+  AuroraPeerKey,
+  LOGIN_EVENT_LABELS,
+  auroraLoginAdminApi,
+  loginErrorText,
+} from '../api/auroraLogin';
 
 // 自動で読み直す間隔
 const REFRESH_MS = 15000;
@@ -100,6 +109,8 @@ const EVENT_KINDS: Record<string, { label: string; color: 'default' | 'error' | 
   tripwire: { label: 'トリップワイヤー', color: 'error' },
   public_added: { label: '自動の相手を足した', color: 'info' },
   public_pruned: { label: '自動の相手を消した', color: 'default' },
+  login_end: { label: 'ログインを切った（共通ログイン）', color: 'info' },
+  login_end_failed: { label: 'ログインを切れなかった（共通ログイン）', color: 'warning' },
   info: { label: 'お知らせ', color: 'info' },
 };
 
@@ -865,7 +876,8 @@ type ToggleKey =
   | 'allow_apps_view'
   | 'allow_apps_share'
   | 'allow_teams_view'
-  | 'allow_teams_share';
+  | 'allow_teams_share'
+  | 'allow_login';
 
 // 相手ごとの切り替え。on / off は、切り替えたときに何が起きるか（確かめのダイアログに出す）
 const TOGGLES: { key: ToggleKey; label: string; help: string; on: string; off: string }[] = [
@@ -925,6 +937,16 @@ const TOGGLES: { key: ToggleKey; label: string; help: string; on: string; off: s
       '相手の鯖に、この鯖の公開チーム（ログインしていない人にも見えるもの）の名前・説明・メンバーの数・投稿（投稿者の表示名を含む）を見せます。' +
       '「公開するコンテンツ」でチームに ✓ を付けたときだけ見せます。',
     off: '相手の鯖に、この鯖のチームを見せなくなります。',
+  },
+  {
+    key: 'allow_login',
+    label: 'ログイン共有',
+    help: '相手の鯖のアカウントでこの鯖に入る・この鯖のアカウントで相手の鯖に入る（招待の相手だけ）',
+    on:
+      '相手の鯖の利用者が、相手の鯖で許可して、この鯖にアカウントを作って入れるようになります（この鯖の利用者も相手の鯖に入れます）。' +
+      '管理者のアカウントはどちらの鯖でも使えません。相手の管理者もオンにしたときだけ動きます。' +
+      '下の「ほかの鯖のアカウント」に出る相手のログインの鍵の指紋を、相手の管理者と見比べておくと安心です。',
+    off: '相手の鯖のアカウントで入っている人は、15 分ほどで切れます。アカウントと作品は残ります（オンに戻すと、また入れます）。',
   },
 ];
 
@@ -1070,6 +1092,11 @@ const PeersSection = ({
                       <Typography variant="caption" color="text.secondary" display="block">
                         相手はこの鯖にチームを見せて{p.remote_teams ? 'いる' : 'いない'}
                       </Typography>
+                      {p.origin !== 'public' && (
+                        <Typography variant="caption" color={p.allow_login && !p.remote_login ? 'warning.main' : 'text.secondary'} display="block">
+                          相手はこの鯖とログインを共有して{p.remote_login ? 'いる' : 'いない'}
+                        </Typography>
+                      )}
                       {p.remote_public && (
                         <Typography variant="caption" color="text.secondary" display="block">
                           相手は自動公開モード
@@ -1135,7 +1162,8 @@ const PeersSection = ({
                         <Switch
                           size="small"
                           checked={p[t.key]}
-                          disabled={busy}
+                          disabled={busy || (t.key === 'allow_login' && p.origin === 'public')}
+                          title={t.key === 'allow_login' && p.origin === 'public' ? '自動の相手とはログインを共有できません（「残す」で招待の相手にすると使えます）' : undefined}
                           onChange={(e) => openConfirm({ kind: 'toggle', peer: p, key: t.key, on: e.target.checked })}
                           inputProps={{ 'aria-label': `${t.label}（${p.name || p.node_id}）` }}
                         />
@@ -1870,6 +1898,410 @@ const EmergencySection = ({
 
 // --- 出来事の記録 ---
 
+// --- 共通ログイン（ほかの鯖のアカウント・ログインの鍵・記録。Docs/AuroraLogin.md 8.3） ---
+
+const ACCOUNT_STATUS: Record<string, { label: string; color: 'default' | 'success' | 'warning' | 'error' }> = {
+  active: { label: '使える', color: 'success' },
+  suspended: { label: '止めている', color: 'warning' },
+  deleted_data: { label: '消した', color: 'default' },
+};
+
+const HOME_STATE: Record<string, string> = {
+  revoked: 'ホーム鯖で許可が取り消された',
+  gone: 'ホーム鯖にアカウントが無い',
+};
+
+type LoginConfirm =
+  | { kind: 'suspend' | 'resume' | 'delete'; account: AuroraLinkedAccount }
+  | { kind: 'block' | 'unblock'; node: string }
+  | { kind: 'accept'; key: AuroraPeerKey };
+
+const SubHeading = ({ children, action }: { children: ReactNode; action?: ReactNode }) => (
+  <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={2} sx={{ mb: 1 }}>
+    <Typography variant="subtitle1" component="h3" fontWeight={700}>
+      {children}
+    </Typography>
+    {action}
+  </Stack>
+);
+
+const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus; notify: Notify; nameOf: NameOf }) => {
+  const [info, setInfo] = useState<AuroraLoginInfo | null>(null);
+  const [accounts, setAccounts] = useState<AuroraLinkedAccount[]>([]);
+  const [blocked, setBlocked] = useState<string[]>([]);
+  const [keys, setKeys] = useState<AuroraPeerKey[]>([]);
+  const [events, setEvents] = useState<AuroraLoginEvent[]>([]);
+  const [error, setError] = useState('');
+  const [confirm, setConfirm] = useState<LoginConfirm | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmError, setConfirmError] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const [i, a, k, e] = await Promise.all([
+        auroraLoginAdminApi.info(),
+        auroraLoginAdminApi.accounts(),
+        auroraLoginAdminApi.keys(),
+        auroraLoginAdminApi.audit(100),
+      ]);
+      setInfo(i);
+      setAccounts(a.accounts);
+      setBlocked(a.blocked_homes);
+      setKeys(k.keys);
+      setEvents(e.events);
+      setError('');
+    } catch (err) {
+      setError(loginErrorText(err, '共通ログインの状態を読み込めませんでした。'));
+    }
+  }, []);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  // ホーム鯖ごと（アカウントのある鯖・止めている鯖・ログイン共有をオンにしている相手）
+  const homes = useMemo(() => {
+    const ids = new Set<string>([...accounts.map((a) => a.home_node_id), ...blocked]);
+    status.peers.filter((p) => p.allow_login).forEach((p) => ids.add(p.node_id));
+    return [...ids].map((id) => ({
+      id,
+      count: accounts.filter((a) => a.home_node_id === id && a.status !== 'deleted_data').length,
+      blocked: blocked.includes(id),
+    }));
+  }, [accounts, blocked, status.peers]);
+
+  const homeName = (id: string, fallback?: string) =>
+    status.peers.some((p) => p.node_id === id) ? nameOf(id) : fallback || formatNodeId(id);
+
+  const run = async () => {
+    if (!confirm) return;
+    setBusy(true);
+    setConfirmError('');
+    try {
+      switch (confirm.kind) {
+        case 'suspend':
+          await auroraLoginAdminApi.suspend(confirm.account.id);
+          notify('success', `「${confirm.account.username}」を止めました。`);
+          break;
+        case 'resume':
+          await auroraLoginAdminApi.resume(confirm.account.id);
+          notify('success', `「${confirm.account.username}」を戻しました。`);
+          break;
+        case 'delete':
+          await auroraLoginAdminApi.remove(confirm.account.id);
+          notify('success', `「${confirm.account.username}」と、その作品を消しました。`);
+          break;
+        case 'block':
+        case 'unblock':
+          await auroraLoginAdminApi.blockHome(confirm.node, confirm.kind === 'block');
+          notify(
+            'success',
+            confirm.kind === 'block'
+              ? `「${homeName(confirm.node)}」からのログインを止めました。`
+              : `「${homeName(confirm.node)}」からのログインを戻しました。`,
+          );
+          break;
+        case 'accept':
+          await auroraLoginAdminApi.acceptKey(confirm.key.node_id, confirm.key.pending_kid || '');
+          notify('success', `「${homeName(confirm.key.node_id)}」の新しいログインの鍵を認めました。`);
+          break;
+      }
+      setConfirm(null);
+      load();
+    } catch (err) {
+      setConfirmError(loginErrorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmTitle = (() => {
+    if (!confirm) return '';
+    switch (confirm.kind) {
+      case 'suspend':
+        return 'このアカウントを止めますか？';
+      case 'resume':
+        return 'このアカウントを戻しますか？';
+      case 'delete':
+        return 'このアカウントを消しますか？';
+      case 'block':
+        return 'この鯖からのログインをまとめて止めますか？';
+      case 'unblock':
+        return 'この鯖からのログインを戻しますか？';
+      case 'accept':
+        return '新しいログインの鍵を認めますか？';
+    }
+  })();
+
+  return (
+    <Section
+      title="ほかの鯖のアカウント（共通ログイン）"
+      action={
+        <Button size="small" startIcon={<RefreshIcon />} onClick={load}>
+          更新
+        </Button>
+      }
+    >
+      {error && <Alert severity="warning" sx={{ mb: 2 }}>{error}</Alert>}
+      {info && (
+        <Box sx={{ mb: 2 }}>
+          <InfoRow label="共通ログイン">
+            {info.enabled ? '使う（相手ごとの「ログイン共有」をオンにした招待の相手だけ）' : '使わない（.env の AURORA_LOGIN_ENABLED が true でない）'}
+          </InfoRow>
+          <InfoRow label="この鯖のログインの鍵" mono={!!info.kid_display}>
+            {info.kid_display || '設定されていません（AURORA_LOGIN_SIGNING_KEY が無いので、この鯖の人はほかの鯖へのログインを許可できません）'}
+          </InfoRow>
+          {info.enabled && (
+            <InfoRow label="上限">
+              このログインは最長 {info.session_max_days} 日・ホーム鯖に届かなくても {info.offline_grace_days} 日まで続く・新しいアカウントはホーム鯖ごとに 1 日{' '}
+              {info.max_new_per_day} 個、合計 {info.max_accounts} 個まで
+            </InfoRow>
+          )}
+        </Box>
+      )}
+
+      <Divider sx={{ my: 2 }} />
+      <SubHeading>アカウント（{accounts.length}）</SubHeading>
+      {homes.length > 0 && (
+        <Stack spacing={0.5} sx={{ mb: 1.5 }}>
+          {homes.map((h) => (
+            <Stack key={h.id} direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+              <Typography variant="body2" fontWeight={700} sx={{ wordBreak: 'break-word' }}>
+                {homeName(h.id)}
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                {h.count} 人
+              </Typography>
+              {h.blocked && <Chip size="small" color="warning" label="ログインを止めている" />}
+              <Button
+                size="small"
+                color={h.blocked ? 'primary' : 'warning'}
+                onClick={() => {
+                  setConfirmError('');
+                  setConfirm({ kind: h.blocked ? 'unblock' : 'block', node: h.id });
+                }}
+              >
+                {h.blocked ? '戻す' : 'まとめて止める'}
+              </Button>
+            </Stack>
+          ))}
+        </Stack>
+      )}
+      {accounts.length === 0 ? (
+        <Typography variant="body2" color="text.secondary">
+          まだほかの鯖のアカウントはありません。
+        </Typography>
+      ) : (
+        <TableContainer sx={{ maxHeight: 420 }}>
+          <Table size="small" stickyHeader>
+            <TableHead>
+              <TableRow>
+                <TableCell>表示名</TableCell>
+                <TableCell>ホーム鯖</TableCell>
+                <TableCell>作った日</TableCell>
+                <TableCell>最後のログイン</TableCell>
+                <TableCell>状態</TableCell>
+                <TableCell align="right">操作</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {accounts.map((a) => {
+                const st = ACCOUNT_STATUS[a.status] ?? { label: a.status, color: 'default' as const };
+                return (
+                  <TableRow key={a.id}>
+                    <TableCell sx={{ wordBreak: 'break-word', minWidth: 140 }}>{a.username || '—'}</TableCell>
+                    <TableCell sx={{ wordBreak: 'break-word', minWidth: 120 }}>{homeName(a.home_node_id, a.home_name)}</TableCell>
+                    <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(a.created_at)}</TableCell>
+                    <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(a.last_login_at)}</TableCell>
+                    <TableCell>
+                      <Chip size="small" variant="outlined" color={st.color} label={st.label} />
+                      {HOME_STATE[a.home_state] && (
+                        <Typography variant="caption" color="text.secondary" display="block">
+                          {HOME_STATE[a.home_state]}
+                        </Typography>
+                      )}
+                    </TableCell>
+                    <TableCell align="right">
+                      {a.status !== 'deleted_data' && (
+                        <Stack direction="row" spacing={1} justifyContent="flex-end">
+                          <Button
+                            size="small"
+                            onClick={() => {
+                              setConfirmError('');
+                              setConfirm({ kind: a.status === 'suspended' ? 'resume' : 'suspend', account: a });
+                            }}
+                          >
+                            {a.status === 'suspended' ? '戻す' : '止める'}
+                          </Button>
+                          <Button
+                            size="small"
+                            color="error"
+                            onClick={() => {
+                              setConfirmError('');
+                              setConfirm({ kind: 'delete', account: a });
+                            }}
+                          >
+                            消す
+                          </Button>
+                        </Stack>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      )}
+
+      <Divider sx={{ my: 2 }} />
+      <SubHeading>相手のログインの鍵</SubHeading>
+      {keys.length === 0 ? (
+        <Typography variant="body2" color="text.secondary">
+          まだ控えた鍵はありません（相手の鯖のアカウントで最初に入るときに控えます）。
+        </Typography>
+      ) : (
+        <Stack spacing={1}>
+          {keys.map((k) => (
+            <Box key={k.node_id}>
+              <InfoRow label={homeName(k.node_id)} mono>
+                {k.kid_display}
+              </InfoRow>
+              {k.pending_kid && (
+                <Alert
+                  severity="warning"
+                  sx={{ mt: 0.5 }}
+                  action={
+                    <Button
+                      color="inherit"
+                      size="small"
+                      onClick={() => {
+                        setConfirmError('');
+                        setConfirm({ kind: 'accept', key: k });
+                      }}
+                    >
+                      新しい鍵を認める
+                    </Button>
+                  }
+                >
+                  この鯖のログインの鍵が変わりました（新しい指紋 <Box component="span" sx={{ fontFamily: 'monospace' }}>{k.pending_kid_display}</Box>）。
+                  認めるまで、この鯖のアカウントでは新しく入れません。相手の管理者に、鍵を替えたか確かめてください。
+                </Alert>
+              )}
+            </Box>
+          ))}
+        </Stack>
+      )}
+
+      <Divider sx={{ my: 2 }} />
+      <SubHeading>
+        記録
+        <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 1 }}>
+          新しい順・最大 100 件
+        </Typography>
+      </SubHeading>
+      {events.length === 0 ? (
+        <Typography variant="body2" color="text.secondary">
+          まだ記録はありません。
+        </Typography>
+      ) : (
+        <TableContainer sx={{ maxHeight: 360 }}>
+          {/* スマホでは横にスクロールさせる（列が細くなって 1 文字ずつ折り返さないように） */}
+          <Table size="small" stickyHeader sx={{ minWidth: 720 }}>
+            <TableHead>
+              <TableRow>
+                <TableCell>時刻</TableCell>
+                <TableCell>種類</TableCell>
+                <TableCell>相手</TableCell>
+                <TableCell>人</TableCell>
+                <TableCell>内容</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {events.map((e) => (
+                <TableRow key={e.id}>
+                  <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(e.at)}</TableCell>
+                  <TableCell sx={{ minWidth: 120 }}>{LOGIN_EVENT_LABELS[e.kind] ?? e.kind}</TableCell>
+                  <TableCell sx={{ wordBreak: 'break-word', minWidth: 140 }}>{e.peer_node_id ? homeName(e.peer_node_id) : '—'}</TableCell>
+                  <TableCell sx={{ wordBreak: 'break-word' }}>{e.username || (e.user_id ? '(消したアカウント)' : '—')}</TableCell>
+                  <TableCell sx={{ wordBreak: 'break-word', color: 'text.secondary' }}>{e.detail}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      )}
+
+      <ConfirmDialog
+        open={!!confirm}
+        title={confirmTitle}
+        confirmLabel={
+          confirm?.kind === 'delete'
+            ? '消す'
+            : confirm?.kind === 'suspend' || confirm?.kind === 'block'
+              ? '止める'
+              : confirm?.kind === 'accept'
+                ? '認める'
+                : '戻す'
+        }
+        color={confirm?.kind === 'delete' ? 'error' : confirm?.kind === 'suspend' || confirm?.kind === 'block' || confirm?.kind === 'accept' ? 'warning' : 'primary'}
+        typeWord={
+          confirm?.kind === 'delete'
+            ? 'DELETE'
+            : confirm?.kind === 'block'
+              ? shortNodeId(confirm.node)
+              : confirm?.kind === 'accept'
+                ? shortNodeId(confirm.key.node_id)
+                : undefined
+        }
+        busy={busy}
+        error={confirmError}
+        onConfirm={run}
+        onClose={() => setConfirm(null)}
+      >
+        {confirm && (confirm.kind === 'suspend' || confirm.kind === 'resume' || confirm.kind === 'delete') && (
+          <Stack spacing={1.5}>
+            <Typography sx={{ wordBreak: 'break-word' }}>
+              「{confirm.account.username}」（{homeName(confirm.account.home_node_id, confirm.account.home_name)} のアカウント）
+            </Typography>
+            <Typography variant="body2">
+              {confirm.kind === 'suspend' && 'この鯖に入れなくなり、いまのログインもすぐ切れます。作品は残り、あとで戻せます。'}
+              {confirm.kind === 'resume' && 'またこの鯖に入れるようにします。'}
+              {confirm.kind === 'delete' &&
+                'この鯖でのアカウントと、この鯖に投稿した作品をすべて消します。元に戻せません。同じ人は、このアカウントでもう入り直せません。ホーム鯖のアカウントは消えません。'}
+            </Typography>
+          </Stack>
+        )}
+        {confirm && (confirm.kind === 'block' || confirm.kind === 'unblock') && (
+          <Stack spacing={1.5}>
+            <Typography sx={{ wordBreak: 'break-word' }}>
+              「{homeName(confirm.node)}」（{formatNodeId(confirm.node)}）
+            </Typography>
+            <Typography variant="body2">
+              {confirm.kind === 'block'
+                ? 'この鯖のアカウントで入っている人を全員すぐにログアウトさせ、新しく入れないようにします。アカウントと作品は残ります。'
+                : 'この鯖のアカウントで、また入れるようにします（ログイン共有がオンのときだけ）。'}
+            </Typography>
+          </Stack>
+        )}
+        {confirm && confirm.kind === 'accept' && (
+          <Stack spacing={1.5}>
+            <Typography sx={{ wordBreak: 'break-word' }}>「{homeName(confirm.key.node_id)}」</Typography>
+            <InfoRow label="今まで" mono>
+              {confirm.key.kid_display}
+            </InfoRow>
+            <InfoRow label="新しい鍵" mono>
+              {confirm.key.pending_kid_display}
+            </InfoRow>
+            <Typography variant="body2">
+              相手の管理者がログインの鍵を替えたと確かめられたときだけ認めてください。認めたあとは、新しい鍵の証明だけを受け付けます。
+            </Typography>
+          </Stack>
+        )}
+      </ConfirmDialog>
+    </Section>
+  );
+};
+
 const EventsSection = ({ events, error, nameOf }: { events: AuroraEvent[]; error: string; nameOf: NameOf }) => (
   <Section
     title="出来事の記録"
@@ -2145,6 +2577,7 @@ const AuroraAdminPage = () => {
         {status.public && (status.settings.public_mode || status.public.blocked.length > 0) && (
           <PublicSection status={status} reload={load} notify={notify} nameOf={nameOf} />
         )}
+        <LoginSharingSection status={status} notify={notify} nameOf={nameOf} />
         <EmergencySection status={status} onStatus={applyStatus} notify={notify} />
         <EventsSection events={events} error={eventsError} nameOf={nameOf} />
       </Stack>

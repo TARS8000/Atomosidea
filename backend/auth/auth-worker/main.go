@@ -353,6 +353,12 @@ func main() {
 		log.Fatalf("Unable to prepare auth tables: %v", err)
 	}
 	go cleanupExpiredSessions(context.Background())
+	// 共通ログイン（Aurora-Link）の設定。オンなのに鍵が足りなければ起動しない
+	if err := loadAuroraConfig(); err != nil {
+		log.Fatalf("Aurora-Link login: %v", err)
+	}
+	go cleanupAurora(context.Background())
+	startAuroraPeerServer()
 	if !mfaAvailable() {
 		log.Println("WARNING: MFA_ENCRYPTION_KEY is not set (or shorter than 32 chars); two-factor authentication is disabled.")
 	}
@@ -475,15 +481,39 @@ func main() {
 		authRoutes.DELETE("/sessions/:id", authMiddleware(), deleteSessionHandler)
 		authRoutes.POST("/sessions/revoke-others", authMiddleware(), revokeOtherSessionsHandler)
 		authRoutes.POST("/admin/temp-password", authMiddleware(), adminTempPasswordHandler)
+
+		// 共通ログイン（Aurora-Link。aurora*.go）。AURORA_LOGIN_ENABLED が false でも口はあり、使えないと答える
+		authRoutes.GET("/aurora/homes", homesHandler)
+		authRoutes.POST("/aurora/start", startHandler)
+		authRoutes.POST("/aurora/poll", pollHandler)
+		authRoutes.POST("/aurora/cancel", cancelHandler)
+		authRoutes.POST("/aurora/approve/lookup", authMiddleware(), approveLookupHandler)
+		authRoutes.POST("/aurora/approve", authMiddleware(), approveHandler)
+		authRoutes.GET("/aurora/grants", authMiddleware(), listGrantsHandler)
+		authRoutes.DELETE("/aurora/grants/:id", authMiddleware(), revokeGrantHandler)
+		authRoutes.GET("/admin/aurora/info", authMiddleware(), adminAuroraInfoHandler)
+		authRoutes.GET("/admin/aurora/accounts", authMiddleware(), adminAuroraAccountsHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/suspend", authMiddleware(), adminAuroraSuspendHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/resume", authMiddleware(), adminAuroraResumeHandler)
+		authRoutes.DELETE("/admin/aurora/accounts/:id", authMiddleware(), adminAuroraDeleteHandler)
+		authRoutes.POST("/admin/aurora/homes/:node/block", authMiddleware(), adminAuroraHomeBlockHandler(true))
+		authRoutes.POST("/admin/aurora/homes/:node/unblock", authMiddleware(), adminAuroraHomeBlockHandler(false))
+		authRoutes.GET("/admin/aurora/keys", authMiddleware(), adminAuroraKeysHandler)
+		authRoutes.POST("/admin/aurora/keys/:node/accept", authMiddleware(), adminAuroraAcceptKeyHandler)
+		authRoutes.GET("/admin/aurora/audit", authMiddleware(), adminAuroraAuditHandler)
 	}
 
 	// 9. HTTP サーバーを起動する
-	log.Println("INFO: Auth service starting on port 8080")
+	listen := os.Getenv("AUTH_LISTEN")
+	if listen == "" {
+		listen = ":8080"
+	}
+	log.Printf("INFO: Auth service starting on %s", listen)
 	// DoS 対策：r.Run はタイムアウト無しで待ち続けるため、http.Server で上限を付ける。
 	// ヘッダーをゆっくり送る接続・つないだまま放置する接続を切る（本文は画像程度までなので読み取りは短め）。
 	// WriteTimeout は付けない（アップロード後の処理が長いと、応答を返す前に切れてしまうため）
 	srv := &http.Server{
-		Addr:              ":8080",
+		Addr:              listen,
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       5 * time.Minute,
@@ -838,14 +868,52 @@ func deleteAccountHandler(c *gin.Context) {
 		return
 	}
 
+	cleanupErrors, status, msg := deleteUserAccount(ctx, userID, provider)
+	if status != 0 {
+		c.JSON(status, gin.H{"error": msg, "cleanupErrors": cleanupErrors})
+		return
+	}
+	clearRefreshCookie(c)
+
+	// 使用中のトークンも無効化する（他サービスもブロックリストを参照する）
+	if tokenString := c.GetString("tokenString"); tokenString != "" {
+		if token, _, err := new(jwt.Parser).ParseUnverified(tokenString, jwt.MapClaims{}); err == nil {
+			if claims, ok := token.Claims.(jwt.MapClaims); ok {
+				jti, _ := claims["jti"].(string)
+				exp, _ := claims["exp"].(float64)
+				if ttl := time.Until(time.Unix(int64(exp), 0)); jti != "" && ttl > 0 {
+					if err := redisClient.Set(ctx, fmt.Sprintf("blocklist:%s", jti), true, ttl).Err(); err != nil {
+						log.Printf("Warning: Failed to blocklist token after account deletion: %v", err)
+					}
+				}
+			}
+		}
+	}
+
+	if len(cleanupErrors) > 0 {
+		c.JSON(http.StatusOK, gin.H{
+			"message":       "アカウントは削除されましたが、一部のデータの削除に失敗しました。",
+			"cleanupErrors": cleanupErrors,
+		})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "アカウントデータが正常に削除されました。", "cleanupErrors": cleanupErrors})
+}
+
+// deleteUserAccount はアカウントと投稿を消す（本人の削除と、管理者がほかの鯖のアカウントを消すとき。aurora_admin.go）。
+// 「削除中」の印を付けてから、profile-service / team-service のデータ、投稿（app-db の行 → MinIO 上のファイルの順）を削除し、
+// 最後に auth-db のユーザーを処理する（ローカルは行を削除、Google・ほかの鯖のアカウントは status を 'deleted_data' にして個人情報を消す）。
+// status が 0 でなければアカウントは消えていない（msg を利用者に返す）。cleanupErrors は失敗した後始末の項目。
+func deleteUserAccount(ctx context.Context, userID uuid.UUID, provider string) (cleanupErrors []string, status int, msg string) {
+	var err error
+	cleanupErrors = []string{}
 	// 投稿を消し始める前に「削除中」の印を付ける。削除の前に認証を通ったアップロードが、
 	// 削除の後に投稿の行を作っても、アップロード API がこの印を見て自分で消す（shared/accountdeletion）。
 	// 印を付けられなければ何も消さずに断る（付けないまま消すと、その隙間の投稿が残りうる）。
 	deletingKey := accountDeletingKey(userID.String())
 	if err := redisClient.Set(ctx, deletingKey, "1", accountDeletingTTL).Err(); err != nil {
 		log.Printf("Error marking account %s as deleting: %v", userID, err)
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "アカウントの削除を始められませんでした。時間をおいてやり直してください。"})
-		return
+		return nil, http.StatusServiceUnavailable, "アカウントの削除を始められませんでした。時間をおいてやり直してください。"
 	}
 	// アカウント自体を消せなかったとき（アカウントは残る）は印を外し、投稿できる状態に戻す
 	unmark := func() {
@@ -855,7 +923,6 @@ func deleteAccountHandler(c *gin.Context) {
 	}
 
 	// 失敗した後始末の項目（レスポンスの cleanupErrors に入れる。詳細はログのみ）
-	cleanupErrors := []string{}
 	fail := func(step string, err error) {
 		log.Printf("Warning: account deletion step %q failed for user %s: %v", step, userID, err)
 		cleanupErrors = append(cleanupErrors, step)
@@ -993,16 +1060,14 @@ func deleteAccountHandler(c *gin.Context) {
 		if err != nil {
 			log.Printf("Error deleting local user account from auth-db: %v", err)
 			unmark()
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "アカウントの削除に失敗しました。", "cleanupErrors": cleanupErrors})
-			return
+			return cleanupErrors, http.StatusInternalServerError, "アカウントの削除に失敗しました。"
 		}
 	} else {
 		_, err = dbAuth.Exec(ctx, "UPDATE users SET status = 'deleted_data', username = NULL, google_name = NULL WHERE id = $1", userID)
 		if err != nil {
 			log.Printf("Error updating Google user status after data deletion: %v", err)
 			unmark()
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "アカウントデータの削除に失敗しました。", "cleanupErrors": cleanupErrors})
-			return
+			return cleanupErrors, http.StatusInternalServerError, "アカウントデータの削除に失敗しました。"
 		}
 	}
 
@@ -1010,31 +1075,7 @@ func deleteAccountHandler(c *gin.Context) {
 	if err := deleteAuthExtras(ctx, userID); err != nil {
 		fail("auth-sessions", err)
 	}
-	clearRefreshCookie(c)
-
-	// 使用中のトークンも無効化する（他サービスもブロックリストを参照する）
-	if tokenString := c.GetString("tokenString"); tokenString != "" {
-		if token, _, err := new(jwt.Parser).ParseUnverified(tokenString, jwt.MapClaims{}); err == nil {
-			if claims, ok := token.Claims.(jwt.MapClaims); ok {
-				jti, _ := claims["jti"].(string)
-				exp, _ := claims["exp"].(float64)
-				if ttl := time.Until(time.Unix(int64(exp), 0)); jti != "" && ttl > 0 {
-					if err := redisClient.Set(ctx, fmt.Sprintf("blocklist:%s", jti), true, ttl).Err(); err != nil {
-						log.Printf("Warning: Failed to blocklist token after account deletion: %v", err)
-					}
-				}
-			}
-		}
-	}
-
-	if len(cleanupErrors) > 0 {
-		c.JSON(http.StatusOK, gin.H{
-			"message":       "アカウントは削除されましたが、一部のデータの削除に失敗しました。",
-			"cleanupErrors": cleanupErrors,
-		})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"message": "アカウントデータが正常に削除されました。", "cleanupErrors": cleanupErrors})
+	return cleanupErrors, 0, ""
 }
 
 // getMeHandler は GET /api/auth/me を処理し、JWT のユーザーの auth-db 上のアカウント情報を返す
@@ -1073,6 +1114,14 @@ func getMeHandler(c *gin.Context) {
 	}
 	// ローカルのアカウントの email の列はユーザー名（account.go の先頭のコメント）。メールアドレスのときだけ email として返す
 	loginID, emailValue := "", email
+	var home any
+	if provider == "aurora" {
+		// ほかの鯖のアカウント：email の列はホーム鯖でのユーザーを指す印で、メールアドレスではない
+		emailValue = ""
+		if node, name := auroraHomeOf(c.Request.Context(), userID.(uuid.UUID)); node != "" {
+			home = gin.H{"node_id": node, "node_id_display": formatNodeID(node), "name": name}
+		}
+	}
 	if provider == "local" {
 		loginID = email
 		if !strings.Contains(email, "@") {
@@ -1087,6 +1136,9 @@ func getMeHandler(c *gin.Context) {
 		"provider": provider,
 		"isAdmin":  isAdmin,
 		"status":   status,
+		"home":     home,
+		// この人がほかの鯖へのログインを許可できるか（共通ログイン。管理者・ほかの鯖のアカウントは使えない）
+		"aurora_can_approve": aurora.homeCapable() && !isAdmin && provider != "aurora",
 	})
 }
 
@@ -1097,6 +1149,19 @@ func getMeHandler(c *gin.Context) {
 // iat は発行時刻で、フロントエンドが端末の時計のずれを見積もるのに使う。
 // 戻り値はトークン・jti・有効期限。
 func generateJWT(userID uuid.UUID, username string, isAdmin bool, sid uuid.UUID, createdAt time.Time) (string, string, time.Time, error) {
+	return buildJWT(userID, username, isAdmin, sid, createdAt, "")
+}
+
+// generateAuroraJWT は共通ログイン（ほかの鯖のアカウント）のアクセストークン。isAdmin は必ず false で、
+// home（ホーム鯖のノード ID）を入れる。管理者にできないよう、isAdmin を引数に取らない。
+func generateAuroraJWT(userID uuid.UUID, username string, sid uuid.UUID, createdAt time.Time, home string) (string, string, time.Time, error) {
+	if home == "" {
+		return "", "", time.Time{}, errors.New("aurora jwt without home")
+	}
+	return buildJWT(userID, username, false, sid, createdAt, home)
+}
+
+func buildJWT(userID uuid.UUID, username string, isAdmin bool, sid uuid.UUID, createdAt time.Time, home string) (string, string, time.Time, error) {
 	jti, err := uuid.NewRandom()
 	if err != nil {
 		return "", "", time.Time{}, fmt.Errorf("failed to generate jti: %w", err)
@@ -1121,6 +1186,9 @@ func generateJWT(userID uuid.UUID, username string, isAdmin bool, sid uuid.UUID,
 	}
 	if !createdAt.IsZero() {
 		claims["acctCreated"] = createdAt.Unix()
+	}
+	if home != "" {
+		claims["home"] = home
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	signed, err := token.SignedString(jwtSecret)

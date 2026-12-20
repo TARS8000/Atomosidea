@@ -145,7 +145,11 @@ type PeerStatus struct {
 	// RemoteTeams は相手が最後の心拍・hello で「この鯖にチームを見せている」と知らせてきたか（メモリだけ。4.15.1）
 	RemoteTeams bool `json:"remote_teams"`
 	// RemoteMusic は相手が最後の心拍・hello で「この鯖に音楽を見せている」と知らせてきたか（メモリだけ。4.16.1）
-	RemoteMusic      bool         `json:"remote_music"`
+	RemoteMusic bool `json:"remote_music"`
+	// AllowLogin はこの相手とのログイン共有をこちらでオンにしているか、RemoteLogin は相手もオンと知らせてきたか（メモリだけ。
+	// Docs/AuroraLogin.md）
+	AllowLogin       bool         `json:"allow_login"`
+	RemoteLogin      bool         `json:"remote_login"`
 	Quarantined      bool         `json:"quarantined"`
 	QuarantineReason string       `json:"quarantine_reason"`
 	QuarantinedAt    int64        `json:"quarantined_at"`
@@ -257,6 +261,7 @@ func (n *Node) peerStatus(snap store.State, p store.Peer, stats map[[32]byte]tun
 		AllowAppsShare:   p.AllowAppsShare,
 		AllowTeamsView:   p.AllowTeamsView,
 		AllowTeamsShare:  p.AllowTeamsShare,
+		AllowLogin:       p.AllowLogin,
 		Quarantined:      p.Quarantined,
 		QuarantineReason: p.QuarantineReason,
 		QuarantinedAt:    p.QuarantinedAt,
@@ -287,6 +292,7 @@ func (n *Node) peerStatus(snap store.State, p store.Peer, stats map[[32]byte]tun
 		ps.RemoteTeams = r.remoteTeams
 		ps.RemoteMusic = r.remoteMusic
 		ps.RemotePublic = r.remotePublic
+		ps.RemoteLogin = r.remoteLogin
 	}
 	n.mu.Unlock()
 	ps.LastHeartbeat = unixOrZero(hb)
