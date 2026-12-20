@@ -7,7 +7,9 @@ import VideocamIcon from '@mui/icons-material/Videocam';
 import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';
 import MusicNoteIcon from '@mui/icons-material/MusicNote';
+import HubIcon from '@mui/icons-material/Hub';
 import AuroraHomeSection from '../components/AuroraHomeSection';
+import { useAuroraInstalled } from '../api/auroraShare';
 
 // 一覧に表示するコンテンツ 1 件（動画・ゲーム・静的サイト・音楽を共通の形にそろえたもの）。
 interface Content {
@@ -25,6 +27,8 @@ interface Content {
   entry_point_path?: string;
   // アーティスト名（音楽だけ。無ければ空文字）
   artist?: string;
+  /** ほかの鯖（Aurora-Link）にも見せているか（一覧 API の aurora_share） */
+  aurora_share?: boolean;
 }
 
 
@@ -48,6 +52,8 @@ const HomePage = () => {
   // 入力が 500ms 止まった時点で確定する検索語（API 呼び出しに使う）
   const [debouncedSearchTerm, setDebouncedSearchTerm] = useState('');
   const theme = useTheme();
+  // この鯖で Aurora-Link が動いているときだけ、ほかの鯖に見せている作品のカードに小さな印を付ける
+  const auroraInstalled = useAuroraInstalled();
   // staticSiteDomainはHomePageでは直接使わないため削除
 
   // 検索語の入力をデバウンスし、入力のたびに API を呼ばないようにする。
@@ -179,8 +185,12 @@ const HomePage = () => {
                 </Box>
               </CardContent>
               {/* 右上に種別アイコンを表示する */}
-              <Box sx={{ position: 'absolute', top: 8, right: 8, backgroundColor: 'rgba(100, 100, 100, 0.7)', borderRadius: 1, p: '2px 4px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <Box sx={{ position: 'absolute', top: 8, right: 8, backgroundColor: 'rgba(100, 100, 100, 0.7)', borderRadius: 1, p: '2px 4px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 0.5 }}>
                 {content.type === 'video' ? <VideocamIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'game' ? <SportsEsportsIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'music' ? <MusicNoteIcon sx={{ fontSize: 18, color: 'white' }} /> : <PublicIcon sx={{ fontSize: 18, color: 'white' }} />}
+                {/* ほかの鯖（Aurora-Link）にも見せている作品には Hub の印を並べる */}
+                {auroraInstalled && content.aurora_share && (
+                  <HubIcon titleAccess="ほかの鯖（Aurora-Link）にも見せています" sx={{ fontSize: 18, color: 'white' }} />
+                )}
               </Box>
             </Card>
           </Box>

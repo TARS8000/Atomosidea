@@ -70,6 +70,7 @@ import {
   shortNodeId,
 } from '../api/aurora';
 import { copyText } from '../utils/clipboard';
+import AuroraShareList, { AuroraShareTeamList } from '../components/AuroraShareList';
 
 // 自動で読み直す間隔
 const REFRESH_MS = 15000;
@@ -1883,6 +1884,27 @@ const EventsSection = ({ events, error, nameOf }: { events: AuroraEvent[]; error
 );
 
 /**
+ * ほかの鯖に見せる作品・チーム（aurora_share の印）。この鯖の全体公開の作品と公開チームを ✓ で選ぶ（管理者はどれでも外せる）。
+ */
+const ShareSection = () => (
+  <Section title="ほかの鯖に見せる作品">
+    <AuroraShareList
+      all
+      filters
+      emptyText="この鯖に全体公開の作品はまだありません。"
+    />
+    <Divider sx={{ my: 3 }} />
+    <Typography variant="subtitle1" fontWeight="bold" gutterBottom>
+      公開チーム
+    </Typography>
+    <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+      ✓ を付けた公開チームは、Aurora-Link でつながっている鯖の人も見られるようになります。
+    </Typography>
+    <AuroraShareTeamList />
+  </Section>
+);
+
+/**
  * Aurora-Link の管理画面（/admin/aurora、管理者だけ）。
  * この鯖の情報と招待コード、設定、相手の表（切り替え・隔離の解除・削除）、相手の追加、緊急の孤立化と解除、出来事の記録。
  * 15 秒ごとに状態と出来事を読み直す。権限の判定はサーバー（aurora-core が /api/auth/me で確かめる）が行う。
@@ -2104,6 +2126,7 @@ const AuroraAdminPage = () => {
         />
         <PeersSection status={status} onPeer={applyPeer} reload={load} notify={notify} nameOf={nameOf} />
         <AddPeerSection status={status} reload={load} notify={notify} />
+        <ShareSection />
         {status.public && (status.settings.public_mode || status.public.blocked.length > 0) && (
           <PublicSection status={status} reload={load} notify={notify} nameOf={nameOf} />
         )}

@@ -28,6 +28,8 @@ import axios from 'axios';
 import { teamApi, Team } from '../api/team';
 import { uploadInChunks } from '../api/chunkedUpload';
 import UploadProgress, { useUploadProgress } from '../components/UploadProgress';
+import AuroraShareCheckbox from '../components/AuroraShareCheckbox';
+import { AuroraShareKind, auroraShareApi, auroraShareErrorText, useAuroraInstalled } from '../api/auroraShare';
 
 // 公開範囲。'public' は全体公開、'team' は選択したチーム限定、'link' はリンク限定
 // （一覧に出さず、投稿後に作られる共有リンクを知っている人だけが見られる）。
@@ -47,6 +49,8 @@ interface UploadField {
   hint: string;
   /** アップロード成功後に遷移する画面のパスを ID から組み立てる */
   redirect: (id: string) => string;
+  /** 「ほかの鯖に見せる」の印を付けるときの種類（PUT /api/my/aurora-share の kind） */
+  shareKind: AuroraShareKind;
 }
 
 // 種別キー（video / game / site / music）ごとのアップロード設定。?type= クエリの値もこのキーで照合する。
@@ -58,6 +62,7 @@ const UPLOAD_TYPES: Record<string, UploadField> = {
     accept: 'video/mp4,video/webm',
     hint: '動画ファイルを選択してください。',
     redirect: (id) => `/videos/${id}`,
+    shareKind: 'video',
   },
   // ゲームはアップロード後に表示位置・サイズの調整画面へ遷移する
   game: {
@@ -67,6 +72,7 @@ const UPLOAD_TYPES: Record<string, UploadField> = {
     accept: '.zip,application/x-zip-compressed',
     hint: 'ZIPファイル（Unity WebGL版）を選択してください。',
     redirect: (id) => `/adjust-game/${id}`,
+    shareKind: 'game',
   },
   site: {
     label: '静的サイト',
@@ -75,6 +81,7 @@ const UPLOAD_TYPES: Record<string, UploadField> = {
     accept: '.zip,application/x-zip-compressed',
     hint: 'HTML/CSS/JSファイルを含むZIPファイルを選択してください。',
     redirect: (id) => `/static-sites/${id}`,
+    shareKind: 'static-site',
   },
   // 音楽。受け付けの判定はサーバーがファイルの先頭のバイトで行う（accept はファイル選択の絞り込みだけ）
   music: {
@@ -84,6 +91,7 @@ const UPLOAD_TYPES: Record<string, UploadField> = {
     accept: 'audio/*,.mp3,.m4a,.aac,.flac,.wav,.ogg,.opus,.aif,.aiff',
     hint: '音声ファイル（MP3・M4A・AAC・FLAC・WAV・Ogg・Opus・AIFF など、500MB まで）を選択してください。',
     redirect: (id) => `/music/${id}`,
+    shareKind: 'music',
   },
 };
 
@@ -113,6 +121,11 @@ const UnifiedUploadPage = () => {
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  // 「ほかの鯖（Aurora-Link）にも見せる」。既定は OFF。全体公開のときだけ選べ、Aurora-Link が動いていない鯖では出さない
+  const auroraInstalled = useAuroraInstalled();
+  const [auroraShare, setAuroraShare] = useState(false);
+  // 印を付けられなかったときに、作品の画面へ進むためのパス（アップロード自体はできている）
+  const [shareFailedPath, setShareFailedPath] = useState('');
 
   // チーム限定投稿用の状態。selectedTeam にはチーム ID ではなくトークンが入る
   const [teams, setTeams] = useState<Team[]>([]);
@@ -275,6 +288,7 @@ const UnifiedUploadPage = () => {
     setUploading(true);
     setError('');
     setSuccess('');
+    setShareFailedPath('');
     // 送る量はファイル本体とサムネイルの合計（フォームの文字項目は小さいので数えない）
     const thumbnailSize = thumbnail?.size ?? 0;
     upload.start(file.size + thumbnailSize);
@@ -297,6 +311,24 @@ const UnifiedUploadPage = () => {
       setSuccess('アップロードが開始されました。処理が完了するまでしばらくお待ちください。');
       // 5. 応答の ID のキー名はサービスごとに異なる（動画: videoID / ゲーム: gameId / サイト: siteId / 音楽: musicId）
       const id = response.data.videoID || response.data.gameId || response.data.siteId || response.data.musicId;
+      // 6. 「ほかの鯖に見せる」が ON（全体公開・Aurora-Link が動いている）なら、ID が分かったところで印を付ける。
+      // 付けられなかったら、作品の画面へは進まずに分かるように出す（編集画面で付け直せる）
+      const wantShare = auroraShare && scope === 'public' && !!auroraInstalled;
+      if (wantShare && !id) {
+        setError('アップロードはできましたが、作品の ID が分からなかったため「ほかの鯖に見せる」の印を付けられませんでした。マイページの「ほかの鯖に見せる」で付けてください。');
+        return;
+      }
+      if (wantShare && id) {
+        try {
+          await auroraShareApi.set(UPLOAD_TYPES[type].shareKind, String(id), true);
+        } catch (shareErr) {
+          console.error('Failed to set aurora_share after upload:', shareErr);
+          setSuccess('');
+          setError(`アップロードはできましたが、「ほかの鯖に見せる」の印を付けられませんでした（${auroraShareErrorText(shareErr)}）。作品の編集画面かマイページで付け直せます。`);
+          setShareFailedPath(UPLOAD_TYPES[type].redirect(String(id)));
+          return;
+        }
+      }
       if (id) {
         navigate(UPLOAD_TYPES[type].redirect(id));
       }
@@ -324,7 +356,19 @@ const UnifiedUploadPage = () => {
         アップロード
       </Typography>
 
-      {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+      {error && (
+        <Alert
+          severity="error"
+          sx={{ mb: 2 }}
+          action={shareFailedPath ? (
+            <Button color="inherit" size="small" onClick={() => navigate(shareFailedPath)} sx={{ flexShrink: 0 }}>
+              作品を開く
+            </Button>
+          ) : undefined}
+        >
+          {error}
+        </Alert>
+      )}
       {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
 
       <Paper sx={{ p: { xs: 2, sm: 3 } }}>
@@ -375,6 +419,24 @@ const UnifiedUploadPage = () => {
             } />
           </RadioGroup>
         </FormControl>
+
+        {/* ほかの鯖（Aurora-Link）にも見せる。全体公開のときだけ選べる（Aurora-Link が動いていない鯖では出さない） */}
+        {auroraInstalled && (
+          <Box sx={{ mt: 2 }}>
+            <AuroraShareCheckbox
+              checked={auroraShare && scope === 'public'}
+              onChange={setAuroraShare}
+              disabled={scope !== 'public' || uploading}
+              disabledReason={
+                scope === 'team'
+                  ? 'チーム限定の作品はほかの鯖に見せられません。'
+                  : scope === 'link'
+                    ? 'リンク限定の作品はほかの鯖に見せられません。'
+                    : undefined
+              }
+            />
+          </Box>
+        )}
 
         {/* チーム限定のときだけ、チーム選択と参加ボタンを表示する */}
         {scope === 'team' && (
