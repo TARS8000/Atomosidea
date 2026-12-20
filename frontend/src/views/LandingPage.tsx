@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Box, Button, Container, Link, Typography } from '@mui/material';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Box, Button, Container, Divider, Link, Typography } from '@mui/material';
 import type { Theme } from '@mui/material/styles';
 import { Link as RouterLink } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
@@ -142,11 +142,13 @@ const MORE: [string, string][] = [
   ['Web サイト', 'HTML・CSS・JS をまとめた ZIP を、そのままサイトとして公開できます。'],
 ];
 
-// 見出しの大きさはテーマの文字の大きさを使い、スマホでは 1 段小さくする
+// 最初の見出し。テーマの h4（スマホの最小）から h3 の 1.5 倍（PC の最大）まで、画面の幅に合わせて大きさを変える。
+// PC（lg の 1152px 幅）で「動画も音楽もゲームも、」が 1 行に収まる大きさ
 const heroTitleSx = (t: Theme) => ({
   fontWeight: 700,
-  fontSize: { xs: t.typography.h4.fontSize, md: t.typography.h3.fontSize },
-  lineHeight: 1.35,
+  fontSize: `clamp(${t.typography.h4.fontSize}, 5.6vw + 0.5rem, calc(${t.typography.h3.fontSize} * 1.5))`,
+  lineHeight: 1.25,
+  letterSpacing: '-0.01em',
 });
 const sectionTitleSx = (t: Theme) => ({
   fontWeight: 400,
@@ -154,8 +156,8 @@ const sectionTitleSx = (t: Theme) => ({
   lineHeight: 1.45,
 });
 const bodySx = { mt: 2, lineHeight: 1.9, maxWidth: 520 } as const;
-// 節と節のあいだ（区切りは余白だけで付ける）
-const sectionPy = { xs: 4, md: 6 } as const;
+// 節の上下の余白。節と節のあいだには細い横線（Divider）を引く
+const sectionPy = { xs: 5, md: 8 } as const;
 
 const LandingPage = () => {
   const { isAuthenticated } = useAuth();
@@ -166,18 +168,16 @@ const LandingPage = () => {
   return (
     <Box sx={{ bgcolor: 'background.default', overflowX: 'hidden' }}>
       <Container maxWidth="lg">
-        {/* ===== ファーストビュー：見出しと、実際の作品一覧 ===== */}
-        <Box
-          component="section"
-          sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '6fr 6fr' }, gap: { xs: 5, md: 6 }, alignItems: 'center', pt: { xs: 5, md: 10 }, pb: sectionPy }}
-        >
+        {/* ===== ファーストビュー：大きな見出し、その下に説明・ボタンと実際の作品一覧 ===== */}
+        <Box component="section" sx={{ pt: { xs: 5, md: 10 }, pb: sectionPy }}>
+          <Typography component="h1" sx={heroTitleSx}>
+            <Phrases parts={['動画も', '音楽も', 'ゲームも、']} />
+            <br />
+            <Phrases parts={['自分たちの', '場所で。']} />
+          </Typography>
+          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '5fr 7fr' }, gap: { xs: 4, md: 8 }, alignItems: 'start', mt: { xs: 3, md: 5 } }}>
           <Box>
-            <Typography component="h1" sx={heroTitleSx}>
-              <Phrases parts={['動画も', '音楽も', 'ゲームも、']} />
-              <br />
-              <Phrases parts={['自分たちの', '場所で。']} />
-            </Typography>
-            <Typography sx={{ ...bodySx, mt: 2.5, mb: 4 }}>
+            <Typography sx={{ ...bodySx, mt: 0, mb: 4, fontSize: { md: '1.1rem' } }}>
               Atmosidea は、だれでも自分のサーバーに立てられる作品投稿サイトです。見るだけならログインはいりません。
             </Typography>
             <Button component={RouterLink} to={primary.to} variant="contained" size="large" sx={{ px: 4, width: { xs: '100%', sm: 'auto' } }}>
@@ -202,11 +202,13 @@ const LandingPage = () => {
           <Box>
             <Screenshot
               eager
-              shot={{ name: 'explore', pc: [1400, 559], sp: [780, 797], alt: 'Atmosidea の作品一覧。動画・ゲーム・Web サイト・音楽の作品が、サムネイル付きで並んでいる' }}
+              shot={{ name: 'explore', pc: [1400, 382], sp: [780, 742], alt: 'Atmosidea の作品一覧。動画・ゲーム・Web サイト・音楽の作品が、サムネイル付きで並んでいる' }}
             />
+          </Box>
           </Box>
         </Box>
 
+        <Divider />
         {/* ===== Aurora-Link（いちばん大きく） ===== */}
         <Box component="section" id="aurora" sx={{ py: sectionPy }}>
           <Typography component="h2" sx={sectionTitleSx}>
@@ -228,8 +230,9 @@ const LandingPage = () => {
         {/* ===== 動画・音楽：文を左、画面を右に ===== */}
         {FEATURES.map((f) => {
           return (
+            <Fragment key={f.key}>
+            <Divider />
             <Box
-              key={f.key}
               id={f.key}
               component="section"
               sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '5fr 7fr' }, gap: { xs: 4, md: 8 }, alignItems: 'center', py: sectionPy }}
@@ -244,17 +247,19 @@ const LandingPage = () => {
                 <Screenshot shot={f.shot} />
               </Reveal>
             </Box>
+            </Fragment>
           );
         })}
 
+        <Divider />
         {/* ===== そのほか：一行ずつ ===== */}
         <Box component="section" sx={{ py: sectionPy }}>
           <Typography component="h2" sx={sectionTitleSx}>
             <Phrases parts={['ゲームと Web サイトも', '公開できる']} />
           </Typography>
-          <Box component="dl" sx={{ m: 0, mt: { xs: 3, md: 4 }, display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, columnGap: 8 }}>
+          <Box component="dl" sx={{ m: 0, mt: { xs: 3, md: 4 }, display: 'grid', gridTemplateColumns: '1fr' }}>
             {MORE.map(([name, text]) => (
-              <Box key={name} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '7em 1fr' }, gap: { xs: 0.25, sm: 2 }, py: 2, borderTop: 1, borderColor: 'divider' }}>
+              <Box key={name} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '10em 1fr' }, gap: { xs: 0.25, sm: 2 }, py: 2, borderTop: 1, borderColor: 'divider' }}>
                 <Typography component="dt" sx={{ fontWeight: 700 }}>
                   {name}
                 </Typography>
@@ -269,6 +274,7 @@ const LandingPage = () => {
           </Typography>
         </Box>
 
+        <Divider />
         {/* ===== 最後に ===== */}
         <Box component="section" sx={{ pt: sectionPy, pb: { xs: 8, md: 12 }, textAlign: 'center' }}>
           <Typography component="h2" sx={sectionTitleSx}>
