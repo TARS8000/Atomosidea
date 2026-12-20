@@ -36,6 +36,8 @@ ENV NODE_ENV=production \
 # standalone は server.js と、動かすのに要る node_modules だけを持つ。静的なファイル（.next/static）は別に置く
 COPY --from=builder --chown=root:root /app/.next/standalone ./
 COPY --from=builder --chown=root:root /app/.next/static ./.next/static
+# public/ のファイル（紹介ページのスクリーンショット public/landing/*.webp など）。standalone には入らないので別に置く
+COPY --from=builder --chown=root:root /app/public ./public
 # 動かす利用者は root でない node（ファイルは root のものなので、書き換えられない。compose で read_only にもする）
 USER node
 EXPOSE 3000

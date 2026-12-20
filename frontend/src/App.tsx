@@ -31,13 +31,24 @@ import AuroraTeamPage from './views/AuroraTeamPage';
 import AuroraSitePage from './views/AuroraSitePage';
 import AuroraAdminPage from './views/AuroraAdminPage';
 import AuroraAppDocumentGuard from './components/AuroraAppDocumentGuard';
-import { Container, CssBaseline, ThemeProvider } from '@mui/material';
+import { Box, Container, CssBaseline, ThemeProvider } from '@mui/material';
 import theme from './theme';
 
 /**
  * ページの外枠（固定ヘッダーと、本文の Container）。紹介・作品一覧・詳細・投稿など、どのページもこの中に描く。
  */
-function AppShell({ children }: { children?: ReactNode }) {
+function AppShell({ children, bare = false }: { children?: ReactNode; bare?: boolean }) {
+  // bare：本文の Container を使わず、横幅いっぱいに描く（紹介ページ。帯の背景を端まで敷くため）
+  if (bare) {
+    return (
+      <>
+        <Header />
+        <Box component="main" sx={{ pt: { xs: 7, sm: 8 } }}>
+          {children}
+        </Box>
+      </>
+    );
+  }
   return (
     <>
       <Header />
@@ -62,8 +73,14 @@ function AppShell({ children }: { children?: ReactNode }) {
  * どちらもほかの画面と同じヘッダー・枠（AppShell）の中に描く。作品一覧はログインしていなくても /explore で見られる。
  */
 function TopPage() {
+  // ログイン状態は localStorage のトークンからすぐ決まる（読み込み中でもログイン済みの人を /about へ飛ばさない）
   const { isAuthenticated } = useAuth();
-  return <AppShell>{isAuthenticated ? <HomePage /> : <LandingPage />}</AppShell>;
+  if (!isAuthenticated) return <Navigate replace to="/about" />;
+  return (
+    <AppShell>
+      <HomePage />
+    </AppShell>
+  );
 }
 
 /**
@@ -81,12 +98,12 @@ function App() {
             {/* ほかの鯖のアプリのページは、SPA の中の移動でなく読み直して開く（CSP の frame-src。Docs/AuroraLink.md 4.13.10） */}
             <AuroraAppDocumentGuard />
             <Routes>
-              {/* トップ：ログイン前はランディング、ログイン後は作品一覧 */}
+              {/* メインページ（作品一覧）。ログインしていない人は紹介ページ /about へ移す（URL も /about になる） */}
               <Route path="/" element={<TopPage />} />
+              {/* 紹介ページ。ログインしていない人の / はここへ来る（ログイン済みはユーザーメニューの「Atmosidea について」から開く） */}
+              <Route path="/about" element={<AppShell bare><LandingPage /></AppShell>} />
               <Route element={<AppShell />}>
-                {/* Atmosidea でできることの紹介。ログイン前の / と同じページ（ログイン済みはユーザーメニューから開く） */}
-                <Route path="/about" element={<LandingPage />} />
-                {/* 作品一覧（ログインしていなくても見られる。ログイン後の / と同じ中身） */}
+                {/* 作品一覧（ログインしていなくても見られる。ログイン済みの / と同じ中身） */}
                 <Route path="/explore" element={<HomePage />} />
   {/* 投稿画面は /upload に統一し、旧 URL は type クエリ付きの /upload へリダイレクトする */}
   <Route path="/upload" element={<UnifiedUploadPage />} />

@@ -1,217 +1,299 @@
-import type { ReactNode } from 'react';
-import { Avatar, Box, Button, Card, CardActions, CardContent, Chip, Container, Paper, Stack, Typography } from '@mui/material';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Box, Button, Container, Divider, Link, Typography } from '@mui/material';
+import type { Theme } from '@mui/material/styles';
 import { Link as RouterLink } from 'react-router-dom';
-import ArrowForwardIcon from '@mui/icons-material/ArrowForward';
-import VideocamIcon from '@mui/icons-material/Videocam';
-import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
-import PublicIcon from '@mui/icons-material/Public';
-import MusicNoteIcon from '@mui/icons-material/MusicNote';
-import GroupIcon from '@mui/icons-material/Group';
-import AccountCircleIcon from '@mui/icons-material/AccountCircle';
-import LinkIcon from '@mui/icons-material/Link';
-import HubIcon from '@mui/icons-material/Hub';
 import { useAuth } from '../context/AuthContext';
 
-/** 紹介する機能 1 つ。 */
-interface Feature {
-  key: string;
-  icon: ReactNode;
-  /** 小さな見出し（機能の名前） */
+/**
+ * 紹介ページ。/about で出す（ログインしていない人の / もここへ移る。App.tsx。共通ヘッダーの下に、横幅いっぱいで描く）。
+ *
+ * 見た目はサイトのテーマ（theme.ts の色・文字・角丸）だけで作り、背景もほかの画面と同じ明るい灰色にする。
+ * 区切りはカードや帯の色でなく、余白と文字の大きさの強弱で付ける。
+ * いちばん大きく見せるのは Aurora-Link（ほかの鯖とつながる。Atmosidea にしかない所）。次に動画と音楽を、
+ * 文と実際の画面を左右に置いて見せる。ほかの機能は一行ずつの一覧にまとめる。
+ *
+ * 画面の画像は public/landing/*.webp（PC 用と、スマホ用の縦長の 2 種類）。見本の作品を入れた一時的な環境で
+ * 実際の画面を撮ったもので、実在の利用者の作品は写っていない。
+ */
+
+/** 実際の画面のスクリーンショット 1 枚（PC 用とスマホ用）。 */
+interface Shot {
   name: string;
-  /** 大きな見出し */
-  title: string;
-  /** 説明（短く） */
-  body: string;
-  /** 箇条書き（実際にできることだけ） */
-  points: string[];
-  /** 節の終わりのリンク（ログインしていなくても開ける画面だけ） */
-  link?: { to: string; label: string };
+  alt: string;
+  /** 画像の大きさ（PC 用・スマホ用。読み込む前から場所を取っておくため） */
+  pc: [number, number];
+  sp: [number, number];
 }
 
+
+/** スクリーンショット。スマホの幅ではスマホ用の画像（カードが 2 列の狭い幅で撮ったもの）を出す。 */
+const Screenshot = ({ shot, eager = false }: { shot: Shot; eager?: boolean }) => (
+  <Box
+    component="picture"
+    sx={{
+      display: 'block',
+      borderRadius: 2,
+      overflow: 'hidden',
+      bgcolor: 'background.default',
+    }}
+  >
+    <source media="(max-width: 599.95px)" srcSet={`/landing/${shot.name}-sp.webp`} width={shot.sp[0]} height={shot.sp[1]} />
+    <Box
+      component="img"
+      src={`/landing/${shot.name}-pc.webp`}
+      width={shot.pc[0]}
+      height={shot.pc[1]}
+      alt={shot.alt}
+      loading={eager ? 'eager' : 'lazy'}
+      decoding="async"
+      sx={{ display: 'block', width: '100%', height: 'auto' }}
+    />
+  </Box>
+);
+
 /**
- * 紹介する機能。実際にある画面・機能だけを書く（App.tsx のルートと各ページに対応）。
- * 動画・ゲーム・静的サイト・音楽は UnifiedUploadPage の種別（音楽の再生は MusicDetailPage と MusicMiniPlayer）、
- * チームは TeamListPage・TeamDetailPage、マイページは MyPage・EditProfilePage、リンク限定は ShareLinkPanel、
- * Aurora-Link は AuroraPage と AuroraAdminPage（Docs/AuroraLink.md）。
+ * 画面に入ったときに一度だけ、少し下からふわっと出す。動きを減らす設定（prefers-reduced-motion）では動かさない。
  */
+const Reveal = ({ children }: { children: ReactNode }) => {
+  const ref = useRef<HTMLDivElement>(null);
+  const [shown, setShown] = useState(true);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    if (!window.matchMedia('(prefers-reduced-motion: no-preference)').matches) return;
+    // すでに見えている位置なら隠さない（読み込んだ直後にちらつかせない）
+    if (el.getBoundingClientRect().top < window.innerHeight) return;
+    setShown(false);
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setShown(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: '0px 0px -12% 0px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  return (
+    <Box
+      ref={ref}
+      sx={(theme: Theme) => ({
+        opacity: shown ? 1 : 0,
+        transform: shown ? 'none' : 'translateY(24px)',
+        transition: theme.transitions.create(['opacity', 'transform'], { duration: 700, easing: theme.transitions.easing.easeOut }),
+        '@media (prefers-reduced-motion: reduce)': { opacity: 1, transform: 'none', transition: 'none' },
+      })}
+    >
+      {children}
+    </Box>
+  );
+};
+
+/**
+ * 日本語の見出しを、語の途中で折り返さないように句ごとに分けて出す（句の中では折り返さず、句と句の間で折り返す）。
+ */
+const Phrases = ({ parts }: { parts: string[] }) => (
+  <>
+    {parts.map((t) => (
+      <Box key={t} component="span" sx={{ display: 'inline-block' }}>
+        {t}
+      </Box>
+    ))}
+  </>
+);
+
+/** 文と画面を左右に置く機能。 */
+interface Feature {
+  key: string;
+  title: string[];
+  body: string;
+  shot: Shot;
+}
+
+const AURORA_SHOT: Shot = {
+  name: 'aurora',
+  pc: [1400, 500],
+  sp: [780, 855],
+  alt: 'Aurora のページ。つながっている 3 台の鯖（映像サークルの部室・まちの音楽室・ゲーム制作部）と、それぞれの鯖の動画が並んでいる',
+};
+
 const FEATURES: Feature[] = [
   {
     key: 'video',
-    icon: <VideocamIcon />,
-    name: '動画',
-    title: '動画は、見る人の回線に合わせて。',
-    body: 'MP4・WebM の動画を投稿すると、再生用に画質ごとに変換します。先にできた画質から見られるようになり、変換の進み具合も % で分かります。',
-    points: ['画質は回線に合わせて自動で切り替え、手動でも選べる', 'サムネイル・説明を付けて、あとから編集できる'],
+    title: ['MP4 も WebM も、', 'そのまま投稿'],
+    body: '画質ごとに変換して、見る人の回線に合わせて自動で切り替えます。画質は手動でも選べます。先にできた画質から公開されます。',
+    shot: { name: 'video', pc: [1400, 788], sp: [780, 438], alt: '動画のプレイヤー。画質のメニューに「自動 (1080p)」と出ている' },
   },
   {
     key: 'music',
-    icon: <MusicNoteIcon />,
-    name: '音楽',
-    title: '曲を流したまま、サイトを歩ける。',
-    body: 'MP3・M4A・FLAC・WAV などの音声ファイルを投稿できます。ジャケット画像も付けられます。',
-    points: ['再生中の曲は画面の下のバーに残り、ページを移っても止まらない', 'アーティスト名を付けて、一覧や検索に出せる'],
-  },
-  {
-    key: 'game',
-    icon: <SportsEsportsIcon />,
-    name: 'ゲーム',
-    title: 'ZIP を上げれば、ブラウザで遊べる。',
-    body: 'Unity の WebGL で書き出したゲームを ZIP のまま投稿すると、そのままブラウザで遊べるページになります。',
-    points: ['画面の位置や大きさをあとから調整できる', '全画面でも遊べる'],
-  },
-  {
-    key: 'site',
-    icon: <PublicIcon />,
-    name: 'Web サイト',
-    title: 'つくったサイトを、そのまま公開。',
-    body: 'HTML・CSS・JavaScript をまとめた ZIP を上げると、自分の Web サイトとして公開できます。ポートフォリオや作品の紹介ページに。',
-    points: ['サイトは作品ごとに分かれた場所で開く', 'タイトル・説明・サムネイルはあとから編集できる'],
-  },
-  {
-    key: 'team',
-    icon: <GroupIcon />,
-    name: 'チーム',
-    title: '仲間とだけ、見せ合う場所。',
-    body: 'チームを作って仲間を招待すると、メンバーだけに見える投稿ができます。チームを公開するか、参加を承認制にするかも選べます。',
-    points: ['招待の URL で仲間を呼べる', '参加の申請を承認・拒否できる'],
-  },
-  {
-    key: 'profile',
-    icon: <AccountCircleIcon />,
-    name: 'マイページ',
-    title: '自分の作品が、ひとつのページに。',
-    body: 'アイコン・背景画像・自己紹介を設定できます。マイページから自分の投稿の編集や削除ができます。',
-    points: ['アイコンは切り抜いて設定できる', '自分の投稿をまとめて一覧できる'],
-  },
-  {
-    key: 'share',
-    icon: <LinkIcon />,
-    name: 'リンク限定共有',
-    title: 'リンクを知っている人にだけ。',
-    body: '作品を「リンク限定」にすると、一覧や検索には出さずに、共有リンクを渡した人だけに見せられます。',
-    points: ['リンクはボタンひとつでコピー', 'リンクを作り直すと、前のリンクは使えなくなる'],
-  },
-  {
-    key: 'aurora',
-    icon: <HubIcon />,
-    name: 'Aurora-Link',
-    title: 'ほかの鯖と、つながる。',
-    body: 'Atmosidea は自分で鯖を立てられます。Aurora-Link でつながったほかの Atmosidea の鯖で公開されている動画・ゲーム・Web サイト・チームを、この画面から見られます。',
-    points: ['つなぐ相手は鯖の管理者が招待コードで決める', '「自動公開モード」にした公開の鯖どうしは、招待コードなしでもつながれる'],
-    link: { to: '/aurora', label: 'つながっている鯖の作品を見る' },
+    title: ['聴きながら、', 'ほかの作品も見られる'],
+    body: 'MP3・FLAC・WAV などの音声を、ジャケット画像と一緒に投稿できます。再生中の曲は画面の下に残り、ページを移っても止まりません。',
+    shot: { name: 'musicbar', pc: [1400, 510], sp: [780, 432], alt: '作品一覧の音楽を見ているところ。画面の下に、再生中の曲「雨の日のピアノ」のバーが出ている' },
   },
 ];
 
-/** ほかにもあること（小さく並べる） */
-const EXTRAS = ['ログインしなくても作品を見られる', 'キーワードでまとめて検索', 'Google アカウントでログイン', '認証アプリで二段階認証', 'スマホでも見やすい'];
+/** そのほかの機能（一行ずつ）。 */
+const MORE: [string, string][] = [
+  ['ゲーム', 'Unity の WebGL を ZIP で上げると、ブラウザで遊べます。'],
+  ['Web サイト', 'HTML・CSS・JS をまとめた ZIP を、そのままサイトとして公開できます。'],
+];
 
-// カードは作品一覧（HomePage）のカードと同じ影。押せないカードなので、テーマの「ホバーで拡大」は止める
-const CARD_SX = { height: '100%', display: 'flex', flexDirection: 'column', boxShadow: 1, '&:hover': { transform: 'none', boxShadow: 1 } } as const;
+// 最初の見出し。テーマの h4（スマホの最小）から h3 の 1.5 倍（PC の最大）まで、画面の幅に合わせて大きさを変える。
+// PC（lg の 1152px 幅）で「動画も音楽もゲームも、」が 1 行に収まる大きさ
+const heroTitleSx = (t: Theme) => ({
+  fontWeight: 700,
+  fontSize: `clamp(${t.typography.h4.fontSize}, 5.6vw + 0.5rem, calc(${t.typography.h3.fontSize} * 1.5))`,
+  lineHeight: 1.25,
+  letterSpacing: '-0.01em',
+});
+const sectionTitleSx = (t: Theme) => ({
+  fontWeight: 700,
+  fontSize: { xs: t.typography.h5.fontSize, md: t.typography.h4.fontSize },
+  lineHeight: 1.45,
+});
+const bodySx = { mt: 2, lineHeight: 1.9, maxWidth: 520 } as const;
+// 節の上下の余白。節と節のあいだには細い横線（Divider）を引く
+const sectionPy = { xs: 5, md: 8 } as const;
 
-/**
- * 紹介ページ。ログインしていない人の / と、/about で出す。
- * ほかの画面と同じヘッダー・枠（App.tsx の AppShell）の中に、テーマの色・文字・カード・ボタンだけで描く（独自の色や大きさは持ち込まない）。
- * ログイン済みの人が /about を開いたときは、登録・ログインのボタンを「作品を投稿する」「マイページ」に替える。
- */
 const LandingPage = () => {
   const { isAuthenticated } = useAuth();
-
-  // ログインの有無で替えるボタン
-  const primary = isAuthenticated ? { to: '/upload', label: '作品を投稿する' } : { to: '/register', label: 'はじめる（無料で登録）' };
-  const secondary = isAuthenticated ? { to: '/mypage', label: 'マイページ' } : { to: '/login', label: 'ログイン' };
-  // 作品一覧：ログイン済みならトップ（/）、まだなら /explore
-  const exploreTo = isAuthenticated ? '/' : '/explore';
-
-  const buttons = (
-    <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
-      <Button component={RouterLink} to={primary.to} variant="contained" size="large">
+  // ログイン済みの「作品を投稿する」は、メインページ（ログイン済みの / ＝作品一覧）へ移る（オーナーの指定）
+  const primary = isAuthenticated ? { to: '/', label: '作品を投稿する' } : { to: '/register', label: '無料で登録する' };
+  const nowrap = { whiteSpace: 'nowrap' } as const;
+  // 主役のボタン。ログイン前は「無料で登録する」の横に、一段控えめな「作品を見る」（/explore）を並べる。
+  // 横に収まらない幅では折り返し、2 つとも横幅いっぱいになる（スマホの 390px では横に並ぶ）
+  const ctaButtons = (
+    <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5 }}>
+      <Button component={RouterLink} to={primary.to} variant="contained" size="large" sx={{ px: { xs: 2.5, sm: 4 }, flex: { xs: '1 1 auto', sm: '0 0 auto' } }}>
         {primary.label}
       </Button>
-      <Button component={RouterLink} to={secondary.to} variant="outlined" size="large">
-        {secondary.label}
-      </Button>
-      <Button component={RouterLink} to={exploreTo} size="large" endIcon={<ArrowForwardIcon />}>
-        作品を見てみる
-      </Button>
-    </Stack>
+      {!isAuthenticated && (
+        <Button component={RouterLink} to="/explore" variant="outlined" size="large" sx={{ px: { xs: 2.5, sm: 4 }, flex: { xs: '1 1 auto', sm: '0 0 auto' } }}>
+          作品を見る
+        </Button>
+      )}
+    </Box>
   );
 
   return (
-    <Container maxWidth="lg">
-      <Box sx={{ my: { xs: 2, sm: 4 } }}>
-        {/* 見出しと主なボタン */}
-        <Paper sx={{ p: { xs: 2.5, sm: 4 }, mb: 4, boxShadow: 1 }}>
-          <Typography variant="h4" component="h1" gutterBottom>
-            つくったものを、ひとつの場所で。
+    <Box sx={{ bgcolor: 'background.default', overflowX: 'hidden' }}>
+      <Container maxWidth="lg">
+        {/* ===== ファーストビュー：大きな見出し、その下に説明・ボタンと実際の作品一覧 ===== */}
+        <Box component="section" sx={{ pt: { xs: 5, md: 10 }, pb: sectionPy }}>
+          <Typography component="h1" sx={heroTitleSx}>
+            <Phrases parts={['動画も', '音楽も', 'ゲームも、']} />
+            <br />
+            <Phrases parts={['自分たちの', '場所で。']} />
           </Typography>
-          <Typography color="text.secondary" sx={{ mb: 3, maxWidth: 640 }}>
-            Atmosidea は、動画・音楽・ゲーム・Web サイトを投稿して、みんなやチームの仲間と共有できるサイトです。
-            ほかの Atmosidea の鯖ともつながれます。
-          </Typography>
-          {buttons}
-        </Paper>
-
-        {/* 機能ごとのカード */}
-        <Typography variant="h5" component="h2" gutterBottom>
-          Atmosidea でできること
-        </Typography>
-        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)', md: 'repeat(3, 1fr)' }, gap: 2, mb: 4 }}>
-          {FEATURES.map((f) => (
-            <Card key={f.key} id={f.key} component="section" aria-labelledby={`landing-${f.key}`} sx={CARD_SX}>
-              <CardContent sx={{ flexGrow: 1 }}>
-                <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
-                  <Avatar sx={{ bgcolor: 'primary.main', width: 32, height: 32, '& svg': { fontSize: 18 } }}>{f.icon}</Avatar>
-                  <Typography variant="subtitle2" color="primary">
-                    {f.name}
-                  </Typography>
-                </Stack>
-                <Typography id={`landing-${f.key}`} variant="h6" component="h3" gutterBottom>
-                  {f.title}
-                </Typography>
-                <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-                  {f.body}
-                </Typography>
-                <Box component="ul" sx={{ m: 0, pl: 2.5 }}>
-                  {f.points.map((p) => (
-                    <Typography key={p} component="li" variant="body2" sx={{ mb: 0.5 }}>
-                      {p}
-                    </Typography>
-                  ))}
-                </Box>
-              </CardContent>
-              {f.link && (
-                <CardActions>
-                  <Button component={RouterLink} to={f.link.to} size="small" endIcon={<ArrowForwardIcon />}>
-                    {f.link.label}
-                  </Button>
-                </CardActions>
+          <Box sx={{ mt: { xs: 3, md: 4 } }}>
+            <Typography sx={{ ...bodySx, mt: 0, mb: 4, maxWidth: 640, fontSize: { md: '1.1rem' } }}>
+              Atmosidea は、だれでも自分のサーバーに立てられる作品投稿サイトです。見るだけならログインはいりません。
+            </Typography>
+            {ctaButtons}
+            <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
+              {isAuthenticated ? (
+                <>
+                  <Link component={RouterLink} to="/mypage" sx={nowrap}>マイページ</Link>
+                  {'　'}
+                  <Link component={RouterLink} to="/" sx={nowrap}>作品一覧</Link>
+                </>
+              ) : (
+                <>
+                  <Box component="span" sx={nowrap}>アカウントがあれば <Link component={RouterLink} to="/login">ログイン</Link></Box>
+                </>
               )}
-            </Card>
-          ))}
+            </Typography>
+          </Box>
+          {/* 作品一覧は横幅いっぱいに（カードが一覧の画面と同じくらいの大きさになる） */}
+          <Box sx={{ mt: { xs: 5, md: 6 } }}>
+            <Screenshot
+              eager
+              shot={{ name: 'explore', pc: [1400, 382], sp: [780, 742], alt: 'Atmosidea の作品一覧。動画・ゲーム・Web サイト・音楽の作品が、サムネイル付きで並んでいる' }}
+            />
+          </Box>
         </Box>
 
-        {/* そのほか */}
-        <Typography variant="h5" component="h2" gutterBottom>
-          そのほかにも
-        </Typography>
-        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mb: 4 }}>
-          {EXTRAS.map((e) => (
-            <Chip key={e} label={e} variant="outlined" sx={{ bgcolor: 'background.paper' }} />
-          ))}
+        <Divider />
+        {/* ===== Aurora-Link（いちばん大きく） ===== */}
+        <Box component="section" id="aurora" sx={{ py: sectionPy }}>
+          <Typography component="h2" sx={sectionTitleSx}>
+            <Phrases parts={['鯖どうしが、', 'つながる']} />
+          </Typography>
+          <Typography sx={{ ...bodySx, maxWidth: 640 }}>
+            Atmosidea を立てたサーバー（鯖）どうしは、Aurora-Link でつながれます。つながった鯖で公開されている動画やゲーム、Web サイトも、ここから見られます。
+          </Typography>
+          <Link component={RouterLink} to="/aurora" sx={{ display: 'inline-block', mt: 2 }}>
+            つながっている鯖の作品を見る
+          </Link>
+          <Box sx={{ mt: { xs: 4, md: 6 } }}>
+            <Reveal>
+              <Screenshot shot={AURORA_SHOT} />
+            </Reveal>
+          </Box>
         </Box>
 
-        {/* 最後のボタン */}
-        <Paper sx={{ p: { xs: 2.5, sm: 4 }, boxShadow: 1 }}>
-          <Typography variant="h5" component="h2" gutterBottom>
-            {isAuthenticated ? '次の作品を、ここに置こう。' : 'さあ、最初の作品を公開しよう。'}
+        {/* ===== 動画・音楽：文を左、画面を右に ===== */}
+        {FEATURES.map((f) => {
+          return (
+            <Fragment key={f.key}>
+              <Divider />
+              <Box
+                id={f.key}
+                component="section"
+                sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '5fr 7fr' }, gap: { xs: 4, md: 8 }, alignItems: 'center', py: sectionPy }}
+              >
+                <Box>
+                  <Typography component="h2" sx={sectionTitleSx}>
+                    <Phrases parts={f.title} />
+                  </Typography>
+                  <Typography sx={bodySx}>{f.body}</Typography>
+                </Box>
+                <Reveal>
+                  <Screenshot shot={f.shot} />
+                </Reveal>
+              </Box>
+            </Fragment>
+          );
+        })}
+
+        <Divider />
+        {/* ===== そのほか：一行ずつ ===== */}
+        <Box component="section" sx={{ py: sectionPy }}>
+          <Typography component="h2" sx={sectionTitleSx}>
+            <Phrases parts={['ゲームと Web サイトも', '公開できる']} />
           </Typography>
-          <Typography color="text.secondary" sx={{ mb: 3 }}>
-            {isAuthenticated ? '動画・音楽・ゲーム・Web サイトを、まとめて投稿できます。' : '登録は無料です。Google アカウントなどですぐに始められます。'}
+          <Box component="dl" sx={{ m: 0, mt: { xs: 3, md: 4 }, display: 'grid', gridTemplateColumns: '1fr' }}>
+            {MORE.map(([name, text]) => (
+              <Box key={name} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '10em 1fr' }, gap: { xs: 0.25, sm: 2 }, py: 1.25 }}>
+                <Typography component="dt" sx={{ fontWeight: 700 }}>
+                  {name}
+                </Typography>
+                <Typography component="dd" sx={{ m: 0 }}>
+                  {text}
+                </Typography>
+              </Box>
+            ))}
+          </Box>
+          <Typography sx={{ ...bodySx, mt: { xs: 3, md: 4 }, maxWidth: 640 }}>
+            見せる相手も選べます。チームを作ってメンバーだけに見せたり、リンクを知っている人だけに見せたりできます。
           </Typography>
-          {buttons}
-        </Paper>
-      </Box>
-    </Container>
+        </Box>
+
+        <Divider />
+        {/* ===== 最後に ===== */}
+        <Box component="section" sx={{ pt: sectionPy, pb: { xs: 8, md: 12 } }}>
+          <Typography component="h2" sx={sectionTitleSx}>
+            {isAuthenticated ? '次の作品を投稿する' : <Phrases parts={['アカウントを作って、', '投稿を始める']} />}
+          </Typography>
+          <Typography color="text.secondary" sx={{ mt: 1.5, mb: 4 }}>
+            {isAuthenticated ? '動画・音楽・ゲーム・Web サイトを、同じ画面から投稿できます。' : '登録は無料です。'}
+          </Typography>
+          {ctaButtons}
+        </Box>
+      </Container>
+    </Box>
   );
 };
 
