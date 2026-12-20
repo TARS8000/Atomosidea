@@ -35,8 +35,7 @@ import { Container, CssBaseline, ThemeProvider } from '@mui/material';
 import theme from './theme';
 
 /**
- * ふつうのページの外枠（固定ヘッダーと、本文の Container）。作品一覧・詳細・投稿などはこの中に描く。
- * ランディングページ（LandingPage）だけは専用のデザインなので、この枠に乗せない。
+ * ページの外枠（固定ヘッダーと、本文の Container）。紹介・作品一覧・詳細・投稿など、どのページもこの中に描く。
  */
 function AppShell({ children }: { children?: ReactNode }) {
   return (
@@ -59,17 +58,12 @@ function AppShell({ children }: { children?: ReactNode }) {
 }
 
 /**
- * トップ（/）。ログインしていない人にはランディングページ、ログイン済みの人には今までどおり作品一覧を出す。
- * 作品一覧はログインしていなくても /explore で見られる。
+ * トップ（/）。ログインしていない人には紹介（LandingPage）、ログイン済みの人には今までどおり作品一覧を出す。
+ * どちらもほかの画面と同じヘッダー・枠（AppShell）の中に描く。作品一覧はログインしていなくても /explore で見られる。
  */
 function TopPage() {
   const { isAuthenticated } = useAuth();
-  if (!isAuthenticated) return <LandingPage />;
-  return (
-    <AppShell>
-      <HomePage />
-    </AppShell>
-  );
+  return <AppShell>{isAuthenticated ? <HomePage /> : <LandingPage />}</AppShell>;
 }
 
 /**
@@ -89,9 +83,9 @@ function App() {
             <Routes>
               {/* トップ：ログイン前はランディング、ログイン後は作品一覧 */}
               <Route path="/" element={<TopPage />} />
-              {/* Atmosidea でできることの紹介。ランディングと同じページ（ログインしていても見られる） */}
-              <Route path="/about" element={<LandingPage />} />
               <Route element={<AppShell />}>
+                {/* Atmosidea でできることの紹介。ログイン前の / と同じページ（ログイン済みはユーザーメニューから開く） */}
+                <Route path="/about" element={<LandingPage />} />
                 {/* 作品一覧（ログインしていなくても見られる。ログイン後の / と同じ中身） */}
                 <Route path="/explore" element={<HomePage />} />
   {/* 投稿画面は /upload に統一し、旧 URL は type クエリ付きの /upload へリダイレクトする */}
