@@ -19,9 +19,13 @@ import { useAuth } from '../context/AuthContext';
 interface Shot {
   name: string;
   alt: string;
+  /** 画像の大きさ（PC 用・スマホ用。読み込む前から場所を取っておくため） */
+  pc?: [number, number];
+  sp?: [number, number];
 }
 
-const SHOT_W = { pc: [1600, 898], sp: [780, 1356] } as const;
+const PC_SIZE: [number, number] = [1600, 898];
+const SP_SIZE: [number, number] = [780, 1356];
 
 /** スクリーンショット。スマホの幅では縦長のスマホ用の画像を、上の部分だけ見せる。 */
 const Screenshot = ({ shot, eager = false }: { shot: Shot; eager?: boolean }) => (
@@ -38,12 +42,12 @@ const Screenshot = ({ shot, eager = false }: { shot: Shot; eager?: boolean }) =>
       maxHeight: { xs: 460, sm: 'none' },
     }}
   >
-    <source media="(max-width: 599.95px)" srcSet={`/landing/${shot.name}-sp.webp`} width={SHOT_W.sp[0]} height={SHOT_W.sp[1]} />
+    <source media="(max-width: 599.95px)" srcSet={`/landing/${shot.name}-sp.webp`} width={(shot.sp ?? SP_SIZE)[0]} height={(shot.sp ?? SP_SIZE)[1]} />
     <Box
       component="img"
       src={`/landing/${shot.name}-pc.webp`}
-      width={SHOT_W.pc[0]}
-      height={SHOT_W.pc[1]}
+      width={(shot.pc ?? PC_SIZE)[0]}
+      height={(shot.pc ?? PC_SIZE)[1]}
       alt={shot.alt}
       loading={eager ? 'eager' : 'lazy'}
       decoding="async"
@@ -106,7 +110,7 @@ const FEATURES: Feature[] = [
     key: 'video',
     title: '動画は、見る人の回線に合わせて',
     body: 'MP4 や WebM をそのまま投稿できます。画質ごとに変換して、見る人の回線に合わせて切り替えます。先にできた画質から公開されるので、長い動画でも待たされません。',
-    shot: { name: 'video', alt: '動画のページ。プレイヤーの下に、画質を「自動（1080p）」から選べるメニューがある' },
+    shot: { name: 'video', pc: [1600, 766], sp: [780, 986], alt: '動画のページ。プレイヤーの下に、画質を「自動（1080p）」から選べるメニューがある' },
   },
   {
     key: 'music',
@@ -141,13 +145,17 @@ const Band = ({ tone, children, id }: { tone: 'paper' | 'default'; children: Rea
 );
 
 // 見出しの大きさはテーマの文字の大きさを使い、スマホでは 1 段小さくする
+// 日本語の見出しは「、」「。」のところでだけ折り返す（語の途中で切れないように）
+const headingBreak = { wordBreak: 'keep-all', overflowWrap: 'anywhere' } as const;
 const heroTitleSx = (t: Theme) => ({
+  ...headingBreak,
   fontWeight: 700,
   fontSize: { xs: t.typography.h4.fontSize, md: t.typography.h3.fontSize },
   lineHeight: 1.3,
   letterSpacing: 0,
 });
 const sectionTitleSx = (t: Theme) => ({
+  ...headingBreak,
   fontWeight: 700,
   fontSize: { xs: t.typography.h5.fontSize, md: t.typography.h4.fontSize },
   lineHeight: 1.4,
