@@ -1146,11 +1146,18 @@ export type AlertPolicy = 'off' | 'warn' | 'auto';
 /** store.Settings。 */
 export interface AuroraSettings {
   enabled: boolean;
+  /** 公開するコンテンツ：動画（4.17） */
   share_enabled: boolean;
+  /** 公開するコンテンツ：音楽（古い edge は返さない＝動画と同じ値） */
+  music_share_enabled: boolean;
   /** この鯖の利用者が、ほかの鯖のゲーム・静的サイトを見る（全体。4.13.1） */
   apps_view_enabled: boolean;
-  /** この鯖のゲーム・静的サイトを相手に見せる（全体） */
+  /** 公開するコンテンツ：ゲーム */
   apps_share_enabled: boolean;
+  /** 公開するコンテンツ：静的サイト（古い edge は返さない＝ゲームと同じ値） */
+  sites_share_enabled: boolean;
+  /** edge が音楽・静的サイトを動画・ゲームと別に決められるか（music_share_enabled・sites_share_enabled を返したか） */
+  genres_split: boolean;
   /** この鯖の利用者が、ほかの鯖の公開チームを見る（全体。4.15.1。古い edge は返さない＝ false） */
   teams_view_enabled: boolean;
   /** この鯖の公開チームを相手に見せる（全体） */
@@ -1345,8 +1352,11 @@ const toSettings = (v: unknown): AuroraSettings => {
   return {
     enabled: bool(o.enabled),
     share_enabled: bool(o.share_enabled),
+    music_share_enabled: typeof o.music_share_enabled === 'boolean' ? o.music_share_enabled : bool(o.share_enabled),
     apps_view_enabled: bool(o.apps_view_enabled),
     apps_share_enabled: bool(o.apps_share_enabled),
+    sites_share_enabled: typeof o.sites_share_enabled === 'boolean' ? o.sites_share_enabled : bool(o.apps_share_enabled),
+    genres_split: typeof o.music_share_enabled === 'boolean' && typeof o.sites_share_enabled === 'boolean',
     teams_view_enabled: bool(o.teams_view_enabled),
     teams_share_enabled: bool(o.teams_share_enabled),
     public_mode: bool(o.public_mode),

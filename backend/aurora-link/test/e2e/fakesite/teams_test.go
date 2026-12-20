@@ -27,7 +27,7 @@ func TestTeamsDeterministic(t *testing.T) {
 	a, _ := newSite("site-b", modeNormal)
 	b, _ := newSite("site-b", modeNormal)
 	c, _ := newSite("site-a", modeNormal)
-	if len(a.teams) != 4 {
+	if len(a.teams) != 3 {
 		t.Fatalf("teams: %d", len(a.teams))
 	}
 	for i := range a.teams {
@@ -120,7 +120,7 @@ func TestTeamsAnonymous(t *testing.T) {
 // 悪い鯖（site-c）も同じチームを返す（チームの細工は試験の範囲の外。A が C を見るときに壊れないこと）。
 func TestTeamsEvilSiteSame(t *testing.T) {
 	s, srv := newTestServer(t, "site-c", modeEvil)
-	if len(s.teams) != 4 {
+	if len(s.teams) != 3 {
 		t.Fatalf("teams: %d", len(s.teams))
 	}
 	if code, _, _ := get(t, srv.URL+"/api/teams", ""); code != 200 {

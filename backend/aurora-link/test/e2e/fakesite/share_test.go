@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 	"sort"
 	"strings"
@@ -50,31 +49,25 @@ func musicBySlot(t *testing.T, s *site, slot string) *siteMusic {
 	return nil
 }
 
-// 一覧の ?aurora=1・詳細の aurora_share・試験の入口での付け外しが、本物の siteclient から見て契約どおりか。
+// 一覧の ?aurora=1・詳細の aurora_share・試験の入口での付け外しが本物の API の約束どおりで、本物の siteclient は
+// 印を見ない（どのジャンルを見せるかは edge の設定で決める。Docs/AuroraLink.md 4.17）。
 func TestAuroraShareFlags(t *testing.T) {
 	s, srv := newTestServer(t, "site-b", modeNormal)
 	c := siteclient.New(srv.URL, "localhost")
 	c.AppDomain = "localhost"
 	ctx := context.Background()
-	pub1, noshare := videoBySlot(t, s, "pub1"), videoBySlot(t, s, "noshare")
-
-	// 印なしの動画：素の一覧には出る（aurora_share:false）、?aurora=1 では出ない。詳細は 200 で aurora_share:false
-	var plain []siteVideo
-	_, _, body := get(t, srv.URL+"/api/videos", "")
-	if err := json.Unmarshal(body, &plain); err != nil || len(plain) != 4 {
-		t.Fatalf("plain list: %v %s", err, body)
-	}
-	for _, v := range plain {
-		if v.AuroraShare != (v.ID != noshare.Meta.ID) {
-			t.Fatalf("plain list aurora_share: %+v", v)
+	pub1 := videoBySlot(t, s, "pub1")
+	rawIDs := func(q string) map[string]bool {
+		var l []siteVideo
+		_, _, body := get(t, srv.URL+"/api/videos"+q, "")
+		if err := json.Unmarshal(body, &l); err != nil {
+			t.Fatalf("list: %v %s", err, body)
 		}
-	}
-	code, _, body := get(t, srv.URL+"/api/videos/"+noshare.Meta.ID, "")
-	if code != 200 || !strings.Contains(string(body), `"aurora_share":false`) {
-		t.Fatalf("noshare detail: %d %s", code, body)
-	}
-	if _, err := c.PublicVideo(ctx, noshare.Meta.ID); !errors.Is(err, siteclient.ErrNotFound) {
-		t.Fatalf("noshare via siteclient: %v", err)
+		m := map[string]bool{}
+		for _, v := range l {
+			m[v.ID] = v.AuroraShare
+		}
+		return m
 	}
 	listIDs := func() map[string]bool {
 		got, err := c.ListPublic(ctx, "")
@@ -87,60 +80,50 @@ func TestAuroraShareFlags(t *testing.T) {
 		}
 		return m
 	}
-	if ids := listIDs(); !ids[pub1.Meta.ID] || ids[noshare.Meta.ID] || len(ids) != 3 {
+	if ids := rawIDs("?aurora=1"); len(ids) != 3 || !ids[pub1.Meta.ID] {
+		t.Fatalf("aurora=1 list: %v", ids)
+	}
+	if ids := listIDs(); len(ids) != 3 || !ids[pub1.Meta.ID] {
 		t.Fatalf("siteclient list: %v", ids)
 	}
 
-	// 付け外し：pub1 を外すと一覧・詳細から消え、noshare を付けると出る。戻すと元どおり
+	// 印を外す：サイトの ?aurora=1 からは消え、詳細は 200 で aurora_share:false。siteclient は印を見ないので出る
 	toggle(t, srv.URL, "video", "pub1", false)
-	toggle(t, srv.URL, "video", "noshare", true)
-	if ids := listIDs(); ids[pub1.Meta.ID] || !ids[noshare.Meta.ID] {
-		t.Fatalf("after toggle: %v", ids)
+	if ids := rawIDs("?aurora=1"); ids[pub1.Meta.ID] || len(ids) != 2 {
+		t.Fatalf("aurora=1 after toggle: %v", ids)
 	}
-	if _, err := c.PublicVideo(ctx, pub1.Meta.ID); !errors.Is(err, siteclient.ErrNotFound) {
-		t.Fatalf("pub1 off: %v", err)
+	if ids := rawIDs(""); len(ids) != 3 {
+		t.Fatalf("plain list after toggle: %v", ids)
+	} else if v, ok := ids[pub1.Meta.ID]; !ok || v {
+		t.Fatalf("plain list must keep pub1 with aurora_share:false: %v", ids)
+	}
+	code, _, body := get(t, srv.URL+"/api/videos/"+pub1.Meta.ID, "")
+	if code != 200 || !strings.Contains(string(body), `"aurora_share":false`) {
+		t.Fatalf("pub1 detail: %d %s", code, body)
+	}
+	if ids := listIDs(); !ids[pub1.Meta.ID] {
+		t.Fatalf("siteclient must ignore the mark: %v", ids)
+	}
+	if _, err := c.PublicVideo(ctx, pub1.Meta.ID); err != nil {
+		t.Fatalf("pub1 via siteclient: %v", err)
 	}
 	toggle(t, srv.URL, "video", "pub1", true)
-	toggle(t, srv.URL, "video", "noshare", false)
-	if _, err := c.PublicVideo(ctx, pub1.Meta.ID); err != nil {
-		t.Fatalf("pub1 on: %v", err)
-	}
 
-	// ゲーム・サイト：印なしは一覧に出ず詳細も ErrNotFound。付けると出る
-	for _, k := range []struct{ kind, slot string }{{appGame, "gnoshare"}, {appSite, "snoshare"}} {
-		a := appBySlot(t, s, k.slot)
-		if _, err := c.PublicApp(ctx, a.Kind, a.ID); !errors.Is(err, siteclient.ErrNotFound) {
-			t.Fatalf("%s: %v", k.slot, err)
-		}
-		toggle(t, srv.URL, k.kind, k.slot, true)
+	// ゲーム・サイト・チームも、印を外しても siteclient からは見える
+	for _, slot := range []string{"gpub", "spub"} {
+		a := appBySlot(t, s, slot)
+		toggle(t, srv.URL, a.Kind, slot, false)
 		if _, err := c.PublicApp(ctx, a.Kind, a.ID); err != nil {
-			t.Fatalf("%s on: %v", k.slot, err)
+			t.Fatalf("%s off: %v", slot, err)
 		}
-		got, err := c.ListApps(ctx, a.Kind, "")
-		if err != nil || !strings.Contains(func() string {
-			var ids []string
-			for _, x := range got {
-				ids = append(ids, x.ID)
-			}
-			return strings.Join(ids, ",")
-		}(), a.ID) {
-			t.Fatalf("%s list: %v %v", k.slot, got, err)
-		}
-		toggle(t, srv.URL, k.kind, k.slot, false)
-	}
-
-	// チーム：印なしの公開チームは一覧に出ず、詳細も ErrNotFound
-	tn := teamBySlot(t, s, "tnoshare")
-	if _, err := c.PublicTeam(ctx, tn.Token); !errors.Is(err, siteclient.ErrNotFound) {
-		t.Fatalf("tnoshare: %v", err)
-	}
-	teams, err := c.ListTeams(ctx, "")
-	if err != nil || len(teams) != 2 {
-		t.Fatalf("teams: %v %v", teams, err)
+		toggle(t, srv.URL, a.Kind, slot, true)
 	}
 	toggle(t, srv.URL, "team", "tpub", false)
-	if _, err := c.PublicTeam(ctx, teamBySlot(t, s, "tpub").Token); !errors.Is(err, siteclient.ErrNotFound) {
+	if _, err := c.PublicTeam(ctx, teamBySlot(t, s, "tpub").Token); err != nil {
 		t.Fatalf("tpub off: %v", err)
+	}
+	if teams, err := c.ListTeams(ctx, ""); err != nil || len(teams) != 2 {
+		t.Fatalf("teams: %v %v", teams, err)
 	}
 	toggle(t, srv.URL, "team", "tpub", true)
 
@@ -168,7 +151,7 @@ func TestMusicWithSiteclient(t *testing.T) {
 		ids = append(ids, m.ID)
 	}
 	for _, m := range s.music {
-		if m.anonymous() && m.AuroraShare {
+		if m.anonymous() {
 			want = append(want, m.ID)
 		}
 	}
@@ -184,7 +167,7 @@ func TestMusicWithSiteclient(t *testing.T) {
 
 	for _, m := range s.music {
 		sm, err := c.PublicMusic(ctx, m.ID)
-		if (err == nil) != (m.anonymous() && m.AuroraShare) {
+		if (err == nil) != m.anonymous() {
 			t.Fatalf("%s detail: %v", m.Slot, err)
 		}
 		if err != nil {
@@ -225,12 +208,12 @@ func TestMusicWithSiteclient(t *testing.T) {
 		}
 	}
 
-	// 印を外すと一覧・詳細から消える
+	// 印を外しても siteclient は見る（印は見ない）
 	toggle(t, srv.URL, "music", "mpub", false)
-	if _, err := c.PublicMusic(ctx, musicBySlot(t, s, "mpub").ID); !errors.Is(err, siteclient.ErrNotFound) {
+	if _, err := c.PublicMusic(ctx, musicBySlot(t, s, "mpub").ID); err != nil {
 		t.Fatalf("mpub off: %v", err)
 	}
-	if l, _ := c.ListMusic(ctx, ""); len(l) != 1 {
+	if l, _ := c.ListMusic(ctx, ""); len(l) != 2 {
 		t.Fatalf("list after off: %v", l)
 	}
 	// 曲の ID は music-api の形、HLS のパスは protocol の形

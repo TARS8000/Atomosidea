@@ -109,7 +109,6 @@ func (s *site) newMusic() {
 	defs := []musicDef{
 		{slot: "mpub", title: n + " 公開の曲", artist: n + " バンド", desc: n + " の曲です。\n二行目。", status: statusPublic, share: true, cover: true, age: time.Hour},
 		{slot: "mpub2", title: n + " 夕焼けの歌", artist: "Sunset", status: statusPublic, share: true, age: 2 * time.Hour},
-		{slot: "mnoshare", title: n + " 見せない曲", artist: n + " バンド", desc: "印なし", status: statusPublic, share: false, cover: true, age: 30 * time.Minute},
 		{slot: "mpriv", title: n + " 非公開の曲", artist: "secret", status: statusPrivate, share: true, cover: true, age: 3 * time.Hour},
 		{slot: "mteam", title: n + " チームの曲", artist: "team", status: statusPublic, team: teamID, share: true, age: 4 * time.Hour},
 	}

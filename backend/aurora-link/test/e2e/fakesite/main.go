@@ -268,8 +268,7 @@ type slotDef struct {
 	listed   *bool // nil なら本物と同じ（公開・チームなし）
 	detailOK *bool // nil なら本物と同じ
 	attack   string
-	detailSt int  // 0 でなければ詳細がこのステータスを返す
-	noShare  bool // 公開だが印（aurora_share）が無い
+	detailSt int // 0 でなければ詳細がこのステータスを返す
 }
 
 func boolp(b bool) *bool { return &b }
@@ -295,7 +294,6 @@ func newSite(name, mode string) (*site, error) {
 			{slot: "proc", title: name + " 変換中の動画", desc: "非公開", status: statusProcessing, details: "動画を変換中（360p）...", thumb: false, age: 10 * time.Minute},
 			{slot: "quar", title: name + " 隔離された動画", desc: "非公開", status: statusQuarantined, thumb: true, age: 20 * time.Minute},
 			{slot: "team", title: name + " チーム限定の動画", desc: "チームだけ", status: statusPublic, team: teamID, thumb: true, age: 30 * time.Minute},
-			{slot: "noshare", title: name + " 見せない動画", desc: "公開だが印なし", status: statusPublic, thumb: true, age: 4 * time.Hour, noShare: true},
 		}
 	} else {
 		bidiTitle := "\u202Etxt.exe\u202C " + name + " 正しい題\x07\x00 <script>alert(1)</script> \u200B\u2066隠し\u2069\u200F\uFEFF"
@@ -326,7 +324,7 @@ func newSite(name, mode string) (*site, error) {
 			Slot:         d.slot,
 			Listed:       public,
 			DetailOK:     public,
-			ExpectPublic: public && !d.noShare,
+			ExpectPublic: public,
 			Attack:       d.attack,
 			DetailStatus: d.detailSt,
 			Meta: siteVideo{
@@ -372,9 +370,6 @@ func newSite(name, mode string) (*site, error) {
 			v.Files["360p/segment000.ts"] = bigSegment("fakesite/big/" + name + "/" + id)
 		case "thumbtrv":
 			v.Meta.ThumbnailPath = "/videos/thumbnails/.."
-		}
-		if d.noShare {
-			s.share.set("video", id, false)
 		}
 		s.videos = append(s.videos, v)
 		s.byID[id] = v

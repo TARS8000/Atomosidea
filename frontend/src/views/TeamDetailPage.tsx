@@ -56,7 +56,6 @@ import {
   CONTENT_LINKS,
 } from '../api/team';
 import { useAuth } from '../context/AuthContext';
-import { AuroraSharePanel } from '../components/AuroraShareCheckbox';
 import axios from 'axios';
 
 // チームロールの内部値と画面表示名の対応（owner=ホスト、admin=オペレーター、member=メンバー）
@@ -624,19 +623,6 @@ const TeamDetailPage = () => {
               )}
             </Box>
           </Paper>
-
-          {/* ほかの鯖（Aurora-Link）にも見せる。チームの owner・admin だけに出し、その場で保存する。
-              公開チームのときだけ選べる（Aurora-Link が動いていない鯖では出ない） */}
-          {canManageMembers && token && (
-            <Box sx={{ mb: 3 }}>
-              <AuroraSharePanel
-                target={{ teamToken: token }}
-                initial={!!team.aurora_share}
-                selectable={team.is_public}
-                disabledReason="非公開チームはほかの鯖に見せられません。チーム設定で公開チームにすると選べます。"
-              />
-            </Box>
-          )}
 
           {/* 参加リクエスト関連の結果メッセージ */}
           {joinMessage && (

@@ -221,7 +221,6 @@ func staticFiles(name, id string) map[string]*file {
 type appDef struct {
 	slot, kind, title, desc, status, team, entry string
 	thumb                                        bool
-	noShare                                      bool // 公開だが印（aurora_share）が無い
 	age                                          time.Duration
 }
 
@@ -241,19 +240,13 @@ func (s *site) newApps() {
 		{slot: "steam", kind: appSite, title: n + " チームのサイト", desc: "チームだけ", status: statusPublic, team: teamID, entry: "index.html", age: 5 * time.Hour},
 		// 公開だが入口が外に出せない形（core の export が一覧から落とす）
 		{slot: "sbadentry", kind: appSite, title: n + " 入口が php のサイト", desc: "", status: statusPublic, entry: "start.php", age: 6 * time.Hour},
-		// 公開だが印が無い（相手の鯖には出ない）
-		{slot: "gnoshare", kind: appGame, title: n + " 見せないゲーム", desc: "印なし", status: statusPublic, thumb: true, age: 7 * time.Hour, noShare: true},
-		{slot: "snoshare", kind: appSite, title: n + " 見せないサイト", desc: "印なし", status: statusPublic, entry: "index.html", thumb: true, age: 8 * time.Hour, noShare: true},
 	}
 	for _, d := range defs {
 		a := &siteApp{
 			Slot: d.slot, Kind: d.kind, ID: appID(n, d.slot), Title: d.title, Desc: d.desc, Status: d.status,
 			Team: d.team, Thumb: d.thumb, Entry: d.entry, CreatedAt: baseTime.Add(-d.age),
 		}
-		a.ExpectPublic = a.anonymous() && !d.noShare
-		if d.noShare {
-			s.share.set(a.Kind, a.ID, false)
-		}
+		a.ExpectPublic = a.anonymous()
 		a.ExpectListed = a.ExpectPublic && d.entry != "start.php"
 		if a.Kind == appGame {
 			a.Entry = "index.html"

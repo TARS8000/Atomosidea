@@ -1,11 +1,10 @@
 // Package siteclient は、この鯖の Atomosidea の「誰でも見られる」API だけを使って、公開動画を読む。
 //
 // aurora-core は DB・MinIO・Redis の鍵を持たない。frontend（nginx）の公開 API に匿名で問い合わせるので、
-// Aurora-Link で外に出せるのは「ログインしていない人に見えるもの」のうち、投稿者か管理者が「ほかの鯖に見せる」印
-// （aurora_share）を付けたものだけになる（Docs/AuroraLink.md 4.17）。
-//   - 一覧：GET /api/videos?aurora=1&q=（video-worker が status='public' かつ team_id IS NULL かつ aurora_share だけを返す。
-//     各項目の aurora_share もここでもう一度確かめる）
-//   - 詳細：GET /api/videos/<id>      （匿名なら public かつチームなしだけ。違えば 404。aurora_share が true でなければ ErrNotFound）
+// Aurora-Link で外に出せるのは「ログインしていない人に見えるもの」だけになる。どのジャンルを出すかは edge の設定
+// （公開するコンテンツ。Docs/AuroraLink.md 4.17）で決め、作品ごとの印（aurora_share）は見ない。
+//   - 一覧：GET /api/videos?q=（video-worker が status='public' かつ team_id IS NULL かつリンク限定でないものだけを返す）
+//   - 詳細：GET /api/videos/<id>      （匿名なら public かつチームなし・リンク限定でないものだけ。違えば 404）
 //   - HLS ：GET /api/videos/<id>/stream/<path>（nginx → MinIO。ID を知っていれば読めてしまうので、必ず先に詳細で公開を確かめる）
 //   - サムネイル：thumbnail_path（"/videos/thumbnails/<id>" の形だけ）
 //   - 管理者の確認：GET /api/auth/me（利用者の Authorization ヘッダーをそのまま付ける）
@@ -85,13 +84,11 @@ type SiteVideo struct {
 	TeamID        string    `json:"team_id"`
 	Status        string    `json:"status"`
 	CreatedAt     time.Time `json:"created_at"`
-	// AuroraShare は投稿者か管理者が「ほかの鯖に見せる」印を付けたか（無い版の video-worker なら false ＝出さない）
-	AuroraShare bool `json:"aurora_share"`
 }
 
-// IsPublic はほかの鯖に見せてよい動画か（公開・チームなし・aurora_share）。
+// IsPublic はほかの鯖に見せてよい動画か（公開・チームなし）。
 func (v SiteVideo) IsPublic() bool {
-	return v.Status == StatusPublic && v.TeamID == "" && v.AuroraShare
+	return v.Status == StatusPublic && v.TeamID == ""
 }
 
 // HasThumbnail は外に出してよい形のサムネイルがあるか。
@@ -181,13 +178,12 @@ func validHostHeader(h string) bool {
 	return true
 }
 
-// ListPublic はほかの鯖に見せてよい動画の一覧（?aurora=1 で読み、protocol.Video に詰め直し、status・team_id・
-// aurora_share をもう一度確かめる）。
+// ListPublic はほかの鯖に見せてよい動画の一覧（protocol.Video に詰め直し、status・team_id をもう一度確かめる）。
 func (c *Client) ListPublic(ctx context.Context, q string) ([]protocol.Video, error) {
 	if len(q) > protocol.MaxQueryRunes*4 || utf8.RuneCountInString(q) > protocol.MaxQueryRunes {
 		return nil, errors.New("siteclient: query too long")
 	}
-	vals := url.Values{"aurora": {"1"}}
+	vals := url.Values{}
 	if q != "" {
 		vals.Set("q", q)
 	}

@@ -61,7 +61,7 @@ func TestListTeamsFilters(t *testing.T) {
 	if err != nil || len(ts) != 2 || ts[0].Token != teamToken(1) || ts[1].Token != teamToken(3) || ts[0].MemberCount != 1 {
 		t.Fatalf("list: %v %+v", err, ts)
 	}
-	if gotQuery != "aurora=1" {
+	if gotQuery != "" {
 		t.Fatalf("query forwarded: %q", gotQuery)
 	}
 	// q は名前・説明に大文字小文字を区別せず

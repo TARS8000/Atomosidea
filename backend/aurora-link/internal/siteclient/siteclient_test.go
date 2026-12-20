@@ -100,7 +100,7 @@ func TestListPublicFiltersAndCleans(t *testing.T) {
 	if reqs[0].Host != "localhost" || reqs[0].Auth != "" || reqs[0].Cookie != "" {
 		t.Fatalf("bad request hygiene: %+v", reqs[0])
 	}
-	if reqs[0].Query != "aurora=1&q=%E7%8C%AB+%26+%E7%8A%AC" {
+	if reqs[0].Query != "q=%E7%8C%AB+%26+%E7%8A%AC" {
 		t.Fatalf("query not escaped: %q", reqs[0].Query)
 	}
 	// 2 回目も Cookie を送らない（Set-Cookie を覚えない）
@@ -108,7 +108,7 @@ func TestListPublicFiltersAndCleans(t *testing.T) {
 		t.Fatal(err)
 	}
 	reqs = fs.requests()
-	if reqs[1].Cookie != "" || reqs[1].Query != "aurora=1" {
+	if reqs[1].Cookie != "" || reqs[1].Query != "" {
 		t.Fatalf("second request leaked cookie or query: %+v", reqs[1])
 	}
 }
