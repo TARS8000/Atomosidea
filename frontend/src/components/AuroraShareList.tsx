@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import {
   Alert,
@@ -61,25 +61,46 @@ const formatDay = (s: string): string => {
 interface Props {
   /** true：この鯖の公開作品すべて（管理者）。false：自分の公開作品 */
   all?: boolean;
+  /** 並べる種類（省略はすべて） */
+  kinds?: AuroraShareKind[];
   /** 種類で絞る・題名で探す欄を出す */
   filters?: boolean;
   /** 作品が 1 件も無いときの言葉 */
   emptyText: string;
+  /** 一覧の上の説明（省略は決まりの説明。null で出さない） */
+  intro?: ReactNode | null;
+  /** 一度に出す件数 */
+  pageSize?: number;
+  /** 上の項目が OFF：✓ は変えられるが、今は見せていないので薄く出す */
+  inactive?: boolean;
 }
+
+/** 上の項目が OFF のときの一言（✓ は残り、ON にすると効く） */
+const InactiveNote = () => (
+  <Typography variant="caption" color="text.secondary" component="p" sx={{ mb: 1 }}>
+    上の項目が OFF なので、今はどれもほかの鯖に見せていません。✓ は残り、ON にすると効きます。
+  </Typography>
+);
+
+/** OFF のときに一覧を薄くする */
+const inactiveSx = (inactive: boolean) => (inactive ? { opacity: 0.55 } : {});
 
 /**
  * 公開作品を「ほかの鯖（Aurora-Link）にも見せる」のチェックで一覧管理する（マイページ・Aurora-Link の管理画面）。
  * チェックを変えるとその場で保存する（先に見た目を変え、失敗したら戻して誤りを出す）。
  * この鯖で Aurora-Link が動いているかは呼び出し側で確かめる。
  */
-const AuroraShareList = ({ all = false, filters = false, emptyText }: Props) => {
-  const [items, setItems] = useState<AuroraShareItem[] | null>(null);
+const AuroraShareList = ({ all = false, kinds, filters = false, emptyText, intro, pageSize = PAGE, inactive = false }: Props) => {
+  const [allItems, setItems] = useState<AuroraShareItem[] | null>(null);
   const [loadError, setLoadError] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [kind, setKind] = useState<AuroraShareKind | ''>('');
   const [query, setQuery] = useState('');
-  const [limit, setLimit] = useState(PAGE);
+  const [limit, setLimit] = useState(pageSize);
+  const kindKey = (kinds ?? AURORA_SHARE_KINDS).join(',');
+  const kindList = useMemo(() => kindKey.split(',') as AuroraShareKind[], [kindKey]);
+  const items = useMemo(() => (allItems ? allItems.filter((it) => kindList.includes(it.kind)) : null), [allItems, kindList]);
 
   const load = useCallback(async () => {
     setLoadError('');
@@ -149,31 +170,38 @@ const AuroraShareList = ({ all = false, filters = false, emptyText }: Props) => 
 
   return (
     <Box>
-      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-        チェックを入れた作品は、{AURORA_SHARE_HELP}全体公開の作品だけが並びます（チーム限定・リンク限定の作品はほかの鯖に見せられません）。
-      </Typography>
+      {intro === undefined ? (
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          チェックを入れた作品は、{AURORA_SHARE_HELP}全体公開の作品だけが並びます（チーム限定・リンク限定の作品はほかの鯖に見せられません）。
+        </Typography>
+      ) : (
+        intro
+      )}
 
-      {filters && items.length > 0 && (
+      {filters && items.length > pageSize && (
         <Stack spacing={1.5} sx={{ mb: 2 }}>
-          <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
-            <Chip label="すべて" color={kind === '' ? 'primary' : 'default'} onClick={() => { setKind(''); setLimit(PAGE); }} />
-            {AURORA_SHARE_KINDS.map((k) => (
-              <Chip
-                key={k}
-                icon={<AuroraShareKindIcon kind={k} />}
-                label={AURORA_SHARE_KIND_LABEL[k]}
-                color={kind === k ? 'primary' : 'default'}
-                onClick={() => { setKind(k); setLimit(PAGE); }}
-              />
-            ))}
-          </Stack>
+          {kindList.length > 1 && (
+            <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
+              <Chip label="すべて" size="small" color={kind === '' ? 'primary' : 'default'} onClick={() => { setKind(''); setLimit(pageSize); }} />
+              {kindList.map((k) => (
+                <Chip
+                  key={k}
+                  size="small"
+                  icon={<AuroraShareKindIcon kind={k} />}
+                  label={AURORA_SHARE_KIND_LABEL[k]}
+                  color={kind === k ? 'primary' : 'default'}
+                  onClick={() => { setKind(k); setLimit(pageSize); }}
+                />
+              ))}
+            </Stack>
+          )}
           <TextField
             size="small"
             label="題名で探す"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
-              setLimit(PAGE);
+              setLimit(pageSize);
             }}
             sx={{ maxWidth: { sm: 360 } }}
             fullWidth
@@ -194,14 +222,18 @@ const AuroraShareList = ({ all = false, filters = false, emptyText }: Props) => 
         </Alert>
       )}
 
+      {inactive && items.length > 0 && <InactiveNote />}
+
       {items.length === 0 ? (
-        <Alert severity="info">{emptyText}</Alert>
+        <Typography variant="body2" color="text.secondary">
+          {emptyText}
+        </Typography>
       ) : shown.length === 0 ? (
         <Typography variant="body2" color="text.secondary">
           条件に合う作品はありません。
         </Typography>
       ) : (
-        <Box sx={{ borderTop: 1, borderColor: 'divider' }}>
+        <Box sx={{ borderTop: 1, borderColor: 'divider', ...inactiveSx(inactive) }}>
           {shown.slice(0, limit).map((item) => {
             const k = keyOf(item);
             const saving = busy.has(k);
@@ -279,7 +311,7 @@ const AuroraShareList = ({ all = false, filters = false, emptyText }: Props) => 
 
       {shown.length > limit && (
         <Box sx={{ mt: 2, textAlign: 'center' }}>
-          <Button onClick={() => setLimit((n) => n + PAGE)}>もっと見る（残り {shown.length - limit} 件）</Button>
+          <Button onClick={() => setLimit((n) => n + pageSize)}>もっと見る（残り {shown.length - limit} 件）</Button>
         </Box>
       )}
     </Box>
@@ -292,13 +324,13 @@ export default AuroraShareList;
  * 公開チームを「ほかの鯖（Aurora-Link）にも見せる」のチェックで管理する（Aurora-Link の管理画面。サイトの管理者向け）。
  * チェックを変えるとその場で PATCH /api/teams/<token> {aurora_share} を送る（失敗したら戻す）。
  */
-export const AuroraShareTeamList = () => {
+export const AuroraShareTeamList = ({ pageSize = PAGE, inactive = false }: { pageSize?: number; inactive?: boolean }) => {
   const [teams, setTeams] = useState<Team[] | null>(null);
   const [loadError, setLoadError] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState('');
-  const [limit, setLimit] = useState(PAGE);
+  const [limit, setLimit] = useState(pageSize);
 
   const load = useCallback(async () => {
     setLoadError('');
@@ -364,22 +396,28 @@ export const AuroraShareTeamList = () => {
     );
   }
   if (teams.length === 0) {
-    return <Alert severity="info">公開チームはまだありません。</Alert>;
+    return (
+      <Typography variant="body2" color="text.secondary">
+        公開チームはまだありません。
+      </Typography>
+    );
   }
 
   return (
     <Box>
-      <TextField
-        size="small"
-        label="チーム名で探す"
-        value={query}
-        onChange={(e) => {
-          setQuery(e.target.value);
-          setLimit(PAGE);
-        }}
-        sx={{ mb: 1.5, maxWidth: { sm: 360 } }}
-        fullWidth
-      />
+      {teams.length > pageSize && (
+        <TextField
+          size="small"
+          label="チーム名で探す"
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setLimit(pageSize);
+          }}
+          sx={{ mb: 1.5, maxWidth: { sm: 360 } }}
+          fullWidth
+        />
+      )}
       <Typography variant="caption" color="text.secondary" component="p" sx={{ mb: 1 }}>
         見せているチーム {sharedCount} / 公開チーム {teams.length} 件
         {query.trim() && `（絞り込み ${shown.length} 件）`}
@@ -389,12 +427,13 @@ export const AuroraShareTeamList = () => {
           {error}
         </Alert>
       )}
+      {inactive && <InactiveNote />}
       {shown.length === 0 ? (
         <Typography variant="body2" color="text.secondary">
           条件に合うチームはありません。
         </Typography>
       ) : (
-        <Box sx={{ borderTop: 1, borderColor: 'divider' }}>
+        <Box sx={{ borderTop: 1, borderColor: 'divider', ...inactiveSx(inactive) }}>
           {shown.slice(0, limit).map((team) => {
             const saving = busy.has(team.token);
             return (
@@ -439,7 +478,7 @@ export const AuroraShareTeamList = () => {
       )}
       {shown.length > limit && (
         <Box sx={{ mt: 2, textAlign: 'center' }}>
-          <Button onClick={() => setLimit((n) => n + PAGE)}>もっと見る（残り {shown.length - limit} 件）</Button>
+          <Button onClick={() => setLimit((n) => n + pageSize)}>もっと見る（残り {shown.length - limit} 件）</Button>
         </Box>
       )}
     </Box>

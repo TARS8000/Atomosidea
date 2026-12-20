@@ -152,6 +152,22 @@ const Section = ({ title, action, children }: { title: string; action?: ReactNod
   </Paper>
 );
 
+/**
+ * 設定の項目に属するもの（作品・チーム）を ✓ で選ぶ一覧。項目の下に字下げして並べる。
+ * ✓ は設定の「保存」を待たずにその場で保存する（aurora_share の印）。
+ */
+const SettingItems = ({ title, children }: { title: string; children: ReactNode }) => (
+  <Box sx={{ mt: 1.5, ml: { xs: 1, sm: 5.5 }, pl: { xs: 1.5, sm: 2 }, borderLeft: 2, borderColor: 'divider' }}>
+    <Typography variant="body2" fontWeight="bold">
+      {title}
+    </Typography>
+    <Typography variant="caption" color="text.secondary" component="p" sx={{ mb: 1 }}>
+      ✓ を付けたものだけを見せます。✓ はその場で保存します（下の「保存」は要りません）。
+    </Typography>
+    {children}
+  </Box>
+);
+
 /** 「項目：値」の 1 行。 */
 const InfoRow = ({ label, children, mono }: { label: string; children: ReactNode; mono?: boolean }) => (
   <Stack direction={{ xs: 'column', sm: 'row' }} spacing={{ xs: 0, sm: 2 }} sx={{ py: 0.5 }}>
@@ -382,6 +398,9 @@ const ThisNodeSection = ({ status, notify }: { status: AuroraStatus; notify: Not
 
 // --- 設定 ---
 
+/** 設定の項目の下に一度に並べる作品・チームの数（多いときは「もっと見る」） */
+const SETTING_ITEMS_PAGE = 10;
+
 interface SettingsForm {
   enabled: boolean;
   share_enabled: boolean;
@@ -600,13 +619,24 @@ const SettingsSection = ({
             label="この鯖の動画・音楽を見せる"
           />
           <FormHelperText sx={{ mt: 0 }}>
-            見せるのは、ログインしていない人にも見える動画（公開・チームなし）だけです。相手ごとの「見せる」も ON のときだけ見せます。
+            見せるのは、ログインしていない人にも見える動画・曲（公開・チームなし）だけです。相手ごとの「見せる」も ON のときだけ見せます。
           </FormHelperText>
+          <SettingItems title="見せる動画・曲">
+            <AuroraShareList
+              all
+              kinds={['video', 'music']}
+              filters
+              intro={null}
+              pageSize={SETTING_ITEMS_PAGE}
+              inactive={!form.share_enabled}
+              emptyText="全体公開の動画・曲はまだありません。"
+            />
+          </SettingItems>
         </Box>
         <Box>
           <FormControlLabel
             control={
-              <Switch
+              <Checkbox
                 checked={form.apps_view_enabled}
                 // 出す先（AURORA_APPS_ORIGIN）が無ければ ON にできない（OFF に戻すことはできる）
                 disabled={appsConfigured === false && !form.apps_view_enabled}
@@ -633,10 +663,21 @@ const SettingsSection = ({
           <FormHelperText sx={{ mt: 0 }}>
             見せるのは、ログインしていない人にも遊べる・見られるもの（公開・チームなし）だけです。相手ごとの「アプリを見せる」も ON のときだけ見せます。
           </FormHelperText>
+          <SettingItems title="見せるゲーム・静的サイト">
+            <AuroraShareList
+              all
+              kinds={['game', 'static-site']}
+              filters
+              intro={null}
+              pageSize={SETTING_ITEMS_PAGE}
+              inactive={!form.apps_share_enabled}
+              emptyText="全体公開のゲーム・静的サイトはまだありません。"
+            />
+          </SettingItems>
         </Box>
         <Box>
           <FormControlLabel
-            control={<Switch checked={form.teams_view_enabled} onChange={(e) => change('teams_view_enabled', e.target.checked)} />}
+            control={<Checkbox checked={form.teams_view_enabled} onChange={(e) => change('teams_view_enabled', e.target.checked)} />}
             label="チームを見る"
           />
           <FormHelperText sx={{ mt: 0 }}>
@@ -653,6 +694,9 @@ const SettingsSection = ({
             見せるのは、ログインしていない人にも見える公開チームの名前・説明・メンバーの数・投稿（新しい 50 件。投稿者は表示名だけ）です。
             非公開チーム・メンバーの一覧は見せません。相手ごとの「チームを見せる」も ON のときだけ見せます。
           </FormHelperText>
+          <SettingItems title="見せる公開チーム">
+            <AuroraShareTeamList pageSize={SETTING_ITEMS_PAGE} inactive={!form.teams_share_enabled} />
+          </SettingItems>
         </Box>
         {publicSupported && (
           <Box>
@@ -1884,27 +1928,6 @@ const EventsSection = ({ events, error, nameOf }: { events: AuroraEvent[]; error
 );
 
 /**
- * ほかの鯖に見せる作品・チーム（aurora_share の印）。この鯖の全体公開の作品と公開チームを ✓ で選ぶ（管理者はどれでも外せる）。
- */
-const ShareSection = () => (
-  <Section title="ほかの鯖に見せる作品">
-    <AuroraShareList
-      all
-      filters
-      emptyText="この鯖に全体公開の作品はまだありません。"
-    />
-    <Divider sx={{ my: 3 }} />
-    <Typography variant="subtitle1" fontWeight="bold" gutterBottom>
-      公開チーム
-    </Typography>
-    <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-      ✓ を付けた公開チームは、Aurora-Link でつながっている鯖の人も見られるようになります。
-    </Typography>
-    <AuroraShareTeamList />
-  </Section>
-);
-
-/**
  * Aurora-Link の管理画面（/admin/aurora、管理者だけ）。
  * この鯖の情報と招待コード、設定、相手の表（切り替え・隔離の解除・削除）、相手の追加、緊急の孤立化と解除、出来事の記録。
  * 15 秒ごとに状態と出来事を読み直す。権限の判定はサーバー（aurora-core が /api/auth/me で確かめる）が行う。
@@ -2126,7 +2149,6 @@ const AuroraAdminPage = () => {
         />
         <PeersSection status={status} onPeer={applyPeer} reload={load} notify={notify} nameOf={nameOf} />
         <AddPeerSection status={status} reload={load} notify={notify} />
-        <ShareSection />
         {status.public && (status.settings.public_mode || status.public.blocked.length > 0) && (
           <PublicSection status={status} reload={load} notify={notify} nameOf={nameOf} />
         )}
