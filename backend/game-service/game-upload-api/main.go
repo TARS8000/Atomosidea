@@ -29,6 +29,7 @@ import (
 	"github.com/atmosidea/shared/progress"
 	"github.com/atmosidea/shared/queue"
 	"github.com/atmosidea/shared/ratelimit"
+	"github.com/atmosidea/shared/aurorashare"
 	"github.com/atmosidea/shared/sharelink"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
@@ -160,6 +161,8 @@ type Game struct {
 	IsPrivate bool `json:"is_private"`
 	// ShareToken は共有リンクのトークン。投稿者本人にだけ返す。
 	ShareToken *string `json:"share_token,omitempty"`
+	// AuroraShare は「ほかの鯖（Aurora-Link）に見せる」印（backend/shared/aurorashare）。
+	AuroraShare bool `json:"aurora_share"`
 }
 
 // AdjustPayload は PUT /api/games/adjust/:id で受け取る表示調整値（拡大率とオフセット）。
@@ -385,6 +388,12 @@ func ensureGameSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	for _, stmt := range sharelink.SchemaSQL {
 		if _, err := pool.Exec(ctx, stmt); err != nil {
 			logger.Warnf("Share link schema (%s): %v", stmt, err)
+		}
+	}
+	// 「ほかの鯖に見せる」印（aurora_share）の列。share_token を使うので sharelink のあとに流す。
+	for _, stmt := range aurorashare.SchemaSQL {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			logger.Warnf("Aurora share schema: %v", err)
 		}
 	}
 
@@ -874,6 +883,10 @@ func listGamesHandler(c *gin.Context) {
 	} else {
 		whereConds = append(whereConds, "team_id IS NULL")
 	}
+	// ?aurora=1 なら「ほかの鯖に見せる」印のあるものだけ（Aurora-Link が使う）
+	if aurorashare.WantsOnlyShared(c.Query("aurora")) {
+		whereConds = append(whereConds, "aurora_share")
+	}
 	if searchTerm != "" {
 		whereConds = append(whereConds, "title ILIKE $"+strconv.Itoa(argIdx))
 		args = append(args, "%"+searchTerm+"%")
@@ -885,7 +898,7 @@ func listGamesHandler(c *gin.Context) {
 	var rows pgx.Rows
 	var err error
 	rows, err = db.Query(context.Background(),
-		`SELECT id, title, description, status, COALESCE(game_url, ''), COALESCE(thumbnail_url, ''), user_id, scale, offset_x, offset_y, native_width, native_height, created_at
+		`SELECT id, title, description, status, COALESCE(game_url, ''), COALESCE(thumbnail_url, ''), user_id, scale, offset_x, offset_y, native_width, native_height, created_at, aurora_share
          FROM games
          `+whereClause+`
          ORDER BY created_at DESC LIMIT 50`, args...)
@@ -901,7 +914,7 @@ func listGamesHandler(c *gin.Context) {
 	games := []Game{}
 	for rows.Next() {
 		var g Game
-		if err := rows.Scan(&g.ID, &g.Title, &g.Description, &g.Status, &g.GameURL, &g.ThumbnailURL, &g.UploaderID, &g.Scale, &g.OffsetX, &g.OffsetY, &g.NativeWidth, &g.NativeHeight, &g.CreatedAt); err != nil {
+		if err := rows.Scan(&g.ID, &g.Title, &g.Description, &g.Status, &g.GameURL, &g.ThumbnailURL, &g.UploaderID, &g.Scale, &g.OffsetX, &g.OffsetY, &g.NativeWidth, &g.NativeHeight, &g.CreatedAt, &g.AuroraShare); err != nil {
 			logger.Errorf("Error scanning game row: %v", err)
 			continue
 		}
@@ -922,9 +935,9 @@ func gameDetailsHandler(c *gin.Context) {
 	gameID := c.Param("id")
 	var g Game
 	err := db.QueryRow(context.Background(),
-		`SELECT id, title, description, status, COALESCE(game_url, ''), COALESCE(thumbnail_url, ''), thumbnail_sfsp_job_id, user_id, COALESCE(team_id, ''), scale, offset_x, offset_y, native_width, native_height, processing_details, created_at, share_token
+		`SELECT id, title, description, status, COALESCE(game_url, ''), COALESCE(thumbnail_url, ''), thumbnail_sfsp_job_id, user_id, COALESCE(team_id, ''), scale, offset_x, offset_y, native_width, native_height, processing_details, created_at, share_token, aurora_share
         FROM games
-        WHERE id = $1`, gameID).Scan(&g.ID, &g.Title, &g.Description, &g.Status, &g.GameURL, &g.ThumbnailURL, &g.ThumbnailSfspJobID, &g.UploaderID, &g.TeamID, &g.Scale, &g.OffsetX, &g.OffsetY, &g.NativeWidth, &g.NativeHeight, &g.ProcessingDetails, &g.CreatedAt, &g.ShareToken)
+        WHERE id = $1`, gameID).Scan(&g.ID, &g.Title, &g.Description, &g.Status, &g.GameURL, &g.ThumbnailURL, &g.ThumbnailSfspJobID, &g.UploaderID, &g.TeamID, &g.Scale, &g.OffsetX, &g.OffsetY, &g.NativeWidth, &g.NativeHeight, &g.ProcessingDetails, &g.CreatedAt, &g.ShareToken, &g.AuroraShare)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Game not found"})

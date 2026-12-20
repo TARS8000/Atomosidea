@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/atmosidea/shared/accountdeletion"
+	"github.com/atmosidea/shared/aurorashare"
 	"github.com/atmosidea/shared/progress"
 	"github.com/atmosidea/shared/queue"
 	"github.com/gin-gonic/gin"
@@ -38,6 +39,8 @@ type Music struct {
 	DurationSeconds   float64   `json:"duration_seconds"`
 	CoverScanning     bool      `json:"cover_scanning"`
 	CreatedAt         time.Time `json:"created_at"`
+	// AuroraShare は「ほかの鯖（Aurora-Link）に見せる」印（backend/shared/aurorashare）。
+	AuroraShare bool `json:"aurora_share"`
 	// Progress は後処理（スキャン・変換・保存）の進み具合。詳細 API で、処理中のものを投稿者（と管理者）にだけ返す。
 	Progress *progress.Progress `json:"progress,omitempty"`
 }
@@ -45,13 +48,13 @@ type Music struct {
 // musicColumns は Music に読み込む列（NULL は COALESCE で "" / 0 にする）。scanMusic と順番をそろえる。
 const musicColumns = `id, title, COALESCE(artist, ''), COALESCE(description, ''), uploader_id::text, COALESCE(team_id, ''),
 	status, COALESCE(processing_details, ''), COALESCE(playlist_path, ''), COALESCE(cover_path, ''),
-	COALESCE(duration_seconds, 0), cover_sfsp_job_id IS NOT NULL, created_at`
+	COALESCE(duration_seconds, 0), cover_sfsp_job_id IS NOT NULL, created_at, aurora_share`
 
 // scanMusic は musicColumns の 1 行を Music に読み込む。
 func scanMusic(row pgx.Row, m *Music) error {
 	return row.Scan(&m.ID, &m.Title, &m.Artist, &m.Description, &m.UploaderID, &m.TeamID,
 		&m.Status, &m.ProcessingDetails, &m.PlaylistPath, &m.CoverPath,
-		&m.DurationSeconds, &m.CoverScanning, &m.CreatedAt)
+		&m.DurationSeconds, &m.CoverScanning, &m.CreatedAt, &m.AuroraShare)
 }
 
 // openCoverField はフォームのジャケット画像を開く。names の順に探し（"thumbnail" と "cover" のどちらの名前でも受ける）、
@@ -323,6 +326,10 @@ func listMusicHandler(c *gin.Context) {
 		whereConds = append(whereConds, "team_id = $"+strconv.Itoa(len(args)))
 	} else {
 		whereConds = append(whereConds, "team_id IS NULL")
+	}
+	// ?aurora=1 なら「ほかの鯖に見せる」印のあるものだけ（Aurora-Link が使う）
+	if aurorashare.WantsOnlyShared(c.Query("aurora")) {
+		whereConds = append(whereConds, "aurora_share")
 	}
 	if searchTerm != "" {
 		// % と _ は文字そのものとして探す（LIKE の既定のエスケープ文字 \ でエスケープする）

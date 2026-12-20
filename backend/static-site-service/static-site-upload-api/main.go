@@ -24,6 +24,7 @@ import (
 	"github.com/atmosidea/shared/progress"
 	"github.com/atmosidea/shared/queue"
 	"github.com/atmosidea/shared/ratelimit"
+	"github.com/atmosidea/shared/aurorashare"
 	"github.com/atmosidea/shared/sharelink"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
@@ -169,6 +170,8 @@ type StaticSite struct {
 	IsPrivate bool `json:"is_private"`
 	// ShareToken は共有リンクのトークン。投稿者本人にだけ返す。
 	ShareToken *string `json:"share_token,omitempty"`
+	// AuroraShare は「ほかの鯖（Aurora-Link）に見せる」印（backend/shared/aurorashare）。
+	AuroraShare bool `json:"aurora_share"`
 }
 
 // SfspUploadResponse は sfsp-api の POST /api/v1/files の応答（使うのは job_id だけ）。
@@ -295,6 +298,12 @@ func main() {
 	for _, stmt := range sharelink.SchemaSQL {
 		if _, err := db.ExecContext(context.Background(), stmt); err != nil {
 			logger.Warnf("Share link schema (%s): %v", stmt, err)
+		}
+	}
+	// 「ほかの鯖に見せる」印（aurora_share）の列。share_token を使うので sharelink のあとに流す。
+	for _, stmt := range aurorashare.SchemaSQL {
+		if _, err := db.ExecContext(context.Background(), stmt); err != nil {
+			logger.Warnf("Aurora share schema: %v", err)
 		}
 	}
 
@@ -767,6 +776,10 @@ func listStaticSitesHandler(c *gin.Context) {
 	} else {
 		whereConds = append(whereConds, "team_id IS NULL")
 	}
+	// ?aurora=1 なら「ほかの鯖に見せる」印のあるものだけ（Aurora-Link が使う）
+	if aurorashare.WantsOnlyShared(c.Query("aurora")) {
+		whereConds = append(whereConds, "aurora_share")
+	}
 	if searchTerm != "" {
 		whereConds = append(whereConds, "title ILIKE $"+strconv.Itoa(argIdx))
 		args = append(args, "%"+searchTerm+"%")
@@ -776,7 +789,7 @@ func listStaticSitesHandler(c *gin.Context) {
 
 	// 条件の文字列は固定の断片だけで組み立て、利用者の入力は args でプレースホルダーに渡す
 	rows, err := db.QueryContext(reqCtx,
-		"SELECT id, user_id, title, description, minio_path, status, entry_point_path, thumbnail_url, created_at, updated_at FROM static_sites "+whereClause+" ORDER BY created_at DESC", args...)
+		"SELECT id, user_id, title, description, minio_path, status, entry_point_path, thumbnail_url, created_at, updated_at, aurora_share FROM static_sites "+whereClause+" ORDER BY created_at DESC", args...)
 	if err != nil {
 		logger.Errorf("ERROR: Database query failed in listStaticSitesHandler: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve static sites"})
@@ -788,7 +801,7 @@ func listStaticSitesHandler(c *gin.Context) {
 	for rows.Next() {
 		var s StaticSite
 		var description sql.NullString
-		if err := rows.Scan(&s.ID, &s.UserID, &s.Title, &description, &s.MinioPath, &s.Status, &s.EntryPointPath, &s.ThumbnailURL, &s.CreatedAt, &s.UpdatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.UserID, &s.Title, &description, &s.MinioPath, &s.Status, &s.EntryPointPath, &s.ThumbnailURL, &s.CreatedAt, &s.UpdatedAt, &s.AuroraShare); err != nil {
 			// 読み取れない行はログに残して読み飛ばす
 			logger.Errorf("Error scanning static site row: %v", err)
 			continue
@@ -811,8 +824,8 @@ func getStaticSiteHandler(c *gin.Context) {
 	var s StaticSite
 	var description, teamID sql.NullString
 	// 1. 行を取得する（権限確認の前に取得し、存在しない場合は 404）
-	err := db.QueryRowContext(reqCtx, "SELECT id, user_id, team_id, title, description, minio_path, status, processing_details, entry_point_path, thumbnail_url, created_at, updated_at, thumbnail_sfsp_job_id, share_token FROM static_sites WHERE id = $1", siteID).Scan(
-		&s.ID, &s.UserID, &teamID, &s.Title, &description, &s.MinioPath, &s.Status, &s.ProcessingDetails, &s.EntryPointPath, &s.ThumbnailURL, &s.CreatedAt, &s.UpdatedAt, &s.ThumbnailSfspJobID, &s.ShareToken)
+	err := db.QueryRowContext(reqCtx, "SELECT id, user_id, team_id, title, description, minio_path, status, processing_details, entry_point_path, thumbnail_url, created_at, updated_at, thumbnail_sfsp_job_id, share_token, aurora_share FROM static_sites WHERE id = $1", siteID).Scan(
+		&s.ID, &s.UserID, &teamID, &s.Title, &description, &s.MinioPath, &s.Status, &s.ProcessingDetails, &s.EntryPointPath, &s.ThumbnailURL, &s.CreatedAt, &s.UpdatedAt, &s.ThumbnailSfspJobID, &s.ShareToken, &s.AuroraShare)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Static site not found"})
