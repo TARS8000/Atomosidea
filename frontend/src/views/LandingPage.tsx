@@ -252,7 +252,7 @@ const LandingPage = () => {
           <Typography component="h2" sx={sectionTitleSx}>
             <Phrases parts={['ゲームと Web サイトも', '公開できる']} />
           </Typography>
-          <Box component="dl" sx={{ m: 0, mt: { xs: 3, md: 4 }, display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, columnGap: 8, borderBottom: { md: 1 }, borderColor: 'divider' }}>
+          <Box component="dl" sx={{ m: 0, mt: { xs: 3, md: 4 }, display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, columnGap: 8 }}>
             {MORE.map(([name, text]) => (
               <Box key={name} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '7em 1fr' }, gap: { xs: 0.25, sm: 2 }, py: 2, borderTop: 1, borderColor: 'divider' }}>
                 <Typography component="dt" sx={{ fontWeight: 700 }}>
