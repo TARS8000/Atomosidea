@@ -160,7 +160,8 @@ const sectionPy = { xs: 5, md: 8 } as const;
 const LandingPage = () => {
   const { isAuthenticated } = useAuth();
   const exploreTo = isAuthenticated ? '/' : '/explore';
-  const primary = isAuthenticated ? { to: '/upload', label: '作品を投稿する' } : { to: '/register', label: '無料で登録する' };
+  // ログイン済みの「作品を投稿する」は、メインページ（ログイン済みの / ＝作品一覧）へ移る（オーナーの指定）
+  const primary = isAuthenticated ? { to: '/', label: '作品を投稿する' } : { to: '/register', label: '無料で登録する' };
   const nowrap = { whiteSpace: 'nowrap' } as const;
 
   return (
