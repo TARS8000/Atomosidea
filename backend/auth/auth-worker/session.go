@@ -476,10 +476,18 @@ func refreshHandler(c *gin.Context) {
 		status    string
 		createdAt time.Time
 	)
-	err = tx.QueryRow(ctx, "SELECT username, COALESCE(is_admin, FALSE), status, created_at FROM users WHERE id = $1", userID).
-		Scan(&username, &isAdmin, &status, &createdAt)
+	var provider sql.NullString
+	err = tx.QueryRow(ctx, "SELECT username, COALESCE(is_admin, FALSE), status, created_at, provider FROM users WHERE id = $1", userID).
+		Scan(&username, &isAdmin, &status, &createdAt, &provider)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !isLoginAllowedStatus(status)) {
 		endSession("このアカウントは使えません。")
+		return
+	}
+	if err == nil && provider.String == "aurora" && !verdict.aurora {
+		// ほかの鯖のアカウントなのに、共通ログインの控え（auth_aurora_sessions）が無い。
+		// 鯖A に許可を聞けないので、ふつうのセッションとして続けず、閉じる側に倒す
+		log.Printf("WARN: refresh: aurora account %s without aurora session %s; ending session", userID, sid)
+		endSession("ログインの有効期限が切れました。もう一度ログインしてください。")
 		return
 	}
 	if err != nil {

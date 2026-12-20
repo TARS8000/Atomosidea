@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -263,6 +264,13 @@ func TestDisplayNameAndIDs(t *testing.T) {
 	if got := auroraDisplayName("たろう\u202e", "鯖@A"); got != "たろう@鯖A" {
 		t.Errorf("display name %q", got)
 	}
+	// 名前の側の「@」「＠」も消す（区切りは 1 つだけ）
+	if got := auroraDisplayName("a@b＠c", "鯖＠A"); got != "abc@鯖A" {
+		t.Errorf("at sign in name: %q", got)
+	}
+	if got := auroraDisplayName("@＠", "@"); got != "user@aurora" {
+		t.Errorf("only at signs: %q", got)
+	}
 	if got := auroraDisplayName("", ""); got != "user@aurora" {
 		t.Errorf("empty display name %q", got)
 	}
@@ -398,6 +406,12 @@ func TestRequestOneTimeAndAudience(t *testing.T) {
 	if err := saveAReq(ctx, v); err != nil {
 		t.Fatal(err)
 	}
+	// 決まったあとの 2 回目の許可・拒否は書けない（先に決まったほうが残る）
+	v2 := v
+	v2.State, v2.Assertion = "denied", ""
+	if err := saveAReq(ctx, v2); !errors.Is(err, errAReqDecided) {
+		t.Errorf("second decision: %v", err)
+	}
 	// ほかの鯖は同じ rid を聞いても見えない（宛先）
 	if w := peerCall(get, "GET", path, testEvil, nil); w.Code != http.StatusNotFound {
 		t.Errorf("other peer got %d", w.Code)
@@ -408,6 +422,10 @@ func TestRequestOneTimeAndAudience(t *testing.T) {
 	// 2 回目は無い
 	if w := peerCall(get, "GET", path, testSelf, nil); w.Code != http.StatusNotFound {
 		t.Errorf("assertion handed out twice: %d %s", w.Code, w.Body)
+	}
+	// 消えた（渡し終えた・取り消した）要求にも書けない（書き戻して生き返らせない）
+	if err := saveAReq(ctx, v); !errors.Is(err, errAReqDecided) {
+		t.Errorf("save after delete: %v", err)
 	}
 	// 鯖B 側：同じ証明（jti）は 1 回だけ
 	jti := uuid.NewString()

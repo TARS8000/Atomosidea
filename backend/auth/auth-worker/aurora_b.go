@@ -693,21 +693,26 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 
 // endAuroraUser は鯖A が許可を無効にしたとき、そのアカウントのセッションを全部消す。
 func endAuroraUser(ctx context.Context, sid uuid.UUID, v auroraVerdict) {
-	var userID uuid.UUID
-	if err := dbAuth.QueryRow(ctx, "SELECT user_id FROM auth_aurora_sessions WHERE session_id = $1", sid).Scan(&userID); err != nil {
+	var userID, gid uuid.UUID
+	if err := dbAuth.QueryRow(ctx, "SELECT user_id, grant_id FROM auth_aurora_sessions WHERE session_id = $1", sid).Scan(&userID, &gid); err != nil {
 		return
 	}
-	state := "revoked"
-	if strings.Contains(v.revoke, "gone") || strings.Contains(v.revoke, "not found") {
-		state = "gone"
-	}
-	if strings.HasPrefix(v.revoke, "home:") || strings.HasPrefix(v.revoke, "grant not found") {
-		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_accounts SET home_state = $2 WHERE user_id = $1", userID, state)
-		if _, err := revokeSessions(ctx, "user_id = $1", userID); err != nil {
+	switch {
+	case strings.HasPrefix(v.revoke, "home:") || strings.HasPrefix(v.revoke, "grant not found"):
+		// その許可が無効になった。同じ許可で入ったセッションだけを切る。
+		// 取り消してから出し直すと許可の ID が替わるので、古い許可が「無い」と言われても、
+		// 出し直したあとの新しいログイン（別の grant_id）は切らない
+		if _, err := revokeSessions(ctx, "id IN (SELECT session_id FROM auth_aurora_sessions WHERE grant_id = $1)", gid); err != nil {
 			log.Printf("WARN: aurora revoke sessions: %v", err)
 		}
-	} else if _, err := revokeSessions(ctx, "id = $1", sid); err != nil {
-		log.Printf("WARN: aurora revoke session: %v", err)
+		// ホーム鯖でアカウントが無くなった・止められたときだけ、アカウントの状態に残す（許可ひとつの取り消しでは変えない）
+		if state, ok := map[string]string{"home: gone": "gone", "home: disabled": "revoked", "home: admin": "revoked"}[v.revoke]; ok {
+			_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_accounts SET home_state = $2 WHERE user_id = $1", userID, state)
+		}
+	default:
+		if _, err := revokeSessions(ctx, "id = $1", sid); err != nil {
+			log.Printf("WARN: aurora revoke session: %v", err)
+		}
 	}
 	_, _ = dbAuth.Exec(ctx, "DELETE FROM auth_aurora_sessions s WHERE NOT EXISTS (SELECT 1 FROM auth_sessions a WHERE a.id = s.session_id)")
 	auroraAudit(ctx, "session_revoked", v.home, &userID, v.revoke)
