@@ -45,16 +45,17 @@ type expect struct {
 	overBudget func(detail string)
 }
 
-// hasQuery は検索語（?q=）を受ける一覧か（動画・ゲーム・静的サイト・チーム）。
+// hasQuery は検索語（?q=）を受ける一覧か（動画・ゲーム・静的サイト・チーム・音楽）。
 func hasQuery(k protocol.Kind) bool {
-	return k == protocol.KindVideoList || k == protocol.KindAppList || k == protocol.KindTeamList
+	return k == protocol.KindVideoList || k == protocol.KindAppList || k == protocol.KindTeamList || k == protocol.KindMusicList
 }
 
 // bufferedJSON は本文を溜めて検査する JSON・プレイリストの種類か（溜める枠 inBuf・outBuf を使う）。
 func bufferedJSON(k protocol.Kind) bool {
 	switch k {
 	case protocol.KindHello, protocol.KindVideoList, protocol.KindVideoDetail, protocol.KindPlaylist,
-		protocol.KindAppList, protocol.KindAppDetail, protocol.KindTeamList, protocol.KindTeamDetail, protocol.KindTeamPosts:
+		protocol.KindAppList, protocol.KindAppDetail, protocol.KindTeamList, protocol.KindTeamDetail, protocol.KindTeamPosts,
+		protocol.KindMusicList, protocol.KindMusicDetail, protocol.KindMusicPlaylist:
 		return true
 	}
 	return false
@@ -67,11 +68,12 @@ type reportFunc func(kind monitor.Kind, detail string)
 // 動画のマスタープレイリスト（画質の一覧）は覚えさせない（no-cache）。相手の鯖は動画を先に 360p だけで公開し、
 // あとで高い画質を足してマスターを差し替えるため、覚えると高い画質がしばらく選べない。
 func cacheControlFor(route protocol.Route) string {
-	if route.Kind == protocol.KindPlaylist && route.HLSPath == "playlist.m3u8" {
+	if (route.Kind == protocol.KindPlaylist || route.Kind == protocol.KindMusicPlaylist) && route.HLSPath == "playlist.m3u8" {
 		return "no-cache"
 	}
 	switch route.Kind {
-	case protocol.KindThumbnail, protocol.KindPlaylist, protocol.KindSegment, protocol.KindAppThumbnail, protocol.KindAppFile:
+	case protocol.KindThumbnail, protocol.KindPlaylist, protocol.KindSegment, protocol.KindAppThumbnail, protocol.KindAppFile,
+		protocol.KindMusicCover, protocol.KindMusicPlaylist, protocol.KindMusicSegment:
 		return "private, max-age=300"
 	}
 	return "no-store"
@@ -106,7 +108,7 @@ func (n *Node) relay(w http.ResponseWriter, resp *http.Response, route protocol.
 	}
 	switch route.Kind {
 	case protocol.KindHello, protocol.KindVideoList, protocol.KindVideoDetail, protocol.KindAppList, protocol.KindAppDetail,
-		protocol.KindTeamList, protocol.KindTeamDetail, protocol.KindTeamPosts:
+		protocol.KindTeamList, protocol.KindTeamDetail, protocol.KindTeamPosts, protocol.KindMusicList, protocol.KindMusicDetail:
 		body, ok := readCapped(resp.Body, max, route, report)
 		if !ok {
 			return nil, false
@@ -118,21 +120,25 @@ func (n *Node) relay(w http.ResponseWriter, resp *http.Response, route protocol.
 		}
 		writeBody(w, route, out)
 		return h, true
-	case protocol.KindPlaylist:
+	case protocol.KindPlaylist, protocol.KindMusicPlaylist:
 		body, ok := readCapped(resp.Body, max, route, report)
 		if !ok {
 			return nil, false
 		}
-		out, err := n.chk.ValidatePlaylist(body, n.chk.KindForPath(route.HLSPath))
+		kind := n.chk.KindForPath(route.HLSPath)
+		if route.Kind == protocol.KindMusicPlaylist {
+			kind = hls.MusicKindForPath(route.HLSPath)
+		}
+		out, err := n.chk.ValidatePlaylist(body, kind)
 		if err != nil || len(out) == 0 || int64(len(out)) > max {
 			report(monitor.KindInvalidResponse, "playlist rejected")
 			return nil, false
 		}
 		writeBody(w, route, out)
 		return nil, true
-	case protocol.KindSegment:
+	case protocol.KindSegment, protocol.KindMusicSegment:
 		return nil, n.streamSegment(w, resp, route, report, exp.pace)
-	case protocol.KindThumbnail, protocol.KindAppThumbnail:
+	case protocol.KindThumbnail, protocol.KindAppThumbnail, protocol.KindMusicCover:
 		return nil, n.streamThumbnail(w, resp, route, report, exp.pace)
 	case protocol.KindAppFile:
 		return nil, n.streamAppFile(w, resp, route, report, exp)
@@ -251,6 +257,30 @@ func cleanJSON(route protocol.Route, body []byte, exp expect) ([]byte, *protocol
 		}
 		// 本文が長いと 1 MiB を超えうる。収まらなければ後ろ（古い投稿）を落とす
 		out, _, err := protocol.MarshalTeamPostList(l, protocol.MaxJSONBytes)
+		return out, nil, err
+	case protocol.KindMusicList:
+		// 要素を 1 つずつ読む（4.16.2）
+		l, err := protocol.DecodeMusicList(body)
+		if err != nil {
+			return nil, nil, fmt.Errorf("music list: %w", err)
+		}
+		if err := l.Clean(); err != nil {
+			return nil, nil, fmt.Errorf("music list: %w", err)
+		}
+		out, _, err := protocol.MarshalMusicList(l, protocol.MaxJSONBytes)
+		return out, nil, err
+	case protocol.KindMusicDetail:
+		var m protocol.Music
+		if err := json.Unmarshal(body, &m); err != nil {
+			return nil, nil, errors.New("music: bad json")
+		}
+		if err := m.Clean(); err != nil {
+			return nil, nil, fmt.Errorf("music: %w", err)
+		}
+		if m.ID != route.MusicID {
+			return nil, nil, errors.New("music: id differs from request")
+		}
+		out, err := json.Marshal(m)
 		return out, nil, err
 	}
 	return nil, nil, errors.New("not json")

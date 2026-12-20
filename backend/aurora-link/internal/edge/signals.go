@@ -42,6 +42,8 @@ func (n *Node) handleSignal(peer store.Peer, sig protocol.Signal) {
 	r.remoteApps = sig.Type == protocol.SignalHeartbeat && sig.Apps
 	// チームも同じ（teams の無い心拍・孤立の知らせは「見せていない」。4.15.1）
 	r.remoteTeams = sig.Type == protocol.SignalHeartbeat && sig.Teams
+	// 音楽も同じ（music の無い心拍・孤立の知らせは「見せていない」。音楽を知らない古い版の相手も送らない。4.16.1）
+	r.remoteMusic = sig.Type == protocol.SignalHeartbeat && sig.Music
 	// 自動公開モードか（4.14.5。public の無い心拍・孤立の知らせは「公開でない」）
 	r.remotePublic = sig.Type == protocol.SignalHeartbeat && sig.Public
 	n.mu.Unlock()

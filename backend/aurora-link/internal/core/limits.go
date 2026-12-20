@@ -80,8 +80,14 @@ const (
 	// 文字列はトークン 24 バイト・名前 255 字・説明 5000 字（1 字 4 バイトまで）・created_at（32 バイトとみる）。
 	teamListReserve = listEntryOverhead +
 		protocol.MaxTeamListItems*(2*teamHeaderBytes+24+4*protocol.MaxTeamNameRunes+4*protocol.MaxDescRunes+32)
-	// listFlightReserve は問い合わせ中の 1 本ごとに取る枠（動画・アプリ・チームの一覧のいちばん大きいもの）。
-	listFlightReserve = max(videoListReserve, appListReserve, teamListReserve)
+	// musicHeaderBytes は protocol.Music 1 件の、文字列の中身を除いた大きさ（unsafe.Sizeof は 96。余裕をみる）。
+	musicHeaderBytes = 128
+	// musicListReserve は Clean したあとの曲の一覧 1 つの最大の大きさ（約 2.2 MiB。4.16）：100 件、配列は 2 倍、
+	// 文字列は ID 10 バイト・題 200 字・アーティスト 200 字・説明 5000 字（1 字 4 バイトまで）・created_at（32 バイトとみる）。
+	musicListReserve = listEntryOverhead +
+		protocol.MaxMusicListItems*(2*musicHeaderBytes+16+4*protocol.MaxTitleRunes+4*protocol.MaxArtistRunes+4*protocol.MaxDescRunes+32)
+	// listFlightReserve は問い合わせ中の 1 本ごとに取る枠（動画・アプリ・チーム・曲の一覧のいちばん大きいもの）。
+	listFlightReserve = max(videoListReserve, appListReserve, teamListReserve, musicListReserve)
 	// aggItemMaxJSON は集めた一覧の応答の 1 件（nodeVideo）の JSON の最大：題 200 字・説明 5000 字・相手の名前 64 字が
 	// 1 字 6 バイト（"<" は < になる）、ほかに ID・日時・ノード ID・項目名（試験で確かめる）。
 	aggItemMaxJSON = 32 << 10
@@ -94,11 +100,17 @@ const (
 	aggAppItemBytes = 256
 	// appURLMaxBytes は 1 件の url の中身の最大（オリジン 300 ＋ "/" ＋ entry 512）。
 	appURLMaxBytes = 300 + 1 + protocol.MaxAppPathBytes
+	// aggMusicItemMaxJSON は集めた曲の一覧の 1 件（nodeMusic）の JSON の最大：nodeVideo の分にアーティスト 200 字（1 字 6 バイト）と
+	// 長さを足したもの（試験で確かめる。約 34 KB）。
+	aggMusicItemMaxJSON = 40 << 10
+	// aggMusicItemBytes は並べるための 1 件（aggMusicItem）の大きさ（unsafe.Sizeof は 152）。
+	aggMusicItemBytes = 192
 	// aggregateRequestBytes は集めた一覧の依頼 1 本が一時的に使う最大（上の (2)。動画とアプリの大きいほう：アプリは
 	// 200 件 × 40 KiB ＋ (32 × 100 ＋ 2 × 200) × 256 B ＋ 200 × 813 B ≈ 9.0 MiB）。
 	aggregateRequestBytes = max(
 		aggregateMaxVideos*aggItemMaxJSON+(aggregateMaxPeers*protocol.MaxListItems+2*aggregateMaxVideos)*aggItemBytes,
-		aggregateMaxVideos*(aggAppItemMaxJSON+appURLMaxBytes)+(aggregateMaxPeers*protocol.MaxAppListItems+2*aggregateMaxVideos)*aggAppItemBytes)
+		aggregateMaxVideos*(aggAppItemMaxJSON+appURLMaxBytes)+(aggregateMaxPeers*protocol.MaxAppListItems+2*aggregateMaxVideos)*aggAppItemBytes,
+		aggregateMaxVideos*aggMusicItemMaxJSON+(aggregateMaxPeers*protocol.MaxMusicListItems+2*aggregateMaxVideos)*aggMusicItemBytes)
 
 	// 覚えていないトークンで /api/auth/me を呼ぶ回数の上限。接続元（nginx の X-Real-IP）ごとに
 	// adminLookupIPRate 回/秒・続けて adminLookupIPBurst 回まで、core 全体で adminLookupRate 回/秒・続けて

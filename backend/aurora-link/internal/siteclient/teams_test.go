@@ -18,7 +18,7 @@ func teamToken(i int) string { return fmt.Sprintf("tok%021d", i) }
 // siteTeamJSON は team-service の応答の形（出さない項目も入れる）。
 func siteTeamJSON(i int, public bool, name, desc string) string {
 	return fmt.Sprintf(`{"id":"11111111-2222-4333-8444-%012d","token":%q,"name":%q,"description":%q,"is_public":%t,`+
-		`"auto_approve":true,"allow_member_invite":true,"created_by":"creator-uuid","created_at":"2026-01-01T00:00:00Z","member_count":%d}`,
+		`"auto_approve":true,"allow_member_invite":true,"created_by":"creator-uuid","created_at":"2026-01-01T00:00:00Z","member_count":%d,"aurora_share":true}`,
 		i, teamToken(i), name, desc, public, i)
 }
 
@@ -61,7 +61,7 @@ func TestListTeamsFilters(t *testing.T) {
 	if err != nil || len(ts) != 2 || ts[0].Token != teamToken(1) || ts[1].Token != teamToken(3) || ts[0].MemberCount != 1 {
 		t.Fatalf("list: %v %+v", err, ts)
 	}
-	if gotQuery != "" {
+	if gotQuery != "aurora=1" {
 		t.Fatalf("query forwarded: %q", gotQuery)
 	}
 	// q は名前・説明に大文字小文字を区別せず
@@ -121,7 +121,7 @@ func TestListTeamsShapes(t *testing.T) {
 		}
 	}
 	// member_count の無い（古い）team-service は 0
-	body = `[{"token":"` + teamToken(1) + `","name":"x","is_public":true,"created_at":"2026-01-01T00:00:00Z"}]`
+	body = `[{"token":"` + teamToken(1) + `","name":"x","is_public":true,"aurora_share":true,"created_at":"2026-01-01T00:00:00Z"}]`
 	if ts, err := c.ListTeams(context.Background(), ""); err != nil || len(ts) != 1 || ts[0].MemberCount != 0 || ts[0].Description != "" {
 		t.Fatalf("no count: %v %+v", err, ts)
 	}

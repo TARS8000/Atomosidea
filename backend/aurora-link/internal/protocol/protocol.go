@@ -97,6 +97,12 @@ const (
 	KindTeamList
 	KindTeamDetail
 	KindTeamPosts
+	// 音楽（4.16。動画の「見せる・見る」に従う）
+	KindMusicList
+	KindMusicDetail
+	KindMusicCover
+	KindMusicPlaylist
+	KindMusicSegment
 )
 
 func (k Kind) String() string {
@@ -131,6 +137,16 @@ func (k Kind) String() string {
 		return "team_detail"
 	case KindTeamPosts:
 		return "team_posts"
+	case KindMusicList:
+		return "music_list"
+	case KindMusicDetail:
+		return "music_detail"
+	case KindMusicCover:
+		return "music_cover"
+	case KindMusicPlaylist:
+		return "music_playlist"
+	case KindMusicSegment:
+		return "music_segment"
 	}
 	return "invalid"
 }
@@ -149,7 +165,9 @@ func (k Kind) IsTeam() bool {
 type Route struct {
 	Kind    Kind
 	VideoID string // KindVideoDetail / KindThumbnail / KindPlaylist / KindSegment
-	HLSPath string // KindPlaylist / KindSegment（例 "playlist.m3u8", "360p/segment001.ts"）
+	HLSPath string // KindPlaylist / KindSegment（例 "playlist.m3u8", "360p/segment001.ts"）・KindMusicPlaylist / KindMusicSegment（例 "128k/segment001.ts"）
+	// MusicID は曲の ID（KindMusicDetail / KindMusicCover / KindMusicPlaylist / KindMusicSegment）
+	MusicID string
 	// App は AppGame か AppSite（KindApp* のとき）
 	App string
 	// AppID はアプリの ID（KindAppDetail / KindAppThumbnail / KindAppFile）
@@ -183,6 +201,8 @@ func ParsePeerPath(rest string) (Route, bool) {
 		return Route{Kind: KindPublicPeers}, true
 	case "teams":
 		return Route{Kind: KindTeamList}, true
+	case "music":
+		return Route{Kind: KindMusicList}, true
 	}
 	if r, ok, isApp := parseAppRoute(rest); isApp {
 		return r, ok
@@ -192,6 +212,9 @@ func ParsePeerPath(rest string) (Route, bool) {
 		return Route{}, false
 	}
 	if r, ok, isTeam := parseTeamRoute(rest); isTeam {
+		return r, ok
+	}
+	if r, ok, isMusic := parseMusicRoute(rest); isMusic {
 		return r, ok
 	}
 	const vp = "videos/"
@@ -264,6 +287,14 @@ func (r Route) Rest() string {
 		return "teams/" + r.TeamToken
 	case KindTeamPosts:
 		return "teams/" + r.TeamToken + "/posts"
+	case KindMusicList:
+		return "music"
+	case KindMusicDetail:
+		return "music/" + r.MusicID
+	case KindMusicCover:
+		return "music/" + r.MusicID + "/cover"
+	case KindMusicPlaylist, KindMusicSegment:
+		return "music/" + r.MusicID + "/hls/" + r.HLSPath
 	}
 	return ""
 }
@@ -274,15 +305,16 @@ func (r Route) Path() string { return PathPrefix + r.Rest() }
 // MaxBytes はその種類の応答の大きさの上限。
 func (r Route) MaxBytes() int64 {
 	switch r.Kind {
-	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail, KindTeamList, KindTeamDetail, KindTeamPosts:
+	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail, KindTeamList, KindTeamDetail, KindTeamPosts,
+		KindMusicList, KindMusicDetail:
 		return MaxJSONBytes
-	case KindThumbnail, KindAppThumbnail:
+	case KindThumbnail, KindAppThumbnail, KindMusicCover:
 		return MaxThumbnailBytes
 	case KindAppFile:
 		return MaxAppFileBytes
-	case KindPlaylist:
+	case KindPlaylist, KindMusicPlaylist:
 		return MaxPlaylistBytes
-	case KindSegment:
+	case KindSegment, KindMusicSegment:
 		return MaxSegmentBytes
 	case KindPublicPeers:
 		return MaxPublicPeersBytes
@@ -295,13 +327,14 @@ func (r Route) MaxBytes() int64 {
 // （印のあるときは AppFileType(path, true)）。
 func (r Route) ContentType() string {
 	switch r.Kind {
-	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail, KindPublicPeers, KindTeamList, KindTeamDetail, KindTeamPosts:
+	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail, KindPublicPeers, KindTeamList, KindTeamDetail, KindTeamPosts,
+		KindMusicList, KindMusicDetail:
 		return "application/json; charset=utf-8"
 	case KindAppFile:
 		return AppFileType(r.FilePath, false)
-	case KindPlaylist:
+	case KindPlaylist, KindMusicPlaylist:
 		return "application/vnd.apple.mpegurl"
-	case KindSegment:
+	case KindSegment, KindMusicSegment:
 		return "video/mp2t"
 	}
 	return ""
@@ -322,6 +355,9 @@ type Hello struct {
 	Teams bool `json:"teams,omitempty"`
 	// Public はこの鯖が自動公開モードか（4.14.5。古い版の相手は送らない＝false）
 	Public bool `json:"public,omitempty"`
+	// Music はこの鯖が音楽の口（music...）を持ち、いま呼び出し元に音楽を見せているか（4.16.1。古い版の相手は送らない＝false。
+	// false の相手には music... を送らない）
+	Music bool `json:"music,omitempty"`
 }
 
 // Video は外に見せてよい動画の項目だけ（投稿者 ID・チーム・ファイル名・処理の詳細は出さない）。
@@ -353,6 +389,8 @@ type Signal struct {
 	Teams bool `json:"teams,omitempty"`
 	// Public は送り手が自動公開モードか（心拍。4.14.5。古い版の相手は送らない＝false）
 	Public bool `json:"public,omitempty"`
+	// Music は送り手が音楽の口を持ち、この受け手に音楽を見せているか（心拍。4.16.1。古い版の相手は送らない＝false）
+	Music bool `json:"music,omitempty"`
 }
 
 // PublicPeers は GET /aurora/v1/public/peers の応答（4.14.5）。Self は答えた鯖の公開カード、
@@ -535,11 +573,12 @@ func DecodeSignal(body []byte) (Signal, error) {
 		Apps    bool            `json:"apps"`
 		Teams   bool            `json:"teams"`
 		Public  bool            `json:"public"`
+		Music   bool            `json:"music"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return Signal{}, errors.New("protocol: bad json")
 	}
-	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public}
+	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public, Music: raw.Music}
 	if r := bytes.TrimSpace(raw.Reports); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(r))
 		reps, err := decodeObjects[Report](dec, MaxReports, "reports")

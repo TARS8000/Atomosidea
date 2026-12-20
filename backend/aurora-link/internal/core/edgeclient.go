@@ -137,7 +137,8 @@ func fetchPath(node string, route protocol.Route) string {
 // fetch は edge の取り次ぎを呼ぶ。q は一覧のときだけ（整えたもの）。
 func (e *edgeClient) fetch(ctx context.Context, node string, route protocol.Route, q string) (*http.Response, error) {
 	var vals url.Values
-	if (route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList || route.Kind == protocol.KindTeamList) && q != "" {
+	if (route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList || route.Kind == protocol.KindTeamList ||
+		route.Kind == protocol.KindMusicList) && q != "" {
 		vals = url.Values{"q": {q}}
 	}
 	return e.request(ctx, http.MethodGet, fetchPath(node, route), vals, nil)
@@ -176,6 +177,8 @@ type edgePeer struct {
 	// チーム（4.15.1）
 	AllowTeamsView bool `json:"allow_teams_view"`
 	RemoteTeams    bool `json:"remote_teams"`
+	// 音楽（4.16.1）：相手が音楽の口を持ち、この鯖に音楽を見せていると知らせてきたか（無い版の edge なら false）
+	RemoteMusic bool `json:"remote_music"`
 }
 
 // active は edge が今やりとりしてよい相手か（active の無い前の版の edge なら真）。

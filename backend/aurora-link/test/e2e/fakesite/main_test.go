@@ -67,7 +67,7 @@ func TestDeterministic(t *testing.T) {
 func TestNormalSite(t *testing.T) {
 	s, srv := newTestServer(t, "site-b", modeNormal)
 
-	code, _, body := get(t, srv.URL+"/api/videos", "")
+	code, _, body := get(t, srv.URL+"/api/videos?aurora=1", "")
 	if code != 200 {
 		t.Fatalf("list: %d", code)
 	}
@@ -102,7 +102,7 @@ func TestNormalSite(t *testing.T) {
 
 	for _, v := range s.videos {
 		code, _, _ := get(t, srv.URL+"/api/videos/"+v.Meta.ID, "")
-		if (code == 200) != v.ExpectPublic {
+		if (code == 200) != v.DetailOK {
 			t.Fatalf("detail %s: %d", v.Slot, code)
 		}
 		// HLS は公開でなくても返る（本物の nginx → MinIO と同じ）
@@ -186,7 +186,7 @@ func TestMe(t *testing.T) {
 
 func TestEvilSite(t *testing.T) {
 	s, srv := newTestServer(t, "site-c", modeEvil)
-	code, _, body := get(t, srv.URL+"/api/videos", "")
+	code, _, body := get(t, srv.URL+"/api/videos?aurora=1", "")
 	if code != 200 {
 		t.Fatal(code)
 	}

@@ -160,6 +160,8 @@ type peerRuntime struct {
 	remoteTeams bool
 	// remotePublic は相手が最後の心拍・hello で「自動公開モードだ」と知らせてきたか（4.14.5。メモリだけ）
 	remotePublic bool
+	// remoteMusic は相手が最後の心拍・hello で「音楽の口を持ち、この鯖に音楽を見せている」と知らせてきたか（4.16.1。メモリだけ）
+	remoteMusic bool
 	// card は相手の公開カード（確かめたもの。紹介で相手に渡す。メモリだけ）と、その期限（Unix 秒）
 	card    string
 	cardExp int64
@@ -543,13 +545,33 @@ func (n *Node) setRemoteTeams(nodeID string, v bool) {
 	n.mu.Unlock()
 }
 
-// forgetRemoteShares は相手の「見せている」（remote_apps・remote_teams）を忘れる（隔離・無効にしたとき。
+// forgetRemoteShares は相手の「見せている」（remote_apps・remote_teams・remote_music）を忘れる（隔離・無効にしたとき。
 // つなぎ直したら次の心拍・hello で知る）。
 func (n *Node) forgetRemoteShares(nodeID string) {
 	n.mu.Lock()
 	r := n.rtLocked(nodeID)
-	r.remoteApps, r.remoteTeams = false, false
+	r.remoteApps, r.remoteTeams, r.remoteMusic = false, false, false
 	n.mu.Unlock()
+}
+
+// musicShared は相手 p にこの鯖の音楽を見せるか（4.16.1）：動画と同じ条件（全体が有効・孤立していない・相手が有効で未隔離・
+// 全体の「見せる」（share_enabled）・その相手の「見せる」（allow_share））。hello・心拍の music はこれ（音楽の口を持つ印も兼ねる）。
+func (n *Node) musicShared(snap store.State, p store.Peer) bool {
+	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) &&
+		snap.Settings.ShareEnabled && p.AllowShare
+}
+
+// musicViewable はこの鯖の利用者が相手 p の音楽を見てよいか（4.16.1）：全体が有効・孤立していない・相手が有効で未隔離・
+// その相手の「見る」（allow_view）・相手が音楽を見せていると知らせてきた（remote_music。音楽を知らない古い版の相手は
+// 知らせてこないので、music... を送らない＝unknown_path の点数にされない）。
+func (n *Node) musicViewable(snap store.State, p store.Peer) bool {
+	if !snap.Settings.Enabled || n.isIsolated(snap) || !n.peerActive(snap, p) || !p.AllowView {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[p.NodeID]
+	return r != nil && r.remoteMusic
 }
 
 func (n *Node) peerQuarantined(p store.Peer) bool {

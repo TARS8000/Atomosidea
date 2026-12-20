@@ -26,7 +26,9 @@ type PlaylistKind int
 
 const (
 	Master PlaylistKind = iota + 1 // 動画 ID 直下の playlist.m3u8
-	Media                          // "<数字>p/playlist.m3u8"
+	Media                          // "<数字>p/playlist.m3u8"（音楽の "<数字>k/playlist.m3u8" も同じ形）
+	// MusicMaster は曲 ID 直下の playlist.m3u8（音質の URI が "<数字>k/playlist.m3u8"。music-api の transcode.go）
+	MusicMaster
 )
 
 func (k PlaylistKind) String() string {
@@ -35,6 +37,8 @@ func (k PlaylistKind) String() string {
 		return "master"
 	case Media:
 		return "media"
+	case MusicMaster:
+		return "music_master"
 	}
 	return "invalid"
 }
@@ -54,8 +58,10 @@ const (
 
 var (
 	masterURIRe = regexp.MustCompile(`^[0-9]{3,4}p/playlist\.m3u8$`)
-	mediaURIRe  = regexp.MustCompile(`^segment[0-9]{3,6}\.ts$`)
-	intRe       = regexp.MustCompile(`^[0-9]{1,10}$`)
+	// musicMasterURIRe は音楽のマスターの音質の URI（"64k/playlist.m3u8" など）。
+	musicMasterURIRe = regexp.MustCompile(`^[0-9]{2,4}k/playlist\.m3u8$`)
+	mediaURIRe       = regexp.MustCompile(`^segment[0-9]{3,6}\.ts$`)
+	intRe            = regexp.MustCompile(`^[0-9]{1,10}$`)
 	// 秒数（ffmpeg は "%f" で "10.000000" と書く）。
 	durationRe   = regexp.MustCompile(`^[0-9]{1,4}(\.[0-9]{1,9})?$`)
 	resolutionRe = regexp.MustCompile(`^[0-9]{1,5}x[0-9]{1,5}$`)
@@ -77,6 +83,24 @@ func KindForPath(hlsPath string) PlaylistKind {
 	}
 	return 0
 }
+
+// MusicKindForPath は音楽の HLS のパス（protocol.MusicHLSPathRe に合うもの）から再生リストの種類を返す
+// （"playlist.m3u8" は MusicMaster、"<数字>k/playlist.m3u8" は Media）。再生リストでないパスは 0。
+func MusicKindForPath(hlsPath string) PlaylistKind {
+	if !protocol.MusicHLSPathRe.MatchString(hlsPath) {
+		return 0
+	}
+	if hlsPath == "playlist.m3u8" {
+		return MusicMaster
+	}
+	if strings.HasSuffix(hlsPath, "/playlist.m3u8") {
+		return Media
+	}
+	return 0
+}
+
+// isMaster はマスター（画質・音質の一覧）の種類か。
+func (k PlaylistKind) isMaster() bool { return k == Master || k == MusicMaster }
 
 // ValidatePlaylist は再生リストを確かめ、正規化したものを返す（上限は protocol.MaxPlaylistBytes）。
 // 許すタグ：
@@ -136,7 +160,7 @@ type playlist struct {
 }
 
 func validatePlaylist(data []byte, kind PlaylistKind, maxBytes int) ([]byte, error) {
-	if kind != Master && kind != Media {
+	if !kind.isMaster() && kind != Media {
 		return nil, invalid("unknown playlist kind %d", int(kind))
 	}
 	if len(data) == 0 {
@@ -201,8 +225,12 @@ func validatePlaylist(data []byte, kind PlaylistKind, maxBytes int) ([]byte, err
 			if !pendingInf {
 				return nil, invalid("line %d: uri without preceding tag", lineNo)
 			}
-			if kind == Master {
-				if !masterURIRe.MatchString(s) {
+			if kind.isMaster() {
+				re := masterURIRe
+				if kind == MusicMaster {
+					re = musicMasterURIRe
+				}
+				if !re.MatchString(s) {
 					return nil, invalid("line %d: bad variant uri", lineNo)
 				}
 			} else if !mediaURIRe.MatchString(s) {
@@ -215,7 +243,7 @@ func validatePlaylist(data []byte, kind PlaylistKind, maxBytes int) ([]byte, err
 				return nil, invalid("too many uris (max %d)", maxURIs)
 			}
 			seenURI[s] = struct{}{}
-			if kind == Master {
+			if kind.isMaster() {
 				p.variants = append(p.variants, variant{attrs: pendingValue, uri: s})
 			} else {
 				p.segments = append(p.segments, segment{discontinuity: pendingDisc, duration: pendingValue, uri: s})
@@ -280,7 +308,7 @@ func validatePlaylist(data []byte, kind PlaylistKind, maxBytes int) ([]byte, err
 			}
 			p.independent = true
 
-		case kind == Master && name == "#EXT-X-STREAM-INF":
+		case kind.isMaster() && name == "#EXT-X-STREAM-INF":
 			if err := needValue(); err != nil {
 				return nil, err
 			}
@@ -379,7 +407,7 @@ func validatePlaylist(data []byte, kind PlaylistKind, maxBytes int) ([]byte, err
 		return nil, invalid("#EXT-X-DISCONTINUITY without segment")
 	}
 	switch kind {
-	case Master:
+	case Master, MusicMaster:
 		if len(p.variants) == 0 {
 			return nil, invalid("master playlist without variants")
 		}
@@ -409,7 +437,7 @@ func (p *playlist) render() []byte {
 	if p.independent {
 		b.WriteString("#EXT-X-INDEPENDENT-SEGMENTS\n")
 	}
-	if p.kind == Master {
+	if p.kind.isMaster() {
 		for _, v := range p.variants {
 			b.WriteString("#EXT-X-STREAM-INF:" + v.attrs + "\n" + v.uri + "\n")
 		}

@@ -2,7 +2,8 @@ package main
 
 // チーム（team-service。Docs/AuroraLink.md 4.15）。本物の team-service と同じパス・同じ形で返す（匿名で読めるものだけ）：
 //
-//	GET /api/teams                   公開チームの一覧（新しい順、件数の上限なし。素の配列。member_count 付き）
+//	GET /api/teams?aurora=1          公開チームの一覧（新しい順、件数の上限なし。素の配列。member_count 付き。
+//	                                 aurora=1 なら印（aurora_share）の付いたものだけ）
 //	GET /api/teams/{token}           チームの詳細（本物と同じく非公開チームも返す。is_public:false、member_count なし）
 //	GET /api/teams/{token}/content   投稿の一覧（新しい順。非公開チームは匿名なら 401、管理者のトークンなら 200）
 //	GET /api/teams/mine              ログインが要る（401）
@@ -72,6 +73,7 @@ func (s *site) newTeams() {
 	type teamDef struct {
 		slot, name, desc string
 		public           bool
+		noShare          bool // 公開だが印（aurora_share）が無い
 		members          int
 		age              time.Duration
 		posts            []postDef
@@ -83,6 +85,10 @@ func (s *site) newTeams() {
 				{slot: "p2", author: member, authorName: n + "-member", title: n + " 二つ目の投稿", body: "短い本文", age: 10 * time.Minute},
 			}},
 		{slot: "tpub2", name: n + " 夕焼けの会", desc: "", public: true, members: 1, age: 2 * time.Hour},
+		{slot: "tnoshare", name: n + " 見せないチーム", desc: "公開だが印なし", public: true, noShare: true, members: 4, age: 3 * time.Hour,
+			posts: []postDef{
+				{slot: "n1", author: owner, authorName: n + "-owner", title: n + " 印なしの投稿", body: "相手の鯖には出ない本文", age: 2 * time.Hour},
+			}},
 		{slot: "tpriv", name: n + " 非公開チーム", desc: "メンバーだけ", public: false, members: 2, age: 30 * time.Minute,
 			posts: []postDef{
 				{slot: "q1", author: owner, authorName: n + "-owner", title: n + " 内緒の投稿", body: "外に出てはいけない本文", age: 20 * time.Minute},
@@ -100,6 +106,9 @@ func (s *site) newTeams() {
 				Title: p.title, Body: p.body, CreatedAt: baseTime.Add(-p.age),
 			})
 		}
+		if d.noShare {
+			s.share.set("team", t.Token, false)
+		}
 		sort.SliceStable(t.Posts, func(i, j int) bool { return t.Posts[i].CreatedAt.After(t.Posts[j].CreatedAt) })
 		s.teams = append(s.teams, t)
 		s.teamsByToken[t.Token] = t
@@ -108,11 +117,11 @@ func (s *site) newTeams() {
 }
 
 // json は team-service の Team と同じ形（withCount なら member_count を付ける）。
-func (t *siteTeam) json(site string, withCount bool) map[string]any {
+func (t *siteTeam) json(site string, withCount, share bool) map[string]any {
 	m := map[string]any{
 		"id": t.ID, "token": t.Token, "name": t.Name, "description": t.Description, "is_public": t.IsPublic,
 		"auto_approve": true, "allow_member_invite": true, "created_by": t.CreatedBy, "created_at": t.CreatedAt,
-		"contact_email": teamOwnerEmail(site),
+		"contact_email": teamOwnerEmail(site), "aurora_share": share,
 	}
 	if withCount {
 		m["member_count"] = t.MemberCount
@@ -129,10 +138,12 @@ func (p *sitePost) json(t *siteTeam, site string) map[string]any {
 
 func (s *site) handleTeamList(w http.ResponseWriter, r *http.Request) {
 	// 本物は q を読まず、公開チームを全部（新しい順）返す
+	only := wantsShared(r)
 	out := []any{}
 	for _, t := range s.teams {
-		if t.IsPublic {
-			out = append(out, t.json(s.name, true))
+		share := s.share.shared("team", t.Token)
+		if t.IsPublic && (!only || share) {
+			out = append(out, t.json(s.name, true, share))
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -149,7 +160,7 @@ func (s *site) handleTeamDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 本物と同じく非公開チームも匿名に返す（公開を確かめるのは core）。member_count は公開チームだけ
-	writeJSON(w, http.StatusOK, t.json(s.name, t.IsPublic))
+	writeJSON(w, http.StatusOK, t.json(s.name, t.IsPublic, s.share.shared("team", t.Token)))
 }
 
 func (s *site) handleTeamContent(w http.ResponseWriter, r *http.Request) {

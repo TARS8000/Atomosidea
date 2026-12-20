@@ -2,7 +2,8 @@ package main
 
 // ゲーム・静的サイト（Docs/AuroraLink.md 4.13.11）。本物の Atomosidea と同じパス・同じ形で返す：
 //
-//	GET /api/games?q=                       一覧（game-upload-api と同じ形。匿名なので公開・チームなしだけ、50 件まで）
+//	GET /api/games?q=&aurora=1              一覧（game-upload-api と同じ形。匿名なので公開・チームなしだけ、50 件まで。
+//	                                        aurora=1 なら印（aurora_share）の付いたものだけ）
 //	GET /api/games/{id}                     詳細（匿名：チームのものは 403、公開でないものは 404）
 //	GET /api/static-sites?q=                一覧（static-site-upload-api と同じ形。件数の上限なし）
 //	GET /api/static-sites/{id}              詳細（匿名：公開・チームなし以外は 404）
@@ -55,12 +56,15 @@ type siteApp struct {
 	NativeW, NativeH int
 	Scale            float64
 	OffsetX, OffsetY int
-	// ExpectPublic は匿名に見えるもの（公開・チームなし）、ExpectListed は相手の鯖の一覧に出るもの
-	// （公開で、入口の形が正しい）
+	// ExpectPublic は相手の鯖に見えてよいもの（公開・チームなし・起動時の印あり）、ExpectListed は相手の鯖の一覧に出るもの
+	// （それに加えて入口の形が正しい）
 	ExpectPublic bool
 	ExpectListed bool
 	Files        map[string]*file
 }
+
+// anonymous は匿名に見えるもの（公開・チームなし。印は問わない）。
+func (a *siteApp) anonymous() bool { return a.Status == statusPublic && a.Team == "" }
 
 func appID(name, slot string) string { return videoID(name, "app/"+slot) }
 
@@ -99,6 +103,7 @@ type gameJSON struct {
 	NativeHeight      int       `json:"native_height"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
+	AuroraShare       bool      `json:"aurora_share"`
 }
 
 // staticSiteJSON は static-site-upload-api の StaticSite と同じ形。
@@ -114,22 +119,23 @@ type staticSiteJSON struct {
 	TeamID         *string   `json:"team_id"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
+	AuroraShare    bool      `json:"aurora_share"`
 }
 
-func (a *siteApp) json() any {
+func (a *siteApp) json(share bool) any {
 	if a.Kind == appGame {
 		return gameJSON{
 			ID: a.ID, Title: a.Title, Description: a.Desc, UploaderID: "00000000-0000-4000-8000-000000000001",
 			GameURL: "/games/" + a.ID + "/index.html", ThumbnailURL: a.thumbnailURL(), Status: a.Status,
 			ProcessingDetails: "internal: minio games/" + a.ID, TeamID: strp(a.Team), Scale: a.Scale,
 			OffsetX: a.OffsetX, OffsetY: a.OffsetY, NativeWidth: a.NativeW, NativeHeight: a.NativeH,
-			CreatedAt: a.CreatedAt, UpdatedAt: a.CreatedAt,
+			CreatedAt: a.CreatedAt, UpdatedAt: a.CreatedAt, AuroraShare: share,
 		}
 	}
 	return staticSiteJSON{
 		ID: a.ID, UserID: "00000000-0000-4000-8000-000000000001", Title: a.Title, Description: a.Desc,
 		MinioPath: "static-sites/" + a.ID + "/", EntryPointPath: a.Entry, ThumbnailURL: strp(a.thumbnailURL()),
-		Status: a.Status, TeamID: strp(a.Team), CreatedAt: a.CreatedAt, UpdatedAt: a.CreatedAt,
+		Status: a.Status, TeamID: strp(a.Team), CreatedAt: a.CreatedAt, UpdatedAt: a.CreatedAt, AuroraShare: share,
 	}
 }
 
@@ -215,6 +221,7 @@ func staticFiles(name, id string) map[string]*file {
 type appDef struct {
 	slot, kind, title, desc, status, team, entry string
 	thumb                                        bool
+	noShare                                      bool // 公開だが印（aurora_share）が無い
 	age                                          time.Duration
 }
 
@@ -234,13 +241,19 @@ func (s *site) newApps() {
 		{slot: "steam", kind: appSite, title: n + " チームのサイト", desc: "チームだけ", status: statusPublic, team: teamID, entry: "index.html", age: 5 * time.Hour},
 		// 公開だが入口が外に出せない形（core の export が一覧から落とす）
 		{slot: "sbadentry", kind: appSite, title: n + " 入口が php のサイト", desc: "", status: statusPublic, entry: "start.php", age: 6 * time.Hour},
+		// 公開だが印が無い（相手の鯖には出ない）
+		{slot: "gnoshare", kind: appGame, title: n + " 見せないゲーム", desc: "印なし", status: statusPublic, thumb: true, age: 7 * time.Hour, noShare: true},
+		{slot: "snoshare", kind: appSite, title: n + " 見せないサイト", desc: "印なし", status: statusPublic, entry: "index.html", thumb: true, age: 8 * time.Hour, noShare: true},
 	}
 	for _, d := range defs {
 		a := &siteApp{
 			Slot: d.slot, Kind: d.kind, ID: appID(n, d.slot), Title: d.title, Desc: d.desc, Status: d.status,
 			Team: d.team, Thumb: d.thumb, Entry: d.entry, CreatedAt: baseTime.Add(-d.age),
 		}
-		a.ExpectPublic = a.Status == statusPublic && a.Team == ""
+		a.ExpectPublic = a.anonymous() && !d.noShare
+		if d.noShare {
+			s.share.set(a.Kind, a.ID, false)
+		}
 		a.ExpectListed = a.ExpectPublic && d.entry != "start.php"
 		if a.Kind == appGame {
 			a.Entry = "index.html"
@@ -261,16 +274,21 @@ func (s *site) newApps() {
 func (s *site) handleAppList(kind string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		lq := strings.ToLower(r.URL.Query().Get("q"))
+		only := wantsShared(r)
 		out := []any{}
 		for _, a := range s.apps {
 			// 本物の一覧（匿名）は公開・チームなしだけ。ゲームは 50 件まで、サイトは上限なし
-			if a.Kind != kind || !a.ExpectPublic {
+			if a.Kind != kind || !a.anonymous() {
+				continue
+			}
+			share := s.share.shared(a.Kind, a.ID)
+			if only && !share {
 				continue
 			}
 			if lq != "" && !strings.Contains(strings.ToLower(a.Title), lq) {
 				continue
 			}
-			out = append(out, a.json())
+			out = append(out, a.json(share))
 			if kind == appGame && len(out) == 50 {
 				break
 			}
@@ -292,12 +310,12 @@ func (s *site) handleAppDetail(kind string) http.HandlerFunc {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 				return
 			}
-			if !a.ExpectPublic {
+			if !a.anonymous() {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 				return
 			}
 		}
-		writeJSON(w, http.StatusOK, a.json())
+		writeJSON(w, http.StatusOK, a.json(s.share.shared(a.Kind, a.ID)))
 	}
 }
 

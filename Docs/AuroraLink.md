@@ -598,7 +598,7 @@ TS とサムネイルは先頭を確かめてから流し、上限を超えた�
 | `GET /export/v1/videos/{id}/hls/{path...}` | 公開を確かめ、`siteclient.OpenHLS`。再生リストは `hls.ValidatePlaylist`、TS は先頭を確かめる（だめなら 404） |
 | `GET /export/v1/{games,sites}...` | この鯖の公開ゲーム・静的サイトの一覧・詳細・サムネイル・ファイル（4.13.6） |
 
-サムネイルと HLS の公開の確認は覚える（公開 60 秒・非公開 10 秒、1024 件まで）。丸ごと読む処理（一覧・覚えていない詳細・
+サムネイルと HLS の公開の確認は覚える（公開・非公開とも 5 秒、1024 件まで。4.17.2）。丸ごと読む処理（一覧・覚えていない詳細・
 再生リスト）は core 全体で同時 8 本まで（利用者向けとは別の枠。3 秒待って空かなければ 503 `busy` ＋ `Retry-After: 5`）。
 返すステータス：200、400（`X-Aurora-Peer` の形が違う・`?q=` が長い）、401（鍵が違う）、404（無い・公開でない・外に出せない中身・
 上限（サムネイル 5 MiB など）より大きい中身）、
@@ -645,7 +645,10 @@ location ^~ /api/aurora/ {
         proxy_set_header X-Original-URI $request_uri; proxy_set_header Authorization ""; proxy_set_header Cookie "";
     }
 
-    location ~ '^/api/aurora/peers/[a-z2-7]{32}/videos/[a-z0-9]{10}/(hls/|thumbnail$)' {
+    # 再生リスト（動画・曲のマスターと画質・音質ごと）は覚えない（同じ守りで、キャッシュだけ無い。この location を先に置く）
+    location ~ '^/api/aurora/peers/[a-z2-7]{32}/(videos|music)/[a-z0-9]{10}/hls/([0-9]{2,4}[pk]/)?playlist\.m3u8$' { ... }
+
+    location ~ '^/api/aurora/peers/[a-z2-7]{32}/(videos/[a-z0-9]{10}/(hls/|thumbnail$)|music/[a-z0-9]{10}/(hls/|cover$)|(games|sites)/[a-z0-9]{10}/thumbnail$)' {
         limit_except GET HEAD { deny all; }
         if ($request_uri != $uri) { return 404; }   # キャッシュのキーと core に渡る URI を必ず同じにする
         auth_request /api/aurora/media-auth;          # キャッシュを見る前に、相手を今も見てよいかを core に聞く
@@ -653,7 +656,7 @@ location ^~ /api/aurora/ {
         set $aurora_core http://aurora-core:8080; proxy_pass $aurora_core; ...（同じ proxy_set_header）
         proxy_set_header Authorization ""; proxy_set_header Cookie "";
         proxy_read_timeout 60s;
-        proxy_cache minio_cache; proxy_cache_key "a|$uri"; proxy_cache_valid 200 2m; proxy_cache_valid 404 10s;
+        proxy_cache minio_cache; proxy_cache_key "a|$uri"; proxy_cache_valid 200 5s; proxy_cache_valid 404 10s;   # 4.17.2
         proxy_cache_valid 502 504 10s;   # 相手の不調も少しだけ覚える（503 busy は覚えない）
         proxy_cache_lock on; proxy_cache_use_stale updating;   # 不調（502・503・504・つながらない）のときに古いものを出さない
         proxy_ignore_headers Cache-Control Expires X-Accel-Redirect ...;   # core の private, max-age=300 を無視して覚える
@@ -671,7 +674,8 @@ location ^~ /api/aurora/ {
   core に届かないので 500）。
 - 隔離・孤立化・Aurora-Link の停止・相手の無効化・「見る」を切ったら、キャッシュに残っている配信も（core が状態を覚える 3 秒の
   あとは）出さない（auth_request が 403）。core・edge・相手の不調のときに古いものを出し続けることもしない（`use_stale` は
-  `updating` だけ）。相手の持ち主が動画を非公開にした・消したときは、この鯖のキャッシュに 2 分まで残る。
+  `updating` だけ）。相手の持ち主が動画の印を外した・非公開にした・消したときは、再生リストは覚えないので相手の core の 5 秒のうちに、
+  TS・サムネイル・ジャケットはこの鯖のキャッシュの 5 秒を足して 10 秒のうちに 404 になる（4.17.2）。
 - 利用者のトークン・Cookie は core に渡さない（`/api/aurora/admin/` の Authorization だけ）。core の `Set-Cookie` も返さない。
 - サイト全体の CSP に `frame-ancestors 'none'`、`X-Frame-Options: DENY`（この鯖の画面はどこの枠にも入らない。利用者が上げたゲーム・
   静的サイト（`<id>.<host>`）・ほかの鯖のアプリが、自分の枠をこの鯖の画面に移したり、`/admin/aurora` を透明な iframe に入れたりして
@@ -829,6 +833,7 @@ location ^~ /api/aurora/ {
     渡さないこと・`/api/aurora/admin/` の IP ごとの上限・`frame-ancestors` は、本物の nginx の設定と偽の core で手で確かめた
     （アプリのホストの nginx だけは場面 16 で本物を動かす。4.13.11）。
   - ゲーム・静的サイト（場面 14・15・16）は 4.13.11。自動公開モード（場面 17）は 4.14.11。チーム（場面 18）は 4.15.7。
+    ほかの鯖に見せる印と音楽（場面 19）は 4.16.6・4.17.2。
 
 ### 4.13 ゲーム・静的サイト（アプリ）
 
@@ -1063,7 +1068,7 @@ core は今までどおり、この鯖の nginx の**匿名の**公開 API だ�
 | `GET /export/v1/sites?q=` | `/api/static-sites?q=`（匿名）。この一覧は件数の上限が無いので、配列を 1 件ずつ読み（8 MiB まで）、通った項目が 100 件そろったら読むのをやめる |
 | `GET /export/v1/games/{id}`・`/export/v1/sites/{id}` | `/api/games/{id}`・`/api/static-sites/{id}`（匿名）。200 で、ID が同じ・公開・チームなしのときだけ。ほかは 404 |
 | `GET /export/v1/{games,sites}/{id}/thumbnail` | 公開を確かめ、`thumbnail_url` が `^/games/thumbnails/[A-Za-z0-9._-]{1,128}$`（サイトは `^/static-sites/thumbnails/[A-Za-z0-9._-]{1,128}$`。名前が `.`・`..` でない）なら、動画のサムネイルと同じ確かめで流す |
-| `GET /export/v1/{games,sites}/{id}/files/{path}` | 公開を確かめ（`publicCache` を動画と分け合う。キーは `g:<id>`・`s:<id>`。公開 60 秒・非公開 10 秒）、`siteclient.OpenAppFile` |
+| `GET /export/v1/{games,sites}/{id}/files/{path}` | 公開を確かめ（`publicCache` を動画と分け合う。キーは `g:<id>`・`s:<id>`。公開・非公開とも 5 秒。4.17.2）、`siteclient.OpenAppFile` |
 
 詰め直し：
 - ゲーム：`id`・`title`・`description`・`created_at`・`thumbnail_url`（`has_thumbnail`）・`native_width`・`native_height`（`width`・`height`）・
@@ -1968,19 +1973,166 @@ WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた�
   - 18c〜e：A の一覧・`?q=`・詳細・投稿に B の公開チームだけが出て、漏らさない項目が無い。非公開チームはトークンを知っていても 404。
   - 18f・g：B が A への見せるを切る・全体を切る、A が全体の見るを切ると、一覧から消え、詳細は 404/403、B に依頼が届かない。18h で全部 OFF に戻す。
 
+### 4.16 音楽（music-api）
+
+動画・アプリ・チームに加えて、相手の鯖の曲（music-api）を、この鯖の利用者が一覧・再生できるようにする。作りは動画にならう。
+
+#### 4.16.1 見せる範囲と、見せる・見る条件・古い版の相手
+
+- 出すのは「その鯖にログインしていない人に見えて（`status = 'public'` ∧ `team_id` なし）、投稿者か管理者が印（`aurora_share`）を付けた曲」
+  だけ（4.17）。項目は ID・題・アーティスト・説明・投稿日・長さ（秒）・ジャケットの有無。`uploader_id`・`team_id`・`processing_details`・
+  `playlist_path`・`cover_path`（ファイル名）・`cover_scanning` は出さない。
+- 音楽は**動画のスイッチに従う**（新しい設定・状態の項目は無い）：見せるのは動画と同じ条件（全体が有効 ∧ 孤立していない ∧ 相手が有効・未隔離 ∧
+  `share_enabled` ∧ その相手の `allow_share`）、見るのは動画の「見る」（`allow_view`）∧ `remote_music`。
+- `remote_music`：相手が最後の心拍・hello で `music: true` を送ってきたか（edge のメモリだけ。扱いは `remote_apps`・`remote_teams` と同じ：
+  起動時・隔離・無効・削除・`music` の無い心拍・孤立の知らせで false、公開モードを OFF にしたら自動の相手のものを忘れる）。
+  `music: true` は「音楽の口（`music...`）を持ち、いま相手に音楽を見せている」という印で、見せる条件（上）と同じ値。
+- **古い版の相手との互換**：音楽を知らない古い版の edge は `music/...` を `unknown_path`（隔離の点数）にするので、**こちらから相手に音楽の依頼を
+  送るのは `remote_music` が true の相手だけ**。古い版は hello・心拍に `music` を付けないので false のまま：取り込む側の edge は
+  `GET /internal/v1/fetch/{node}/music...` に 403 `{"error":"music not shared"}` を返し（相手に送らない）、core は集めた一覧
+  （`/api/aurora/music`）にその相手を入れず（`errors` にも出さない）、相手ごとの API は 403 `forbidden`。古い版の側は新しい版の
+  hello・心拍の `music` を読み飛ばすだけ。`ProtocolVersion` は 1 のまま。
+- `PeerStatus` に `remote_music` を足す（core の `/api/aurora/peers` の `music` に使う）。
+
+#### 4.16.2 パスと JSON（`protocol/music.go`）
+
+相手向けの API の `rest` に足す形（`ParsePeerPath`。128 バイトの上限の中）：
+
+| rest | Kind（`String()`） | 応答・上限 |
+|---|---|---|
+| `music` | `KindMusicList`（`music_list`） | `MusicList`（100 件）、JSON 1 MiB |
+| `music/{id}` | `KindMusicDetail`（`music_detail`） | `Music`、JSON 1 MiB |
+| `music/{id}/cover` | `KindMusicCover`（`music_cover`） | 画像（JPEG・PNG・WebP・GIF。サムネイルと同じ検査）、5 MiB |
+| `music/{id}/hls/playlist.m3u8` | `KindMusicPlaylist`（`music_playlist`） | マスター（`hls.MusicMaster`：URI は `^[0-9]{2,4}k/playlist\.m3u8$` だけ）、256 KiB |
+| `music/{id}/hls/{n}k/playlist.m3u8` | `KindMusicPlaylist` | メディア（`hls.Media`。動画と同じ `segment<3〜6 桁>.ts`）、256 KiB |
+| `music/{id}/hls/{n}k/segment{NNN}.ts` | `KindMusicSegment`（`music_segment`） | MPEG-TS（動画と同じ検査）、64 MiB |
+
+- `{id}` は `^[a-z0-9]{10}$`（music-api の ID は 16 進 10 文字。nginx の形に合わせる）。HLS のパスは `MusicHLSPathRe`
+  `^(playlist\.m3u8|[0-9]{2,4}k/(playlist\.m3u8|segment[0-9]{3,6}\.ts))$`（music-api の `transcode.go`：音質ごとのディレクトリ
+  `profileDir` = `"<kbps>k"`（64k・128k・256k）、`segment%03d.ts`、マスターは `#EXT-X-STREAM-INF:BANDWIDTH=..,CODECS="mp4a.40.2"`）。
+  動画の画質の名前（`360p`）は通らない（逆も同じ）。`Route.MusicID`・`Route.HLSPath`、`Kind.IsMusic()`。
+- 大きさ・時間の上限・帯域（`AURORA_PEER_MAX_BYTES_PER_SEC`）・相手ごとの同時の数（ジャケット・TS は動画の TS・サムネイルと同じ `mediaPool`・`outMedia`）は
+  動画と同じ。マスタープレイリストは `Cache-Control: no-cache`、ほかは `private, max-age=300`。
+
+```json
+{"music":[{"id":"0a1b2c3d4e","title":"...","artist":"...","description":"...","created_at":"2026-12-16T00:00:00Z","duration_seconds":215.4,"has_cover":true}]}
+```
+
+- `Music.Clean`：ID の形（違えば誤り）、題 200 文字（空は「(無題)」）・アーティスト 200 文字・説明 5000 文字（改行あり）を `SanitizeText`、
+  `duration_seconds` は 0〜7 日でなければ（NaN・負・無限も）0、`created_at` は動画と同じ（24 時間より先は一覧から落とし、詳細では今に直す）。
+- 一覧は 100 件まで・重複なし・どれかが誤りなら全体が誤り。`DecodeMusicList`（要素を 1 つずつ読む）・`MarshalMusicList`（1 MiB に収まらなければ後ろを落とす）。
+- `Hello`・`Signal` に `music`（bool、`omitempty`）を足す。心拍の本文は受け手ごと（`apps`・`teams`・`music` の 8 通りを先に作る）。
+
+#### 4.16.3 相手向けの API（edge が答える側）と取り次ぎ（取り込む側）
+
+- 答える側：上の表のパス。見せる条件（4.16.1）を満たさなければ 403 `not shared`（点数なし・core に届かない）。満たせば core の
+  `/export/v1/music...` に取り次ぎ、core の応答を取り込む側と同じ決まりで確かめる（だめなら 404。点数にしない）。
+- 取り込む側（core からの `GET /internal/v1/fetch/{node}/music...`）：形が違えば 400 と `core_violation`。`allow_view`・`remote_music` のどれかが
+  false なら 403（相手に送らない）。相手の応答は `DecodeMusicList`・`Music.Clean`（詳細は ID が依頼と同じ）・`hls.ValidatePlaylist`
+  （`hls.MusicKindForPath`）・TS と画像の検査を通し、だめなら `invalid_response`・`oversize_response`。
+
+#### 4.16.4 core の export（この鯖の曲を読む）
+
+| メソッドとパス | 中身 |
+|---|---|
+| `GET /export/v1/music?q=` | `siteclient.ListMusic`：`GET /api/music?aurora=1&q=`（匿名。新しい順 50 件）を 1 件ずつ読み（2 MiB まで）、`status`・`team_id`・`aurora_share` をもう一度確かめる |
+| `GET /export/v1/music/{id}` | `siteclient.PublicMusic`：`GET /api/music/{id}`（匿名。毎回確かめる。`aurora_share` が true でなければ 404） |
+| `GET /export/v1/music/{id}/cover` | 先に確かめ（`publicCache`。キー `m:<id>`）、`cover_path` が `/api/music/<同じ id>/cover/<[A-Za-z0-9._-]{1,128}>` なら中身（画像の検査はサムネイルと同じ） |
+| `GET /export/v1/music/{id}/hls/{path}` | 先に確かめ、`GET /api/music/{id}/stream/{path}`（nginx → MinIO。ID を知っていれば読めてしまうので必ず先に確かめる）。再生リストは `hls.ValidatePlaylist`、TS は先頭を確かめる |
+
+#### 4.16.5 core の利用者向け API（`/api/aurora/`、:8080）
+
+包み・誤りの形・ノードの項目は動画と同じ（曲の項目は `Music` ＋ `node_id`・`node_name`）。
+
+| メソッドとパス | 応答 |
+|---|---|
+| `GET /api/aurora/music?q=` | `{"music":[{...Music,"node_id","node_name"}],"errors":[{"node_id","error"}]}`。動画の集め方と同じ（`aggSlots`・`listFlights`・`listBudget` を分け合い、?q= なしは 5 秒覚える。200 件。相手の 403 は黙って飛ばす）。全体が無効・孤立中なら `{"music":[],"errors":[]}` |
+| `GET /api/aurora/peers/{node}/music?q=` | `{"music":[...同じ項目]}` |
+| `GET /api/aurora/peers/{node}/music/{id}` | `Music` ＋ `node_id`・`node_name` |
+| `GET /api/aurora/peers/{node}/music/{id}/cover` | 画像（動画のサムネイルと同じ検査・ヘッダー） |
+| `GET /api/aurora/peers/{node}/music/{id}/hls/{path}` | 再生リスト・TS（動画の HLS と同じ検査・ヘッダー） |
+
+- 相手ごとの API は、見る条件（4.16.1）を満たさなければ 403 `forbidden`（edge に送らない）、知らない相手は 404。
+- `GET /api/aurora/peers` の各項目に `"music":bool`（見る条件）。
+- ジャケット・HLS は動画と同じく nginx の `auth_request /api/aurora/media-auth` で守る（`mediaURIRe` に `music/{id}/(hls/|cover$)` を足し、
+  条件は 4.16.1 の「見る」）。nginx は動画と同じ location に曲を足し、再生リストはどれも覚えない（4.17.2）。
+- メモリの見積もり：`musicListReserve`（約 2.2 MiB）を `listFlightReserve` の最大に入れ、集めた一覧の 1 件は `aggMusicItemMaxJSON`（40 KiB）。
+
+#### 4.16.6 試験
+
+- 単体：`protocol/music_test.go`（パス・Clean・読み書き・hello と心拍の `music`）、`hls/music_test.go`（音楽のマスター・メディア）、
+  `siteclient/share_test.go`（`ListMusic`・`PublicMusic`・ジャケットと HLS のパス）、`edge/music_test.go`（見せる条件・`remote_music`・
+  古い版の相手に送らない・中身の検査）、`core/share_test.go`（export の形・利用者 API・media-auth・古い版の相手・メモリの見積もり）。
+- 通し（場面 19。`--only 1,19` でも動く）：偽の Atomosidea（B）は曲を 5 つ持つ（印ありの公開 2 つ・印なしの公開・非公開・チーム。
+  HLS は music-api と同じ 64k・128k の形）。
+  - 19g：A の相手ごと・すべての鯖の一覧は印ありの 2 曲だけ（新しい順、`?q=` はアーティストにも当たる）。`/api/aurora/peers` の B は
+    `music: true`。中の項目（`uploader_id`・`cover_path`・`aurora_share` など）は出ない。
+  - 19h：詳細の項目、ジャケット（JPEG・同じバイト。ジャケットの無い曲は 404）、HLS（マスター → `64k/playlist.m3u8` → セグメントが同じバイト）。
+  - 19i：印なし・非公開・チームの曲は ID を知っていても詳細・ジャケット・HLS が 404。形の違う ID・音質のパスは 404/400。
+    B の偽の Atomosidea に届く `/api/music` には Cookie・Authorization が無い。
+  - 19j：印を外すと 10 秒ほど（測って 12.5 秒まで）で一覧・詳細・HLS から消え、付け直すと戻る。
+  - 19k：B が A への `allow_share` を切ると `remote_music` が false、相手ごとは 403/404、すべての鯖の一覧から消える（errors は空）。
+
+### 4.17 ほかの鯖に見せる印（`aurora_share`）
+
+#### 4.17.1 絞り込み
+
+公開（ログインしていない人に見える）であることに加えて、投稿者か管理者が作品ごとに付ける印（`aurora_share`。DB は既定 false。
+付け外しはサイトの `PUT /api/my/aurora-share`、チームは `PATCH /api/teams/{token}`）が true のものだけをほかの鯖に出す。
+動画・ゲーム・静的サイト・曲・チームのすべて。チームは今までの全体・相手ごとのスイッチ（`teams_share_enabled`・`allow_teams_share`）に加えて、
+この印も見る（印の無いチームは siteclient の段で落ちる）。
+
+| 読むもの | siteclient |
+|---|---|
+| 一覧 | `GET /api/videos?aurora=1&q=`・`/api/games?aurora=1&q=`・`/api/static-sites?aurora=1&q=`・`/api/music?aurora=1&q=`・`/api/teams?aurora=1`（サイトが印のあるものだけを返す）。そのうえで各項目の `aurora_share` が true であることを確かめる（項目が無い・false・古い版の API は落とす） |
+| 詳細 | `GET /api/videos/{id}` など（サイトは印が無くても公開なら 200 と `aurora_share:false` を返す）。`aurora_share` が true でなければ `ErrNotFound`（`IsPublic()`・`SiteTeam.Shared()` に組み込む） |
+| 中身 | HLS・サムネイル・ジャケット・アプリのファイル・チームの投稿は、今までどおり先に詳細で確かめる（`publicCache`）ので、印が無ければ 404 |
+
+#### 4.17.2 外したらすぐ見えなくなる（キャッシュの長さ）
+
+印を外して（または非公開にして）から、相手の鯖で一覧・詳細・HLS が 404 になるまで **10 秒以内** になるよう、覚える長さを決める：
+
+| どこ | 覚えるもの | 長さ |
+|---|---|---|
+| 見せる側の core（export） | 一覧・詳細 | 覚えない（毎回サイトに聞く） |
+| 見せる側の core（`publicCache`） | HLS・サムネイル・ジャケット・アプリのファイル・チームの投稿の前の確認 | 公開・非公開とも 5 秒（前は 60 秒・10 秒） |
+| 見る側の core（`listFlights`） | 集めた一覧（?q= なし） | 5 秒（前から） |
+| 見る側の edge | なし | — |
+| 見る側の nginx | 再生リスト（動画・曲のマスターと画質・音質ごと） | 覚えない（前は画質ごとを 2 分） |
+| 見る側の nginx | TS・サムネイル・ジャケット | 200 を 5 秒（前は 2 分）、404 を 10 秒 |
+| 見る側の nginx | アプリのファイル | 10 分（変えない。4.13.9） |
+| ブラウザー | HLS・画像 | `private, max-age=300`（変えない。消せない） |
+
+- 一覧：外したあとの次の一覧から消える（見る側の core の 5 秒まで）。詳細：すぐ 404。HLS：再生リストは見せる側の 5 秒まで、
+  TS・サムネイル・ジャケットは見る側の nginx の 5 秒を足して 10 秒まで。
+- 負荷との兼ね合い：`publicCache` を 5 秒にしたので、相手が再生しているあいだ、1 つの作品につき 5 秒に 1 回この鯖の詳細の API
+  （nginx → video-worker など。軽い 1 行の SELECT）に問い合わせる（前は 60 秒に 1 回）。見る側の nginx は同じ TS を 5 秒しか覚えない
+  ので、同じ動画を何人もが少しずつずらして見ると、そのぶん相手の鯖へトンネル越しに取りに行く（同時に開いたものは
+  `proxy_cache_lock` で 1 本にまとめる）。再生リストは小さく、1 回の再生で数回しか読まないので、覚えなくても負荷はほとんど変わらない。
+  帯域・同時の数の上限（`AURORA_PEER_MAX_BYTES_PER_SEC`・`mediaPool`）はそのまま効く。
+- 試験：単体は `core/share_test.go`（`TestExportOnlyAuroraShared`：印なしは一覧に無く詳細・HLS・サムネイル・ジャケット・投稿が 404、
+  外すと一覧・詳細はすぐ、中身は `publicOKTTL` のうちに 404、付け直すと戻る）と `siteclient/share_test.go`。
+  通しは場面 19：偽の Atomosidea の試験だけの入口 `GET /_test/aurora-share?kind=video|game|site|team|music&slot=…&on=0|1`
+  （ループバックだけ。`docker compose exec site-b /fakesite fetch …` で呼ぶ）で印を付け外しし、
+  - 19a・19c・19e：印なしの公開動画・ゲーム・サイト・チームは A の一覧に無く、詳細・HLS・サムネイル・ファイル・投稿が 404
+    （印なしのチームの投稿は B の team-service に読みに行かない）。
+  - 19b・19d・19f：印を外すと 10 秒ほど（測って 12.5 秒まで）で A の一覧・詳細・HLS・ファイル・投稿から消え、付け直すと戻る。
+  - 19l：最後に印とアプリ・チームのスイッチを始めの値に戻す。
+
 ## 5. 既知の制限
 
-- **チーム：非公開にしたチームがしばらく見える**：export の公開の確認（`t:<トークン>`）は 60 秒、core の集めた一覧は 5 秒覚える。
-  非公開にしたあとしばらくは、相手の鯖の利用者がその詳細・投稿を読めることがある。
+- **チーム：非公開にした・印を外したチームが数秒見える**：export の公開の確認（`t:<トークン>`）は 5 秒、見る側の core の集めた一覧は 5 秒覚える
+  （4.17.2）。外してから 10 秒ほどは、相手の鯖の利用者がその投稿を読めることがある（一覧と詳細は 5 秒）。
 - **チーム：本文に書かれた個人情報は消さない**：team-service が持たない個人情報（メールなど）は出さないが、利用者が公開チームの
   説明・投稿の本文に書いたメールアドレスなどは、この鯖でログインしていない人に見えるのと同じく相手にも見える。
 - **チーム：投稿は新しい 50 件まで・チームの動画は出さない**：それより古い投稿、チームに属する動画（`team_id` のある動画）は相手から見えない。
 - **nginx の IP ごとの上限を core が全部で分け合う**：core の匿名の依頼（相手の鯖のための一覧・詳細・HLS）は、この鯖の nginx から見て
   全部 core の 1 つの IP から来る。`req_ip`（200 回/秒）・`req_static`（100 回/秒）・`req_api`（Authorization がないので IP ごとの 30 回/秒）・
   `conn_ip` に当たると、export は 503 `busy` を返す（相手の edge は点数にしない）。相手の利用者には「混み合っています」と出る。
-- **非公開にした動画がしばらく見える**：export の公開の確認は 60 秒覚える。見る側の nginx は配信（HLS・サムネイル）の 200 を 2 分覚え、
-  ブラウザーにも `private, max-age=300` を返す。非公開にしてもしばらくは相手の鯖で再生できることがある（隔離・孤立化・停止・
-  「見る」を切ったときは nginx の auth_request で 3 秒ほどで止まるが、ブラウザーがすでに持っているものは消せない）。
+- **非公開にした・印を外した動画・曲が数秒見える**：export の公開の確認は 5 秒覚える。見る側の nginx は配信（TS・サムネイル・ジャケット）の
+  200 を 5 秒覚え（再生リストは覚えない）、ブラウザーにも `private, max-age=300` を返す。外してから 10 秒ほどは、相手の鯖で新しく
+  再生を始められることがあり、すでに再生リストを読んだブラウザーは自分で覚えた分を再生し続けられる（隔離・孤立化・停止・
+  「見る」を切ったときは nginx の auth_request で 3 秒ほどで止まるが、ブラウザーがすでに持っているものは消せない。4.17.2）。
 - **配信のたびに core に問い合わせる**：nginx は配信（キャッシュにあるものも）のたびに auth_request で core に聞く。core は edge の状態を
   3 秒覚えるので edge への問い合わせは増えないが、core が落ちているとキャッシュにあるものも 500 になる。
 - **管理者の確認の上限は接続元ごと（と core 全体）**：1 つの接続元のごみのトークンでは、ほかの接続元の管理者は締め出されない。
@@ -2130,7 +2282,8 @@ WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた�
   書けない）。そういう名前のファイルを使う静的サイトは、相手の鯖では一部が欠ける。表に無い拡張子（`glb`・`csv` など）も同じ。
 - **大きさ**：1 ファイル 128 MiB、1 アプリ 2000 ファイル・1 GiB（取り込む側が 24 時間、200 を返したものを数える）まで。数はメモリだけで、
   edge の再起動で数え直す。この鯖（見せる側）の 1 ファイルが 128 MiB を超えるアプリは、相手の鯖では欠ける。
-- **非公開にしたアプリがしばらく見える**：export の公開の確認は 60 秒、取り込む側の nginx は 10 分、ブラウザーは 5 分覚える。
+- **非公開にした・印を外したアプリのファイルがしばらく見える**：export の公開の確認は 5 秒（一覧・詳細は 10 秒のうちに消える）だが、
+  取り込む側の nginx はアプリのファイルを 10 分、ブラウザーは 5 分覚える（ゲームは大きいので短くしない。4.17.2）。
   隔離・停止・「アプリを見る」を切った・相手が見せるのをやめた（心拍の 30 秒ほど後）ときは `auth_request` で数秒で止まる。
 - **gzip はそのまま流す**：`.gz` の中身は確かめず、展開もしない（展開はブラウザー。gzip 爆弾でも、この鯖のメモリ・ディスクには
   影響しない）。この鯖が br のまま保存している古いゲームのファイル（`Content-Encoding: br`）は共有しない。

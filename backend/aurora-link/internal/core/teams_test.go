@@ -302,7 +302,7 @@ func siteTeam(token string, public bool, name string) string {
 	b, _ := json.Marshal(map[string]any{
 		"id": "11111111-2222-4333-8444-555555555555", "token": token, "name": name, "description": "説明",
 		"is_public": public, "auto_approve": true, "allow_member_invite": true, "created_by": "creator-uuid",
-		"created_at": "2026-12-01T10:00:00+09:00", "member_count": 4,
+		"created_at": "2026-12-01T10:00:00+09:00", "member_count": 4, "aurora_share": true,
 	})
 	return string(b)
 }
@@ -347,7 +347,7 @@ func TestExportTeams(t *testing.T) {
 		t.Fatalf("q: %s", w.Body)
 	}
 	for _, c := range h.site.list() {
-		if c.Path == "/api/teams" && c.Query != "" {
+		if c.Path == "/api/teams" && c.Query != "aurora=1" {
 			t.Fatalf("q sent to site: %q", c.Query)
 		}
 	}
