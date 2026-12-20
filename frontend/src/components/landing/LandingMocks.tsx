@@ -50,6 +50,8 @@ export const MockFrame = ({ label, url, children, dark = false }: { label: strin
       borderRadius: 3,
       overflow: 'hidden',
       bgcolor: dark ? BRAND.ink : '#fff',
+      // 濃い背景（ヒーロー）の中に置いても、白い窓の文字が白にならないよう色を決める
+      color: dark ? '#fff' : BRAND.ink,
       boxShadow: '0 24px 60px -24px rgba(14, 19, 48, 0.45), 0 2px 6px rgba(14, 19, 48, 0.08)',
       border: '1px solid',
       borderColor: dark ? 'rgba(255,255,255,0.1)' : 'rgba(14,19,48,0.08)',
