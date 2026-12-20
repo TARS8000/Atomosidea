@@ -362,7 +362,7 @@ const MyPage = () => {
           <Tab label="ゲーム" />
           <Tab label="静的サイト" />
           <Tab label="音楽" />
-          {auroraInstalled && <Tab label="ほかの鯖に見せる" value={AURORA_SHARE_TAB} />}
+          {auroraInstalled && <Tab label="ほかの鯖" title="ほかの鯖（Aurora-Link）に見せる作品" value={AURORA_SHARE_TAB} />}
         </Tabs>
       </Box>
       <Box sx={{ pt: 3 }}>
