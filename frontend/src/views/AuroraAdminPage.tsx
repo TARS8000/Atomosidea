@@ -564,9 +564,9 @@ const SettingsSection = ({
         // チームの 2 つも、変えたときだけ送る（古い edge は知らない項目を断る）
         ...(form.teams_view_enabled !== settings.teams_view_enabled ? { teams_view_enabled: form.teams_view_enabled } : {}),
         ...(form.teams_share_enabled !== settings.teams_share_enabled ? { teams_share_enabled: form.teams_share_enabled } : {}),
-        // 音楽・静的サイトも、変えたときだけ送る（古い edge は知らない項目を断る）
-        ...(genreSplit && form.music_share_enabled !== settings.music_share_enabled ? { music_share_enabled: form.music_share_enabled } : {}),
-        ...(genreSplit && form.sites_share_enabled !== settings.sites_share_enabled ? { sites_share_enabled: form.sites_share_enabled } : {}),
+        // 音楽・静的サイトは保存のたびに 2 つとも送る（edge は送られるまで動画・ゲームの値に従うので、ここで別々に決める。
+        // 古い edge は知らない項目を断るので送らない）
+        ...(genreSplit ? { music_share_enabled: form.music_share_enabled, sites_share_enabled: form.sites_share_enabled } : {}),
         // 自動公開モードも、変えたときだけ送る（古い edge は知らない項目を 400 で断る）
         ...(publicSupported && form.public_mode !== settings.public_mode ? { public_mode: form.public_mode } : {}),
         node_name: name,

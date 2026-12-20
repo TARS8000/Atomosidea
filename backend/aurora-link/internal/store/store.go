@@ -67,8 +67,9 @@ type Settings struct {
 	// PublicMode は自動公開モード（4.14）。既定は OFF。omitempty なので OFF のあいだは前の版と同じ中身
 	PublicMode bool `json:"public_mode,omitempty"`
 	// 公開するコンテンツのジャンル（4.17）。ShareEnabled は動画、AppsShareEnabled はゲーム、TeamsShareEnabled はチーム。
-	// 音楽と静的サイトは、前の版ではそれぞれ動画・ゲームと 1 つの切り替えだった。nil（前の版の state.json）のあいだは
-	// その値を引き継ぐ（MusicShared・SitesShared）。設定を保存すると値を書く（SplitGenres）。
+	// 音楽と静的サイトは、前の版ではそれぞれ動画・ゲームと 1 つの切り替えだった。nil（前の版の state.json・まだ別に決めていない）の
+	// あいだは動画・ゲームの値に従う（MusicShared・SitesShared。前の版の画面・API で動画・ゲームを変えると一緒に変わる）。
+	// 設定の API で値を送ったら、それからは別々（画面は保存のたびに 2 つとも送る）。
 	MusicShareEnabled *bool `json:"music_share_enabled,omitempty"` // この鯖の音楽を相手に見せる（全体）
 	SitesShareEnabled *bool `json:"sites_share_enabled,omitempty"` // この鯖の静的サイトを相手に見せる（全体）
 }
@@ -87,20 +88,6 @@ func (s Settings) SitesShared() bool {
 		return *s.SitesShareEnabled
 	}
 	return s.AppsShareEnabled
-}
-
-// SplitGenres は、音楽・静的サイトを決めていなければ今の値（動画・ゲームと同じ）を書く。動画・ゲームを変える前に呼ぶ
-// （前の版から引き継いだ値が、あとで動画・ゲームを変えたときに一緒に変わらないように）。ポインターは作り直す
-// （Snapshot の写しと分け合わない）。
-func (s *Settings) SplitGenres() {
-	if s.MusicShareEnabled == nil {
-		v := s.ShareEnabled
-		s.MusicShareEnabled = &v
-	}
-	if s.SitesShareEnabled == nil {
-		v := s.AppsShareEnabled
-		s.SitesShareEnabled = &v
-	}
 }
 
 // Peer は登録した相手。

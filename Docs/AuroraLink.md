@@ -2091,9 +2091,9 @@ WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた�
 | チーム | `teams_share_enabled` | `allow_teams_share` |
 
 - 前の版では、音楽は動画と、静的サイトはゲームと 1 つの切り替えだった。前の版の `state.json`（`music_share_enabled`・`sites_share_enabled`
-  が無い）は今の値を引き継ぐ（動画が ON なら音楽も ON）。設定を保存したとき（`Settings.SplitGenres`）に値を書くので、そのあと動画・ゲームを
-  変えても音楽・静的サイトは一緒に変わらない。状態にはいつも 5 つとも載る（画面は 2 つが無ければ古い edge として、音楽・静的サイトを
-  動画・ゲームと同じ値で見せ、変えさせない）。
+  が無い）は今の値を引き継ぎ（動画が ON なら音楽も ON）、送られるまでは動画・ゲームの値に従う（前の版の画面・API で動画・ゲームだけを
+  変えると一緒に変わる）。画面は保存のたびに 2 つとも送るので、それからは別々。状態にはいつも 5 つとも載る（画面は 2 つが無ければ古い edge
+  として、音楽・静的サイトを動画・ゲームと同じ値で見せ、変えさせない）。
 - 切ったジャンルへの相手の依頼は 403（点数なし）。hello・心拍の `apps` はゲームか静的サイトのどちらかを見せていれば true（見る側は
   見せていないほうの一覧を 403 で受け、黙って飛ばす）、`music` は音楽のジャンルに従う。
 - 作品ごとの印（`aurora_share` の列と `PUT /api/my/aurora-share`・`PATCH /api/teams/{token}` の `aurora_share`。前の版で足したもの）は
@@ -2123,7 +2123,7 @@ WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた�
   ので、同じ動画を何人もが少しずつずらして見ると、そのぶん相手の鯖へトンネル越しに取りに行く（同時に開いたものは
   `proxy_cache_lock` で 1 本にまとめる）。再生リストは小さく、1 回の再生で数回しか読まないので、覚えなくても負荷はほとんど変わらない。
   帯域・同時の数の上限（`AURORA_PEER_MAX_BYTES_PER_SEC`・`mediaPool`）はそのまま効く。
-- 試験：単体は `edge/genres_test.go`（`TestGenreSettingsSplit`：前の版の値の引き継ぎと保存、`TestGenreSharePerKind`：ジャンルごとの 403 と
+- 試験：単体は `edge/genres_test.go`（`TestGenreSettingsSplit`：前の版の値の引き継ぎと、送ってからは別々、`TestGenreSharePerKind`：ジャンルごとの 403 と
   hello の `apps`・`music`）、`core/share_test.go`（`TestExportIgnoresAuroraShare`：印の無い作品・チームも出す、`?aurora=` を送らない）、
   `siteclient/share_test.go`。通しは場面 19：
   - 19a：B が 5 つのジャンルを公開し、状態に `music_share_enabled`・`sites_share_enabled` が載る。

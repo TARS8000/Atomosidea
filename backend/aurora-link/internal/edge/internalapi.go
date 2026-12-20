@@ -723,11 +723,10 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := n.st.Update(func(s *store.State) error {
-		// 前の版から引き継いだ音楽・静的サイトの値を、動画・ゲームを変える前に書いておく
-		s.Settings.SplitGenres()
 		if req.Enabled != nil {
 			s.Settings.Enabled = *req.Enabled
 		}
+		// 音楽・静的サイトは送られたときだけ書く（ポインターは作り直す。Snapshot の写しと分け合わない）
 		if req.MusicShareEnabled != nil {
 			v := *req.MusicShareEnabled
 			s.Settings.MusicShareEnabled = &v

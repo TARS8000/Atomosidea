@@ -10,8 +10,8 @@ import (
 	"aurora-link/internal/store"
 )
 
-// 公開するコンテンツのジャンル（4.17）：前の版の state.json（音楽・静的サイトの項目が無い）は動画・ゲームの値を引き継ぎ、
-// 設定を保存したら値を書く（あとで動画・ゲームを変えても一緒に変わらない）。状態にはいつも 5 つとも載る。
+// 公開するコンテンツのジャンル（4.17）：前の版の state.json（音楽・静的サイトの項目が無い）は動画・ゲームの値に従い
+// （前の版の画面・API で動画・ゲームだけを変えると一緒に変わる）、音楽・静的サイトを送ったらそれからは別々。状態にはいつも 5 つとも載る。
 func TestGenreSettingsSplit(t *testing.T) {
 	b, _ := setupEvil(t, 1e9)
 	if err := b.st.Update(func(s *store.State) error {
@@ -35,22 +35,31 @@ func TestGenreSettingsSplit(t *testing.T) {
 	if s := status(); s["music_share_enabled"] != true || s["sites_share_enabled"] != true {
 		t.Fatalf("inherited: %v", s)
 	}
-	// 動画・ゲームだけ切る：音楽・静的サイトは引き継いだ値（ON）のまま
+	// 前の版のように動画・ゲームだけを送る：決めていない音楽・静的サイトは一緒に変わる
 	if resp, body := b.call("PUT", "/internal/v1/settings", `{"share_enabled":false,"apps_share_enabled":false}`, testKey); resp.StatusCode != 200 {
 		t.Fatalf("settings: %d %s", resp.StatusCode, body)
 	}
-	s := status()
-	if s["share_enabled"] != false || s["apps_share_enabled"] != false || s["music_share_enabled"] != true || s["sites_share_enabled"] != true {
-		t.Fatalf("after split: %v", s)
+	if s := status(); s["music_share_enabled"] != false || s["sites_share_enabled"] != false {
+		t.Fatalf("follow while unset: %v", s)
 	}
-	if st := b.st.Snapshot().Settings; st.MusicShareEnabled == nil || st.SitesShareEnabled == nil {
-		t.Fatalf("not written: %+v", st)
-	}
-	// 音楽・静的サイトだけを変えられる
-	if resp, body := b.call("PUT", "/internal/v1/settings", `{"music_share_enabled":false,"sites_share_enabled":false}`, testKey); resp.StatusCode != 200 {
+	// 新しい画面のように 2 つとも送る：それからは別々
+	if resp, body := b.call("PUT", "/internal/v1/settings", `{"share_enabled":true,"music_share_enabled":false,"apps_share_enabled":true,"sites_share_enabled":false}`, testKey); resp.StatusCode != 200 {
 		t.Fatalf("settings: %d %s", resp.StatusCode, body)
 	}
-	if st := b.st.Snapshot().Settings; st.MusicShared() || st.SitesShared() {
+	if resp, body := b.call("PUT", "/internal/v1/settings", `{"share_enabled":false,"apps_share_enabled":false}`, testKey); resp.StatusCode != 200 {
+		t.Fatalf("settings: %d %s", resp.StatusCode, body)
+	}
+	if resp, body := b.call("PUT", "/internal/v1/settings", `{"share_enabled":true,"apps_share_enabled":true}`, testKey); resp.StatusCode != 200 {
+		t.Fatalf("settings: %d %s", resp.StatusCode, body)
+	}
+	s := status()
+	if s["share_enabled"] != true || s["apps_share_enabled"] != true || s["music_share_enabled"] != false || s["sites_share_enabled"] != false {
+		t.Fatalf("after split: %v", s)
+	}
+	if resp, body := b.call("PUT", "/internal/v1/settings", `{"music_share_enabled":true}`, testKey); resp.StatusCode != 200 {
+		t.Fatalf("settings: %d %s", resp.StatusCode, body)
+	}
+	if st := b.st.Snapshot().Settings; !st.MusicShared() || st.SitesShared() {
 		t.Fatalf("music/sites: %+v", st)
 	}
 	if resp, _ := b.call("PUT", "/internal/v1/settings", `{"music_share_enabled":"no"}`, testKey); resp.StatusCode != 400 {
