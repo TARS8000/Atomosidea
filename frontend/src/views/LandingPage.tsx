@@ -159,17 +159,15 @@ const LandingPage = () => {
           {FEATURES.map((f) => (
             <Card key={f.key} id={f.key} component="section" aria-labelledby={`landing-${f.key}`} sx={CARD_SX}>
               <CardContent sx={{ flexGrow: 1 }}>
-                <Stack direction="row" spacing={1.5} alignItems="center" sx={{ mb: 1.5 }}>
-                  <Avatar sx={{ bgcolor: 'primary.main' }}>{f.icon}</Avatar>
-                  <Box sx={{ minWidth: 0 }}>
-                    <Typography variant="body2" color="primary">
-                      {f.name}
-                    </Typography>
-                    <Typography id={`landing-${f.key}`} variant="h6" component="h3">
-                      {f.title}
-                    </Typography>
-                  </Box>
+                <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
+                  <Avatar sx={{ bgcolor: 'primary.main', width: 32, height: 32, '& svg': { fontSize: 18 } }}>{f.icon}</Avatar>
+                  <Typography variant="subtitle2" color="primary">
+                    {f.name}
+                  </Typography>
                 </Stack>
+                <Typography id={`landing-${f.key}`} variant="h6" component="h3" gutterBottom>
+                  {f.title}
+                </Typography>
                 <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
                   {f.body}
                 </Typography>
