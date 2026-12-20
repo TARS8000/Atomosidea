@@ -157,7 +157,7 @@ const sectionTitleSx = (t: Theme) => ({
 });
 const bodySx = { mt: 2, lineHeight: 1.9, maxWidth: 520 } as const;
 // 節と節のあいだ（区切りは余白だけで付ける）
-const sectionPy = { xs: 7, md: 12 } as const;
+const sectionPy = { xs: 7, md: 10 } as const;
 
 const LandingPage = () => {
   const { isAuthenticated } = useAuth();
@@ -171,11 +171,13 @@ const LandingPage = () => {
         {/* ===== ファーストビュー：見出しと、実際の作品一覧 ===== */}
         <Box
           component="section"
-          sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '5fr 7fr' }, gap: { xs: 5, md: 8 }, alignItems: 'center', pt: { xs: 5, md: 10 }, pb: sectionPy }}
+          sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '6fr 6fr' }, gap: { xs: 5, md: 6 }, alignItems: 'center', pt: { xs: 5, md: 10 }, pb: sectionPy }}
         >
           <Box>
             <Typography component="h1" sx={heroTitleSx}>
-              <Phrases parts={['動画も音楽もゲームも、', '自分たちの場所で。']} />
+              <Phrases parts={['動画も', '音楽も', 'ゲームも、']} />
+              <br />
+              <Phrases parts={['自分たちの', '場所で。']} />
             </Typography>
             <Typography sx={{ ...bodySx, mt: 2.5, mb: 4 }}>
               Atmosidea は、だれでも自分のサーバーに立てられる作品投稿サイトです。見るだけならログインはいりません。
