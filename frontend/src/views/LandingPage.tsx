@@ -5,7 +5,7 @@ import { Link as RouterLink } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
 /**
- * 紹介ページ。ログインしていない人の / と、/about で出す（App.tsx。共通ヘッダーの下に、横幅いっぱいで描く）。
+ * 紹介ページ。/about で出す（ログインしていない人の / もここへ移る。App.tsx。共通ヘッダーの下に、横幅いっぱいで描く）。
  *
  * 見た目はサイトのテーマ（theme.ts の色・文字・角丸）だけで作り、背景もほかの画面と同じ明るい灰色にする。
  * 区切りはカードや帯の色でなく、余白と文字の大きさの強弱で付ける。
@@ -159,10 +159,23 @@ const sectionPy = { xs: 5, md: 8 } as const;
 
 const LandingPage = () => {
   const { isAuthenticated } = useAuth();
-  const exploreTo = isAuthenticated ? '/' : '/explore';
   // ログイン済みの「作品を投稿する」は、メインページ（ログイン済みの / ＝作品一覧）へ移る（オーナーの指定）
   const primary = isAuthenticated ? { to: '/', label: '作品を投稿する' } : { to: '/register', label: '無料で登録する' };
   const nowrap = { whiteSpace: 'nowrap' } as const;
+  // 主役のボタン。ログイン前は「無料で登録する」の横に、一段控えめな「作品を見る」（/explore）を並べる。
+  // 横に収まらない幅では折り返し、2 つとも横幅いっぱいになる（スマホの 390px では横に並ぶ）
+  const ctaButtons = (
+    <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5 }}>
+      <Button component={RouterLink} to={primary.to} variant="contained" size="large" sx={{ px: { xs: 2.5, sm: 4 }, flex: { xs: '1 1 auto', sm: '0 0 auto' } }}>
+        {primary.label}
+      </Button>
+      {!isAuthenticated && (
+        <Button component={RouterLink} to="/explore" variant="outlined" size="large" sx={{ px: { xs: 2.5, sm: 4 }, flex: { xs: '1 1 auto', sm: '0 0 auto' } }}>
+          作品を見る
+        </Button>
+      )}
+    </Box>
+  );
 
   return (
     <Box sx={{ bgcolor: 'background.default', overflowX: 'hidden' }}>
@@ -178,21 +191,17 @@ const LandingPage = () => {
             <Typography sx={{ ...bodySx, mt: 0, mb: 4, maxWidth: 640, fontSize: { md: '1.1rem' } }}>
               Atmosidea は、だれでも自分のサーバーに立てられる作品投稿サイトです。見るだけならログインはいりません。
             </Typography>
-            <Button component={RouterLink} to={primary.to} variant="contained" size="large" sx={{ px: 4, width: { xs: '100%', sm: 'auto' } }}>
-              {primary.label}
-            </Button>
+            {ctaButtons}
             <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
               {isAuthenticated ? (
                 <>
                   <Link component={RouterLink} to="/mypage" sx={nowrap}>マイページ</Link>
                   {'　'}
-                  <Link component={RouterLink} to={exploreTo} sx={nowrap}>作品一覧</Link>
+                  <Link component={RouterLink} to="/" sx={nowrap}>作品一覧</Link>
                 </>
               ) : (
                 <>
                   <Box component="span" sx={nowrap}>アカウントがあれば <Link component={RouterLink} to="/login">ログイン</Link></Box>
-                  {'　'}
-                  <Box component="span" sx={nowrap}>登録せずに <Link component={RouterLink} to={exploreTo}>作品を見てみる</Link></Box>
                 </>
               )}
             </Typography>
@@ -281,9 +290,7 @@ const LandingPage = () => {
           <Typography color="text.secondary" sx={{ mt: 1.5, mb: 4 }}>
             {isAuthenticated ? '動画・音楽・ゲーム・Web サイトを、同じ画面から投稿できます。' : '登録は無料です。'}
           </Typography>
-          <Button component={RouterLink} to={primary.to} variant="contained" size="large" sx={{ px: 4, width: { xs: '100%', sm: 'auto' } }}>
-            {primary.label}
-          </Button>
+          {ctaButtons}
         </Box>
       </Container>
     </Box>
