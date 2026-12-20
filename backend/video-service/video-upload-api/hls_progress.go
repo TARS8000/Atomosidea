@@ -30,6 +30,9 @@ const (
 	stageConverting  = "converting"
 	stageThumbnail   = "thumbnail"
 	stageUploading   = "uploading"
+	// 公開したあと、残りの高い画質を足す段階（video-worker の progressVisible が public でも出す 2 つ）。
+	stageEnhancing        = "enhancing"
+	stageEnhanceUploading = "enhance_uploading"
 )
 
 // newVideoTracker は動画 1 本の進み具合を書く Tracker を作る。

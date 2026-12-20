@@ -67,6 +67,8 @@ var allowedServices = map[string]bool{
 	"video-thumbnail": true,
 	"game-thumbnail":  true,
 	"site-thumbnail":  true,
+	"music":           true,
+	"music-cover":     true,
 }
 
 // errUploadTooLarge はファイル部分が MaxUploadBytes を超えたときに countingLimitReader が返すエラー。
@@ -307,7 +309,7 @@ func (a *API) HandleFileUpload(c *gin.Context) {
 // rejectTargetService は不正な target_service をログに記録し、許可値の一覧を含む 400 を返す。
 func (a *API) rejectTargetService(c *gin.Context, targetService string) {
 	a.Logger.Errorf("Invalid target_service: %s", targetService)
-	c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Invalid target_service: %s. Allowed values are 'static-site', 'game', 'stream', 'profile', 'video-thumbnail', 'game-thumbnail', 'site-thumbnail'", targetService)})
+	c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Invalid target_service: %s. Allowed values are 'static-site', 'game', 'stream', 'profile', 'video-thumbnail', 'game-thumbnail', 'site-thumbnail', 'music', 'music-cover'", targetService)})
 }
 
 // HandleGetJob はパスパラメータ id のスキャンジョブを scan_jobs から取得して返す。

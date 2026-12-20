@@ -62,7 +62,7 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を、**�
 
 ## 3. 使い方（管理者）
 
-1. `.env` に `COMPOSE_PROFILES=aurora`、`AURORA_LINK_KEY`（`setup.bat` がランダムに作る）、
+1. `.env` に `COMPOSE_PROFILES=aurora`、`AURORA_LINK_KEY`（`setup.sh` / `setup.bat` がランダムに作る）、
    `AURORA_NODE_NAME`、`AURORA_PUBLIC_ENDPOINTS`（相手がつなぎに来る先。例 `tcp://203.0.113.5:7443,udp://203.0.113.5:51820`。NAT の内側なら空）を書く。
    接続先にループバック（127.0.0.1・localhost）・リンクローカル（169.254.x.x）は書かない（相手の edge が送らない）。
    プライベートのアドレス（192.168.x.x・10.x.x.x・Tailscale の 100.x.x.x など）は使える。
@@ -148,7 +148,7 @@ frontend/
 
 | 変数 | 使う側 | 既定 | 意味 |
 |---|---|---|---|
-| `AURORA_LINK_KEY` | edge・core | （必須） | 内部 API の鍵（ヘッダー `X-Aurora-Key`）。32 文字以上（edge は 512 文字まで）で、空白・制御文字・ASCII 以外を含まない（`setup.bat` は 16 進 64 文字を作る）。満たさなければ起動しない |
+| `AURORA_LINK_KEY` | edge・core | （必須） | 内部 API の鍵（ヘッダー `X-Aurora-Key`）。32 文字以上（edge は 512 文字まで）で、空白・制御文字・ASCII 以外を含まない（`setup.sh` / `setup.bat` は 16 進 64 文字を作る）。満たさなければ起動しない |
 | `AURORA_NODE_NAME` | edge | `Atomosidea` | 最初の状態（`state.json` を作るとき）のノード名。64 文字に整える。あとで画面から変えられる |
 | `AURORA_UDP_PORT` / `AURORA_TCP_PORT` | edge | `51820` / `7443` | コンテナの中の待ち受け。0 でその方式を使わない（両方 0 なら起動時に警告。こちらからの `tcp://` だけになる）。UDP が 0 なら相手の `udp://` の接続先も使わない |
 | `AURORA_PUBLIC_ENDPOINTS` | edge | 空 | 招待に載せる接続先（カンマ区切り、`udp://` か `tcp://`、4 つまで）。形が違えば起動しない |
@@ -714,8 +714,8 @@ location ^~ /api/aurora/ {
     すでに登録してある・トンネルのアドレスがぶつかるときは追加させない。追加の依頼には `expected_node_id` を付ける。
   - 孤立化の解除で 10 分の締め出しの文を出すのは edge の「間違ったコードが多すぎる」429 だけ（core の `rate_limited`・nginx の 429 は別の文）。
 - ヘッダー：だれにでも「Aurora」のリンク、管理者のメニューに「Aurora-Link の設定」。
-- ゲーム・静的サイト（4.13.10）：`/aurora` のタブ「動画」「ゲーム」「静的サイト」、`/aurora/:node/games/:id`（`AuroraGamePage.tsx`）・
-  `/aurora/:node/sites/:id`（`AuroraSitePage.tsx`）、トップページの「ほかの鯖のゲーム」「ほかの鯖の静的サイト」、管理画面の全体の
+- ゲーム・静的サイト（4.13.10）：`/aurora` のタブ「すべて」「動画」「ゲーム」「静的サイト」、`/aurora/:node/games/:id`（`AuroraGamePage.tsx`）・
+  `/aurora/:node/sites/:id`（`AuroraSitePage.tsx`）、トップページの「ほかの鯖の新着」（すべて）・「ほかの鯖のゲーム」「ほかの鯖の静的サイト」、管理画面の全体の
   2 つのスイッチと相手ごとの「アプリを見る」「アプリを見せる」。
 
 ### 4.11 compose
@@ -1425,19 +1425,24 @@ server {
 - 説明の 1 行：「Aurora-Link でつながっている他の Atomosidea の鯖で公開されているゲームです。相手の鯖の人が作ったもので、この鯖とは
   別のサイトで動きます。」（静的サイトは「静的サイトです。」）。空のとき「見られるゲームはまだありません。」「見られる静的サイトはまだありません。」
   （検索中は「見つかりませんでした。」）。
-- カード（`AuroraAppCard.tsx`）：サムネイル（動画のカードと同じく blob）・題・種類のチップ「ゲーム」「静的サイト」・「ほかの鯖」のチップ
-  （`HubIcon`）と鯖の名前。リンクは `/aurora/<node>/games/<id>`・`/aurora/<node>/sites/<id>`。
+- カード（`AuroraAppCard.tsx`）：サムネイル（動画のカードと同じく blob）・題・鯖の名前・投稿日。右上の印（`AuroraKindBadge.tsx`）は
+  この鯖のトップページと同じ種類のアイコン（動画・ゲーム・静的サイト）と「ほかの鯖」（`HubIcon`）。動画のカードも同じ印にし、
+  種類を混ぜた一覧でも同じ高さ・同じ見え方にする。リンクは `/aurora/<node>/games/<id>`・`/aurora/<node>/sites/<id>`。
+- `/aurora` の最初のタブは「すべて」（`?kind` なし）：動画 → ゲーム → 静的サイトの順に 1 つずつ読み、読めた分から混ぜて新しい順に出す
+  （`AuroraTimeline.tsx` の `mergeTimeline`。この鯖のトップページの「すべて」と同じ並び・同じ Grid）。1 つの種類が読めなくてもほかは出し、
+  「いまは〜を読み込めませんでした。」と出す（鯖を絞っていて、その鯖が見せていない種類の 403・404 は何も言わない）。
+  「動画」は `?kind=videos`。ほかの鯖のアプリを見られないときはタブを出さず動画だけ。
 
 トップページ：
 - `HomePage.tsx` の変更はこの 1 行だけ：
   `{(tabIndex === 0 || tabIndex === 1) && <AuroraHomeSection query={debouncedSearchTerm} />}` →
   `<AuroraHomeSection query={debouncedSearchTerm} tab={tabIndex} />`。
-- `AuroraHomeSection` が `tab` で決める：0（すべて）は「ほかの鯖の動画」「ほかの鯖のゲーム」「ほかの鯖の静的サイト」、1 は動画、2 はゲーム、
-  3 は静的サイト。見出しの下に「Aurora-Link でつながっている N 台の鯖で公開されているゲームです。」。それぞれ今の動画と同じく、
+- `AuroraHomeSection` が `tab` で決める：0（すべて）は「ほかの鯖の新着」1 つ（動画・ゲーム・静的サイトを混ぜて新しい順に 12 件まで。
+  この鯖の「すべて」と同じタイムライン）、1 は動画、2 はゲーム、3 は静的サイト（それぞれ 8 件まで）。見出しの下に「Aurora-Link でつながっている N 台の鯖で公開されているゲームです。」。それぞれ今の動画と同じく、
   使えない・つながっている鯖が無い・検索していないのに 0 件なら何も出さない。読めなければ一言だけ。「すべて見る」は
-  `/aurora`・`/aurora?kind=games`・`/aurora?kind=sites`。ゲーム・静的サイトは `status.apps.enabled` かつ `apps.peers_online > 0` のときだけ。
+  `/aurora`（すべて）・`/aurora?kind=videos`・`/aurora?kind=games`・`/aurora?kind=sites`。ゲーム・静的サイトは `status.apps.enabled` かつ `apps.peers_online > 0` のときだけ。
 - 「すべて」のタブでは 3 つの一覧を順に読む（動画 → ゲーム → 静的サイト。前が終わってから次。core の集めた一覧の枠（4 本）を
-  1 人で埋めない）。読めた分から出す。
+  1 人で埋めない）。読めた分から混ぜて出す。カードの並びはこの鯖の一覧と同じ Grid（xs 1 列・sm 2・md 3・lg 4）。
 
 `/aurora/:node/games/:id`・`/aurora/:node/sites/:id`（`AuroraAppView.tsx`）：
 - `:node`・`:id` の形が違えば「見つかりません」。状態の `apps.enabled` が false なら「この鯖ではほかの鯖のゲーム・静的サイトは見られません。」。

@@ -207,7 +207,7 @@ func TestExportVisibility(t *testing.T) {
 	if w.Code != 200 || w.Header().Get("Content-Type") != "application/vnd.apple.mpegurl" || !strings.Contains(w.Body.String(), "360p/playlist.m3u8") {
 		t.Fatalf("playlist: %d %v %s", w.Code, w.Header(), w.Body)
 	}
-	assertMedia(t, w)
+	assertMasterPlaylist(t, w)
 	w = serve(h.exp, "GET", "/export/v1/videos/pub0000001/hls/360p/segment001.ts", "", hd)
 	if w.Code != 200 || w.Header().Get("Content-Type") != "video/mp2t" || !bytes.Equal(w.Body.Bytes(), seg) {
 		t.Fatalf("segment: %d %v len=%d", w.Code, w.Header(), w.Body.Len())

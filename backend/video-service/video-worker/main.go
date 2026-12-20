@@ -22,6 +22,7 @@ import (
 	"github.com/atmosidea/shared/event"
 	"github.com/atmosidea/shared/progress"
 	"github.com/atmosidea/shared/queue"
+	"github.com/atmosidea/shared/sharelink"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
 	"github.com/golang-jwt/jwt/v5"
@@ -81,6 +82,10 @@ type Video struct {
 	// Progress は後処理（変換など）の進み具合。詳細 API だけが、進み具合が Redis にあるときに返す
 	// （video-upload-api が backend/shared/progress で書く）。
 	Progress *progress.Progress `json:"progress,omitempty"`
+	// IsPrivate はリンク限定（一覧に出さず、共有リンクを知っている人だけが見られる）か。
+	IsPrivate bool `json:"is_private"`
+	// ShareToken は共有リンクのトークン。投稿者本人にだけ返す。
+	ShareToken *string `json:"share_token,omitempty"`
 }
 
 // SfspUploadResponse は SFSP の POST /api/v1/files が返す応答のうち、ジョブ ID だけを受け取る構造体。
@@ -181,6 +186,14 @@ func main() {
 		logger.Fatalf("Failed to connect to Redis: %v", err)
 	}
 
+	// リンク限定（share_token）の列を用意する（video-upload-api より先に起動しても一覧の条件が通るように）。
+	// ほかのサービスのテーブルがまだ無いこともあるので、失敗はログだけにする。
+	for _, stmt := range sharelink.SchemaSQL {
+		if _, err := db.Exec(ctx, stmt); err != nil {
+			logger.Warnf("Share link schema (%s): %v", stmt, err)
+		}
+	}
+
 	// 4. クリーンファイル用 MinIO と動画用 MinIO のクライアントを作る
 	sfspCleanMinioClient, err = minio.New(sfspCleanMinioEndpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4(sfspCleanMinioAccessKey, sfspCleanMinioSecretKey, ""),
@@ -227,6 +240,7 @@ func main() {
 		api.GET("", listVideosHandler)
 		api.GET("/:id", videoDetailsHandler)
 		api.PUT("/:id", authMiddleware(), imageLimitMiddleware(), updateVideoHandler)
+		api.PUT("/:id/share", authMiddleware(), updateVideoShareHandler)
 	}
 
 	logger.Info("Stream service (metadata) starting on port 8081")
@@ -381,12 +395,13 @@ func teamCanView(c *gin.Context, teamToken string) bool {
 // listVideosHandler は動画一覧・検索（GET /api/videos、?q= でタイトル部分一致）を行い、新しい順に最大 50 件返す。
 // 公開済み（status = 'public'）だけを返す。?team= が無ければ全体公開（team_id IS NULL）のみ、
 // ?team= があれば team-service で can_view を確認したうえでそのチーム限定の動画を返す。
+// リンク限定（share_token がある）の動画はどちらにも出さない。
 func listVideosHandler(c *gin.Context) {
 	searchTerm := c.Query("q")
 	teamToken := c.Query("team")
 
 	// 1. WHERE 句を組み立てる（値はすべてプレースホルダーで渡し、SQL インジェクションを防ぐ）
-	whereConds := []string{"status = $1"}
+	whereConds := []string{"status = $1", "share_token IS NULL"}
 	args := []interface{}{StatusPublic}
 	argIdx := 2
 	if teamToken != "" {
@@ -435,6 +450,7 @@ func listVideosHandler(c *gin.Context) {
 // videoDetailsHandler は動画詳細（GET /api/videos/:id）を返す。認証は任意。
 // 投稿者本人と管理者は状態にかかわらず閲覧できる。それ以外は status = 'public' のものだけで、
 // team_id があればチームの can_view も必要。見せられない場合は存在を明かさないよう 404 を返す。
+// リンク限定の動画は ?share= が share_token と一致したときだけ見せる（このときはチームの確認をしない）。
 func videoDetailsHandler(c *gin.Context) {
 	videoID := c.Param("id")
 	if videoID == "" {
@@ -445,9 +461,9 @@ func videoDetailsHandler(c *gin.Context) {
 	var v Video
 	// 💡 COALESCE(description, '') で NULL 対策を追加
 	err := db.QueryRow(c.Request.Context(),
-		`SELECT id, title, COALESCE(description, '') as description, filename, COALESCE(thumbnail_path, ''), uploader_id, 'Unknown User' as username, COALESCE(team_id, ''), status, COALESCE(processing_details, '') as processing_details, thumbnail_sfsp_job_id, created_at
+		`SELECT id, title, COALESCE(description, '') as description, filename, COALESCE(thumbnail_path, ''), uploader_id, 'Unknown User' as username, COALESCE(team_id, ''), status, COALESCE(processing_details, '') as processing_details, thumbnail_sfsp_job_id, created_at, share_token
         FROM videos
-        WHERE id = $1`, videoID).Scan(&v.ID, &v.Title, &v.Description, &v.Filename, &v.ThumbnailPath, &v.UploaderID, &v.UploaderName, &v.TeamID, &v.Status, &v.ProcessingDetails, &v.ThumbnailSfspJobID, &v.CreatedAt)
+        WHERE id = $1`, videoID).Scan(&v.ID, &v.Title, &v.Description, &v.Filename, &v.ThumbnailPath, &v.UploaderID, &v.UploaderName, &v.TeamID, &v.Status, &v.ProcessingDetails, &v.ThumbnailSfspJobID, &v.CreatedAt, &v.ShareToken)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			logger.Errorf("videoDetailsHandler: query failed for ID %s: %v", videoID, err)
@@ -459,8 +475,18 @@ func videoDetailsHandler(c *gin.Context) {
 	// 呼び出し元の権限に応じて閲覧可否と返す項目を決める。
 	userID, isAdmin := optionalUser(c)
 	isOwner := userID != "" && strings.EqualFold(userID, v.UploaderID)
+	v.IsPrivate = v.ShareToken != nil
 	if !isOwner && !isAdmin {
-		if v.Status != StatusPublic || !teamCanView(c, v.TeamID) {
+		if v.Status != StatusPublic {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Video not found"})
+			return
+		}
+		if v.IsPrivate {
+			if !sharelink.Matches(v.ShareToken, c.Query("share")) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "Video not found"})
+				return
+			}
+		} else if !teamCanView(c, v.TeamID) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Video not found"})
 			return
 		}
@@ -471,6 +497,10 @@ func videoDetailsHandler(c *gin.Context) {
 	// 後処理の進み具合（ここまでの閲覧権限の確かめを通った人だけ）。Redis に問い合わせられなくても詳細は返す。
 	if progressVisible(v.Status, "") {
 		v.Progress = visibleProgress(v.Status, videoProgress(c.Request.Context(), v.ID))
+	}
+	// 共有リンクのトークンは投稿者本人にだけ見せる（管理者にも見せない）。
+	if !isOwner {
+		v.ShareToken = nil
 	}
 	c.JSON(http.StatusOK, v)
 }
@@ -510,6 +540,52 @@ func videoProgress(ctx context.Context, videoID string) *progress.Progress {
 		return nil
 	}
 	return p
+}
+
+// updateVideoShareHandler は PUT /api/videos/:id/share を処理し、リンク限定の入り切りと共有リンクの作り直しを行う。
+// 投稿者本人だけができる（管理者でも他人の動画の共有リンクは扱えない）。本文は sharelink.Request。
+func updateVideoShareHandler(c *gin.Context) {
+	videoID := c.Param("id")
+	var req sharelink.Request
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4<<10)
+	if err := c.ShouldBindJSON(&req); err != nil || req.Private == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		return
+	}
+
+	var uploaderID string
+	var current *string
+	err := db.QueryRow(c.Request.Context(), "SELECT uploader_id, share_token FROM videos WHERE id = $1", videoID).Scan(&uploaderID, &current)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Video not found"})
+			return
+		}
+		logger.Errorf("updateVideoShareHandler: lookup failed for video ID %s: %v", videoID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update sharing"})
+		return
+	}
+	if !strings.EqualFold(uploaderID, c.GetString("userID")) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Video not found"})
+		return
+	}
+
+	next, err := sharelink.NextToken(current, req)
+	if err != nil {
+		logger.Errorf("updateVideoShareHandler: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update sharing"})
+		return
+	}
+	if _, err := db.Exec(c.Request.Context(), "UPDATE videos SET share_token = $1, updated_at = NOW() WHERE id = $2", next, videoID); err != nil {
+		logger.Errorf("updateVideoShareHandler: update failed for video ID %s: %v", videoID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update sharing"})
+		return
+	}
+	resp := sharelink.Response{IsPrivate: next != nil}
+	if next != nil {
+		resp.ShareToken = *next
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // ------------------------------------------------------------------

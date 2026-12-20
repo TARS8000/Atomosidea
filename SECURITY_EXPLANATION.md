@@ -79,7 +79,7 @@ JWTをURLに載せません。`auth-service` は、Cookieに保存した `state`
 
 3.  **[`sfsp-api`]**
     *   まず `X-SFSP-API-Key` ヘッダーを `SFSP_API_KEY` と定数時間で比較します。一致しなければ本文を読まずに `401` を返します（キーが未設定の場合、`sfsp-api` は起動しません）。
-    *   `target_service` が許可リスト（`game`, `static-site`, `stream`, `profile`, `video-thumbnail`, `game-thumbnail`, `site-thumbnail`）にあることを確認します（それ以外は `400`。旧い別名の `thumbnail` も今は `400`）。
+    *   `target_service` が許可リスト（`game`, `static-site`, `stream`, `profile`, `video-thumbnail`, `game-thumbnail`, `site-thumbnail`, `music`, `music-cover`）にあることを確認します（それ以外は `400`。旧い別名の `thumbnail` も今は `400`）。
     *   ファイルをメモリや一時ファイルに溜めず、MinIOの `raw-files` バケット（未スキャン用）へストリーミングで保存しながら、SHA256ハッシュを計算します。`SFSP_MAX_UPLOAD_BYTES`（既定2GiB-1）を超えると `413` を返します。
     *   `sfsp-db`の`files`テーブルにファイルメタデータ（SHA256、ファイル名等）を、`scan_jobs`テーブルに新しいジョブを `status='queued'` で記録します。SHA256は記録するだけで、同じハッシュのファイルがあっても重複排除はしません（毎回スキャンします）。
     *   Redisの `sfsp:scan_queue` リストに、このジョブのIDをプッシュします。
@@ -129,7 +129,7 @@ JWTをURLに載せません。`auth-service` は、Cookieに保存した `state`
     *   JWTを検証し（ブロックリストの確認を含む）、ユーザーIDを特定します。
     *   **削除処理を開始します。** 途中で一部が失敗しても残りの処理は続け、失敗した項目はレスポンスの `cleanupErrors` で返します。
         *   a. `X-Internal-Key` ヘッダー付きの内部APIで、`profile-service` と `team-service` の `DELETE /internal/users/:userId` を呼びます。`profile-db` の行とアイコン・背景画像、`team-db` のメンバー情報・加入申請・本人のチーム投稿が削除されます。唯一のownerだったチームは残りのメンバーに移譲され、誰もいなければチームごと削除されます。内部APIは `/api` の外にあり、Nginxからは届きません。
-        *   b. `auth-service` 自身が、そのユーザーの動画・ゲーム・静的サイトの行を `app-db` から削除し、MinIOの各バケット（`videos` / `games` / `static-sites` / `user-profiles`）から、そのユーザーに紐づくファイル（動画のHLSとサムネイル、ゲーム、サイト、プロフィール画像など）を物理的に削除します。
+        *   b. `auth-service` 自身が、そのユーザーの動画・ゲーム・静的サイト・音楽の行を `app-db` から削除し、MinIOの各バケット（`videos` / `games` / `static-sites` / `music` / `user-profiles`）から、そのユーザーに紐づくファイル（動画のHLSとサムネイル、ゲーム、サイト、音楽のHLSとジャケット画像、プロフィール画像など）を物理的に削除します。
     *   最後に `auth-db` のユーザーレコードを処理します。ローカルアカウントは物理的に削除し、Googleアカウントは `status='deleted_data'` にして無効化します（このステータスのユーザーはログインできません）。使用中のトークンの `jti` はブロックリストに追加され、直ちに使えなくなります。
 
 ---
@@ -152,8 +152,8 @@ JWTをURLに載せません。`auth-service` は、Cookieに保存した `state`
 *   **SQLインジェクション対策:** データベース操作には、GoのPostgreSQLドライバ（`pgx/v5`）のプレースホルダ（`$1`, `$2` …）を常に使用します。SQLクエリを文字列結合で組み立てることはありません。
 *   **クロスサイトスクリプティング (XSS) 対策:** フロントエンドではReactを採用しており、デフォルトでJSX内の文字列がエスケープされるため、多くのXSS攻撃は自動的に防止されます。`dangerouslySetInnerHTML`のような危険なプロパティの使用は意図的に避けています。
 *   **入力検証:** ユーザーからの入力値は、APIの各ハンドラで型、長さ、フォーマットを検証してから処理します。
-*   **アップロードの上限:** 各アップロードAPIは `MaxBytesReader` でサイズを制限し、超過は `413` を返します（動画・ゲーム1GiB、静的サイト500MiB、画像10MiBが既定）。画像は先頭バイトで形式を確認し、画像以外は `415` を返します。
-*   **アップロードされたコンテンツの配信:** ゲーム・静的サイトは `<id>.localhost` のサブドメインでのみ配信し、メインオリジンの `/games/<id>/` は `404` にします。サムネイル・プロフィール画像は、ワーカーが `http.DetectContentType` で `jpeg` / `png` / `gif` / `webp` と判定したものだけを、判定した形式の拡張子で保存し、配信時には `CSP: sandbox` と `X-Content-Type-Options: nosniff` を付けます。
+*   **アップロードの上限:** 各アップロードAPIは `MaxBytesReader` でサイズを制限し、超過は `413` を返します（動画・ゲーム1GiB、静的サイト・音楽500MiB、画像10MiBが既定）。画像は先頭バイトで形式を確認し、画像以外は `415` を返します。音楽も申告の Content-Type や拡張子を信じず、先頭のバイトで音声の形式か確かめます（それ以外は `415`）。
+*   **アップロードされたコンテンツの配信:** ゲーム・静的サイトは `<id>.localhost` のサブドメインでのみ配信し、メインオリジンの `/games/<id>/` は `404` にします。サムネイル・プロフィール画像は、ワーカーが `http.DetectContentType` で `jpeg` / `png` / `gif` / `webp` と判定したものだけを、判定した形式の拡張子で保存し、配信時には `CSP: sandbox` と `X-Content-Type-Options: nosniff` を付けます。音楽は、音声を FFmpeg で HLS（AAC）に、ジャケット画像を FFmpeg で JPEG に作り直したものだけを配信し、アップロードされたバイト列をそのまま配信しません（HLS・ジャケット画像にも同じヘッダーを付けます。詳細は [`Docs/Music.md`](Docs/Music.md)）。
 *   **認可:** 編集・削除は投稿者本人または管理者のみ許可します（それ以外は `403`）。チームの操作はロールの強さ（`owner` > `admin` > `member`）で判定し、自分より強いロールの付与・削除はできません。
 *   **サービス間の内部API:** `/api` の外に置き、`X-Internal-Key`（`INTERNAL_API_KEY`）で守ります。Nginxは `/api/profile/internal/` と `/api/*/internal` を `404` にして外部に出しません。
 
@@ -176,6 +176,6 @@ JWTをURLに載せません。`auth-service` は、Cookieに保存した `state`
 *   **サンドボックス設定の変更は慎重に:** `backend/security/sfsp/internal/sandbox/docker.go`内のネットワーク遮断（`NetworkMode: none`）、`CapDrop`、リソース制限は、SFSPの安全性の根幹です。`sfsp-docker-guard` の許可リスト（`backend/security/sfsp-docker-guard/main.go`）や `sfsp-docker-proxy` の許可範囲を広げることも同様です。`docker.go` のコンテナ設定や Docker API の呼び方を変えたら、`sfsp-docker-guard` も合わせて直してください（資源の上限が食い違うと `go test` の `TestLimitsMatchSandboxDockerGo` が落ちます）。安易な変更は深刻な脆弱性を生む可能性があります。
 *   **サービス間契約の遵守:** Redisのキュー名やイベントのJSON構造、APIのレスポンス形式などは、サービス間の「契約」です。変更する場合は、関連するすべてのサービスで整合性を取る必要があります。イベント（`backend/shared/event`）とモデル（`backend/shared/model`）はSFSPも同じものを使いますが、`sfsp:scan_queue` の名前と信頼性キューの操作は `backend/shared/queue` と SFSP の `internal/queue` に二重にあるため、両方を直してください。完了イベントは `DequeueReliable` で取り出し、終端状態を記録してから `Ack` します（`BRPOP` は使いません）。
 *   **機密情報の取り扱い:** 新しい秘密鍵やAPIキーを追加する場合は、必ず`.env`ファイルで管理し、コード内にハードコーディングしないでください。使うサービスの `environment:` にだけ追加し、Dockerfileで `.env` をコピーしたり `env_file` で全体を渡したりしないでください。ドキュメントにも実際の値を書かないでください。
-*   **既知の未対応事項の確認:** 認可の無いMinIO直接配信（Nginxから配信するHLS・サムネイル・サブドメイン）など、まだ残っている問題は `EditAI.md` の15.4にまとまっています。関連する箇所を変更するときは確認してください。
+*   **既知の未対応事項の確認:** 認可の無いMinIO直接配信（Nginxから配信する動画・音楽のHLS・サムネイル・音楽のジャケット画像・サブドメイン）など、まだ残っている問題は `EditAI.md` の15.4にまとまっています。関連する箇所を変更するときは確認してください。
 
 このドキュメントが、Atomosideaのセキュリティを維持し、さらに強化していく上での一助となることを願っています。
