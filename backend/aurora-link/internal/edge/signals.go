@@ -46,6 +46,8 @@ func (n *Node) handleSignal(peer store.Peer, sig protocol.Signal) {
 	r.remoteMusic = sig.Type == protocol.SignalHeartbeat && sig.Music
 	// 自動公開モードか（4.14.5。public の無い心拍・孤立の知らせは「公開でない」）
 	r.remotePublic = sig.Type == protocol.SignalHeartbeat && sig.Public
+	// ログイン共有（Docs/AuroraLogin.md。表示だけ）
+	r.remoteLogin = sig.Type == protocol.SignalHeartbeat && sig.Login
 	n.mu.Unlock()
 
 	switch sig.Type {

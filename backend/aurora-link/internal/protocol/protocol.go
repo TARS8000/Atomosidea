@@ -358,6 +358,8 @@ type Hello struct {
 	// Music はこの鯖が音楽の口（music...）を持ち、いま呼び出し元に音楽を見せているか（4.16.1。古い版の相手は送らない＝false。
 	// false の相手には music... を送らない）
 	Music bool `json:"music,omitempty"`
+	// Login はこの鯖が呼び出し元とのログイン共有をオンにしているか（Docs/AuroraLogin.md。表示だけに使い、守りには使わない）
+	Login bool `json:"login,omitempty"`
 }
 
 // Video は外に見せてよい動画の項目だけ（投稿者 ID・チーム・ファイル名・処理の詳細は出さない）。
@@ -391,6 +393,8 @@ type Signal struct {
 	Public bool `json:"public,omitempty"`
 	// Music は送り手が音楽の口を持ち、この受け手に音楽を見せているか（心拍。4.16.1。古い版の相手は送らない＝false）
 	Music bool `json:"music,omitempty"`
+	// Login は送り手がこの受け手とのログイン共有をオンにしているか（心拍。Docs/AuroraLogin.md。表示だけ）
+	Login bool `json:"login,omitempty"`
 }
 
 // PublicPeers は GET /aurora/v1/public/peers の応答（4.14.5）。Self は答えた鯖の公開カード、
@@ -574,11 +578,12 @@ func DecodeSignal(body []byte) (Signal, error) {
 		Teams   bool            `json:"teams"`
 		Public  bool            `json:"public"`
 		Music   bool            `json:"music"`
+		Login   bool            `json:"login"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return Signal{}, errors.New("protocol: bad json")
 	}
-	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public, Music: raw.Music}
+	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public, Music: raw.Music, Login: raw.Login}
 	if r := bytes.TrimSpace(raw.Reports); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(r))
 		reps, err := decodeObjects[Report](dec, MaxReports, "reports")

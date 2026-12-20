@@ -1,0 +1,359 @@
+package edge
+
+// 共通ログインの口（Docs/AuroraLogin.md 3.3）。
+//
+//   - 相手から来る依頼（serveLogin）：鯖A として、鯖B のログインの要求・結果の読み取り・許可の確かめを受け、core の
+//     export に取り次ぐ（core はさらに auth-service に取り次ぐ）。中身（証明の署名）は見ない。
+//   - core からの取り次ぎ（handleLoginRelay）：鯖B として、この鯖の auth-service の依頼を相手に送る。
+//
+// どちらも「その相手とのログイン共有がこちらでオン」（loginShared：招待の相手・有効・未隔離）が要る。
+// 相手の側のオンは相手の edge が見る（こちらが受け取る remote_login は表示だけに使う）。
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"aurora-link/internal/identity"
+	"aurora-link/internal/monitor"
+	"aurora-link/internal/protocol"
+	"aurora-link/internal/store"
+)
+
+const (
+	loginUpstreamTimeout = 8 * time.Second
+	loginPeerTimeout     = 8 * time.Second
+)
+
+// loginLimits は相手ごと・口ごとの回数（1 秒あたり・最大）。Docs/AuroraLogin.md 3.3。
+var loginLimits = map[protocol.LoginKind]struct {
+	rate  float64
+	burst int
+}{
+	protocol.LoginKey:      {1, 10},
+	protocol.LoginRequests: {1, 10},
+	protocol.LoginRequest:  {5, 20},
+	protocol.LoginGrant:    {5, 50},
+}
+
+// loginLimiter は口ごとの回数の上限（相手ごと）。
+func (n *Node) loginLimiter(k protocol.LoginKind) limiter {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.loginRL == nil {
+		n.loginRL = map[protocol.LoginKind]limiter{}
+	}
+	l := n.loginRL[k]
+	if l == nil {
+		lim := loginLimits[k]
+		l = monitor.NewRateLimiter(lim.rate, lim.burst)
+		n.loginRL[k] = l
+	}
+	return l
+}
+
+// serveLogin は相手からの共通ログインの依頼（servePeer から。相手の確認とパスの文字の検査は済んでいる）。
+func (n *Node) serveLogin(w http.ResponseWriter, r *http.Request, peer store.Peer, rest string) {
+	id := peer.NodeID
+	route, ok := protocol.ParseLoginPath(rest)
+	if !ok {
+		n.score(id, monitor.KindUnknownPath, protocol.PathPrefix+rest)
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if !route.Allows(r.Method) {
+		n.score(id, monitor.KindBadMethod, r.Method+" "+route.Kind.String())
+		w.Header().Set("Allow", route.AllowHeader())
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !n.rl.Allow(id) {
+		n.score(id, monitor.KindRateLimited, route.Kind.String())
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	release, ok := n.acquirePeerSlot(id)
+	if !ok {
+		n.score(id, monitor.KindRateLimited, "too many concurrent requests")
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	defer release()
+	if !n.loginLimiter(route.Kind).Allow(id) {
+		n.score(id, monitor.KindRateLimited, "too many "+route.Kind.String())
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return
+	}
+	var body []byte
+	if r.Method == http.MethodPost {
+		if r.ContentLength > protocol.MaxLoginBodyBytes {
+			n.score(id, monitor.KindOversizeReq, "login body too large")
+			w.Header().Set("Connection", "close")
+			writeError(w, http.StatusRequestEntityTooLarge, "too_large")
+			return
+		}
+		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, protocol.MaxLoginBodyBytes))
+		if err != nil {
+			n.score(id, monitor.KindOversizeReq, "login body too large")
+			writeError(w, http.StatusRequestEntityTooLarge, "too_large")
+			return
+		}
+		if _, err := protocol.DecodeLoginRequest(b, n.now()); err != nil {
+			n.score(id, monitor.KindBadSignal, err.Error())
+			writeError(w, http.StatusBadRequest, "bad_request")
+			return
+		}
+		body = b
+	} else if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		n.score(id, monitor.KindOversizeReq, "body on "+r.Method)
+		w.Header().Set("Connection", "close")
+		writeError(w, http.StatusBadRequest, "unexpected_body")
+		return
+	}
+	snap := n.st.Snapshot()
+	if !snap.Settings.Enabled || n.isIsolated(snap) {
+		writeError(w, http.StatusServiceUnavailable, "unavailable")
+		return
+	}
+	cur, ok := findPeer(snap, id)
+	if !ok || !n.loginShared(snap, cur) {
+		// こちらがオンにしていない（点数にしない。相手の管理者がオンにしただけのこともある）
+		writeError(w, http.StatusForbidden, "not_shared")
+		return
+	}
+	n.mon.Log(id, monitor.KindInfo, "login: "+r.Method+" "+route.Kind.String())
+	n.loginToCore(w, r, id, route, body)
+}
+
+// loginToCore は相手の共通ログインの依頼を core の export（/export/v1/login/...）に取り次ぐ。
+// core・auth-service の不調は 503 unavailable（相手が点数にしない形）にする。
+func (n *Node) loginToCore(w http.ResponseWriter, r *http.Request, peerID string, route protocol.LoginRoute, body []byte) {
+	ctx, cancel := context.WithTimeout(r.Context(), loginUpstreamTimeout)
+	defer cancel()
+	u := *n.coreURL
+	u.Path = "/export/v1/" + route.Rest()
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, r.Method, u.String(), rd)
+	if err != nil {
+		unavailable(w)
+		return
+	}
+	req.Header = http.Header{}
+	req.Header.Set(protocol.HeaderInternalKey, n.cfg.InternalKey)
+	req.Header.Set(protocol.HeaderPeer, peerID)
+	req.Header.Set("User-Agent", userAgent)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := n.coreHTTP.Do(req)
+	if err != nil {
+		n.log.Warn("core login request failed", "kind", route.Kind.String(), "err", err)
+		unavailable(w)
+		return
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, protocol.MaxLoginRespBytes+1))
+	if err != nil {
+		unavailable(w)
+		return
+	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "busy")
+		return
+	}
+	if !protocol.LoginStatusOK(resp.StatusCode) {
+		n.log.Warn("core login returned unexpected status", "kind", route.Kind.String(), "status", resp.StatusCode)
+		unavailable(w)
+		return
+	}
+	clean, err := protocol.CleanLoginResponse(route, r.Method, resp.StatusCode, data)
+	if err != nil {
+		n.mon.Log("", monitor.KindInfo, "core login: "+err.Error())
+		n.log.Warn("core login response rejected", "kind", route.Kind.String(), "err", err)
+		unavailable(w)
+		return
+	}
+	writeLoginRaw(w, resp.StatusCode, clean)
+}
+
+// writeLoginRaw は検査済みの JSON（204 なら本文なし）を返す。
+func writeLoginRaw(w http.ResponseWriter, status int, body []byte) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	if status == http.StatusNoContent || body == nil {
+		w.WriteHeader(status)
+		return
+	}
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// loginPeer は core に見せる、ログイン共有ができる相手。
+type loginPeer struct {
+	NodeID        string `json:"node_id"`
+	NodeIDDisplay string `json:"node_id_display"`
+	Name          string `json:"name"`
+	Online        bool   `json:"online"`
+	RemoteLogin   bool   `json:"remote_login"`
+}
+
+// handleLoginPeers は GET /internal/v1/login/peers：自分のノード ID と、こちらがログイン共有をオンにしている相手
+// （招待の相手・有効・未隔離）。全体が無効・孤立中なら空。
+func (n *Node) handleLoginPeers(w http.ResponseWriter) {
+	snap := n.st.Snapshot()
+	stats := n.statsByKey()
+	now := n.now()
+	out := []loginPeer{}
+	for _, p := range snap.Peers {
+		if !n.loginShared(snap, p) {
+			continue
+		}
+		out = append(out, loginPeer{
+			NodeID:        p.NodeID,
+			NodeIDDisplay: identity.FormatNodeID(p.NodeID),
+			Name:          p.Name,
+			Online:        n.peerOnline(snap, p, stats, now),
+			RemoteLogin:   n.remoteLogin(p.NodeID),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"self":         n.id.NodeID,
+		"self_display": identity.FormatNodeID(n.id.NodeID),
+		"name":         snap.Settings.NodeName,
+		"peers":        out,
+	})
+}
+
+// handleLoginRelay は core からの共通ログインの取り次ぎ：/internal/v1/login/{node}/{key|requests|requests/{rid}|grants/{gid}}。
+// 形・メソッドの違いは core の決まりの外（core_violation）。条件に合わない相手は 403/404（数えない）。
+func (n *Node) handleLoginRelay(w http.ResponseWriter, r *http.Request, rest string) {
+	node, tail, ok := strings.Cut(rest, "/")
+	if !ok || !protocol.NodeIDRe.MatchString(node) {
+		n.coreViolation("login: bad node id")
+		writeError(w, http.StatusBadRequest, "bad_node")
+		return
+	}
+	route, ok := protocol.ParseLoginPath(protocol.LoginPathPrefix + tail)
+	if !ok {
+		n.coreViolation("login: bad path: " + tail)
+		writeError(w, http.StatusBadRequest, "bad_path")
+		return
+	}
+	if !route.Allows(r.Method) {
+		n.coreViolation("login: bad method " + r.Method + " for " + route.Kind.String())
+		w.Header().Set("Allow", route.AllowHeader())
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+	var body []byte
+	if r.Method == http.MethodPost {
+		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, protocol.MaxLoginBodyBytes))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "too_large")
+			return
+		}
+		if _, err := protocol.DecodeLoginRequest(b, n.now()); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request")
+			return
+		}
+		body = b
+	}
+	snap := n.st.Snapshot()
+	if n.isIsolated(snap) {
+		writeError(w, http.StatusServiceUnavailable, "isolated")
+		return
+	}
+	if !snap.Settings.Enabled {
+		writeError(w, http.StatusServiceUnavailable, "disabled")
+		return
+	}
+	peer, found := findPeer(snap, node)
+	if !found {
+		writeError(w, http.StatusNotFound, "unknown_peer")
+		return
+	}
+	if !n.loginShared(snap, peer) {
+		writeError(w, http.StatusForbidden, "not_shared")
+		return
+	}
+	if !n.outRL.Allow(node) {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "busy")
+		return
+	}
+	status, clean, err := n.loginToPeer(r.Context(), peer, route, r.Method, body)
+	if err != nil {
+		var bad *badLoginResponse
+		if errors.As(err, &bad) {
+			n.score(node, monitor.KindInvalidResponse, "login: "+bad.Error())
+			writeError(w, http.StatusBadGateway, "bad_response")
+			return
+		}
+		n.log.Debug("login relay failed", "peer", node, "err", err)
+		writeError(w, http.StatusBadGateway, "peer_unreachable")
+		return
+	}
+	writeLoginRaw(w, status, clean)
+}
+
+// badLoginResponse は相手の応答が決まりの形でない（相手の点数にする）。
+type badLoginResponse struct{ msg string }
+
+func (e *badLoginResponse) Error() string { return e.msg }
+
+// loginToPeer は相手の /aurora/v1/login/... に依頼を送り、検査した応答（状態・本文）を返す。
+// 相手の 503 は busy（点数にしない）、ほかの決まりにない状態は peer error（点数にしない）として誤りにする。
+func (n *Node) loginToPeer(ctx context.Context, p store.Peer, route protocol.LoginRoute, method string, body []byte) (int, []byte, error) {
+	c, err := n.clientFor(p)
+	if err != nil {
+		return 0, nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, loginPeerTimeout)
+	defer cancel()
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "https://"+p.NodeID+".aurora"+protocol.PathPrefix+route.Rest(), rd)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header = http.Header{}
+	req.Header.Set("User-Agent", userAgent)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, protocol.MaxLoginRespBytes+1))
+	if err != nil {
+		return 0, nil, err
+	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return http.StatusServiceUnavailable, []byte(`{"error":"busy"}`), nil
+	}
+	if !protocol.LoginStatusOK(resp.StatusCode) {
+		return http.StatusBadGateway, []byte(`{"error":"peer_error"}`), nil
+	}
+	clean, err := protocol.CleanLoginResponse(route, method, resp.StatusCode, data)
+	if err != nil {
+		return 0, nil, &badLoginResponse{msg: err.Error()}
+	}
+	return resp.StatusCode, clean, nil
+}

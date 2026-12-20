@@ -207,17 +207,19 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 		Public: snap.Settings.PublicMode,
 	}
 	// アプリ・チーム・音楽を見せる相手には apps・teams・music を付けた心拍（相手ごとに違う。4.13.1・4.15.1・4.16.1）。
-	// bodies[apps][teams][music] の 8 通りを先に作る
-	var bodies [2][2][2][]byte
+	// ログイン共有（login。Docs/AuroraLogin.md）も相手ごと。bodies[apps][teams][music][login] の 16 通りを先に作る
+	var bodies [2][2][2][2][]byte
 	for i, a := range []bool{false, true} {
 		for j, t := range []bool{false, true} {
 			for k, m := range []bool{false, true} {
-				sig.Apps, sig.Teams, sig.Music = a, t, m
-				b, err := json.Marshal(sig)
-				if err != nil {
-					return
+				for l, lg := range []bool{false, true} {
+					sig.Apps, sig.Teams, sig.Music, sig.Login = a, t, m, lg
+					b, err := json.Marshal(sig)
+					if err != nil {
+						return
+					}
+					bodies[i][j][k][l] = b
 				}
-				bodies[i][j][k] = b
 			}
 		}
 	}
@@ -233,7 +235,7 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 			wg.Wait()
 			return
 		}
-		b := bodies[b2i(n.appsShared(snap, p))][b2i(n.teamsShared(snap, p))][b2i(n.musicShared(snap, p))]
+		b := bodies[b2i(n.appsShared(snap, p))][b2i(n.teamsShared(snap, p))][b2i(n.musicShared(snap, p))][b2i(n.loginShared(snap, p))]
 		wg.Add(1)
 		go func(p store.Peer, b []byte) {
 			defer wg.Done()

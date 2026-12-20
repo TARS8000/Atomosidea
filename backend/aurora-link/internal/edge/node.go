@@ -102,22 +102,23 @@ type Node struct {
 	forceIsolated atomic.Bool // 状態を保存できなくても孤立を続けるための印（閉じる側に倒す）
 
 	// 同時の数・回数（limits.go）
-	inBuf      *slotPool            // 相手から受けた依頼の、本文を溜める取り次ぎ（JSON・再生リスト）
-	outBuf     *slotPool            // 相手へ送る依頼の、本文を溜める取り次ぎ
-	fetchPool  *slotPool            // 内部 API の取り次ぎ（相手ごと・全体）
-	ctrlSem    chan struct{}        // 内部 API の管理の依頼
-	outInfl    *slotPool            // 相手ごとの送っている依頼（全体の枠は fetchPool が持つ）
-	outRL      *monitor.RateLimiter // 相手ごとの送る回数（アプリのファイルは appRateReserve 回分を残して使う）
-	sigRL      limiter              // 相手ごとの知らせの回数
-	mediaPool  *slotPool            // 相手から受けた動画の依頼（相手ごと）
-	outMedia   *slotPool            // 相手へ送る動画の依頼（相手ごと）
-	appPool    *slotPool            // 相手から受けたアプリのファイルの依頼（相手ごと）
-	outApps    *slotPool            // 相手へ送るアプリのファイルの依頼（相手ごと）
-	budget     *apps.Budget         // 取り込む側の 1 アプリの予算（4.13.5）
-	clients4in *clientGuard         // 内部 API の接続元
-	connRL     limiter              // トンネルの中の接続の作り方（相手のアドレスごと）
-	conns      sync.Map             // net.Conn → *connTrack（読めない依頼を数える）
-	quarMu     sync.Mutex           // 隔離と解除を順に（解除の直後に古い点数で隔離し直さない）
+	inBuf      *slotPool                      // 相手から受けた依頼の、本文を溜める取り次ぎ（JSON・再生リスト）
+	outBuf     *slotPool                      // 相手へ送る依頼の、本文を溜める取り次ぎ
+	fetchPool  *slotPool                      // 内部 API の取り次ぎ（相手ごと・全体）
+	ctrlSem    chan struct{}                  // 内部 API の管理の依頼
+	outInfl    *slotPool                      // 相手ごとの送っている依頼（全体の枠は fetchPool が持つ）
+	outRL      *monitor.RateLimiter           // 相手ごとの送る回数（アプリのファイルは appRateReserve 回分を残して使う）
+	sigRL      limiter                        // 相手ごとの知らせの回数
+	loginRL    map[protocol.LoginKind]limiter // 共通ログインの口ごとの回数（相手ごと。login.go。n.mu）
+	mediaPool  *slotPool                      // 相手から受けた動画の依頼（相手ごと）
+	outMedia   *slotPool                      // 相手へ送る動画の依頼（相手ごと）
+	appPool    *slotPool                      // 相手から受けたアプリのファイルの依頼（相手ごと）
+	outApps    *slotPool                      // 相手へ送るアプリのファイルの依頼（相手ごと）
+	budget     *apps.Budget                   // 取り込む側の 1 アプリの予算（4.13.5）
+	clients4in *clientGuard                   // 内部 API の接続元
+	connRL     limiter                        // トンネルの中の接続の作り方（相手のアドレスごと）
+	conns      sync.Map                       // net.Conn → *connTrack（読めない依頼を数える）
+	quarMu     sync.Mutex                     // 隔離と解除を順に（解除の直後に古い点数で隔離し直さない）
 
 	mu          sync.Mutex
 	rt          map[string]*peerRuntime
@@ -163,6 +164,8 @@ type peerRuntime struct {
 	remotePublic bool
 	// remoteMusic は相手が最後の心拍・hello で「音楽の口を持ち、この鯖に音楽を見せている」と知らせてきたか（4.16.1。メモリだけ）
 	remoteMusic bool
+	// remoteLogin は相手が最後の心拍・hello で「この鯖とのログイン共有をオンにしている」と知らせてきたか（表示だけ。メモリだけ）
+	remoteLogin bool
 	// card は相手の公開カード（確かめたもの。紹介で相手に渡す。メモリだけ）と、その期限（Unix 秒）
 	card    string
 	cardExp int64
@@ -560,8 +563,22 @@ func (n *Node) setRemoteTeams(nodeID string, v bool) {
 func (n *Node) forgetRemoteShares(nodeID string) {
 	n.mu.Lock()
 	r := n.rtLocked(nodeID)
-	r.remoteApps, r.remoteTeams, r.remoteMusic = false, false, false
+	r.remoteApps, r.remoteTeams, r.remoteMusic, r.remoteLogin = false, false, false, false
 	n.mu.Unlock()
+}
+
+// loginShared は相手 p とのログイン共有をこちらでオンにしているか（Docs/AuroraLogin.md）：全体が有効・孤立していない・
+// 相手が有効で未隔離・招待の相手・その相手の「ログイン共有」（allow_login）。相手の側のオンは相手の edge が見る。
+func (n *Node) loginShared(snap store.State, p store.Peer) bool {
+	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) && !p.IsPublic() && p.AllowLogin
+}
+
+// remoteLogin は相手が最後に「この鯖とのログイン共有をオンにしている」と知らせてきたか。
+func (n *Node) remoteLogin(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteLogin
 }
 
 // musicShared は相手 p にこの鯖の音楽を見せるか（4.16.1・4.17）：全体が有効・孤立していない・相手が有効で未隔離・

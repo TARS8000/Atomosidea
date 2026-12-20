@@ -245,6 +245,11 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
+	if protocol.IsLoginPath(rest) {
+		// 共通ログイン（Docs/AuroraLogin.md。login.go）：POST・DELETE もある別の口
+		n.serveLogin(w, r, peer, rest)
+		return
+	}
 	route, ok := protocol.ParsePeerPath(rest)
 	if !ok {
 		n.score(id, monitor.KindUnknownPath, raw)
@@ -407,6 +412,7 @@ func (n *Node) serveHello(w http.ResponseWriter, peer store.Peer, snap store.Sta
 		Teams:    n.teamsShared(snap, peer),
 		Public:   snap.Settings.PublicMode,
 		Music:    n.musicShared(snap, peer),
+		Login:    n.loginShared(snap, peer),
 	})
 }
 

@@ -42,8 +42,12 @@ type Config struct {
 	StaticSiteDomain string // AURORA_STATIC_SITE_DOMAIN（既定 "localhost"）
 	// AppsAllowPublicDNS は AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS=true（AppsOrigin に nip.io などを使ってよい。§5）
 	AppsAllowPublicDNS bool
-	Version            string
-	Logger             *slog.Logger
+	// 共通ログインの中継（Docs/AuroraLogin.md 2.2）。AuthKey が空なら中継は無い（相手のログインの依頼は 503）
+	AuthListen string // AURORA_AUTH_LISTEN（既定 ":8083"。auth-service からだけ）
+	AuthURL    string // AURORA_AUTH_URL（既定 "http://auth-service:8090"。auth-service の鯖どうし用の待ち受け）
+	AuthKey    string // AURORA_AUTH_KEY（auth-service と core の鍵。AURORA_LINK_KEY とは別の値）
+	Version    string
+	Logger     *slog.Logger
 }
 
 // MinKeyLength は AURORA_LINK_KEY の最短の長さ。
@@ -58,6 +62,8 @@ const (
 	DefaultSiteHost     = "localhost"
 	DefaultAppsListen   = ":8082"
 	DefaultStaticDomain = "localhost"
+	DefaultAuthListen   = ":8083"
+	DefaultAuthURL      = "http://auth-service:8090"
 )
 
 // ApplyDefaults は空の項目に既定値を入れる。
@@ -82,6 +88,12 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.StaticSiteDomain == "" {
 		c.StaticSiteDomain = DefaultStaticDomain
+	}
+	if c.AuthListen == "" {
+		c.AuthListen = DefaultAuthListen
+	}
+	if c.AuthURL == "" {
+		c.AuthURL = DefaultAuthURL
 	}
 	if c.Version == "" {
 		c.Version = "dev"
@@ -118,6 +130,9 @@ type Server struct {
 	apps             *appsOrigin // AURORA_APPS_ORIGIN（nil なら機能は無い）
 	appStreams       gate        // :8082 で同時に流すファイル（appStreamsMax）
 	exportAppStreams gate        // 相手向けに同時に流すファイル（exportAppStreamsMax）
+
+	// 共通ログインの中継（login.go。nil なら無い）
+	auth *authRelay
 }
 
 // New は設定を確かめて Server を作る（鍵が短い・URL の形が違えば誤り）。
@@ -169,6 +184,13 @@ func New(cfg Config) (*Server, error) {
 	s.expBuf = newGate(exportBufSlots)
 	s.bufWait = bufWait
 	s.public = newPublicCache(publicCacheMax, s.nowTime)
+	if cfg.AuthKey != "" {
+		ar, err := newAuthRelay(cfg.AuthURL, cfg.AuthKey, cfg.InternalKey)
+		if err != nil {
+			return nil, err
+		}
+		s.auth = ar
+	}
 	return s, nil
 }
 
@@ -205,13 +227,30 @@ func (s *Server) Run(ctx context.Context) error {
 	pubSrv := newHTTPServer(s.PublicHandler(), errLog)
 	expSrv := newHTTPServer(s.ExportHandler(), errLog)
 	appsSrv := newAppsHTTPServer(s.AppsHandler(), errLog)
+	// 共通ログインの中継の待ち受け（auth-service からだけ。AURORA_AUTH_KEY があるときだけ）
+	var authSrv *http.Server
+	var authLn net.Listener
+	if s.auth != nil {
+		authLn, err = net.Listen("tcp", s.cfg.AuthListen)
+		if err != nil {
+			pubLn.Close()
+			expLn.Close()
+			appsLn.Close()
+			return fmt.Errorf("core: listen %s: %w", s.cfg.AuthListen, err)
+		}
+		authSrv = newHTTPServer(s.AuthHandler(), errLog)
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errc := make(chan error, 3)
+	errc := make(chan error, 4)
 	go func() { errc <- pubSrv.Serve(pubLn) }()
 	go func() { errc <- expSrv.Serve(expLn) }()
 	go func() { errc <- appsSrv.Serve(appsLn) }()
+	if authSrv != nil {
+		go func() { errc <- authSrv.Serve(authLn) }()
+		s.log.Info("aurora-core login relay enabled", "auth_listen", s.cfg.AuthListen)
+	}
 	s.log.Info("aurora-core started", "listen", s.cfg.Listen, "export_listen", s.cfg.ExportListen,
 		"apps_listen", s.cfg.AppsListen, "apps", s.apps != nil, "version", s.cfg.Version)
 	if s.apps == nil {
@@ -232,6 +271,9 @@ func (s *Server) Run(ctx context.Context) error {
 	_ = pubSrv.Shutdown(sctx)
 	_ = expSrv.Shutdown(sctx)
 	_ = appsSrv.Shutdown(sctx)
+	if authSrv != nil {
+		_ = authSrv.Shutdown(sctx)
+	}
 	s.log.Info("aurora-core stopped")
 	return runErr
 }

@@ -193,6 +193,15 @@ func (n *Node) routeInternal(w http.ResponseWriter, r *http.Request, rest string
 			n.handleFetch(w, r, rest[len("fetch/"):])
 			return
 		}
+	case rest == "login/peers":
+		if want = http.MethodGet; m == want {
+			n.handleLoginPeers(w)
+			return
+		}
+	case strings.HasPrefix(rest, "login/"):
+		// 共通ログインの取り次ぎ（login.go）。形・メソッドの違いは中でトリップワイヤーに数える
+		n.handleLoginRelay(w, r, rest[len("login/"):])
+		return
 	}
 	if want != "" {
 		n.coreViolation(fmt.Sprintf("bad method %s for %s", m, rest))
@@ -544,6 +553,8 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		AllowTeamsShare *bool `json:"allow_teams_share"`
 		// Origin は "invite" だけ（自動の相手を「残す」＝招待の相手にする。4.14.8。招待の相手を自動にはできない）
 		Origin *string `json:"origin"`
+		// AllowLogin はログイン共有（Docs/AuroraLogin.md）。招待の相手だけ
+		AllowLogin *bool `json:"allow_login"`
 	}
 	if err := decodeBody(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -562,6 +573,7 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		return
 	}
 	kept := false
+	errLoginPublic := errors.New("login sharing requires an invited peer")
 	err := n.st.Update(func(s *store.State) error {
 		for i := range s.Peers {
 			if s.Peers[i].NodeID != nodeID {
@@ -597,12 +609,22 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 				s.Peers[i].IntroducedBy = ""
 				kept = true
 			}
+			if req.AllowLogin != nil {
+				if *req.AllowLogin && s.Peers[i].IsPublic() {
+					return errLoginPublic
+				}
+				s.Peers[i].AllowLogin = *req.AllowLogin
+			}
 			return nil
 		}
 		return errNotFound
 	})
 	if errors.Is(err, errNotFound) {
 		writeError(w, http.StatusNotFound, "peer not found")
+		return
+	}
+	if errors.Is(err, errLoginPublic) {
+		writeError(w, http.StatusBadRequest, errLoginPublic.Error())
 		return
 	}
 	if err != nil {
@@ -1054,6 +1076,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		rt.remoteTeams = hello.Teams
 		rt.remoteMusic = hello.Music
 		rt.remotePublic = hello.Public
+		rt.remoteLogin = hello.Login
 		n.mu.Unlock()
 		if hello.Status == protocol.StatusIsolating {
 			n.mon.Log(node, monitor.KindPeerIsolating, "hello status isolating")

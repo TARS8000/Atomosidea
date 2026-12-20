@@ -124,6 +124,9 @@ type Peer struct {
 	Origin string `json:"origin,omitempty"`
 	// IntroducedBy はこの相手のカードを教えてくれた相手のノード ID（紹介で足したとき。扉・アドレスで繋いだときは空）
 	IntroducedBy string `json:"introduced_by,omitempty"`
+	// AllowLogin は相手とのログイン共有（Docs/AuroraLogin.md）をこちらでオンにしているか（既定 OFF。招待の相手だけ）。
+	// 相手の利用者がこの鯖に入ること・この鯖の利用者が相手に入ることの両方に要る（相手の側でもオンが要る）
+	AllowLogin bool `json:"allow_login,omitempty"`
 }
 
 // IsPublic は自動公開モードで自動で足した相手（自動の相手）か。
@@ -602,6 +605,9 @@ func (p *Peer) validate() ([32]byte, error) {
 	}
 	if p.IntroducedBy != "" && (!protocol.NodeIDRe.MatchString(p.IntroducedBy) || p.IntroducedBy == p.NodeID) {
 		return zero, fmt.Errorf("%s: bad introduced_by", p.NodeID)
+	}
+	if p.AllowLogin && p.Origin != "" {
+		return zero, fmt.Errorf("%s: login sharing requires an invited peer", p.NodeID)
 	}
 	return wg, nil
 }

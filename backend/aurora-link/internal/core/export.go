@@ -30,6 +30,11 @@ func (s *Server) ExportHandler() http.Handler {
 			writeError(w, http.StatusBadRequest, "bad_peer")
 			return
 		}
+		if cleanRequestPath(r) && strings.HasPrefix(r.URL.Path, exportPrefix+protocol.LoginPathPrefix) {
+			// 共通ログイン（login.go）：相手の依頼を auth-service に取り次ぐ（POST・DELETE もある）
+			s.exportLogin(w, r, peers[0], r.URL.Path[len(exportPrefix):])
+			return
+		}
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", "GET")
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
