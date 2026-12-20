@@ -72,6 +72,28 @@ const MyPage = () => {
   const [tabIndex, setTabIndex] = useState(() => (searchParams.get('tab') === 'aurora-share' ? AURORA_SHARE_TAB : 0));
   // この鯖で Aurora-Link が動いているか（動いていなければ「ほかの鯖に見せる」のタブを出さない）
   const auroraInstalled = useAuroraInstalled();
+  // 「ほかの鯖」タブは Aurora-Link の確かめのあとに出る。スマホではタブの列が横に送られるので、
+  // 出たあと（と選び直したとき）に、選んだタブが列の中で見える位置まで送る
+  const tabsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!auroraInstalled) return;
+    const reveal = () => {
+      const root = tabsRef.current;
+      const scroller = root?.querySelector<HTMLElement>('.MuiTabs-scroller');
+      const selected = root?.querySelector<HTMLElement>('.Mui-selected');
+      if (!scroller || !selected) return;
+      const left = selected.offsetLeft;
+      const right = left + selected.offsetWidth;
+      if (left < scroller.scrollLeft) {
+        scroller.scrollLeft = left;
+      } else if (right > scroller.scrollLeft + scroller.clientWidth) {
+        scroller.scrollLeft = right - scroller.clientWidth;
+      }
+    };
+    // MUI の Tabs 自身の送りと重ならないよう、少し待ってから（念のため 2 回）
+    const timers = [300, 900].map((ms) => window.setTimeout(reveal, ms));
+    return () => timers.forEach((t) => window.clearTimeout(t));
+  }, [auroraInstalled, tabIndex]);
   useEffect(() => {
     if (auroraInstalled === false) setTabIndex((t) => (t === AURORA_SHARE_TAB ? 0 : t));
   }, [auroraInstalled]);
@@ -356,8 +378,7 @@ const MyPage = () => {
       )}
       <Typography variant="h5" component="h2" gutterBottom>投稿したコンテンツ</Typography>
       <Box sx={{ borderBottom: 1, borderColor: 'divider' }}>
-        {/* 「ほかの鯖」タブは Aurora-Link の確かめのあとに出るので、出たときに組み直して選んだタブまで列を送る */}
-        <Tabs key={auroraInstalled ? 'aurora' : 'plain'} value={tabIndex} onChange={handleTabChange} aria-label="content tabs" variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile sx={{ '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}>
+        <Tabs ref={tabsRef} value={tabIndex} onChange={handleTabChange} aria-label="content tabs" variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile sx={{ '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}>
           <Tab label="すべて" />
           <Tab label="動画" />
           <Tab label="ゲーム" />
