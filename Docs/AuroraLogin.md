@@ -1,8 +1,10 @@
 # Aurora-Link の共通ログイン（ホーム鯖で承認する方式）
 
-> **これは設計書です。まだ実装していません。** 「7. 決めること」をオーナーが選んでから、「9. 実装の段取り」の順に作ります。
-> 実装を始めたら、この文書を [AuroraLink.md](AuroraLink.md)・[Auth.md](Auth.md) の「実装の契約」の形に書き直します。
-> 書いた日：2026-12-20。もとにしたコード：`TARS8000/Aurora-Link` ブランチ（`backend/auth/auth-worker/`・`backend/aurora-link/`）。
+> **仮の実装があります（2026-12-20、ブランチ `TARS8000/aurora-login`）。** オーナーの指示「とりあえず仮で google を使わず、この方式で」で、
+> 「7. 決めたこと」は全部推奨案にし、9 章の段階 1〜4 を作りました。入れなかったものは「11. 入れなかったもの」。
+> この文書は実装に合わせて書き直してあります（設計のときから変えたところは「10. 調べて・作って分かったこと」）。
+> コード：`backend/auth/auth-worker/aurora*.go`（auth-service）・`backend/aurora-link/internal/{protocol,edge,core}/login*.go`・
+> `frontend/src/{api/auroraLogin.ts,components/AuroraLoginPanel.tsx,views/AuroraLoginApprovePage.tsx}`。
 
 ---
 
@@ -11,7 +13,7 @@
 **何ができるようになるか**
 
 - Aurora-Link でつながっている鯖どうしなら、自分の鯖（ホーム鯖）のアカウントで、ほかの鯖にもログインできます。
-- 鯖B のログイン画面で「ほかの鯖のアカウントで入る」を押し、自分のホーム鯖（鯖A）を選ぶと、8 文字のコードが出ます。
+- 鯖B のログイン画面の下の「ほかの鯖のアカウントで」の欄で、自分のホーム鯖（鯖A）を選んで押すと、8 文字のコードが出ます。
 - 鯖A にいつもどおりログインして（2 段階認証も鯖A で）、「ほかの鯖へのログインを許可」の画面にそのコードを入れます。
   「鯖B にログインしようとしています。許可しますか？」と出るので、鯖の名前を確かめて許可します。
 - 鯖B の画面は自動でログインした状態になります。鯖B には「taro@鯖A」という名前のアカウントができ、次からも同じアカウントに入ります。
@@ -22,7 +24,7 @@
 - 鯖A が出す「この人は鯖A の taro です」という証明は、鯖B あて・2 分だけ・1 回だけ使えるものです。
 - 管理者のアカウントは使えません。鯖B で作るアカウントは、何があっても一般ユーザーです。
 - 両方の鯖の管理者が、相手ごとに「ログイン共有」をオンにしたときだけ動きます（既定はオフ）。招待コードで手動でつないだ鯖だけが対象です。
-- 鯖A でアカウントを消した・許可を取り消したら、鯖B のログインは 15 分以内に切れます。
+- 鯖A でアカウントを消した・許可を取り消したら、鯖B のログインは 15 分ほど（長くて約 16 分）で切れます。
 
 **できないこと**
 
@@ -87,11 +89,14 @@ edge・core はトンネルと中継だけをする（今の「edge が相手を
 いないので auth-service に届かない。`aurora-auth`（`internal: true`、auth-service と core だけ）を足す。
 
 - auth-service は、この網からだけ使う**別の待ち受け**（`AURORA_LOGIN_LISTEN`、既定 `:8090`）を開く。公開の `/api/auth`（:8080）とは別のルーター。
-  依頼は `X-Aurora-Auth-Key`（SHA-256 どうしを定数時間で比べる）と接続元（core の IP）を確かめる。
+  依頼は `X-Aurora-Auth-Key`（SHA-256 どうしを定数時間で比べる）と `X-Aurora-Peer`（ノード ID の形）を確かめる。接続元は網で絞る
+  （`aurora-auth` には core しかいない）。
 - core は auth-service のための待ち受け（`AURORA_AUTH_LISTEN`、既定 `:8083`）を開く。同じ鍵を確かめる。
 - `AURORA_AUTH_KEY` は `AURORA_LINK_KEY` と別の値（edge は持たない）。edge が乗っ取られても auth-service に依頼できない。
 - core が乗っ取られた場合にできるのは、この中継の API を呼ぶことだけ。証明は鯖A の auth-service の署名が要り、鯖B の
   ログインは要求を始めたブラウザーの Cookie（2.4）が要るので、core だけではだれのログインも作れない。
+  - 注意：同じ網から auth-service のふつうの口（`:8080`、`/api/auth/...`）にも届く。nginx の回数の上限は通らないが、
+    パスワードの総当たりはアカウントごとの締め出し（`LOGIN_MAX_FAILURES`）で止まり、ブラウザーの外からできることはふつうの利用者と同じ。
 
 ほかの案と比べたこと：
 
@@ -118,9 +123,10 @@ edge・core はトンネルと中継だけをする（今の「edge が相手を
   トンネルで読み（`GET /aurora/v1/login/key`）、`auth_aurora_peer_keys` に控える。**それからは控えた鍵でしか確かめない。**
   鍵が変わっていたら、ログインを止めて記録し、鯖B の管理画面に「鯖A のログインの鍵が変わりました」と出す。
   鯖B の管理者が「新しい鍵を認める」を押すまで、鯖A からのログインはできない（6.7）。
-- 鍵の指紋（公開部分の SHA-256 の先頭 16 文字を 4 文字ずつ）を、両方の管理画面に出す。オンにするときに電話などで見比べると、
+- 鍵の指紋（公開部分の SHA-256 の先頭 8 バイトの 16 進 16 文字を 4 文字ずつ）を、両方の管理画面に出す（「この鯖のログインの鍵」と「相手のログインの鍵」）。オンにするときに電話などで見比べると、
   最初の控えのときのすり替え（鯖B の edge か鯖A の edge が乗っ取られていた場合）にも気づける（任意。7 章）。
-- 鍵は `.env` の `AURORA_LOGIN_SIGNING_KEY`（16 進 64 文字の種）。`setup.sh` / `setup.bat` が作り、`secret-check` が形を確かめる。
+- 鍵は `.env` の `AURORA_LOGIN_SIGNING_KEY`（16 進 64 文字の種）。`setup.sh` / `setup.bat`（`setup/setup-env.sh`）が作り、`secret-check` が形
+  （16 進 64 文字・ほかの秘密値と違う値）を確かめる。
   空ならこの鯖は「ホーム鯖」になれない（ほかの鯖に入ることを許可できない）。替えると相手の鯖で 6.7 の手順が要る。
 
 ### 2.4 ブラウザーとの結びつけ
@@ -177,26 +183,30 @@ sequenceDiagram
 
 ### 3.2 画面用の新しい API（`/api/auth/aurora/...`、auth-service）
 
-nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の厳しい location（IP ごとに 20/分）に入れる。
+nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログインと同じ回数の厳しい location（IP ごとに 20/分）に入れる。
+`poll` は 2 秒ごとに来る（10 分で 300 回）ので入れない（ふつうの `/api/auth` の枠。auth-service が要求ごとに 1 秒 1 回に抑える）。
 
 | 鯖 | メソッドとパス | 認証 | リクエスト → レスポンス |
 |---|---|---|---|
-| B | GET `/api/auth/aurora/homes` | — | `{"enabled": bool, "homes": [{"node_id", "node_id_display", "name", "online"}]}`。ログイン共有が両方オン・招待の相手・未隔離・鍵の控えに問題の無い相手だけ |
-| B | POST `/api/auth/aurora/start` | — | `{"home": "<ノード ID>"}` → 200 `{"code": "XXXX-XXXX", "expires_in": 600, "home_name", "home_url"?}` ＋ Cookie / 400 / 403（その鯖とは共有していない）/ 429 / 502（鯖A に届かない）/ 503 |
-| B | POST `/api/auth/aurora/poll` | Cookie `atm_aurora_login` | → 200 `{"state": "pending"}` / 200 `{"state": "done", "token", "must_change_password": false}` ＋ Cookie `atm_refresh` / 200 `{"state": "denied"}` / 410（期限切れ・Cookie が無い・違う）/ 403（この鯖ではそのアカウントを止めている・アカウントの上限）|
+| B | GET `/api/auth/aurora/homes` | — | `{"enabled": bool, "homes": [{"node_id", "node_id_display", "name", "online"}], "unavailable"?: true}`。ログイン共有が両方オン（edge の `allow_login`・`remote_login`）・招待の相手・未隔離・鍵が変わっていない・管理者が止めていない相手だけ。edge に届かなければ空と `unavailable` |
+| B | POST `/api/auth/aurora/start` | — | `{"home": "<ノード ID>"}` → 200 `{"code": "XXXX-XXXX", "expires_in": 600, "home_name", "home_node_id_display", "home_url"?}` ＋ Cookie / 400 / 403（その鯖とは共有していない・鍵が変わった）/ 404（この鯖で機能がオフ）/ 429（4.4）/ 502（鯖A に届かない）/ 503（Redis） |
+| B | POST `/api/auth/aurora/poll` | Cookie `atm_aurora_login` | → 200 `{"state": "pending"}` / 200 `{"state": "done", "token", "must_change_password": false}` ＋ Cookie `atm_refresh` / 200 `{"state": "denied"}` / 410（期限切れ・Cookie が無い・違う・もう使った）/ 403（共有をやめた・証明を確かめられない・この鯖ではそのアカウントを止めている・消した・アカウントの上限）/ 429（1 秒 1 回を超えた）。鯖A に届かないあいだは `pending` のまま |
 | B | POST `/api/auth/aurora/cancel` | Cookie | 204。鯖A の要求も消しに行く（届かなくても期限で消える） |
-| A | POST `/api/auth/aurora/approve/lookup` | JWT | `{"code"}` → 200 `{"node_id", "node_id_display", "name", "requested_at", "already_granted": bool}` / 400（形）/ 404（無い・期限切れ。数える）/ 403（管理者・この鯖はホームになれない）/ 429（間違いが多い） |
-| A | POST `/api/auth/aurora/approve` | JWT | `{"code", "decision": "allow"\|"deny", "password"?, "mfa_code"?}` → 200 `{"state"}` / 400（パスワード・コードが違う）/ 403 `reauth_required` / 404 / 409（もう決めた）/ 429 |
-| A | GET `/api/auth/aurora/grants` | JWT | `{"grants": [{"id", "node_id", "node_id_display", "name", "created_at", "last_used_at"}]}`（取り消したものは出さない） |
-| A | DELETE `/api/auth/aurora/grants/:id` | JWT | 204。鯖B のセッションは次の確かめ（最長 15 分）で切れる |
-| B | GET/PATCH/DELETE `/api/auth/admin/aurora/...` | JWT（管理者。DB の `is_admin` で確かめる） | ひもづいたアカウントの一覧・止める・戻す・消す、鍵の控えの一覧・新しい鍵を認める（3.5） |
+| A | POST `/api/auth/aurora/approve/lookup` | JWT | `{"code"}` → 200 `{"node_id", "node_id_display", "name", "requested_at", "already_granted": bool, "reauth_required": bool}` / 400（形）/ 404（無い・期限切れ。数える）/ 403（管理者は `"admin": true` 付き・止めたアカウント・ほかの鯖のアカウントで入っている・この鯖はホームになれない・その鯖との共有をやめた）/ 409（もう決めた）/ 429（間違いが多い）/ 502（edge に届かない） |
+| A | POST `/api/auth/aurora/approve` | JWT | `{"code", "decision": "allow"\|"deny", "password"?, "mfa_code"?}` → 200 `{"state": "approved"\|"denied", "name"?}` / 400（パスワード・コードが違う。`mfa_required`）/ 403（`reauth_required`：Google のアカウントでログインから 10 分を過ぎた・管理者など lookup と同じ）/ 404 / 409 / 429 |
+| A | GET `/api/auth/aurora/grants` | JWT | `{"enabled": bool, "grants": [{"id", "node_id", "node_id_display", "name", "created_at", "last_used_at"}]}`（取り消したものは出さない。時刻は Unix 秒） |
+| A | DELETE `/api/auth/aurora/grants/:id` | JWT | 204。鯖B のセッションは次の確かめ（最長 約 16 分）で切れる |
+| B | `/api/auth/admin/aurora/...` | JWT（管理者。DB の `is_admin` で確かめる） | 3.5 |
+| 両方 | GET `/api/auth/config` | — | `"aurora_login": {"enabled", "home"}` を足した |
+| 両方 | GET `/api/auth/me` | JWT | `"home": {"node_id", "node_id_display", "name"}`（ほかの鯖のアカウントだけ。ほかは `null`）と `"aurora_can_approve": bool`（ホーム鯖になれる・管理者でない・ほかの鯖のアカウントでない）を足した。`provider = 'aurora'` なら `email`・`login_id` は空 |
 
 - `home_url` は鯖A の auth-service が `GET /aurora/v1/login/key` の応答に載せる、鯖A の画面のオリジン（鯖A の `APP_URL`。`http(s)://host[:port]` の形だけ。違えば出さない）。
   鯖B の画面は「鯖A を開く」のリンク（`rel="noopener noreferrer"`）と、その URL を文字でも出す。
 - `approve` は JWT の `isAdmin` ではなく DB の `is_admin`・`status` で確かめる。管理者なら 403（画面にもメニューを出さない）。
-- 確かめ直し（推奨。7 章）：このセッションのログイン（`auth_sessions.created_at`）から 10 分を過ぎていたら、パスワード（2 段階認証が
-  あればそのコードか予備コード）を求める。Google のアカウントはログインし直しを求める（`/admin/temp-password` と同じ形）。
-  間違いはログインの失敗と同じく数える（`LOGIN_MAX_FAILURES`）。
+- 確かめ直し（推奨。7 章）：このセッションのログイン（`auth_sessions.created_at`）から 10 分（`AURORA_LOGIN_REAUTH_MINUTES`）を
+  過ぎていたら、パスワード（2 段階認証があればそのコードか予備コード）を求める。今の `reauthenticate`（`/admin/temp-password` と同じ）を使うので、
+  Google のアカウントはログインし直しを求め、パスワードの間違いはログインの失敗と同じく数える（`LOGIN_MAX_FAILURES`）。
+- `deny` は確かめ直しなしでできる。
 
 ### 3.3 鯖どうしの新しい API（トンネルの中、edge が答える）
 
@@ -211,16 +221,22 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 | `DELETE /aurora/v1/login/requests/{rid}` | → 204 / 404 | 上と同じ枠 |
 | `GET /aurora/v1/login/grants/{gid}` | → `{"active": bool, "reason"?: "revoked"\|"gone"\|"admin"\|"disabled"}` / 404 | 1 秒 5 回・最大 50 回 |
 
-- 形：`rid`・`gid` は UUID（小文字、`^[0-9a-f-]{36}$`）。`code_hash` は 16 進 64 文字。`exp` は今から 10 分以内（先なら 400）。
-  形の違いは 400 ＋ `KindBadSignal`（20 点）。知らない項目は 400。
+- 形：`rid`・`gid` は UUID（小文字）。`code_hash` は 16 進 64 文字。`exp` は今から 15 分以内（edge の決まり。先なら 400）で、
+  鯖A の auth-service はさらに自分の `AURORA_LOGIN_CODE_TTL_MINUTES`（既定 10 分）までに縮める。
+  形の違いは 400 ＋ `KindBadSignal`（20 点）。知らない項目は 400。GET・DELETE に本文があれば 400 ＋ `KindOversizeReq`。
 - `{rid}`・`{gid}` は、それを作った（宛てた）相手からの依頼でなければ 404（ほかの鯖の要求・許可は、ある事も分からない）。
-- 鯖A の edge は依頼を core の export に、core は auth-service の `:8090` に中継する（`X-Aurora-Peer` に mTLS で確かめた相手のノード ID）。
-  auth-service は `X-Aurora-Peer` を信じる（core と edge の中継の鍵で守る）。
+- 鯖A の edge は依頼を core の export（`/export/v1/login/...`）に、core は auth-service の `:8090`（`/aurora/v1/peer/login/...`）に中継する
+  （`X-Aurora-Peer` に mTLS で確かめた相手のノード ID）。auth-service は `X-Aurora-Peer` を信じる（core と edge の中継の鍵で守る）。
+- edge は受けた依頼を出来事に `login: <メソッド> <種類>`（0 点の info）として残す。共有していない相手の依頼は 403 で、点数にしない。
 - 応答の検査（鯖B の edge）：JSON の形・大きさ（4 KiB）・`state` の値。違えば `KindInvalidResponse`。`assertion` の中身は edge では見ない
   （auth-service が確かめる。edge が隔離の点数にするのは形の誤りだけ）。
-- 4.7 の内部 API に、core 用の中継を足す：`GET /internal/v1/login/peers`（ログイン共有ができる相手）、
-  `POST|GET|DELETE /internal/v1/login/{node}/requests[/{rid}]`、`GET /internal/v1/login/{node}/grants/{gid}`、`GET /internal/v1/login/{node}/key`。
-  これら以外の `login` の形はトリップワイヤーの `core_violation` に数える。
+- 4.7 の内部 API に、core 用の中継を足す：`GET /internal/v1/login/peers`（この鯖がログイン共有をオンにしている相手と、相手の印
+  `remote_login`）、`POST|GET|DELETE /internal/v1/login/{node}/requests[/{rid}]`、`GET /internal/v1/login/{node}/grants/{gid}`、
+  `GET /internal/v1/login/{node}/key`。これら以外の `login` の形はトリップワイヤーの `core_violation` に数える。
+  core は auth-service 用に同じ形を `:8083` の `/auth/v1/login/...` で受け、`X-Aurora-Auth-Key` を確かめて edge に送る。
+- 鯖B の edge が中継の結果として返すもの：相手の答え（形を確かめたもの）、`403 not_shared`（こちらがオフ・自動の相手）、`404 unknown_peer`、
+  `503 isolated`・`503 disabled`、`502 peer_unreachable`・`502 bad_response`（形の誤り。相手の点数に `KindInvalidResponse`）・`502 peer_error`、
+  `503 busy`（相手の 503）。
 - hello と心拍に `"login": bool`（この鯖がその相手とのログイン共有をオンにしているか）を足す。受けた側は `remote_login` として覚え、
   画面に「相手もオン」と出す。**守りには使わない**（それぞれの鯖が自分の印で断る）。
 
@@ -229,13 +245,16 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 **ログインの要求**（鯖B → 鯖A）：
 
 ```json
-{ "v": 1, "rid": "<鯖B が作った UUID>", "code_hash": "<SHA-256(\"aurora-login-code\\n\" + 鯖B のノード ID + \"\\n\" + 整えたコード) の 16 進>", "exp": 1798000000 }
+{ "v": 1, "rid": "<鯖B が作った UUID>", "code_hash": "<SHA-256(\"aurora-login-code\\n\" + 整えたコード) の 16 進>", "exp": 1798000000 }
 ```
 
 - コードは 8 文字（`ABCDEFGHJKLMNPQRSTUVWXYZ23456789` の 32 文字。I・O・0・1 を除く＝孤立化の解除コードと同じ考え）。約 40 ビット。
   画面では `XXXX-XXXX`。入れるときは大文字・小文字・`-`・空白・全角を問わない（整えてから比べる）。
-- コードそのものは送らない（記録やログに残さない）。ハッシュに鯖B のノード ID を入れるので、同じコードでも鯖ごとに別の値になる。
-- 鯖A は `code_hash` → `{peer, rid, exp}` を Redis に 10 分覚える。
+- コードそのものは送らない（記録やログに残さない）。
+- ハッシュに鯖B のノード ID は入れない（設計のときは入れる案だった）。本人が鯖A の画面にコードを打った時点では、鯖A はどの鯖の要求か
+  知らず、コードだけから要求を引くため。同じコードが 2 つの要求にぶつかったら、鯖A は後のほうに 409 を返し、鯖B はコードを作り直す（2 回まで）。
+- 鯖A は `code_hash` → `{peer, rid}` と要求そのもの（`aurora_login_a:req:<peer>:<rid>`）を Redis に期限 ＋ 1 分覚える。期限を過ぎた要求は
+  引けない（404）。
 
 **証明（assertion）**（鯖A → 鯖B）：`auroralogin1.` ＋ base64url(JSON) ＋ `.` ＋ base64url(Ed25519 署名)。2 KiB まで。
 
@@ -258,25 +277,29 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 ```
 
 - 入れないもの：ログイン ID（ユーザー名。ほかの人に見せない決まり）、メールアドレス、`acctCreated`、2 段階認証の有無、IP。
-- 期限は 120 秒。鯖B は ±60 秒の時計のずれを許す。
+- 期限は 120 秒（`AURORA_LOGIN_ASSERTION_TTL_SECONDS`、300 秒まで）。鯖B は ±60 秒の時計のずれを許し、`iat` から `exp` が 5 分を超える証明は断る。
 
 **鯖B が確かめること（全部通らなければ断って記録）**：
 1. 署名が控えた鍵で正しい（`kid` が控えと違えば 6.7）。
 2. `iss` ＝ 要求を送った相手 ＝ 中継の `X-Aurora-Peer`。`aud` ＝ 自分のノード ID。
 3. `rid` ＝ Cookie にひもづいた待ちの要求。`exp` 内。`jti` が初めて（Redis `aurora_login_jti:<jti>` を `SET NX`、期限 ＋ 5 分）。
 4. `adm` が `false`（項目が無い・`true` なら断り、`assertion_admin` を記録。4 章）。
-5. `sub` が UUID、`name` を `protocol.SanitizeText` と同じ決まりで整える（空なら `user`）。
+5. `sub`・`gid`・`jti` が UUID。知らない項目・後ろのごみがあれば断る。`name` は制御文字・書式文字（文字の向きを変えるものなど）・私用領域を
+   落として 30 文字で切る（空なら `user`）。
+6. 管理者がそのホーム鯖からのログインを止めていない。ひもづいたアカウントが止められて・消されていない。
 
 ### 3.5 管理者向けの API（鯖B、auth-service）
 
 | メソッドとパス | 内容 |
 |---|---|
-| GET `/api/auth/admin/aurora/accounts?home=` | ひもづいたアカウントの一覧（表示名・ホーム鯖・作った日・最後のログイン・状態） |
-| POST `/api/auth/admin/aurora/accounts/:id/suspend`・`/resume` | 止める（`users.status = 'suspended'`。セッションを全部消す）・戻す |
-| DELETE `/api/auth/admin/aurora/accounts/:id` | 消す（ふつうのアカウント削除と同じ処理。作品も消える。確かめの言葉を打たせる） |
-| GET `/api/auth/admin/aurora/keys` | 相手ごとの控えた鍵・指紋・変わった鍵（あれば） |
-| POST `/api/auth/admin/aurora/keys/:node/accept` | 変わった鍵を認める（確かめの言葉を打たせる） |
-| GET `/api/auth/admin/aurora/audit?limit=` | 記録（6.8） |
+| GET `/api/auth/admin/aurora/info` | この鯖の設定（`enabled`・`home`・日数と上限）と、この鯖のログインの鍵の指紋（`kid`・`kid_display`） |
+| GET `/api/auth/admin/aurora/accounts?home=` | ひもづいたアカウントの一覧（表示名・ホーム鯖・作った日・最後のログイン・`status`・`home_state`。500 件まで）と、止めているホーム鯖（`blocked_homes`） |
+| POST `/api/auth/admin/aurora/accounts/:id/suspend`・`/resume` | 止める（`users.status = 'suspended'`。セッションを全部消す）・戻す。ひもづいたアカウント（`provider = 'aurora'`）だけ |
+| DELETE `/api/auth/admin/aurora/accounts/:id` | 消す（本人の削除と同じ `deleteUserAccount`。作品も消える。行は `deleted_data` で残り、同じ人は入り直せない）。画面は `DELETE` と打たせる |
+| POST `/api/auth/admin/aurora/homes/:node/block`・`/unblock` | そのホーム鯖からのログインをまとめて止める（`auth_aurora_home_blocks`。そのホーム鯖のセッションを全部消す）・戻す |
+| GET `/api/auth/admin/aurora/keys` | 相手ごとの控えた鍵の指紋と、変わった鍵（`pending_kid`）があればその指紋 |
+| POST `/api/auth/admin/aurora/keys/:node/accept` | `{"kid"}`（画面で見た新しい指紋）→ 変わった鍵を認める。そのあいだにまた変わっていれば 409。画面はノード ID の先頭を打たせる |
+| GET `/api/auth/admin/aurora/audit?limit=` | 記録（6.8）。新しい順、既定 100・最大 200 件 |
 
 相手ごとの「ログイン共有」のオン・オフは edge の設定なので、今の core の管理 API（`PATCH /api/aurora/admin/peers/{node}` → edge の
 `PATCH /internal/v1/peers/{node}`）に `allow_login` を足す。自動の相手に `true` を送ると 400 `login sharing requires an invited peer`。
@@ -303,10 +326,11 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 
 **このコードを直す人へ：`provider = 'aurora'` の行の `email` は「メールアドレス」でも「ログイン ID」でもなく、ホーム鯖でのユーザーを指す印。**
 直すところ（実装のときに必ず見る）：
-- `GET /api/auth/me`（`main.go`）：今は `provider != 'local'` なら `email` をメールアドレスとして返す。`aurora` は `email: ""`・`login_id: ""` にして、
-  `home: {"node_id", "name"}` を足す。
-- アカウント削除（`main.go` の `provider == "local"` の分かれ道）：`aurora` は Google と同じく行を残して `status = 'deleted_data'`・`username = NULL`。
-  `provider_id` が残るので、同じ人が鯖A から入り直しても新しいアカウントはできず、断られる（7 章で選ぶ）。
+- `GET /api/auth/me`（`main.go`）：`provider != 'local'` なら `email` をメールアドレスとして返していたので、`aurora` は `email: ""`・`login_id: ""` にして、
+  `home: {"node_id", "node_id_display", "name"}` を足した。
+- アカウント削除（`main.go` の `deleteUserAccount`。本人の削除と管理者の削除の両方が使う）：`aurora` は Google と同じく行を残して
+  `status = 'deleted_data'`・`username = NULL`。`provider_id` と `auth_aurora_accounts` が残るので、同じ人が鯖A から入り直しても
+  新しいアカウントはできず、断られる（7 章の 11）。
 - 二段階認証（`mfa.go`）・パスワードの変更（`account.go`）は `provider != 'local'` で断る今の形のまま。画面は「鯖A で設定してください」と出す。
 - 仮パスワード（`/admin/temp-password`）は `provider = 'local'` だけを探すので当たらない（今のまま）。
 
@@ -319,6 +343,7 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 | `auth_aurora_accounts` | `user_id UUID PK`、`home_node_id`、`home_user_id UUID`、`home_name`（作ったときの鯖A の名前）、`created_at`、`last_login_at`、`home_state`（`ok`・`revoked`・`gone`）、`suspended_reason`、`UNIQUE(home_node_id, home_user_id)` | ひもづき。`users` の `provider_id` と同じことを、検索しやすい形でも持つ |
 | `auth_aurora_sessions` | `session_id UUID PK`、`user_id`、`home_node_id`、`grant_id UUID`、`last_check_ok_at`、`last_check_at` | このログインで作ったセッション（`auth_sessions` の行に足す情報）。更新のときの確かめに使う |
 | `auth_aurora_peer_keys` | `node_id PK`、`kid`、`pub BYTEA`、`pinned_at`、`pending_kid`、`pending_pub`、`pending_seen_at` | 相手のログインの鍵の控えと、変わった鍵（認めるまで使わない） |
+| `auth_aurora_home_blocks` | `node_id PK`、`blocked_at` | 管理者が「まとめて止めた」ホーム鯖（3.5） |
 
 鯖A 側：
 
@@ -326,22 +351,27 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 |---|---|---|
 | `auth_aurora_grants` | `id UUID PK`、`user_id`、`peer_node_id`、`created_at`、`last_used_at`、`revoked_at`、`revoked_reason`、`UNIQUE(user_id, peer_node_id)` | 「この人は鯖B へのログインを許可した」。同じ鯖への 2 回目の許可は同じ行を使い（取り消してあれば新しい `id` で作り直す） |
 
+鯖A のアカウントを消したときは、`auth_aurora_grants` の行を消さずに `revoked_at`（理由 `deleted`）を入れる（鯖B に「無効」と答え続けるため）。
+
 両方：
 
 | テーブル | 内容 |
 |---|---|
-| `auth_aurora_audit` | `id BIGSERIAL`、`at`、`kind`、`peer_node_id`、`user_id`（あれば）、`detail`（短い英語。コード・証明・Cookie は書かない）。90 日で消す（1 時間ごとの掃除に足す） |
+| `auth_aurora_audit` | `id BIGSERIAL`、`at`、`kind`、`peer_node_id`、`user_id`（あれば）、`detail`（短い英語。コード・証明・Cookie は書かない）。90 日で消す（1 時間ごとの掃除。`auth_sessions` の無くなった `auth_aurora_sessions` の行も消す） |
 
 **Redis のキー**（[Auth.md](Auth.md) の表に足す）：
 
 | キー | 鯖 | 内容 |
 |---|---|---|
-| `aurora_login_b:<rid>` | B | 待ちの要求（相手・Cookie の乱数のハッシュ・状態。10 分） |
-| `aurora_login_b_poll:<rid>` | B | 鯖A に聞いた時刻（2 秒に 1 回まで） |
-| `aurora_login_a:code:<code_hash>`・`aurora_login_a:req:<peer>:<rid>` | A | 受けた要求（10 分）と、許可したあとの証明（渡したら消す） |
+| `aurora_login_b:<rid>` | B | 待ちの要求（相手・相手の名前・Cookie の乱数のハッシュ・状態。10 分） |
+| `aurora_login_b_poll:<rid>`・`aurora_login_b_poll_rl:<rid>` | B | 鯖A に聞いた（2 秒に 1 回まで）・ブラウザーが聞いた（1 秒に 1 回まで） |
+| `aurora_login_b_pending:<peer>` | B | 相手ごとの待ちの要求（ソート済み集合。期限で数えなくなる） |
+| `aurora_login_a:code:<code_hash>`・`aurora_login_a:req:<peer>:<rid>` | A | 受けた要求（期限 ＋ 1 分）と、許可したあとの証明（渡したら消す） |
+| `aurora_login_a:pending:<peer>`・`aurora_login_a:pending_all` | A | 待ちの要求の数（相手ごと・全体） |
 | `aurora_login_jti:<jti>` | B | 使った証明（期限 ＋ 5 分） |
+| `aurora_grant_ok:<gid>` | B | 鯖A が「有効」と答えた許可（60 秒。`AURORA_LOGIN_GRANT_CACHE_SECONDS`） |
 | `aurora_code_fail:<user_id>`・`aurora_code_fail:all` | A | コードの間違いの数（4.4） |
-| `aurora_start_rate:<ハッシュ>`・`aurora_start_rate:<peer>`・`aurora_new_acct:<peer>:<日付>` | B | 要求の回数・新しいアカウントの数 |
+| `aurora_start_rate:<IP のハッシュ>`・`aurora_start_rate:<peer>`・`aurora_new_acct:<peer>:<日付>` | B | 要求の回数・新しいアカウントの数 |
 
 ### 4.2 JWT
 
@@ -353,31 +383,34 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 
 ### 4.3 表示名と、もともといる人とのぶつかり
 
-- 表示名は `<鯖A での表示名>@<鯖A の名前>`。鯖A の名前は 20 文字で切る。全体で 64 文字まで（`users.username` は 255、profile の名前の
-  上限に合わせて profile-service の側で確かめる）。鯖A の名前は鯖B の edge の相手の一覧の名前（鯖B の管理者が付けたもの）を使い、
-  証明の中の文字は使わない。
+- 表示名は `<鯖A での表示名>@<鯖A の名前>`。鯖A での表示名は 30 文字、鯖A の名前は 20 文字（`@` を除く）で切るので、全体で 51 文字まで
+  （`users.username` は 255。profile-service の名前に長さの上限は無い）。鯖A の名前は鯖B の edge の相手の一覧の名前（相手の鯖が名乗り、
+  鯖B の管理者が変えられるもの）を使い、証明の中の文字は使わない。アカウントを作ったときの名前のまま変えない（7 章の 9）。
 - ログイン ID（`users.email` の `local` の行）は使わないので、**ログイン ID のぶつかり・予約名・消した ID の予約とは関係しない。**
   ひもづきは `provider_id`（ノード ID ＋ UUID）で決まり、鯖B のローカルの `taro` と鯖A の `taro` は別のアカウント。
 - 表示名は今、一意ではない。鯖B の人が自分の表示名を `taro@鯖A` に変えて、なりすますことはできる。そこで（推奨。7 章）：
-  - profile-service は、`home` の無い（ふつうの）アカウントが表示名を `@` を含む名前に**変える**ことを断る（今ある名前はそのまま）。
-    登録（`display_name`）も同じ。
-  - ひもづいたアカウントの表示名は鯖B では変えさせない（`home` がある JWT からの変更は 403）。
-  - 画面は、`home` のあるアカウントの名前の横に「鯖A」の札（`AuroraKindBadge` の形）を出す（文字の `@` ではなく、札で見分けさせる）。
-    作品の投稿者の札まで出すのは段階 5（9 章）。
+  - profile-service は、`home` の無い（ふつうの）アカウントが表示名を `@`（全角の `＠` も）を含む名前に**変える**ことを断る（400。今ある名前は
+    そのまま使える）。auth-service の登録（`usernameProblem`）も同じ。
+  - ひもづいたアカウントの表示名は鯖B では変えさせない（`home` がある JWT から名前を変えると 403。自己紹介は変えられる）。
+    プロフィールの編集画面は名前の欄を押せなくし、理由を出す。
+  - 名前の横の「鯖A」の札（作品・チームの投稿者を含む）は段階 5 で、今回は作っていない（11 章）。
 
 ### 4.4 回数の上限（総当たり・大量送信）
 
 | どこ | 上限 | 超えたら |
 |---|---|---|
-| 鯖B `start` | 接続元 IP ごとに 10 分 10 回、相手（ホーム鯖）ごとに 1 時間 120 回、待ちの要求は相手ごとに 50 | 429 |
-| 鯖B `poll` | 要求ごとに 1 秒 1 回（nginx の 20/分とは別）。鯖A へは要求ごとに 2 秒 1 回 | 429・前の答えを返す |
-| 鯖A が受ける要求 | 相手ごとに 1 秒 1 回・最大 10 回（edge）、待ちは相手ごとに 50、全体で 500（auth-service） | 429 ＋ `KindRateLimited`（2 点・1 分 1 回） |
-| 鯖A のコード入力 | 本人ごとに 15 分 5 回まで間違えられる（超えたら 15 分止める）。鯖全体で 1 時間 50 回の間違い（超えたら 1 時間コードの入力を止め、WARN のログと記録） | 429 |
+| 鯖B `start` | 接続元 IP ごとに 10 分 10 回（`AURORA_LOGIN_START_PER_IP`）、相手（ホーム鯖）ごとに 1 時間 120 回（`AURORA_LOGIN_START_PER_HOME`）、待ちの要求は相手ごとに 50（`AURORA_LOGIN_PENDING_PER_PEER`）。nginx の IP ごと 20/分も掛かる | 429 |
+| 鯖B `poll` | 要求ごとに 1 秒 1 回。鯖A へは要求ごとに 2 秒 1 回（そのあいだは `pending` を返す） | 429 `{"state":"pending"}` |
+| 鯖A が受ける要求 | 相手ごとに 1 秒 1 回・最大 10 回（edge）、待ちは相手ごとに 50、全体で 500（auth-service の `AURORA_LOGIN_PENDING_PER_PEER`・`AURORA_LOGIN_PENDING_TOTAL`） | edge は 429 ＋ `KindRateLimited`（2 点・1 分 1 回）。auth-service は 429（点数なし）と記録 |
+| 鯖A のコード入力 | 本人ごとに 15 分 5 回まで間違えられる（超えたら最初の間違いから 15 分止める。`AURORA_LOGIN_CODE_FAILS_PER_USER`）。鯖全体で 1 時間 50 回の間違い（超えたら最初の間違いから 1 時間、全員のコードの入力を止め、WARN のログと記録。`AURORA_LOGIN_CODE_FAILS_PER_SITE`） | 429 |
 | 鯖B の新しいアカウント | ホーム鯖ごとに 1 日 20 個・合計 1000 個（`AURORA_LOGIN_MAX_NEW_PER_DAY`・`AURORA_LOGIN_MAX_ACCOUNTS`） | 403（「この鯖では今、新しいアカウントを作れません」）と記録 |
 
 コードの当たる見込み：待ちの要求は鯖A 全体で最大 500、コードは約 40 ビット（1.1 兆通り）。鯖全体の 1 時間 50 回の間違いでは、
 1 時間に当たる見込みは 500 × 50 ÷ 1.1 兆 ≈ 2300 万分の 1。当てても入れるのは「自分のアカウントで、他人のブラウザーを鯖B に
 ログインさせる」ことだけ（6.3）。
+
+Tailscale・NAT の内側のように、みんなが同じ IP に見える鯖では、`start` の接続元ごとの上限（10 分 10 回）がその場所全体の上限になる
+（今の登録の上限と同じ考え）。混むときは `AURORA_LOGIN_START_PER_IP` を上げる。
 
 ### 4.5 新しいアカウントのアップロード制限
 
@@ -389,17 +422,24 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 ## 5. ログインのあと（取り消し・ホーム鯖が落ちたとき）
 
 - 鯖B の `POST /api/auth/refresh` は、`auth_aurora_sessions` にあるセッションなら、作り直す前に鯖A に
-  `GET /aurora/v1/login/grants/{gid}` を聞く（同じ許可は 60 秒覚える）。
+  `GET /aurora/v1/login/grants/{gid}` を聞く（同じ許可は 60 秒覚える）。ネットワーク越しなので、セッションの行のロックを取る前に聞き、
+  更新用 Cookie の値を確かめてから結果を使う（値の合わない依頼では消さない）。
   - `active: true` → 作り直す。`last_check_ok_at` を更新。
   - `active: false`（取り消し・アカウントが消えた・管理者になった・止まった）→ そのセッションを消し（`jti` をブロックリストへ）401。
     `home_state` を `revoked`・`gone` にし、そのアカウントのほかのセッションも消す。
-  - こちらの edge が「ログイン共有がオフ・相手が自動・隔離中・削除済み」で断った → 同じく消す（つながりを外した・オフにしたとき。7 章）。
-  - 届かない（502・503・時間切れ）→ 推奨：作り直す（ホーム鯖が落ちても使える）。ただし `last_check_ok_at` から 7 日を過ぎたら消す。
+  - こちらの edge が「ログイン共有がオフ・相手が自動（403）・削除済み（404）・隔離中（503 `isolated`）」で断った、相手が 403（相手がオフ）
+    → このセッションを消す（つながりを外した・オフにしたとき。7 章の 6）。アカウントと作品は残る。
+  - 鯖B の管理者がそのホーム鯖を「まとめて止めた」・この鯖の `AURORA_LOGIN_ENABLED` を false にした → 消す。
+  - 届かない（502・503 の `busy`・`disabled`・時間切れ）→ 作り直す（ホーム鯖が落ちても使える）。ただし `last_check_ok_at` から 7 日
+    （`AURORA_LOGIN_OFFLINE_GRACE_DAYS`）を過ぎたら消す。
+  - JWT は `generateAuroraJWT` で作り直す（`isAdmin` は `false`、`home` 付き）。
 - **切れるまでの時間**：アクセストークンは 15 分で切れ、次の更新で確かめるので、鯖A が届くあいだは**最長約 15 分**（＋確かめの覚え 60 秒）。
+  更新で切ったときは、そのセッションで出したアクセストークンもブロックリストに入れるので、その時点ですぐ使えなくなる。
   鯖A が届かないあいだは最長 7 日（上）。もっと速くする案は段階 6（心拍で取り消しを知らせる。9 章）。
-- 鯖A が許可を無効にするとき：本人の取り消し、アカウント削除、パスワードの変更・仮パスワード・2 段階認証を有効にしたとき（今「ほかの端末を
-  ログアウトさせる」場面。ほかの鯖も同じく切る）、管理者になったとき、`status` が `active` でなくなったとき。
-- このログインのセッションの最長：最後に使ってから 30 日（今と同じ）、ログインから 30 日（今の 90 日より短く。推奨。7 章）。
+- 鯖A が許可を無効にするとき：本人の取り消し、アカウント削除、パスワードの変更・仮パスワード・2 段階認証を有効にしたとき・
+  「この端末以外をすべてログアウトさせる」（今「ほかの端末をログアウトさせる」場面。ほかの鯖も同じく切る）、管理者になったとき、
+  `status` が `active` でなくなったとき（後の 2 つは、許可の行はそのままで、確かめのたびに今の状態を見て `admin`・`disabled` と答える）。
+- このログインのセッションの最長：最後に使ってから 30 日（今と同じ）、ログインから 30 日（`AURORA_LOGIN_SESSION_MAX_DAYS`。今の 90 日より短く。7 章）。
 
 ---
 
@@ -427,7 +467,8 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 
 - 鯖A の中の悪い利用者がコードを当てても、できるのは「**自分の**アカウントで、他人のブラウザーを鯖B にログインさせる」こと（相手は気づかずに
   攻撃者のアカウントで投稿してしまう、というログイン CSRF の形）。4.4 の上限で、当たる見込みはごく小さい。
-- 鯖B の画面は、ログインのあとに「鯖A の <表示名> としてログインしました」と出す（ちがう名前なら気づける）。
+- 鯖B の画面は、ログインのあとヘッダー・マイページに `<表示名>@<鯖A>` の名前を出す（ちがう名前なら気づける）。
+  「鯖A の <表示名> としてログインしました」という専用の知らせは作っていない（11 章）。
 
 ### 6.4 証明の使い回し・横取り
 
@@ -472,18 +513,22 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 
 | 鯖 | 種類 |
 |---|---|
-| B | `request_started`・`request_failed`（届かない・断られた）・`assertion_rejected`（理由：署名・iss・aud・rid・期限・jti）・`assertion_admin`・`key_pinned`・`key_changed`・`key_accepted`・`account_created`・`login`・`session_revoked`（理由）・`account_suspended`・`account_resumed`・`account_deleted`・`new_account_limit` |
-| A | `request_received`・`code_failed`（本人ごとにまとめる）・`code_lockout`・`approved`・`denied`・`assertion_issued`・`grant_revoked`（理由）・`grant_check` は書かない（多いので） |
+| B | `request_started`・`request_failed`（届かない・断られた）・`request_denied`・`assertion_rejected`（理由：署名・iss・aud・rid・期限・jti）・`assertion_admin`・`key_pinned`・`key_changed`・`key_accepted`・`account_created`・`login`・`login_refused`（止めた・消したアカウント）・`session_revoked`（理由）・`account_suspended`・`account_resumed`・`account_deleted`・`home_blocked`・`home_unblocked`・`new_account_limit` |
+| A | `request_received`・`request_limited`・`code_failed`（1 回ごと。本人の ID だけ）・`code_lockout_site`・`approved`（許可の ID）・`denied`・`grant_revoked`（理由）。許可の確かめ（`grants/{gid}`）は書かない（多いので） |
 
 - コード・証明・Cookie の値は書かない。IP は書かない（今の auth-service と同じく IP は回数の上限のハッシュにだけ使う）。
-- edge の出来事（[AuroraLink.md](AuroraLink.md) 4.5）にも `login_request`・`login_refused` を 0 点で足す（回数の多いものは 1 分 1 回）。
-- 管理画面（鯖B・鯖A とも）の「ログイン共有の記録」で新しい順に 100 件。
+- edge の出来事（[AuroraLink.md](AuroraLink.md) 4.5）には、相手からのログインの依頼を `login: <メソッド> <種類>` の 0 点の info で残す
+  （形の誤り・回数の超過は今の種類と点数）。
+- 管理画面の「ほかの鯖のアカウント（共通ログイン）」の「記録」で新しい順に 100 件（鯖A・鯖B どちらの出来事も、その鯖の記録に出る）。
 
 ---
 
-## 7. 決めること（推奨案つき）
+## 7. 決めたこと（全部推奨案）
 
-| # | 項目 | 推奨案 | 理由 | ほかの案 |
+オーナーの指示（2026-12-20「とりあえず仮で google を使わず、さっきまで話してた方式で」）で、13 項目とも推奨案で作った。
+日数・分・数は環境変数で変えられる（`.env.example` の Aurora-Link の節と、4.4・5 章）。
+
+| # | 項目 | 決めた形（推奨案） | 理由 | ほかの案 |
 |---|---|---|---|---|
 | 1 | 相手の鯖 | **招待コードで手動でつないだ鯖だけ。** 両方の管理者が相手ごとの「ログイン共有」をオンにしたときだけ有効、既定はオフ。さらに auth-service の `AURORA_LOGIN_ENABLED=true` が要る | 自動公開の鯖は、だれが運営しているか分からない。ホーム鯖を信じる方式なので、信じる鯖は人が選ぶ | 片方向ずつ選べる（「この鯖に入れる」「この鯖の人を出す」）2 つのスイッチ。柔らかいが分かりにくいので、まず 1 つ |
 | 2 | ホーム鯖が落ちているとき | **ログイン中の人は使い続けられる。新しいログインはできない。** ただし最後に確かめられてから 7 日で切る | 鯖A の再起動・回線の不調で鯖B の人が全員切れると困る。7 日は「鯖A で消した人がいつまでも残る」の上限 | 届かなければすぐ切る（安全だが不便）／期限まで（最長 30 日） |
@@ -493,7 +538,7 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 | 6 | つながりを外した・ログイン共有をオフにしたとき | **新しいログインはすぐ止まり、入っている人も次の確かめ（最長約 15 分）で切れる。アカウントと作品は残す**（オンに戻せば入れる）。消したいときは 5 の操作で消す | 作品を急に消すと戻せない。残しても入れないので害は無い | 外したら作品ごと消す |
 | 7 | 新しいアカウントのアップロード制限 | **鯖B でアカウントを作った日から、鯖B の `NEW_ACCOUNT_DAYS` をそのまま掛ける** | 鯖A の古さは鯖B では確かめられない。悪い鯖A が古い日付を書いて制限を逃れられないように | 鯖A の作った日を信じる／ひもづいたアカウントは別の日数 |
 | 8 | 本人向けの画面 | **鯖A の `/settings/security` に「ほかの鯖へのログイン」（許可した鯖の一覧・最後に使った日・取り消し）を出す** | だまされて許可したときに自分で気づいて止められる唯一の場所 | 出さない（取り消しは管理者に頼む） |
-| 9 | 表示名 | **`<鯖A での表示名>@<鯖A の名前>` で作り、鯖B では変えさせない。ふつうのアカウントは `@` を含む表示名に変えられないようにし、名前の横に札を出す** | 鯖B のもともとの人が `taro@鯖A` を名乗れないように | ログインのたびに鯖A の表示名に合わせる |
+| 9 | 表示名 | **`<鯖A での表示名>@<鯖A の名前>` で作り、鯖B では変えさせない。ふつうのアカウントは `@` を含む表示名に変えられないようにし、名前の横に札を出す**（札は段階 5 で、今回は作っていない） | 鯖B のもともとの人が `taro@鯖A` を名乗れないように | ログインのたびに鯖A の表示名に合わせる |
 | 10 | 鯖A での確かめ直し | **ログインから 10 分を過ぎていたら、許可の前にパスワード（と 2 段階認証）を入れ直す** | 開いたままの画面・盗まれたトークンだけで、ほかの鯖へ広げさせない | いつも入れ直す／入れ直さない |
 | 11 | 鯖B で本人がアカウントを消したあと | **Google のアカウントと同じく行を残し、同じ人は入り直せない**（鯖B の管理者が戻せる） | 今の削除の作りのまま。消した直後に同じ人が別の顔で戻るのを防ぐ | 入り直したら新しいアカウントを作る |
 | 12 | このログインのセッションの最長 | **ログインから 30 日**（ふつうは 90 日） | ホーム鯖が落ちている・取り消しが届かない場合の上限を短くする | 90 日（ふつうと同じ） |
@@ -503,90 +548,101 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 
 ## 8. 画面
 
-新しい画面は、サイトのほかの画面とテーマを合わせる（MUI の `theme.ts`：明るい灰色の背景 `#f4f6f8`、白いヘッダーとカード、青のアクセント、
-今の共通の部品：`Header`・カード・`ConfirmDialog`（`typeWord`）・Snackbar）。文字は短く、スマホでも 1 列で読める形にする。
+新しい画面は、サイトのほかの画面とテーマを合わせる（MUI の `theme.ts`：明るい灰色の背景 `#f4f6f8`、白いヘッダーと紙（`Paper`）、青のアクセント、
+今の共通の部品：`Header`・`ConfirmDialog`（`typeWord`）・Snackbar）。カードを並べた寄せ集めにはせず、今の画面と同じく「1 枚の紙に区切り線で
+節を並べる」形にする。文字は短く、スマホでも 1 列で読める形にする。
 
-### 8.1 鯖B のログイン画面（`LoginPage.tsx`）
+### 8.1 鯖B のログイン画面（`LoginPage.tsx`・`components/AuroraLoginPanel.tsx`）
 
 ```
 ┌──────────────── ログイン ────────────────┐
+│ [ Google でログイン ]（あるときだけ）      │
+│ ─────── または ユーザー名で ───────        │
 │ ユーザー名 [            ]                 │
 │ パスワード [            ]                 │
 │ [ ログイン ]                              │
-│ ─────────── または ───────────            │
-│ [ Google でログイン ]（あるときだけ）      │
-│ [ ほかの鯖のアカウントで入る ]（使えるときだけ）│
+│ ──── または ほかの鯖のアカウントで ────    │  ← homes が 1 つ以上あるときだけ
+│ （説明 1 行）                              │
+│ ホーム鯖 [ 相手の鯖 P1 ▼ ]                │  ← 名前とノード ID。届かない鯖は選べない
+│ [ ホーム鯖で許可してログイン ]             │
 └──────────────────────────────────────────┘
 ```
 
-「ほかの鯖のアカウントで入る」を押すと、同じカードの中で次の 3 つの段に替わる（新しいページにはしない）：
-
-1. **ホーム鯖を選ぶ**：`GET /api/auth/aurora/homes` の一覧（名前・ノード ID の先頭・オンラインかどうか）。オフラインの鯖は選べない。
-2. **コードを出す**：
-   ```
-   鯖A で、このコードを入れてください
-         KDPF-7QXM          （大きく。コピーのボタン）
-   1. 鯖A を開く（https://a.example）    ← home_url があるとき
-   2. 鯖A にログインし、右上のメニュー →「ほかの鯖へのログインを許可」
-   3. このコードを入れて「許可」
-   このコードを人に教えないでください。あと 9:12
-   [ やめる ]
-   ```
-   2 秒ごとに `poll`。期限が切れたら「もう一度」のボタン。拒否されたら「鯖A で拒否されました」。
-3. **できた**：「鯖A の taro としてログインしました」と出してから、前のページ（ふつうのログインと同じ戻り先）へ。
-
-### 8.2 鯖A の承認画面（`/aurora/login-approve`、新しいページ `AuroraLoginApprovePage.tsx`）
-
-- ログインしていなければ `/login` へ送り、戻ってくる。管理者なら「管理者のアカウントはほかの鯖に使えません」だけを出す。
-- ヘッダーのメニュー（ログイン中の一般ユーザー）に「ほかの鯖へのログインを許可」を足す。
+押すと、同じページがコードを出す形に替わる（新しいページにはしない。二段階認証の 2 段目と同じ作り）：
 
 ```
-┌──── ほかの鯖へのログインを許可 ────┐
-│ ほかの鯖に出ているコードを入れてください │
-│ [ ____-____ ]  [ 次へ ]               │
+「相手の鯖 P1」で、このログインを許可してください。
+         KDPF-7QXM          （大きく。[コードをコピー]）
+              残り 9:12
+1. 相手の鯖 P1（http://…）を開いて、いつものアカウントでログインします。   ← home_url があればリンク
+2. 右上のメニューの「ほかの鯖へのログインを許可」を開き、上のコードを入れます。
+3. 出てきた鯖の名前が、いま開いているこの鯖か確かめてから「許可する」を押します。
+（くるくる）許可を待っています（この画面は開いたままにしてください）
+ⓘ このコードを、ほかの人に教えないでください。…
+[ やめる ]
+```
+
+- 2 秒ごとに `poll`（見えていないタブでは聞かない）。許可されたら、ふつうのログインと同じくトークンを受け取ってマイページへ。
+- 拒否・期限切れ・断られたときは、その文と「ログイン画面に戻る」。
+
+### 8.2 鯖A の承認画面（`/aurora/login-approve`、`AuroraLoginApprovePage.tsx`）
+
+- ヘッダーのメニューに「ほかの鯖へのログインを許可」を足した（`/me` の `aurora_can_approve` が真のときだけ：ホーム鯖になれる鯖の、
+  管理者でない、この鯖のアカウント）。ログインしていなければ `/login` へ送る。管理者・ほかの鯖のアカウントで開くと、使えない理由だけを出す。
+- 1 枚の紙の中で、コードの入力 → 確かめ → 結果、と替わる。
+
+```
+ほかの鯖へのログインを許可
+┌─────────────────────────────────┐
+│ ほかの鯖のログイン画面に出ている 8 文字のコード │
+│ [ XXXX-XXXX ]（打つと 4 文字で区切る）       │
+│ [ 次へ ]                                   │
+│ ───────────────────────                   │
+│ （この画面の説明 1 行）                      │
 └─────────────────────────────────┘
           ↓（コードが合ったら）
-┌──── ログインを許可しますか？ ────┐
-│  鯖B                               │
-│  ノード ID：abcd-efgh-…            │
-│  2 分前に始まったログインです        │
-│ ⚠ あなたが今、自分で鯖B にログインしよう │
-│   としているときだけ許可してください。 │
-│   人に頼まれたコードなら拒否してください。│
-│ 鯖B には「taro@鯖A」として入ります。   │
-│ （パスワード・コードの欄：確かめ直しが要るとき）│
-│ [ 拒否 ]              [ 許可する ]   │
-└─────────────────────────────────┘
+│ ログインしようとしている鯖                    │
+│ Atomosidea-dev（大きく）                     │
+│ 52nv-qyeg-…（ノード ID）                     │
+│ 2 分前に始まったログインです                   │
+│ ⚠ あなたが今、自分でこの鯖にログインしようとして │
+│   いるときだけ許可してください。…              │
+│ （パスワード・6 桁のコードの欄：確かめ直しが要るとき）│
+│ [ 拒否 ]                     [ 許可する ]   │
 ```
 
-許可したら「許可しました。鯖B の画面に戻ってください」と出す。
+許可したら「許可しました。「鯖B」の画面に戻ってください」と、セキュリティ設定で取り消せることを出す。
 
 ### 8.3 管理画面（`/admin/aurora`、`AuroraAdminPage.tsx`）
 
-- 相手の表に「ログイン共有」のスイッチを足す（つなぐ／見る／見せると同じく、押したら何が起こるかを出してから替える）。
-  - オンにする：「鯖B の利用者が、この鯖にアカウントを作って入れるようになります。管理者は入れません。相手の管理者もオンにすると動きます。」
-    ログインの鍵の指紋を出し、相手と見比べることを勧める。
-  - オフにする：「鯖B のアカウントで入っている人は、15 分ほどで切れます。アカウントと作品は残ります。」
-  - 自動の相手はスイッチを押せない（「招待の相手にすると使えます」）。
-  - 「相手もオン」「相手はオフ」の印（`remote_login`）。
-- 新しい節「ほかの鯖のアカウント」：ホーム鯖ごとの数、一覧（表示名・作った日・最後のログイン・状態）、止める／戻す／消す、
-  ホーム鯖ごとに「まとめて止める」。消す・まとめて止めるは `ConfirmDialog` の `typeWord`。
-- 「ログインの鍵」：相手ごとの指紋、変わった鍵の知らせと「新しい鍵を認める」（`typeWord` でノード ID の先頭を打つ）。
-- 「ログイン共有の記録」：6.8 の新しい順 100 件。
-- この鯖の欄に「この鯖のログインの鍵の指紋」（`AURORA_LOGIN_SIGNING_KEY` が無ければ「設定されていません：ほかの鯖へのログインを許可できません」）。
+- 相手の表に「ログイン共有」のスイッチを足した（つなぐ／見る／見せると同じく、押したら `ConfirmDialog` で何が起こるかを出してから替える）。
+  - オンにする：「相手の鯖の利用者が、相手の鯖で許可して、この鯖にアカウントを作って入れるようになります（この鯖の利用者も相手の鯖に入れます）。
+    管理者のアカウントはどちらの鯖でも使えません。相手の管理者もオンにしたときだけ動きます。… 鍵の指紋を、相手の管理者と見比べておくと安心です。」
+  - オフにする：「相手の鯖のアカウントで入っている人は、15 分ほどで切れます。アカウントと作品は残ります（オンに戻すと、また入れます）。」
+  - 自動の相手はスイッチを押せない（押せない理由を出す：「残す」で招待の相手にすると使える）。
+  - 相手の欄に「相手はこの鯖とログインを共有している／いない」（`remote_login`。こちらだけオンなら注意の色）。
+- 新しい節「ほかの鯖のアカウント（共通ログイン）」（1 枚の紙に区切り線で 4 つ）：
+  1. この鯖の設定：共通ログインを使うか、この鯖のログインの鍵の指紋（`AURORA_LOGIN_SIGNING_KEY` が無ければ「設定されていません」）、日数と上限。
+  2. アカウント：ホーム鯖ごとの人数と「まとめて止める／戻す」、一覧（表示名・ホーム鯖・作った日・最後のログイン・状態）と「止める／戻す・消す」。
+     消すは `typeWord`（`DELETE`）、まとめて止めるはノード ID の先頭を打たせる。
+  3. 相手のログインの鍵：相手ごとの指紋。変わった鍵があれば警告と「新しい鍵を認める」（新旧の指紋を出し、ノード ID の先頭を打たせる）。
+  4. 記録：6.8 の新しい順 100 件（時刻・種類・相手・人・内容）。
 
 ### 8.4 本人の一覧（鯖A の `/settings/security`、`SecuritySettingsPage.tsx`）
 
-「ログイン中の端末」の下に「ほかの鯖へのログイン」：
+「ログイン中の端末」の下に「ほかの鯖へのログイン」（`aurora_can_approve` のときだけ）：
 
 ```
-鯖B   許可した日 2026-12-20   最後に使った日 2026-12-21   [ 取り消す ]
-鯖C   許可した日 …                                      [ 取り消す ]
-取り消すと、その鯖のログインは 15 分ほどで切れます。
+Atomosidea-dev                                     [ 取り消す ]
+許可した日 2026/12/20 / 最後に使った日 2026/12/20 / 52nv-qyeg-…
 ```
+
+取り消すと「その鯖のログインは 15 分ほどで切れます」と出す。
 
 鯖B でひもづいたアカウントの `/settings/security` は、パスワード・2 段階認証の欄の代わりに
-「このアカウントは鯖A のアカウントで入っています。パスワードと 2 段階認証は鯖A で変えてください。」と出す（ログイン中の端末の一覧は出す）。
+「このアカウントは「鯖A」のアカウントで入っています。パスワードと二段階認証は、その鯖で変えてください。」と出す（ログイン中の端末の一覧は出す）。
+プロフィールの編集では表示名の欄を押せなくし、アカウント削除のダイアログは「この鯖でのアカウントを消す。ホーム鯖のアカウントは消えない。
+入り直せない」と出す。
 
 ---
 
@@ -594,38 +650,58 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 
 ### 9.1 段階
 
-| 段階 | やること | 終わりの確かめ |
+| 段階 | やること | 状態 |
 |---|---|---|
-| 0 | オーナーが 7 章を選ぶ。この文書を選んだ形に直す | この PR の次の PR |
-| 1 | **edge・core の下回り**：`protocol` に login のパス・JSON・上限、edge の相手向け API（3.3）と中継、相手ごとの `allow_login`（自動の相手は 400）、hello・心拍の `login`、内部 API の中継とトリップワイヤーの決まり、監視の種類。core の `AURORA_AUTH_LISTEN` と auth-service への中継、`aurora-auth` 網（compose）、`AURORA_AUTH_KEY`（`secret-check`・`setup.sh`・`setup.bat`）。Landlock・seccomp に新しい待ち受けで要るものがあれば足す | Go の単体試験。4 ノードの通し試験に偽の auth-service を足し、要求・結果・許可の確かめが中継されること、自動の相手・オフの相手・隔離中が断られること |
-| 2 | **auth-service の鯖A 側**：`AURORA_LOGIN_SIGNING_KEY`、`:8090` の待ち受け、要求の受け付け・コードの入力・許可・証明の署名・許可の確かめ、`auth_aurora_grants`・記録、取り消しの場面（パスワードの変更など）、回数の上限 | 単体試験（署名の文脈・期限・1 回だけ・管理者に出さない・ほかの鯖の rid を読めない・総当たりの上限） |
-| 3 | **auth-service の鯖B 側**：`homes`・`start`・`poll`・`cancel`、鍵の控え、証明の確かめ、アカウントの作成（`provider='aurora'`）、`generateAuroraJWT`（`isAdmin` 無し）、`auth_aurora_sessions` と更新のときの確かめ、`/me`・削除の分かれ道、管理者の API、profile-service の表示名の決まり | 単体試験（`adm: true`・別の `aud`・古い `jti`・変わった鍵・止めたアカウント・上限）。`users` に ALTER が要らないことを本物の Postgres で確かめる |
-| 4 | **画面**：8 章の 4 か所、`api/auroraLogin.ts`、メニュー | 画面の試験（今のやり方）と e2e の場面を足す |
-| 5 | 投稿者の札（作品・チームの画面で `home` のある人に「鯖A」の札）、文書（[AuroraLink.md](AuroraLink.md) の前提と 4 章の表、[Auth.md](Auth.md) の表・API・運用、README の環境変数） | 文書と実装が合っていること |
-| 6（任意） | 心拍で取り消しを知らせて 1 分以内に切る（7 章の 3） | 通し試験 |
+| 0 | オーナーが 7 章を選ぶ。この文書を選んだ形に直す | 済み（全部推奨案） |
+| 1 | **edge・core の下回り**：`protocol` の login のパス・JSON・上限、edge の相手向け API（3.3）と中継、相手ごとの `allow_login`（自動の相手は 400）、hello・心拍の `login`、内部 API の中継とトリップワイヤーの決まり。core の `AURORA_AUTH_LISTEN` と auth-service への中継、`aurora-auth` 網、`AURORA_AUTH_KEY`（`secret-check`・`setup`） | 済み。Go の単体試験（`internal/{protocol,edge,core}/login_test.go`） |
+| 2 | **auth-service の鯖A 側**：署名の鍵、`:8090` の待ち受け、要求の受け付け・コードの入力・許可・証明の署名・許可の確かめ、`auth_aurora_grants`・記録、取り消しの場面、回数の上限 | 済み。単体試験（`aurora_test.go`） |
+| 3 | **auth-service の鯖B 側**：`homes`・`start`・`poll`・`cancel`、鍵の控え、証明の確かめ、アカウントの作成、`generateAuroraJWT`、更新のときの確かめ、`/me`・削除、管理者の API、profile-service の表示名の決まり | 済み。単体試験と 2 台での試験（9.2） |
+| 4 | **画面**：8 章の 4 か所、`api/auroraLogin.ts`、メニュー | 済み。`tsc`・lint と 2 台での画面の確かめ |
+| 5 | 投稿者の札（作品・チームの画面で `home` のある人に「鯖A」の札）、[AuroraLink.md](AuroraLink.md)・[Auth.md](Auth.md)・README の表への書き足し | 入れていない（11 章）。両文書からはこの文書へリンクしてある |
+| 6（任意） | 心拍で取り消しを知らせて 1 分以内に切る（7 章の 3） | 入れていない（11 章） |
 
-各段階は `TARS8000/Aurora-Link` 向けの別々の PR にする。段階 1 だけを入れても今の動きは変わらない（スイッチが既定オフ）。
+段階 1〜4 は 1 つの PR にまとめた（仮の実装のため）。スイッチは既定オフ（`AURORA_LOGIN_ENABLED=false`、相手ごとの `allow_login` も false）なので、
+入れただけでは今の動きは変わらない。
 
-### 9.2 2 台での試し方（計画だけ。今回は動かさない）
+**自動の試験（安全に関わるところ）**
 
-今の開発環境（deskmini の `:3002`）を鯖B、P1 を鯖A として（終わったら逆にもう一度）。どちらも招待でつないだ状態から始める。
+| 何を | どこ |
+|---|---|
+| 署名と確かめ（別の文脈・書き換え・別の鍵・知らない項目・後ろのごみ） | `aurora_test.go` の `TestAssertionSignAndVerify`・`TestAssertionTamperAndFormat` |
+| 期限（切れた・未来・長すぎる） | `TestAssertionExpiry` |
+| 宛先（`aud`・`iss`・`rid`。ほかの鯖は同じ `rid` を読めない） | `TestAssertionSignAndVerify`・`TestRequestOneTimeAndAudience` |
+| 1 回だけ（鯖A は証明を 1 回だけ渡す・鯖B は同じ `jti` を断る・同じコードは別の要求に使えない） | `TestRequestOneTimeAndAudience`（Redis を使う。`AURORA_TEST_REDIS` があるとき） |
+| 管理者の除外（署名で `adm=false`・`adm` が無い／true の証明を断る・管理者には出さない・JWT の `isAdmin=false`） | `TestAssertionAdminExcluded` |
+| 回数の上限（待ちの数・コードの間違い 本人ごと／鯖全体・start の IP ごと／ホーム鯖ごと） | `TestRateLimits`（Redis） |
+| 鯖どうし用の待ち受けの鍵 | `TestPeerListenerAuth` |
+| edge・core の中継の条件（オフ・自動の相手・隔離・形の誤りの点数・トリップワイヤー） | `backend/aurora-link/internal/{protocol,edge,core}/login_test.go` |
 
-1. どちらかのスイッチだけオン → ログイン画面に「ほかの鯖のアカウントで入る」が出ない・API は 403。両方オンで出る。
-2. 鯖A の一般ユーザー（2 段階認証あり）で、鯖B に入る：コード → 鯖A で許可 → 鯖B に `taro@P1` ができ、投稿できる（新しいアカウントの制限が掛かる）。
-3. 同じ人がもう一度入る → 同じアカウント。鯖B のローカルの `taro` とは別。
-4. 鯖A の管理者で承認画面を開く → 使えない。DB で鯖A の証明に `adm: true` を入れた偽の証明（試験用のコマンド）→ 鯖B が断り、記録に残る。
-5. 間違ったコードを 6 回 → 締め出し。期限切れのコード → 404。別のブラウザーで `poll` → 410。
-6. 鯖A の「ほかの鯖へのログイン」で取り消す → 鯖B のセッションが 15 分以内に切れる。鯖A でパスワードを変える → 同じ。
-7. 鯖A の edge を止める → 鯖B の人は使い続けられ、新しいログインは「鯖A に届きません」。戻すと続く。
-8. 鯖B でログイン共有をオフ → 鯖B の人が 15 分以内に切れ、アカウントと作品は残る。オンに戻すと入れる。
-9. 鯖A の `AURORA_LOGIN_SIGNING_KEY` を替える → 鯖B の管理画面に「鍵が変わりました」、新しいログインは断られ、認めると通る。
-10. 鯖B の管理者が止める・消す → 入れない・作品が消える。
-11. 自動公開モードでつないだ 3 台目 → スイッチを押せない。
-12. どちらの鯖でも、記録にコード・証明・Cookie が出ていないこと、edge・core のログに利用者の情報が出ていないこと。
+Redis を使う試験の流し方（例）：`docker run -d --network host redis:7 redis-server --port 16379` を立て、
+`AURORA_TEST_REDIS=127.0.0.1:16379 go test ./...`（`backend/auth/auth-worker`）。
+
+### 9.2 2 台での試し方（2026-12-20 に deskmini で行ったこと）
+
+- 鯖：開発環境 `:3002`（Atomosidea-dev）と P1（`:3003`。それまでの P1 は画面の無い edge・core だけだったので、同じノードのデータ
+  （ノード ID・鍵）のまま Atomosidea 一式にした）。それまで自動の相手どうしだったので、両方で「残す」をしてから、ログイン共有をオンにした。
+- API の通し試験（deskmini の `/home/orca/atomosidea-aurora/t/al_flow.py`）で確かめたこと：
+  1. 自動の相手にはオンにできない（400）。両方オンで `homes` に出る。片方だけオフなら出ず、`start` は 403。
+  2. P1 の一般ユーザーで dev に入る・dev の一般ユーザーで P1 に入る（コード → 許可 → `poll` でログイン）。JWT は `isAdmin=false`・`home` 付き、
+     `/me` は `provider=aurora`。同じ人の 2 回目は同じアカウント。
+  3. 管理者はコードを入れられない・許可できない（どちらの鯖でも 403）。
+  4. 同じ Cookie での 2 回目の `poll` は 410、同じコードでの 2 回目の許可は 404。拒否すると `denied` が届く。
+  5. 違うコード 5 回のあと 6 回目は 429、そのあいだは正しいコードも 429。期限（10 分）を過ぎたコードは 404、`poll` は 410。
+  6. P1 で許可を取り消すと、dev のそのログインは次の更新で 401、アクセストークンもすぐ使えなくなる。
+  7. dev でログイン共有をオフにすると、入っている人も次の更新で 401。オンに戻すと入れる。
+  8. ほかの鯖のアカウントは表示名を変えられない（403）、ふつうのアカウントは「@」の入った名前に変えられない（400）。
+  9. `start` を続けて押すと、接続元ごとの上限（10 分 10 回）で 429。
+- 画面：Playwright で、ログイン画面（選ぶ・コード）・承認画面・管理画面・本人の一覧を 1280 px と 390 px で撮って確かめた。
+
+まだ試していないこと：鍵を替えたとき（6.7）の画面での通し、ホーム鯖が 7 日届かないとき、自動公開の 3 台目、パスワードの変更での取り消し
+（単体の動きは同じ `revokeAuroraGrants`）。
 
 ---
 
-## 10. 調べて分かったこと（調査メモとの違い）
+## 10. 調べて・作って分かったこと（調査メモ・設計のときとの違い）
 
 - `users.email` は `NOT NULL`。`provider = 'aurora'` の行にも値が要るので、`provider_id` と同じ値を入れる（4.1）。
 - 「停止中のユーザー」という状態は今は無い。`users.status` の値は `active`・`pending`・`deleted_data` だけで、管理者がアカウントを止める機能も無い。
@@ -636,3 +712,26 @@ nginx は `/api/auth/aurora/(start|poll)` を、ログインと同じ回数の�
 - 表示名は profile-service が持ち、本人が自由に変えられる（`@` も使える）。なりすましを防ぐには profile-service にも手を入れる（4.3）。
 - aurora-core は今、auth-service に届かない（`aurora-internal`・`aurora-site` だけ）。中継のために新しい網が要る（2.2）。
 - 文書の図は ASCII だけで mermaid はまだ使っていない。シーケンスは GitHub で読めるよう mermaid にした。
+- （作って分かったこと）コードのハッシュに鯖B のノード ID を入れられない。本人が鯖A にコードを打った時点では、どの鯖の要求か分からないため（3.4）。
+- （作って分かったこと）`poll` を nginx のログインの厳しい枠（20/分）に入れると、2 秒ごとの `poll` が 40 秒で止まる。`start`・`approve` だけを入れた（3.2）。
+- （作って分かったこと）更新（`refresh`）での確かめは鯖A へのネットワーク越しの依頼なので、セッションの行をロックする前に聞く（5 章）。
+- （作って分かったこと）相手のオン・オフ（`remote_login`）は心拍で届くので、相手が切り替えてから最大 30 秒ほど、こちらの `homes` は前のまま。
+  その間に `start` しても相手の edge が 403 で断るので、守りには影響しない。
+- （作って分かったこと）管理者がアカウントを止める機能・「まとめて止める」の表（`auth_aurora_home_blocks`）は設計の表に無かったので足した。
+
+---
+
+## 11. 入れなかったもの
+
+今回の仮の実装に入れていないもの（必要になったら別の PR で）：
+
+- ホーム鯖の引っ越し（ホーム鯖を替えても前のアカウントを使い続ける）。
+- 回復キー（ホーム鯖が無くなっても、ほかの鯖のアカウントに入れるようにする鍵）。
+- 鯖が無くなったときの救済（ホーム鯖が消えた人のアカウントを、鯖B で別の入り方に移す）。今は 7 日（`AURORA_LOGIN_OFFLINE_GRACE_DAYS`）で切れ、
+  アカウントと作品は鯖B に残るだけ（管理者が消せる）。
+- 段階 5：作品・チームの投稿者の名前の横の「鯖A」の札。[AuroraLink.md](AuroraLink.md)・[Auth.md](Auth.md)・README の表への細かい書き足し
+  （両文書からこの文書へのリンクはある）。
+- 段階 6：心拍で取り消しを知らせて 1 分以内に切る。今は最長 約 16 分。
+- ログインのあとの「鯖A の <表示名> としてログインしました」という専用の知らせ（6.3。ヘッダーの名前で分かる）。
+- ログインしていない人が承認画面を開いたとき、ログインのあとに承認画面へ戻す（今はマイページに行くので、メニューから開き直す）。
+- Google のアカウントでの確かめ直し（ログインから 10 分を過ぎたら、ログインし直しを求めるだけ）。

@@ -305,7 +305,7 @@ docker exec atmosidea-auth-db psql -U <POSTGRES_USER> -d auth_db -c "DELETE FROM
 
 ## これからやること
 
-- **Aurora-Link の共通ログイン**：つながった鯖の一般ユーザーが、ホーム鯖で承認してこの鯖に入る（`provider = 'aurora'` のアカウント）。設計は [AuroraLogin.md](AuroraLogin.md)（未実装）。
+- **Aurora-Link の共通ログイン**：つながった鯖の一般ユーザーが、ホーム鯖で承認してこの鯖に入る（`provider = 'aurora'` のアカウント）。設計と仮の実装は [AuroraLogin.md](AuroraLogin.md)（既定はオフ）。
 - **パスキー（WebAuthn）**：https のドメインが要る。Cloudflare を前に置いて（[DoS.md](DoS.md) の「Cloudflare を前に置くとき」）https になってから入れる。
 - **Cloudflare にしたら**：
   - `frontend/nginx.conf` で、cloudflared（固定 IP にする）からのリクエストに限って `CF-Connecting-IP` を接続元として使う。プライベート IP をまとめて書くと、だれでもヘッダーで IP を偽れるので、cloudflared の IP だけを書く。
