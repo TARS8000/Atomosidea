@@ -97,10 +97,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			Enabled   bool          `json:"enabled"`
 			Apps      appsStatusJS  `json:"apps"`
 			Teams     teamsStatusJS `json:"teams"`
+			Music     teamsStatusJS `json:"music"`
 		}{Apps: appsStatusJS{Configured: s.apps != nil}})
 		return
 	}
-	online, appsOnline, teamsOnline := 0, 0, 0
+	online, appsOnline, teamsOnline, musicOnline := 0, 0, 0, 0
 	for _, p := range st.Peers {
 		if p.Online && p.viewable() {
 			online++
@@ -111,6 +112,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if p.Online && teamsViewable(st, p) {
 			teamsOnline++
 		}
+		if p.Online && musicViewable(st, p) {
+			musicOnline++
+		}
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Available   bool          `json:"available"`
@@ -120,9 +124,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		PeersOnline int           `json:"peers_online"`
 		Apps        appsStatusJS  `json:"apps"`
 		Teams       teamsStatusJS `json:"teams"`
+		// Music は音楽（teams と同じ形。PeersOnline は曲を聴ける＝相手が音楽を知っていて見せている鯖の数）
+		Music teamsStatusJS `json:"music"`
 	}{true, st.Settings.Enabled, st.Isolation.Isolated, st.Name, online,
 		appsStatusJS{Configured: s.apps != nil, Enabled: s.appsEnabled(st), PeersOnline: appsOnline},
-		teamsStatusJS{Enabled: teamsEnabled(st), PeersOnline: teamsOnline}})
+		teamsStatusJS{Enabled: teamsEnabled(st), PeersOnline: teamsOnline},
+		teamsStatusJS{Enabled: musicEnabled(st), PeersOnline: musicOnline}})
 }
 
 // teamsStatusJS は GET /api/aurora/status の teams（4.15.5）。

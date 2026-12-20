@@ -12,6 +12,7 @@ package main
 // FAKESITE_MODE が evil の鯖は曲を持たない。
 
 import (
+	_ "embed"
 	"fmt"
 	"net/http"
 	"sort"
@@ -39,16 +40,30 @@ type siteMusic struct {
 // musicProfiles は fakesite が作る音質（music-api の 64k/128k/256k のうち 2 つ）。
 var musicProfiles = []int{64, 128}
 
-// musicMediaPlaylist は ffmpeg の -f hls -hls_playlist_type vod が書く形（音声だけ）。
-const musicMediaPlaylist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n" +
-	"#EXTINF:10.000000,\nsegment000.ts\n#EXTINF:3.336667,\nsegment001.ts\n#EXT-X-ENDLIST\n"
+// 曲の中身は本物の音（tone/ の 2 つのセグメント。ブラウザで鳴らして確かめられるように）。8 秒の 2 音を交互に鳴らす音で、
+// music-api と同じ AAC-LC・ステレオ・44.1 kHz の MPEG-TS（小さくするため 32 kbps。両方の音質・全部の曲で同じバイト）。
+// 作り方（music-api のイメージの ffmpeg）：
+//
+//	ffmpeg -f lavfi -i "aevalsrc=0.2*sin(2*PI*(440+110*lt(mod(t\,2)\,1))*t):s=44100:d=8,afade=t=in:d=0.05,afade=t=out:st=7.3:d=0.7" \
+//	  -c:a aac -profile:a aac_low -ac 2 -ar 44100 -b:a 32k -map_metadata -1 \
+//	  -f hls -hls_time 6 -hls_playlist_type vod -hls_segment_filename "segment%03d.ts" playlist.m3u8
+var (
+	//go:embed tone/segment000.ts
+	toneSegment0 []byte
+	//go:embed tone/segment001.ts
+	toneSegment1 []byte
+)
 
-const musicDuration = 13.336667
+// musicMediaPlaylist は上の ffmpeg が書いたプレイリストそのもの。
+const musicMediaPlaylist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n" +
+	"#EXTINF:6.013967,\nsegment000.ts\n#EXTINF:2.009444,\nsegment001.ts\n#EXT-X-ENDLIST\n"
+
+const musicDuration = 8.023411
 
 func musicID(name, slot string) string { return videoID(name, "music/"+slot) }
 
-// musicHLS は music-api の形の HLS 一式。
-func musicHLS(name, id string) map[string]*file {
+// musicHLS は music-api の形の HLS 一式（中身は tone/ の本物の音）。
+func musicHLS() map[string]*file {
 	var master strings.Builder
 	master.WriteString("#EXTM3U\n#EXT-X-VERSION:3\n")
 	files := map[string]*file{}
@@ -56,10 +71,8 @@ func musicHLS(name, id string) map[string]*file {
 		dir := fmt.Sprintf("%dk", kbps)
 		fmt.Fprintf(&master, "#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=\"mp4a.40.2\"\n%s/playlist.m3u8\n", kbps*1000, dir)
 		files[dir+"/playlist.m3u8"] = m3u8(musicMediaPlaylist)
-		for i, n := range []int{40, 16} {
-			p := fmt.Sprintf("%s/segment%03d.ts", dir, i)
-			files[p] = ts(tsSegment("fakesite/music/"+name+"/"+id+"/"+p, n))
-		}
+		files[dir+"/segment000.ts"] = ts(toneSegment0)
+		files[dir+"/segment001.ts"] = ts(toneSegment1)
 	}
 	files["playlist.m3u8"] = m3u8(master.String())
 	return files
@@ -104,7 +117,7 @@ func (s *site) newMusic() {
 		id := musicID(n, d.slot)
 		m := &siteMusic{
 			Slot: d.slot, ID: id, Title: d.title, Artist: d.artist, Desc: d.desc, Status: d.status, Team: d.team,
-			CreatedAt: baseTime.Add(-d.age), Duration: musicDuration, AuroraShare: d.share, Files: musicHLS(n, id),
+			CreatedAt: baseTime.Add(-d.age), Duration: musicDuration, AuroraShare: d.share, Files: musicHLS(),
 		}
 		if d.cover {
 			m.CoverPath = "/api/music/" + id + "/cover/" + videoID(n, "cover/"+d.slot) + "012345.jpg"

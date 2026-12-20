@@ -315,7 +315,8 @@ const UnifiedUploadPage = () => {
       // 付けられなかったら、作品の画面へは進まずに分かるように出す（編集画面で付け直せる）
       const wantShare = auroraShare && scope === 'public' && !!auroraInstalled;
       if (wantShare && !id) {
-        setError('アップロードはできましたが、作品の ID が分からなかったため「ほかの鯖に見せる」の印を付けられませんでした。マイページの「ほかの鯖に見せる」で付けてください。');
+        setSuccess('');
+        setError('アップロードはできましたが、作品の ID が分からなかったため「ほかの鯖に見せる」の印を付けられませんでした。マイページの「ほかの鯖」タブで付けてください。');
         return;
       }
       if (wantShare && id) {

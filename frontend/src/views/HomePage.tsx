@@ -9,6 +9,7 @@ import PublicIcon from '@mui/icons-material/Public';
 import MusicNoteIcon from '@mui/icons-material/MusicNote';
 import AuroraHomeSection from '../components/AuroraHomeSection';
 import { useAuroraInstalled } from '../api/auroraShare';
+import { useAuth } from '../context/AuthContext';
 
 // 一覧に表示するコンテンツ 1 件（動画・ゲーム・静的サイト・音楽を共通の形にそろえたもの）。
 interface Content {
@@ -51,8 +52,11 @@ const HomePage = () => {
   // 入力が 500ms 止まった時点で確定する検索語（API 呼び出しに使う）
   const [debouncedSearchTerm, setDebouncedSearchTerm] = useState('');
   const theme = useTheme();
-  // この鯖で Aurora-Link が動いているときだけ、ほかの鯖に見せている作品のカードに小さな印を付ける
+  // この鯖で Aurora-Link が動いているときだけ、ほかの鯖に見せている「自分の」作品のカードに小さな印を付ける
+  // （今ある公開作品はほとんど印が付いているので、ほかの人の作品にまで出すと一覧がうるさくなる。ログインしていなければ出さない）
   const auroraInstalled = useAuroraInstalled();
+  const { user } = useAuth();
+  const myID = user?.userID ?? '';
   // staticSiteDomainはHomePageでは直接使わないため削除
 
   // 検索語の入力をデバウンスし、入力のたびに API を呼ばないようにする。
@@ -187,9 +191,9 @@ const HomePage = () => {
               <Box sx={{ position: 'absolute', top: 8, right: 8, backgroundColor: 'rgba(100, 100, 100, 0.7)', borderRadius: 1, p: '2px 4px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 0.5 }}>
                 {content.type === 'video' ? <VideocamIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'game' ? <SportsEsportsIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'music' ? <MusicNoteIcon sx={{ fontSize: 18, color: 'white' }} /> : <PublicIcon sx={{ fontSize: 18, color: 'white' }} />}
               </Box>
-              {/* ほかの鯖（Aurora-Link）にも見せている作品には、右下に小さく「ほかの鯖にも見せる」と出す
+              {/* ほかの鯖（Aurora-Link）にも見せている自分の作品には、右下に小さく「ほかの鯖にも見せる」と出す
                   （ほかの鯖から来た作品の印（右上の Hub）と取り違えないよう、形を変える） */}
-              {auroraInstalled && content.aurora_share && (
+              {auroraInstalled && content.aurora_share && myID !== '' && String(content.uploader_id || content.user_id || '') === myID && (
                 <Chip
                   size="small"
                   variant="outlined"

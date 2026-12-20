@@ -378,7 +378,7 @@ const MyPage = () => {
       )}
       <Typography variant="h5" component="h2" gutterBottom>投稿したコンテンツ</Typography>
       <Box sx={{ borderBottom: 1, borderColor: 'divider' }}>
-        <Tabs ref={tabsRef} value={tabIndex} onChange={handleTabChange} aria-label="content tabs" variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile sx={{ '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}>
+        <Tabs ref={tabsRef} value={tabIndex === AURORA_SHARE_TAB && !auroraInstalled ? false : tabIndex} onChange={handleTabChange} aria-label="content tabs" variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile sx={{ '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}>
           <Tab label="すべて" />
           <Tab label="動画" />
           <Tab label="ゲーム" />

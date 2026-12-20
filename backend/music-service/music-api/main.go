@@ -191,11 +191,10 @@ func initMusicTable(ctx context.Context, pool *pgxpool.Pool) error {
 			return fmt.Errorf("failed to initialize music table (%s): %w", firstLine(stmt), err)
 		}
 	}
-	// 「ほかの鯖に見せる」印（aurora_share）の列。ほかのテーブルがまだ無い・列が足りないこともあるので、失敗はログだけにする
-	for _, stmt := range aurorashare.SchemaSQL {
-		if _, err := pool.Exec(ctx, stmt); err != nil {
-			logger.Warnf("Aurora share schema: %v", err)
-		}
+	// 「ほかの鯖に見せる」印（aurora_share）の列。music の分だけ（ほかのテーブルはそれぞれのサービスが sharelink のあとに流す）。
+	// 一覧・詳細はこの列を読むので、足せなければ起動しない
+	if _, err := pool.Exec(ctx, aurorashare.MusicSchemaSQL); err != nil {
+		return fmt.Errorf("failed to add music.aurora_share: %w", err)
 	}
 	logger.Info("Music table initialized successfully.")
 	return nil

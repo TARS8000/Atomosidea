@@ -352,6 +352,10 @@ func musicEdge(t *testing.T) http.HandlerFunc {
 
 func TestUserMusicAPI(t *testing.T) {
 	h := newHarness(t, musicEdge(t), nil)
+	// status の music：聴ける鯖は remote_music を知らせてきた新しい鯖だけ（古い鯖は数えない）
+	if w := serve(h.pub, "GET", "/api/aurora/status", "", nil); !strings.Contains(w.Body.String(), `"music":{"enabled":true,"peers_online":1}`) {
+		t.Fatalf("status: %s", w.Body)
+	}
 	w := serve(h.pub, "GET", "/api/aurora/music", "", nil)
 	var all struct {
 		Music  []map[string]any `json:"music"`

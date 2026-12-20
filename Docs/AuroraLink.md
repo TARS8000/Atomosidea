@@ -2054,6 +2054,8 @@ WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた�
 
 - 相手ごとの API は、見る条件（4.16.1）を満たさなければ 403 `forbidden`（edge に送らない）、知らない相手は 404。
 - `GET /api/aurora/peers` の各項目に `"music":bool`（見る条件）。
+- `GET /api/aurora/status` に `"music":{"enabled":bool,"peers_online":n}`（`enabled` は全体が有効 ∧ 孤立していない、`peers_online` は
+  オンラインで見る条件を満たす相手＝`remote_music` を知らせてきた相手の数）。トップページはこれが 0 なら音楽を問い合わせない。
 - ジャケット・HLS は動画と同じく nginx の `auth_request /api/aurora/media-auth` で守る（`mediaURIRe` に `music/{id}/(hls/|cover$)` を足し、
   条件は 4.16.1 の「見る」）。nginx は動画と同じ location に曲を足し、再生リストはどれも覚えない（4.17.2）。
 - メモリの見積もり：`musicListReserve`（約 2.2 MiB）を `listFlightReserve` の最大に入れ、集めた一覧の 1 件は `aggMusicItemMaxJSON`（40 KiB）。
@@ -2064,7 +2066,7 @@ WireGuard の TCP の待ち受け（`AURORA_TCP_PORT`）で、**受け付けた�
   `siteclient/share_test.go`（`ListMusic`・`PublicMusic`・ジャケットと HLS のパス）、`edge/music_test.go`（見せる条件・`remote_music`・
   古い版の相手に送らない・中身の検査）、`core/share_test.go`（export の形・利用者 API・media-auth・古い版の相手・メモリの見積もり）。
 - 通し（場面 19。`--only 1,19` でも動く）：偽の Atomosidea（B）は曲を 5 つ持つ（印ありの公開 2 つ・印なしの公開・非公開・チーム。
-  HLS は music-api と同じ 64k・128k の形）。
+  HLS は music-api と同じ 64k・128k の形で、中身は本物の音（`fakesite/tone/`。8 秒・32 kbps のトーン。ブラウザで鳴らせる）。
   - 19g：A の相手ごと・すべての鯖の一覧は印ありの 2 曲だけ（新しい順、`?q=` はアーティストにも当たる）。`/api/aurora/peers` の B は
     `music: true`。中の項目（`uploader_id`・`cover_path`・`aurora_share` など）は出ない。
   - 19h：詳細の項目、ジャケット（JPEG・同じバイト。ジャケットの無い曲は 404）、HLS（マスター → `64k/playlist.m3u8` → セグメントが同じバイト）。

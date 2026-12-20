@@ -64,13 +64,16 @@ $aurora_share$`, lockKey, table, backfill)
 // publicNow は動画・ゲーム・静的サイトが今ほかの鯖から見えている（公開・チームなし・リンク限定でない）かの式。
 const publicNow = `COALESCE(status = 'public' AND team_id IS NULL AND share_token IS NULL, FALSE)`
 
+// MusicSchemaSQL は music に aurora_share を足す SQL（今ある曲は全部 FALSE。share_token を使わない）。
+var MusicSchemaSQL = migrateSQL("music", "FALSE")
+
 // SchemaSQL は app_db の 4 つのテーブルに aurora_share を足す SQL。aurora_share を読むサービスが起動時に流す。
-// share_token を式に使うので、先に sharelink.SchemaSQL を流すこと。
+// share_token を式に使うので、先に sharelink.SchemaSQL を流すこと（流さない music-api は MusicSchemaSQL だけを流す）。
 var SchemaSQL = []string{
 	migrateSQL("videos", publicNow),
 	migrateSQL("games", publicNow),
 	migrateSQL("static_sites", publicNow),
-	migrateSQL("music", "FALSE"),
+	MusicSchemaSQL,
 }
 
 // team_db の teams の列は、テーブルの持ち主（DB のスーパーユーザー）で動く db-role-init が足す
