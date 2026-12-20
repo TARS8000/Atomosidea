@@ -1,7 +1,9 @@
 package edge
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -192,5 +194,114 @@ func TestLoginEndReceiveAndRelayGuard(t *testing.T) {
 	}
 	if resp, body := b.call("DELETE", "/internal/v1/login/"+a.id.NodeID+"/sessions", "", testKey); resp.StatusCode != 400 || !strings.Contains(string(body), "bad_path") {
 		t.Fatalf("relay: %d %s", resp.StatusCode, body)
+	}
+}
+
+// 停止は、管理画面の依頼が途中で切れても（r.Context() が終わっても）相手への知らせとこちらの切断を続ける。
+func TestLoginEndDisableSurvivesCanceledRequest(t *testing.T) {
+	fn := newFakeNet()
+	b := newTestNode(t, fn, nodeOpt{name: "B", threshold: 1e9})
+	b.core.set(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	m := newEvilPeer(t, fn, nil)
+	b.addPeer(peerRecord(m.id, "M"))
+	mid := m.id.NodeID
+	b.updatePeer(mid, func(p *store.Peer) { p.AllowLogin = true })
+	b.n.handleSignal(b.peer(mid), protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: mid, Status: "ok", Version: "new", Login: true})
+	m.set(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest("PATCH", "/internal/v1/peers/"+mid, strings.NewReader(`{"enabled":false}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	b.n.handlePatchPeer(w, req, mid)
+	if w.Code/100 != 2 {
+		t.Fatalf("patch: %d %s", w.Code, w.Body.String())
+	}
+	if m.hitCount("/aurora/v1/login/sessions") != 1 {
+		t.Fatal("peer not told")
+	}
+	if got := coreGot(b.core, "DELETE", "/export/v1/login/sessions"); len(got) != 1 || got[0] != mid {
+		t.Fatalf("local end %v", got)
+	}
+	if hasKind(b, mid, monitor.KindLoginEndFailed) {
+		t.Fatal("login_end_failed")
+	}
+}
+
+// この鯖で共通ログインがオフ（core が 503 login_unavailable）なら、こちらでは切るものが無い：失敗にしない。
+func TestLoginEndLocalLoginOff(t *testing.T) {
+	fn := newFakeNet()
+	b := newTestNode(t, fn, nodeOpt{name: "B", threshold: 1e9})
+	b.core.set(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"login_unavailable"}`))
+	})
+	m := newEvilPeer(t, fn, nil)
+	b.addPeer(peerRecord(m.id, "M"))
+	mid := m.id.NodeID
+	b.updatePeer(mid, func(p *store.Peer) { p.AllowLogin = true })
+	b.n.quarantine(mid, "test", kindAdmin, false)
+	waitLoginEnd(t, "local end", func() bool { return len(coreGot(b.core, "DELETE", "/export/v1/login/sessions")) == 1 })
+	time.Sleep(100 * time.Millisecond)
+	if hasKind(b, mid, monitor.KindLoginEndFailed) {
+		t.Fatal("login_end_failed while login is off")
+	}
+	// ほかの 503 は失敗
+	b.core.set(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "x", 503) })
+	m2 := newEvilPeer(t, fn, nil)
+	b.addPeer(peerRecord(m2.id, "M2"))
+	b.updatePeer(m2.id.NodeID, func(p *store.Peer) { p.AllowLogin = true })
+	b.n.quarantine(m2.id.NodeID, "test", kindAdmin, false)
+	waitLoginEnd(t, "failed event", func() bool { return hasKind(b, m2.id.NodeID, monitor.KindLoginEndFailed) })
+}
+
+// 孤立化：相手には送れない（WireGuard を外す）が、こちらにいる相手の人のログインはすぐ切る。
+func TestLoginEndOnSelfIsolate(t *testing.T) {
+	fn := newFakeNet()
+	b := newTestNode(t, fn, nodeOpt{name: "B", threshold: 1e9})
+	b.core.set(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	on := newEvilPeer(t, fn, nil)
+	b.addPeer(peerRecord(on.id, "on"))
+	b.updatePeer(on.id.NodeID, func(p *store.Peer) { p.AllowLogin = true })
+	off := newEvilPeer(t, fn, nil)
+	b.addPeer(peerRecord(off.id, "off"))
+	b.n.selfIsolate("test", "admin")
+	waitLoginEnd(t, "local end", func() bool { return len(coreGot(b.core, "DELETE", "/export/v1/login/sessions")) == 1 })
+	time.Sleep(100 * time.Millisecond)
+	if got := coreGot(b.core, "DELETE", "/export/v1/login/sessions"); len(got) != 1 || got[0] != on.id.NodeID {
+		t.Fatalf("local end %v", got)
+	}
+	if on.hitCount("/aurora/v1/login/sessions") != 0 {
+		t.Fatal("sent to peer while isolating")
+	}
+}
+
+// Aurora-Link 全体をオフ：停止と同じく、外す前に相手へ送り、こちらの相手の人も切る。
+func TestLoginEndOnGlobalOff(t *testing.T) {
+	fn := newFakeNet()
+	b := newTestNode(t, fn, nodeOpt{name: "B", threshold: 1e9})
+	b.core.set(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	m := newEvilPeer(t, fn, nil)
+	b.addPeer(peerRecord(m.id, "M"))
+	mid := m.id.NodeID
+	b.updatePeer(mid, func(p *store.Peer) { p.AllowLogin = true })
+	b.n.handleSignal(b.peer(mid), protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: mid, Status: "ok", Version: "new", Login: true})
+	m.set(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	if resp, body := b.call("PUT", "/internal/v1/settings", `{"enabled":false}`, testKey); resp.StatusCode != 200 {
+		t.Fatalf("settings: %d %s", resp.StatusCode, body)
+	}
+	if m.hitCount("/aurora/v1/login/sessions") != 1 {
+		t.Fatal("peer not told before the response")
+	}
+	if got := coreGot(b.core, "DELETE", "/export/v1/login/sessions"); len(got) != 1 || got[0] != mid {
+		t.Fatalf("local end %v", got)
+	}
+	// もう一度オフにしても送らない
+	if resp, _ := b.call("PUT", "/internal/v1/settings", `{"enabled":false}`, testKey); resp.StatusCode != 200 {
+		t.Fatal("settings again")
+	}
+	if m.hitCount("/aurora/v1/login/sessions") != 1 {
+		t.Fatal("told twice")
 	}
 }
