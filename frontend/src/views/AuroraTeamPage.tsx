@@ -143,7 +143,7 @@ const AuroraTeamPage = () => {
 
       {/* 参加・申請のボタンは出さない（ほかの鯖のチームには、この鯖から参加できない） */}
       <Typography variant="caption" color="text.secondary" component="p" sx={{ mb: 2 }}>
-        ほかの鯖のチームには参加できません（この鯖からは読むだけです）。
+        ほかの鯖のチームには参加できません（この鯖からは読むだけで、加入・投稿はできません）。
       </Typography>
 
       {team.description && (
@@ -184,7 +184,6 @@ const AuroraTeamPage = () => {
 
       <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 3 }}>
         このチームは Aurora-Link でつながっている別の鯖（{serverName}）のものです。内容はその鯖が管理しています。
-        この鯖からは読むだけで、加入・投稿はできません。
       </Typography>
     </Container>
   );

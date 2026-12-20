@@ -178,8 +178,8 @@ const AuroraMusicPage = () => {
   const currentTime = isCurrent ? player.currentTime : 0;
   const playError = isCurrent ? player.playError : '';
   const shownTime = seekValue ?? currentTime;
-  const isPlaying = isCurrent && player.isPlaying;
-  const buffering = isCurrent && player.buffering;
+  const isPlaying = isCurrent && player.isPlaying && !playError;
+  const buffering = isCurrent && player.buffering && !playError;
   const { volume, isMuted, selectedLevel, activeLevelLabel } = player;
   const qualities = isCurrent ? player.qualities : [];
   const created = formatDate(music.created_at);

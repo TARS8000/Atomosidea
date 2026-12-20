@@ -150,7 +150,7 @@ const AuroraShareList = ({ all = false, filters = false, emptyText }: Props) => 
   return (
     <Box>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-        ✓ を付けた作品は、{AURORA_SHARE_HELP}全体公開の作品だけが並びます（チーム限定・リンク限定の作品はほかの鯖に見せられません）。
+        チェックを入れた作品は、{AURORA_SHARE_HELP}全体公開の作品だけが並びます（チーム限定・リンク限定の作品はほかの鯖に見せられません）。
       </Typography>
 
       {filters && items.length > 0 && (

@@ -1,13 +1,12 @@
 import { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
-import { Container, Typography, Card, CardContent, CardMedia, Box, CircularProgress, Alert, Avatar, Tabs, Tab, useTheme, TextField } from '@mui/material';
+import { Container, Typography, Card, CardContent, CardMedia, Box, CircularProgress, Alert, Avatar, Chip, Tabs, Tab, useTheme, TextField } from '@mui/material';
 import { Link } from 'react-router-dom';
 import { CARD_GRID_SX } from '../components/cardGrid';
 import VideocamIcon from '@mui/icons-material/Videocam';
 import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';
 import MusicNoteIcon from '@mui/icons-material/MusicNote';
-import HubIcon from '@mui/icons-material/Hub';
 import AuroraHomeSection from '../components/AuroraHomeSection';
 import { useAuroraInstalled } from '../api/auroraShare';
 
@@ -187,11 +186,18 @@ const HomePage = () => {
               {/* 右上に種別アイコンを表示する */}
               <Box sx={{ position: 'absolute', top: 8, right: 8, backgroundColor: 'rgba(100, 100, 100, 0.7)', borderRadius: 1, p: '2px 4px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 0.5 }}>
                 {content.type === 'video' ? <VideocamIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'game' ? <SportsEsportsIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'music' ? <MusicNoteIcon sx={{ fontSize: 18, color: 'white' }} /> : <PublicIcon sx={{ fontSize: 18, color: 'white' }} />}
-                {/* ほかの鯖（Aurora-Link）にも見せている作品には Hub の印を並べる */}
-                {auroraInstalled && content.aurora_share && (
-                  <HubIcon titleAccess="ほかの鯖（Aurora-Link）にも見せています" sx={{ fontSize: 18, color: 'white' }} />
-                )}
               </Box>
+              {/* ほかの鯖（Aurora-Link）にも見せている作品には、右下に小さく「ほかの鯖にも公開」と出す
+                  （ほかの鯖から来た作品の印（右上の Hub）と取り違えないよう、形を変える） */}
+              {auroraInstalled && content.aurora_share && (
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  label="ほかの鯖にも公開"
+                  title="ほかの鯖（Aurora-Link）にも見せています"
+                  sx={{ position: 'absolute', right: 8, bottom: 8, height: 20, fontSize: 11, bgcolor: 'background.paper' }}
+                />
+              )}
             </Card>
           </Box>
         );

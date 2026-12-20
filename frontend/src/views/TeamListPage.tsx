@@ -276,14 +276,7 @@ const TeamListPage = () => {
                       <Box sx={{ p: 3 }}>
                         <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 1 }}>
                           <Typography variant="h6" component="h3" noWrap title={team.name}>{team.name}</Typography>
-                          <Chip
-                            size="small"
-                            color="secondary"
-                            variant="outlined"
-                            icon={<HubIcon />}
-                            label="ほかの鯖"
-                            sx={{ flexShrink: 0 }}
-                          />
+                          <Chip size="small" label="ほかの鯖" sx={{ flexShrink: 0 }} />
                         </Box>
                         {team.description && (
                           <Typography

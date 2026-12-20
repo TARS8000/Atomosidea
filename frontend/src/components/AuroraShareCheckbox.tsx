@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { Alert, Box, Checkbox, CircularProgress, FormControlLabel, Paper, Stack, Typography } from '@mui/material';
-import HubIcon from '@mui/icons-material/Hub';
 import {
   AURORA_SHARE_HELP,
   AURORA_SHARE_LABEL,
@@ -91,12 +90,6 @@ export const AuroraSharePanel = ({ target, initial, selectable, disabledReason }
 
   return (
     <Paper variant="outlined" sx={{ p: 2, mt: 3 }}>
-      <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 1 }}>
-        <HubIcon fontSize="small" />
-        <Typography variant="subtitle1" fontWeight="bold">
-          ほかの鯖に見せる
-        </Typography>
-      </Stack>
       <AuroraShareCheckbox
         checked={value && selectable}
         onChange={handleChange}
@@ -104,6 +97,9 @@ export const AuroraSharePanel = ({ target, initial, selectable, disabledReason }
         disabledReason={disabledReason}
         busy={busy}
       />
+      <Typography variant="caption" color="text.secondary" component="p" sx={{ ml: 4, mt: 0.5 }}>
+        チェックを変えるとすぐ保存されます（「更新」「保存」を押す必要はありません）。
+      </Typography>
       {error && (
         <Alert severity="error" sx={{ mt: 1 }}>
           {error}
