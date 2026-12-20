@@ -1,7 +1,7 @@
 /**
  * 進み具合の表示に使う型と、文言を作る小さな関数。
  *
- * 後処理の進み具合は、各コンテンツの詳細 API（GET /api/videos/:id・/api/games/:id・/api/static-sites/:id）が
+ * 後処理の進み具合は、各コンテンツの詳細 API（GET /api/videos/:id・/api/games/:id・/api/static-sites/:id・/api/music/:id）が
  * 処理中だけ "progress" として返す（backend/shared/progress の Progress と同じ形）。
  * 画面は stage で分岐せず label をそのまま出す。
  */

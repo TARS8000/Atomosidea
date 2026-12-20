@@ -5,6 +5,7 @@ import { Link as RouterLink } from 'react-router-dom';
 import VideocamIcon from '@mui/icons-material/Videocam';
 import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';
+import MusicNoteIcon from '@mui/icons-material/MusicNote';
 import GroupIcon from '@mui/icons-material/Group';
 import AccountCircleIcon from '@mui/icons-material/AccountCircle';
 import HubIcon from '@mui/icons-material/Hub';
@@ -28,7 +29,7 @@ interface Feature {
 
 /**
  * 紹介する機能の一覧。実際にある画面・機能だけを書く（App.tsx のルートと各ページに対応）。
- * 動画・ゲーム・静的サイトは UnifiedUploadPage の種別、チームは TeamListPage・TeamDetailPage、
+ * 動画・ゲーム・静的サイト・音楽は UnifiedUploadPage の種別（音楽の再生は MusicDetailPage と MusicMiniPlayer）、チームは TeamListPage・TeamDetailPage、
  * プロフィールは MyPage・EditProfilePage、Aurora-Link は AuroraPage、ログインまわりは LoginPage・SecuritySettingsPage。
  */
 const FEATURES: Feature[] = [
@@ -60,10 +61,19 @@ const FEATURES: Feature[] = [
     needsLogin: true,
   },
   {
+    key: 'music',
+    icon: <MusicNoteIcon />,
+    title: '音楽',
+    description: 'MP3・M4A・FLAC・WAV などの音声ファイルを投稿できます。ジャケット画像も付けられ、ページを移っても再生が止まりません。',
+    to: '/upload?type=music',
+    action: '音楽を投稿',
+    needsLogin: true,
+  },
+  {
     key: 'search',
     icon: <SearchIcon />,
     title: '見る・探す',
-    description: 'みんなの動画・ゲーム・サイトを、ログインしなくても見られます。キーワードでまとめて検索できます。',
+    description: 'みんなの動画・ゲーム・サイト・音楽を、ログインしなくても見られます。キーワードでまとめて検索できます。',
     to: '/#contents',
     action: '作品を見る',
     needsLogin: false,
@@ -149,7 +159,7 @@ const FeatureIntro = ({ variant = 'page' }: FeatureIntroProps) => {
           component="h1"
           sx={{ fontWeight: 800, fontSize: { xs: '1.6rem', sm: '2.25rem', md: '2.75rem' }, lineHeight: 1.25, mb: 2 }}
         >
-          動画・ゲーム・Web サイトを、
+          動画・ゲーム・Web サイト・音楽を、
           <Box component="br" sx={{ display: { xs: 'none', sm: 'inline' } }} />
           ひとつの場所で公開しよう
         </Typography>
@@ -193,7 +203,7 @@ const FeatureIntro = ({ variant = 'page' }: FeatureIntroProps) => {
           const to = locked ? '/register' : f.to;
           const isContents = f.to === '/#contents';
           return (
-            <Grid item key={f.key} xs={12} sm={6} md={3}>
+            <Grid item key={f.key} xs={12} sm={6} md={4}>
               <Paper
                 variant="outlined"
                 sx={{ height: '100%', p: { xs: 2, sm: 2.5 }, display: 'flex', flexDirection: 'column' }}

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AppBar, Toolbar, Typography, Button, Box, Avatar, Menu, MenuItem, ListItemText, useTheme } from '@mui/material';
+import { AppBar, Toolbar, Typography, Button, Box, Avatar, Menu, MenuItem, ListItemText, IconButton, Divider, useTheme } from '@mui/material';
 import { Link as RouterLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import UploadIcon from '@mui/icons-material/Upload';
@@ -66,13 +66,15 @@ const Header = () => {
       }}
       elevation={0}
     >
-      <Toolbar>
+      {/* ボタンの日本語ラベルが途中で折り返されないようにする。スマホ・タブレットでは並びの間を少し空ける（PC は今までどおり） */}
+      <Toolbar sx={{ gap: { xs: 1, md: 0 }, '& .MuiButton-root': { whiteSpace: 'nowrap', flexShrink: 0 } }}>
         <Typography
           variant="h6"
           component={RouterLink}
           to="/"
           sx={{
             flexGrow: 1,
+            flexShrink: 0,
             textDecoration: 'none',
             color: 'text.primary',
             fontWeight: 700,
@@ -86,21 +88,32 @@ const Header = () => {
         </Button>
         {/* ログイン済みならナビゲーションとユーザーメニュー、未ログインならログイン・新規登録ボタンを表示する */}
         {isAuthenticated && user ? (
-          <Box sx={{ display: 'flex', alignItems: 'center' }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
+            {/* md 以上は文字付きボタンを並べる。スマホ・タブレットではアップロードをアイコンだけにし、
+                チーム・マイページはユーザーメニューに入れる */}
             <Button
               component={RouterLink}
               to="/upload"
               variant="outlined"
               startIcon={<UploadIcon />}
-              sx={{ mr: 2 }}
+              sx={{ mr: 2, display: { xs: 'none', md: 'inline-flex' } }}
             >
               アップロード
             </Button>
-            <Button component={RouterLink} to="/teams" startIcon={<GroupIcon />} sx={{ mr: 2, color: 'text.primary' }}>
+            <IconButton
+              component={RouterLink}
+              to="/upload"
+              color="primary"
+              aria-label="アップロード"
+              sx={{ mr: 1, display: { xs: 'inline-flex', md: 'none' } }}
+            >
+              <UploadIcon />
+            </IconButton>
+            <Button component={RouterLink} to="/teams" startIcon={<GroupIcon />} sx={{ mr: 2, color: 'text.primary', display: { xs: 'none', md: 'inline-flex' } }}>
               チーム
             </Button>
 
-            <Button component={RouterLink} to="/mypage" sx={{ color: 'text.primary', mr: 2 }}>マイページ</Button>
+            <Button component={RouterLink} to="/mypage" sx={{ color: 'text.primary', mr: 2, display: { xs: 'none', md: 'inline-flex' } }}>マイページ</Button>
             
             {/* アイコンとユーザー名。クリックでユーザーメニューを開く */}
             <Box
@@ -128,7 +141,13 @@ const Header = () => {
                   boxShadow: `0 0 0 1px ${theme.palette.grey[400]}`,
                 }} 
               />
-              <Typography sx={{ color: 'text.primary', ml: 1, mr: 0.5 }}>{user.username}</Typography>
+              {/* スマホではアイコンだけにする（ユーザー名はメニュー先頭に出す） */}
+              <Typography
+                noWrap
+                sx={{ color: 'text.primary', ml: 1, mr: 0.5, maxWidth: 160, display: { xs: 'none', sm: 'block' } }}
+              >
+                {user.username}
+              </Typography>
             </Box>
             {/* ユーザーメニュー（マイページ・プロフィール編集・アカウント管理・ログアウト） */}
             <Menu
@@ -147,6 +166,13 @@ const Header = () => {
               onClose={handleClose}
               sx={{ mt: 1.5 }}
             >
+              {/* スマホではヘッダーに出していないユーザー名・アップロード・チームをここに出す */}
+              <MenuItem disabled sx={{ display: { xs: 'flex', sm: 'none' }, opacity: '1 !important' }}>
+                <ListItemText primary={user.username} primaryTypographyProps={{ fontWeight: 700, noWrap: true }} />
+              </MenuItem>
+              <Divider sx={{ display: { xs: 'block', sm: 'none' } }} />
+              <MenuItem component={RouterLink} to="/upload" onClick={handleClose} sx={{ display: { xs: 'flex', md: 'none' } }}>アップロード</MenuItem>
+              <MenuItem component={RouterLink} to="/teams" onClick={handleClose} sx={{ display: { xs: 'flex', md: 'none' } }}>チーム</MenuItem>
               <MenuItem component={RouterLink} to="/mypage" onClick={handleClose}>マイページ</MenuItem>
               <MenuItem component={RouterLink} to="/edit-profile" onClick={handleClose}>
                 <ListItemText>プロフィールを編集</ListItemText>
@@ -159,9 +185,9 @@ const Header = () => {
             </Menu>
           </Box>
         ) : (
-          <Box>
-            <Button component={RouterLink} to="/login" sx={{ color: 'text.primary' }}>ログイン</Button>
-            <Button component={RouterLink} to="/register" sx={{ color: 'text.primary' }}>新規登録</Button>
+          <Box sx={{ display: 'flex', flexShrink: 0 }}>
+            <Button component={RouterLink} to="/login" sx={{ color: 'text.primary', minWidth: 0 }}>ログイン</Button>
+            <Button component={RouterLink} to="/register" sx={{ color: 'text.primary', minWidth: 0 }}>新規登録</Button>
           </Box>
         )}
       </Toolbar>

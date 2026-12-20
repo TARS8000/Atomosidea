@@ -939,6 +939,9 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request, isHLS bool)
 			return
 		}
 		setMediaHeaders(w.Header(), route.ContentType(), int64(len(pl)))
+		if route.HLSPath == "playlist.m3u8" {
+			w.Header().Set("Cache-Control", masterPlaylistCacheControl)
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(pl)
 

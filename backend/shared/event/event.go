@@ -11,7 +11,7 @@ import (
 type ScanCompletionEvent struct {
 	JobID         uuid.UUID `json:"job_id"`
 	FileID        uuid.UUID `json:"file_id"`
-	TargetService string    `json:"target_service"` // 例: "static-site", "game", "stream"
+	TargetService string    `json:"target_service"` // 例: "static-site", "game", "stream", "music"
 	FinalStatus   string    `json:"final_status"`   // 例: clean, malicious, suspicious, invalid
 	ScannedAt     time.Time `json:"scanned_at"`
 	SHA256        string    `json:"sha256"`

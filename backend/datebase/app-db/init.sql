@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS public.videos (
      team_id VARCHAR(24),
      -- アップロードした本体の大きさ（ユーザーごとの保存量の上限に使う。backend/shared/uploadguard）
      upload_bytes BIGINT NOT NULL DEFAULT 0,
+     -- リンク限定（プライベートリンク）のトークン。NULL なら通常（全体公開かチーム限定）。値があれば一覧に出さず、
+     -- 詳細 API は ?share=<このトークン> のときだけ投稿者以外に見せる（backend/shared/sharelink）
+     share_token VARCHAR(64),
      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
                               );
@@ -43,6 +46,9 @@ CREATE TABLE IF NOT EXISTS public.games (
      native_height INTEGER DEFAULT 720 NOT NULL,
      -- アップロードした本体の大きさ（ユーザーごとの保存量の上限に使う。backend/shared/uploadguard）
      upload_bytes BIGINT NOT NULL DEFAULT 0,
+     -- リンク限定（プライベートリンク）のトークン。NULL なら通常（全体公開かチーム限定）。値があれば一覧に出さず、
+     -- 詳細 API は ?share=<このトークン> のときだけ投稿者以外に見せる（backend/shared/sharelink）
+     share_token VARCHAR(64),
      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
                               );
@@ -64,9 +70,42 @@ CREATE TABLE IF NOT EXISTS public.static_sites (
      thumbnail_url VARCHAR(255),
      -- アップロードした本体の大きさ（ユーザーごとの保存量の上限に使う。backend/shared/uploadguard）
      upload_bytes BIGINT NOT NULL DEFAULT 0,
+     -- リンク限定（プライベートリンク）のトークン。NULL なら通常（全体公開かチーム限定）。値があれば一覧に出さず、
+     -- 詳細 API は ?share=<このトークン> のときだけ投稿者以外に見せる（backend/shared/sharelink）
+     share_token VARCHAR(64),
      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
                               );
+
+-- 音楽テーブル（Docs/Music.md 4 章。既存の DB では music-api が起動時に同じ定義で作る）
+CREATE TABLE IF NOT EXISTS public.music (
+    id VARCHAR(10) PRIMARY KEY,
+    uploader_id UUID NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    -- 空ならファイルのタグ（artist）から埋める
+    artist VARCHAR(255),
+    description TEXT,
+    -- 元のファイル名（表示用。ローカルのパスには使わない）
+    filename VARCHAR(255) NOT NULL,
+    -- public になったら /api/music/<id>/stream/playlist.m3u8
+    playlist_path VARCHAR(255),
+    -- /api/music/<id>/cover/<16 桁の 16 進>.jpg（無ければ NULL）
+    cover_path VARCHAR(255),
+    -- 曲の長さ（秒）。分からなければ NULL
+    duration_seconds DOUBLE PRECISION,
+    status VARCHAR(50) NOT NULL DEFAULT 'scanning',
+    -- 音声のスキャンジョブ
+    sfsp_job_id UUID,
+    -- スキャン中のジャケット画像のジョブ（終われば NULL）
+    cover_sfsp_job_id UUID,
+    processing_details TEXT,
+    -- team_idがNULLの曲が全体公開、チームトークンを保持する曲がそのチーム限定公開になる
+    team_id VARCHAR(24),
+    -- アップロードした本体の大きさ（ユーザーごとの保存量の上限に使う。backend/shared/uploadguard）
+    upload_bytes BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
 
 -- =========================================================================
 -- 2. インデックス作成
@@ -79,11 +118,14 @@ CREATE INDEX IF NOT EXISTS idx_games_sfsp_job_id ON public.games(sfsp_job_id);
 CREATE INDEX IF NOT EXISTS idx_games_thumbnail_sfsp_job_id ON public.games(thumbnail_sfsp_job_id);
 CREATE INDEX IF NOT EXISTS idx_static_sites_sfsp_job_id ON public.static_sites(sfsp_job_id);
 CREATE INDEX IF NOT EXISTS idx_static_sites_thumbnail_sfsp_job_id ON public.static_sites(thumbnail_sfsp_job_id);
+CREATE INDEX IF NOT EXISTS idx_music_sfsp_job_id ON public.music(sfsp_job_id);
+CREATE INDEX IF NOT EXISTS idx_music_cover_sfsp_job_id ON public.music(cover_sfsp_job_id);
 
 -- ユーザー（投稿者）別一覧表示用インデックス
 CREATE INDEX IF NOT EXISTS idx_videos_uploader_id ON public.videos(uploader_id);
 CREATE INDEX IF NOT EXISTS idx_games_user_id ON public.games(user_id);
 CREATE INDEX IF NOT EXISTS idx_static_sites_user_id ON public.static_sites(user_id);
+CREATE INDEX IF NOT EXISTS idx_music_uploader_id ON public.music(uploader_id);
 
 -- =========================================================================
 -- 3. 自動更新トリガーの設定 (updated_at)
@@ -117,6 +159,12 @@ CREATE TRIGGER trg_static_sites_updated_at
     FOR EACH ROW
     EXECUTE FUNCTION update_updated_at_column();
 
+DROP TRIGGER IF EXISTS trg_music_updated_at ON public.music;
+CREATE TRIGGER trg_music_updated_at
+    BEFORE UPDATE ON public.music
+    FOR EACH ROW
+    EXECUTE FUNCTION update_updated_at_column();
+
 -- =========================================================================
 -- 4. sfsp_worker ロール作成 ＆ 読み取り専用（SELECT）権限の付与
 -- =========================================================================
@@ -131,7 +179,7 @@ END
 $$;
 
 -- アプリケーション側テーブルへの SELECT 権限を許可
-GRANT SELECT ON TABLE public.videos, public.games, public.static_sites TO sfsp_worker;
+GRANT SELECT ON TABLE public.videos, public.games, public.static_sites, public.music TO sfsp_worker;
 
 -- 将来作成されるテーブルに対する標準権限の設定
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO sfsp_worker;

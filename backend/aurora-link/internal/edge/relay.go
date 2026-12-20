@@ -63,8 +63,14 @@ func bufferedJSON(k protocol.Kind) bool {
 // reportFunc は中身の誤りを知らせる（相手なら点数、core なら記録だけ）。
 type reportFunc func(kind monitor.Kind, detail string)
 
-func cacheControlFor(k protocol.Kind) string {
-	switch k {
+// cacheControlFor は応答の Cache-Control を決める。
+// 動画のマスタープレイリスト（画質の一覧）は覚えさせない（no-cache）。相手の鯖は動画を先に 360p だけで公開し、
+// あとで高い画質を足してマスターを差し替えるため、覚えると高い画質がしばらく選べない。
+func cacheControlFor(route protocol.Route) string {
+	if route.Kind == protocol.KindPlaylist && route.HLSPath == "playlist.m3u8" {
+		return "no-cache"
+	}
+	switch route.Kind {
 	case protocol.KindThumbnail, protocol.KindPlaylist, protocol.KindSegment, protocol.KindAppThumbnail, protocol.KindAppFile:
 		return "private, max-age=300"
 	}
@@ -72,11 +78,11 @@ func cacheControlFor(k protocol.Kind) string {
 }
 
 // writeBody は検査済みの本文を書く（Content-Type はこちらで決めたものだけ）。
-func writeBody(w http.ResponseWriter, contentType string, k protocol.Kind, body []byte) {
+func writeBody(w http.ResponseWriter, route protocol.Route, body []byte) {
 	h := w.Header()
-	h.Set("Content-Type", contentType)
+	h.Set("Content-Type", route.ContentType())
 	h.Set("Content-Length", strconv.Itoa(len(body)))
-	h.Set("Cache-Control", cacheControlFor(k))
+	h.Set("Cache-Control", cacheControlFor(route))
 	h.Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
@@ -110,7 +116,7 @@ func (n *Node) relay(w http.ResponseWriter, resp *http.Response, route protocol.
 			report(monitor.KindInvalidResponse, err.Error())
 			return nil, false
 		}
-		writeBody(w, route.ContentType(), route.Kind, out)
+		writeBody(w, route, out)
 		return h, true
 	case protocol.KindPlaylist:
 		body, ok := readCapped(resp.Body, max, route, report)
@@ -122,7 +128,7 @@ func (n *Node) relay(w http.ResponseWriter, resp *http.Response, route protocol.
 			report(monitor.KindInvalidResponse, "playlist rejected")
 			return nil, false
 		}
-		writeBody(w, route.ContentType(), route.Kind, out)
+		writeBody(w, route, out)
 		return nil, true
 	case protocol.KindSegment:
 		return nil, n.streamSegment(w, resp, route, report, exp.pace)
@@ -293,7 +299,7 @@ func (n *Node) streamSegment(w http.ResponseWriter, resp *http.Response, route p
 	}
 	h := w.Header()
 	h.Set("Content-Type", route.ContentType())
-	h.Set("Cache-Control", cacheControlFor(route.Kind))
+	h.Set("Cache-Control", cacheControlFor(route))
 	h.Set("X-Content-Type-Options", "nosniff")
 	if cl > 0 {
 		h.Set("Content-Length", strconv.FormatInt(cl, 10))
@@ -369,7 +375,7 @@ func (n *Node) streamThumbnail(w http.ResponseWriter, resp *http.Response, route
 	markup.Scan(prefix)
 	h := w.Header()
 	h.Set("Content-Type", ct)
-	h.Set("Cache-Control", cacheControlFor(route.Kind))
+	h.Set("Cache-Control", cacheControlFor(route))
 	h.Set("X-Content-Type-Options", "nosniff")
 	if cl >= 0 {
 		h.Set("Content-Length", strconv.FormatInt(cl, 10))
@@ -500,7 +506,7 @@ func (n *Node) streamAppFile(w http.ResponseWriter, resp *http.Response, route p
 	}
 	h := w.Header()
 	h.Set("Content-Type", ap.ContentType(gzipped))
-	h.Set("Cache-Control", cacheControlFor(route.Kind))
+	h.Set("Cache-Control", cacheControlFor(route))
 	h.Set("X-Content-Type-Options", "nosniff")
 	if gzipped {
 		h.Set(protocol.HeaderAppEncoding, protocol.AppEncodingGzip)

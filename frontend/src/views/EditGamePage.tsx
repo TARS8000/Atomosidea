@@ -241,7 +241,7 @@ const EditGamePage = () => {
               </Box>
             )}
           </Box>
-          {thumbnail && <Typography sx={{ ml: 2, display: 'inline' }}>{thumbnail.name}</Typography>}
+          {thumbnail && <Typography sx={{ ml: 2, display: 'inline', wordBreak: 'break-all' }}>{thumbnail.name}</Typography>}
         </Box>
         {/* 表示中のサムネイルと削除ボタン */}
         {thumbnailUrl && (

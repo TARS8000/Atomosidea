@@ -222,7 +222,8 @@ const (
 // target は files.target_service、rowFound は app-db に対応する行があったか、appStatus はその行の status。
 //   - public になった → すぐ消す（今までどおり）
 //   - まだ検査中・変換中（scanning / processing）→ 消さない
-//   - 行が無い（公開前に投稿・アカウントが消された、または差し替え済みのサムネイル）・失敗で止まった（error / failed / quarantined など）
+//   - 行が無い（公開前に投稿・アカウントが消された、または差し替え済み・取り込み済みのサムネイルやジャケット画像）・
+//     失敗で止まった（error / failed / quarantined など）
 //     → スキャンが終わってから cleanupGrace 経てば消す
 //   - プロフィール画像（app-db に行が無い）→ profileCleanupGrace 経てば消す
 //   - 知らない target → 消さない
@@ -256,6 +257,13 @@ func cleanupTableQuery(target string) string {
 		return "SELECT status FROM public.games WHERE thumbnail_sfsp_job_id = $1"
 	case "site-thumbnail":
 		return "SELECT status FROM public.static_sites WHERE thumbnail_sfsp_job_id = $1"
+	case "music":
+		return "SELECT status FROM public.music WHERE sfsp_job_id = $1"
+	case "music-cover":
+		// ジャケット画像は music の cover_sfsp_job_id で参照される（取り込みが終われば NULL に戻る）。
+		// 行が見つかる＝まだ music-api が取り込んでいないので、曲の status（公開済みなら public）ではなく
+		// processing として扱い、取り込む前に clean-files から消さない。取り込み後は行が見つからなくなり、猶予の後に消える
+		return "SELECT 'processing' FROM public.music WHERE cover_sfsp_job_id = $1"
 	}
 	return ""
 }

@@ -31,6 +31,8 @@ type Video struct {
 	ThumbnailURL string    `json:"thumbnail_url"`
 	UploaderID   string    `json:"uploader_id"`
 	CreatedAt    time.Time `json:"created_at"`
+	// IsPrivate はリンク限定（共有リンクを知っている人だけが見られる）か
+	IsPrivate bool `json:"is_private"`
 }
 
 // Game はマイページのゲーム一覧の 1 件。UploaderID には games.user_id の値を入れる。
@@ -40,6 +42,8 @@ type Game struct {
 	ThumbnailURL string    `json:"thumbnail_url"`
 	UploaderID   string    `json:"uploader_id"`
 	CreatedAt    time.Time `json:"created_at"`
+	// IsPrivate はリンク限定（共有リンクを知っている人だけが見られる）か
+	IsPrivate bool `json:"is_private"`
 }
 
 // StaticSite はマイページの静的サイト一覧の 1 件。UploaderID には static_sites.user_id の値を入れる。
@@ -49,6 +53,20 @@ type StaticSite struct {
 	Description string    `json:"description"`
 	UploaderID  string    `json:"uploader_id"`
 	CreatedAt   time.Time `json:"created_at"`
+	// IsPrivate はリンク限定（共有リンクを知っている人だけが見られる）か
+	IsPrivate bool `json:"is_private"`
+}
+
+// Music はマイページの音楽一覧の 1 件。ThumbnailURL には music.cover_path（ジャケット画像）の値を入れる。
+// 変換中・失敗した曲も出すので status も返す。
+type Music struct {
+	ID           string    `json:"id"`
+	Title        string    `json:"title"`
+	Artist       string    `json:"artist"`
+	ThumbnailURL string    `json:"thumbnail_url"`
+	Status       string    `json:"status"`
+	UploaderID   string    `json:"uploader_id"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 // authMiddleware は Authorization ヘッダーの JWT を検証し、ユーザー ID（UUID 文字列）を
@@ -144,7 +162,7 @@ func main() {
 		log.Printf("WARNING: Failed to connect to Redis at %s: %v", redisAddr, err)
 	}
 	cancelPing()
-	// app-db（動画・ゲーム・静的サイトの各テーブル）に接続する
+	// app-db（動画・ゲーム・静的サイト・音楽の各テーブル）に接続する
 	appDbUrl := os.Getenv("APP_DATABASE_URL")
 
 	dbApp, err = pgxpool.New(context.Background(), appDbUrl)
@@ -152,6 +170,18 @@ func main() {
 		log.Fatalf("Unable to connect to app database: %v\n", err)
 	}
 	defer dbApp.Close()
+
+	// リンク限定（share_token）の列。各コンテンツの API も起動時に足すが、こちらが先に起動しても一覧を返せるようにする
+	// （backend/shared/sharelink の SchemaSQL と同じ。mypage-worker は shared を import しないのでここに書く）。
+	for _, stmt := range []string{
+		`ALTER TABLE public.videos ADD COLUMN IF NOT EXISTS share_token VARCHAR(64)`,
+		`ALTER TABLE public.games ADD COLUMN IF NOT EXISTS share_token VARCHAR(64)`,
+		`ALTER TABLE public.static_sites ADD COLUMN IF NOT EXISTS share_token VARCHAR(64)`,
+	} {
+		if _, err := dbApp.Exec(context.Background(), stmt); err != nil {
+			log.Printf("WARNING: share link schema (%s): %v", stmt, err)
+		}
+	}
 
 	// /api/my 以下はすべて authMiddleware を通し、ログイン中のユーザー自身の投稿だけを返す
 	r := gin.Default()
@@ -161,6 +191,7 @@ func main() {
 		api.GET("/videos", myVideosHandler)
 		api.GET("/games", myGamesHandler)
 		api.GET("/static-sites", myStaticSitesHandler)
+		api.GET("/music", myMusicHandler)
 	}
 
 	log.Println("INFO: MyPage service starting on port 8083")
@@ -183,7 +214,7 @@ func main() {
 // 読み取れなかった行はログに残して飛ばす。
 func myVideosHandler(c *gin.Context) {
 	uploaderID := c.GetString("userID")
-	rows, err := dbApp.Query(c.Request.Context(), "SELECT id, title, COALESCE(thumbnail_path, ''), uploader_id, created_at FROM videos WHERE uploader_id = $1 ORDER BY created_at DESC", uploaderID)
+	rows, err := dbApp.Query(c.Request.Context(), "SELECT id, title, COALESCE(thumbnail_path, ''), uploader_id, created_at, share_token IS NOT NULL FROM videos WHERE uploader_id = $1 ORDER BY created_at DESC", uploaderID)
 	if err != nil {
 		log.Printf("ERROR: Database query failed in myVideosHandler: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve videos"})
@@ -194,7 +225,7 @@ func myVideosHandler(c *gin.Context) {
 	videos := []Video{}
 	for rows.Next() {
 		var v Video
-		if err := rows.Scan(&v.ID, &v.Title, &v.ThumbnailURL, &v.UploaderID, &v.CreatedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.Title, &v.ThumbnailURL, &v.UploaderID, &v.CreatedAt, &v.IsPrivate); err != nil {
 			log.Printf("Error scanning video row: %v", err)
 			continue
 		}
@@ -209,7 +240,7 @@ func myGamesHandler(c *gin.Context) {
 	userID := c.GetString("userID")
 
 	rows, err := dbApp.Query(c.Request.Context(),
-		`SELECT id, title, COALESCE(thumbnail_url, ''), user_id, created_at
+		`SELECT id, title, COALESCE(thumbnail_url, ''), user_id, created_at, share_token IS NOT NULL
         FROM games
         WHERE user_id = $1
         ORDER BY created_at DESC`, userID)
@@ -223,7 +254,7 @@ func myGamesHandler(c *gin.Context) {
 	games := []Game{}
 	for rows.Next() {
 		var g Game
-		if err := rows.Scan(&g.ID, &g.Title, &g.ThumbnailURL, &g.UploaderID, &g.CreatedAt); err != nil {
+		if err := rows.Scan(&g.ID, &g.Title, &g.ThumbnailURL, &g.UploaderID, &g.CreatedAt, &g.IsPrivate); err != nil {
 			log.Printf("Error scanning game row: %v", err)
 			continue
 		}
@@ -238,7 +269,7 @@ func myStaticSitesHandler(c *gin.Context) {
 	userID := c.GetString("userID")
 
 	rows, err := dbApp.Query(c.Request.Context(),
-		`SELECT id, title, COALESCE(description, ''), user_id, created_at
+		`SELECT id, title, COALESCE(description, ''), user_id, created_at, share_token IS NOT NULL
         FROM static_sites
         WHERE user_id = $1
         ORDER BY created_at DESC`, userID)
@@ -252,11 +283,53 @@ func myStaticSitesHandler(c *gin.Context) {
 	sites := []StaticSite{}
 	for rows.Next() {
 		var s StaticSite
-		if err := rows.Scan(&s.ID, &s.Title, &s.Description, &s.UploaderID, &s.CreatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.Title, &s.Description, &s.UploaderID, &s.CreatedAt, &s.IsPrivate); err != nil {
 			log.Printf("Error scanning static site row: %v", err)
 			continue
 		}
 		sites = append(sites, s)
 	}
 	c.JSON(http.StatusOK, sites)
+}
+
+// myMusicHandler はログイン中のユーザーがアップロードした音楽を新しい順に返す（status による絞り込みはしない）。
+// public.music は music-api が起動時に作るので、まだ無い DB では空の一覧を返す。
+// 読み取れなかった行はログに残して飛ばす。
+func myMusicHandler(c *gin.Context) {
+	uploaderID := c.GetString("userID")
+	ctx := c.Request.Context()
+
+	var tableExists bool
+	if err := dbApp.QueryRow(ctx, "SELECT to_regclass('public.music') IS NOT NULL").Scan(&tableExists); err != nil {
+		log.Printf("ERROR: Database query failed in myMusicHandler: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve music"})
+		return
+	}
+	if !tableExists {
+		c.JSON(http.StatusOK, []Music{})
+		return
+	}
+
+	rows, err := dbApp.Query(ctx,
+		`SELECT id, title, COALESCE(artist, ''), COALESCE(cover_path, ''), status, uploader_id::text, created_at
+        FROM music
+        WHERE uploader_id = $1
+        ORDER BY created_at DESC`, uploaderID)
+	if err != nil {
+		log.Printf("ERROR: Database query failed in myMusicHandler: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve music"})
+		return
+	}
+	defer rows.Close()
+
+	music := []Music{}
+	for rows.Next() {
+		var m Music
+		if err := rows.Scan(&m.ID, &m.Title, &m.Artist, &m.ThumbnailURL, &m.Status, &m.UploaderID, &m.CreatedAt); err != nil {
+			log.Printf("Error scanning music row: %v", err)
+			continue
+		}
+		music = append(music, m)
+	}
+	c.JSON(http.StatusOK, music)
 }

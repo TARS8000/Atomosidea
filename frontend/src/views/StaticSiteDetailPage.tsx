@@ -7,6 +7,8 @@ import EditIcon from '@mui/icons-material/Edit';
 import { useAuth } from '../context/AuthContext';
 import { ContentProgress } from '../api/progress';
 import ProcessingProgress from '../components/ProcessingProgress';
+import ShareLinkPanel from '../components/ShareLinkPanel';
+import { detailApiUrl, shareTokenFromSearch } from '../api/shareLink';
 
 /** GET /api/static-sites/:id が返す静的サイト情報。 */
 interface StaticSite {
@@ -24,6 +26,10 @@ interface StaticSite {
   created_at: string;
   /** 後処理（スキャン・展開・配置）の進み具合。処理中だけ入る。 */
   progress?: ContentProgress;
+  /** リンク限定（共有リンクを知っている人だけが見られる）か */
+  is_private?: boolean;
+  /** 共有リンクのトークン（投稿者本人にだけ返る） */
+  share_token?: string;
 }
 
 // これらの status になったらポーリングを止める（スキャン・展開の終端状態）
@@ -41,6 +47,8 @@ const StaticSiteDetailPage: React.FC = () => {
 
   // アップロード直後の遷移では location.state で初期 status が渡される（無ければ 'unknown'）
   const initialStatus = (location.state as { initialStatus?: string })?.initialStatus || 'unknown';
+  // 共有リンク（?share=）で開かれたときのトークン。詳細 API にそのまま渡す
+  const shareToken = shareTokenFromSearch(location.search);
 
   const [staticSite, setStaticSite] = useState<StaticSite | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -58,7 +66,7 @@ const StaticSiteDetailPage: React.FC = () => {
     // サイト情報を 1 回取得し、終端状態ならポーリングを止める。
     const fetchStaticSite = async () => {
       try {
-        const response = await axios.get<StaticSite>(`/api/static-sites/${id}`);
+        const response = await axios.get<StaticSite>(detailApiUrl('static-sites', id ?? '', shareToken));
         setStaticSite(response.data);
         setCurrentStatus(response.data.status);
 
@@ -92,7 +100,7 @@ const StaticSiteDetailPage: React.FC = () => {
       setError('サイトIDが指定されていません。');
       setLoading(false);
     }
-  }, [id, currentStatus]);
+  }, [id, currentStatus, shareToken]);
 
   /** 編集ページへ遷移する。 */
   const handleEditClick = () => {
@@ -152,13 +160,13 @@ const StaticSiteDetailPage: React.FC = () => {
   );
 
   return (
-      <Container maxWidth="lg" sx={{ mt: 4, mb: 4 }}>
+      <Container maxWidth="lg" sx={{ mt: { xs: 2, sm: 4 }, mb: 4 }}>
         {/* サイト情報（タイトル・説明・日時）と、状態に応じた操作ボタン・メッセージ */}
-        <Paper elevation={3} sx={{ p: 4, mb: 4 }}>
-          <Typography variant="h4" component="h1" gutterBottom>
+        <Paper elevation={3} sx={{ p: { xs: 2, sm: 4 }, mb: { xs: 2, sm: 4 } }}>
+          <Typography variant="h4" component="h1" gutterBottom sx={{ wordBreak: 'break-word' }}>
             {staticSite.title}
           </Typography>
-          <Typography variant="body1" color="text.secondary" paragraph>
+          <Typography variant="body1" color="text.secondary" paragraph sx={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
             {staticSite.description || '説明はありません。'}
           </Typography>
           <Typography variant="caption" color="text.disabled">
@@ -167,7 +175,7 @@ const StaticSiteDetailPage: React.FC = () => {
 
           {/* 公開済み: 別タブで開くボタンと、所有者向けの編集ボタン */}
           {staticSite.status === 'public' && publicSiteUrl && (
-              <Stack direction="row" spacing={2} sx={{ mt: 3 }}>
+              <Stack direction={{ xs: 'column', sm: 'row' }} spacing={{ xs: 1, sm: 2 }} sx={{ mt: 3 }}>
                 <Button
                     variant="contained"
                     color="primary"
@@ -208,7 +216,7 @@ const StaticSiteDetailPage: React.FC = () => {
 
         {/* 公開済みサイトのプレビュー。クリックすると別タブでサイトを開く */}
         {staticSite.status === 'public' && publicSiteUrl && (
-            <Paper elevation={3} sx={{ p: 2, height: '80vh', overflow: 'hidden' }}>
+            <Paper elevation={3} sx={{ p: { xs: 1, sm: 2 }, height: { xs: '70vh', sm: '80vh' }, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
               <Typography variant="h6" gutterBottom>
                 プレビュー (クリックでサイトを開く)
               </Typography>
@@ -218,7 +226,8 @@ const StaticSiteDetailPage: React.FC = () => {
                   sx={{
                     position: 'relative',
                     width: '100%',
-                    height: '100%',
+                    flex: 1,
+                    minHeight: 0,
                     cursor: 'pointer',
                     borderRadius: 1,
                     overflow: 'hidden',
@@ -227,6 +236,10 @@ const StaticSiteDetailPage: React.FC = () => {
                     },
                     '&:hover .launch-badge': {
                       opacity: 1,
+                    },
+                    // タッチ端末はホバーできないため、バッジを常に表示する
+                    '@media (hover: none)': {
+                      '& .launch-badge': { opacity: 1 },
                     },
                   }}
               >
@@ -264,7 +277,9 @@ const StaticSiteDetailPage: React.FC = () => {
                       top: '50%',
                       left: '50%',
                       transform: 'translate(-50%, -50%)',
+                      whiteSpace: 'nowrap',
                       opacity: 0,
+
                       transition: 'opacity 0.2s ease',
                       backgroundColor: 'rgba(0, 0, 0, 0.75)',
                       color: '#fff',
@@ -285,6 +300,15 @@ const StaticSiteDetailPage: React.FC = () => {
                 </Box>
               </Box>
             </Paper>
+        )}
+
+        {isOwner && (
+            <ShareLinkPanel
+                key={staticSite.id}
+                kind="static-sites"
+                id={staticSite.id}
+                initial={{ is_private: Boolean(staticSite.is_private), share_token: staticSite.share_token }}
+            />
         )}
       </Container>
   );

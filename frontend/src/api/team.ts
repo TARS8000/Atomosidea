@@ -90,19 +90,19 @@ export const canManageTeamMember = (myRole: string, targetRole: string): boolean
   (TEAM_ROLE_RANK[targetRole] ?? 0) < (TEAM_ROLE_RANK[myRole] ?? 0);
 
 // ------------------------------------------------------------------
-// コンテンツ (動画 / ゲーム / 静的サイト) — チーム共有コンテンツ管理用
+// コンテンツ (動画 / ゲーム / 静的サイト / 音楽) — チーム共有コンテンツ管理用
 // ------------------------------------------------------------------
 // axios interceptor (AuthContext) が Authorization ヘッダーを自動付与するため、
 // ここでは相対パスのみを指定する。
-// - 一覧は `?team=<チームトークン>` でそのチーム限定、`?q=<検索語>` でタイトル検索。
+// - 一覧は `?team=<チームトークン>` でそのチーム限定、`?q=<検索語>` でタイトル検索（音楽はタイトルかアーティスト）。
 // - 投稿時は multipart フォームの `team_id` フィールドにチームトークンを含める。
 
-/** チーム共有コンテンツ一覧の 1 件（動画・ゲーム・静的サイト共通の形）。 */
+/** チーム共有コンテンツ一覧の 1 件（動画・ゲーム・静的サイト・音楽共通の形）。 */
 export interface TeamContentItem {
   id: string;
   title: string;
   description: string | null;
-  // 動画は thumbnail_path、ゲーム/サイトは thumbnail_url で返る
+  // 動画は thumbnail_path、ゲーム/サイトは thumbnail_url、音楽は cover_path で返る
   thumbnail_path?: string | null;
   thumbnail_url?: string | null;
   status: string;
@@ -115,10 +115,15 @@ export interface TeamContentItem {
   scale?: number;
   // 静的サイト専用
   entry_point_path?: string | null;
+  // 音楽専用（文字列の項目は無ければ ""、duration_seconds は分からなければ 0）
+  cover_path?: string | null;
+  artist?: string | null;
+  playlist_path?: string | null;
+  duration_seconds?: number;
 }
 
 // コンテンツ種別
-export type TeamContentType = 'videos' | 'games' | 'sites';
+export type TeamContentType = 'videos' | 'games' | 'sites' | 'music';
 
 // チーム共有コンテンツの一覧取得・削除 API。
 export const contentApi = {
@@ -129,11 +134,14 @@ export const contentApi = {
     axios.get<TeamContentItem[]>(`/api/games`, { params: { team: teamToken, q: search } }),
   listStaticSites: (teamToken: string, search?: string) =>
     axios.get<TeamContentItem[]>(`/api/static-sites`, { params: { team: teamToken, q: search } }),
+  listMusic: (teamToken: string, search?: string) =>
+    axios.get<TeamContentItem[]>(`/api/music`, { params: { team: teamToken, q: search } }),
 
   // 削除 (owner-or-admin: uploader_id == userID || isAdmin)
   deleteVideo: (id: string) => axios.delete(`/api/videos/delete/${id}`),
   deleteGame: (id: string) => axios.delete(`/api/games/${id}`),
   deleteStaticSite: (id: string) => axios.delete(`/api/static-sites/${id}`),
+  deleteMusic: (id: string) => axios.delete(`/api/music/${id}`),
 };
 
 // コンテンツ種別ごとの詳細/編集ページへのリンク
@@ -149,5 +157,9 @@ export const CONTENT_LINKS = {
   sites: {
     detail: (id: string) => `/static-sites/${id}`,
     edit: (id: string) => `/edit-static-site/${id}`,
+  },
+  music: {
+    detail: (id: string) => `/music/${id}`,
+    edit: (id: string) => `/edit-music/${id}`,
   },
 };

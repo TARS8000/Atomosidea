@@ -24,14 +24,14 @@
 
 ## 1. プロジェクトとは（一言で言うと）
 
-**Atomosideaは、「動画・ゲーム・静的サイト」を人がアップロードして公開・閲覧できるウェブプラットフォーム**です。
+**Atomosideaは、「動画・ゲーム・静的サイト・音楽」を人がアップロードして公開・閲覧できるウェブプラットフォーム**です。
 
-- ユーザーは自分の作ったUnity WebGLゲームや動画、静的サイトをアップロードする。
+- ユーザーは自分の作ったUnity WebGLゲームや動画、静的サイト、音楽をアップロードする。
 - システムがそれをスキャン・変換・展開し、「公開」になってから他ユーザーが見られる。
 - 作者自身も、自分の投稿の一覧をマイページで見られ、編集・削除できる。
 - 投稿はチーム限定にもでき、その場合はチームのメンバー（または公開チームの閲覧者）だけが見られる。
 
-これは **Vimeo/YouTube（動画）+ Itch.io（ゲーム）+ GitHub Pages（静的サイト）を1つのアプリにまとめた**ようなものとイメージすると分かりやすいです。
+これは **Vimeo/YouTube（動画）+ Itch.io（ゲーム）+ GitHub Pages（静的サイト）+ SoundCloud（音楽）を1つのアプリにまとめた**ようなものとイメージすると分かりやすいです。
 
 ---
 
@@ -62,11 +62,11 @@
         │  frontend (Nginx)  ← 入口。ポート3001      │
         │  ・Reactアプリを配信                        │
         │  ・/api/... を各サービスに振り分ける        │
-        │  ・MinIO上のHLS動画・画像・サイトを中継     │
+        │  ・MinIO上のHLS・画像・サイトを中継         │
         └───────────────────────────────────────────┘
-         │      │      │       │        │
-         ▼      ▼      ▼       ▼        ▼
-      auth   profile  videos  games   static-sites   ← APIサービス（REST）
+         │      │      │       │        │          │
+         ▼      ▼      ▼       ▼        ▼          ▼
+      auth   profile  videos  games   static-sites  music   ← APIサービス（REST）
       │       │                          │
       ▼       ▼                          ▼
    [DB: PostgreSQL × 5]   [Redis: キュー]   [MinIO × 1（バケットで分離）]
@@ -80,7 +80,7 @@
                                  │
                                  ▼
         [worker: 展開・公開処理] → 公開用ファイルをMinIOへ
-        （動画のHLS変換だけは video-upload-api 内のgoroutineが行う）
+        （動画・音楽のHLS変換は video-upload-api / music-api 内のgoroutineが行う）
 ```
 
 > 図は主要な経路だけを描いています。`team-service`・`mypage-service`・`video-worker` などは省略しています。
@@ -90,6 +90,7 @@
 - **worker** は「裏で動く処理役」。Redisというキューを介してapiと切り離されています。
 - これにより、ユーザーはアップロードに即座に反応し、重い処理はバックグラウンドで行えます。
 - ⚠️ 例外: 動画のHLS変換は `video-worker` ではなく、`video-upload-api` の中のgoroutineが行います。`video-worker` は動画の一覧・詳細・更新APIとサムネイル差し替えを担当します。
+- ⚠️ 例外: 音楽は `music-api` 1つだけで、受け付け・HLS（音声だけ）への変換・参照・更新・削除をすべて行います（workerはありません。[`Docs/Music.md`](Docs/Music.md)）。
 - キューは「信頼性キュー」（`BRPOPLPUSH` で取り出し、処理後に `Ack`）なので、worker が途中で落ちても、起動時にメッセージが元のキューへ戻されます。
 
 ---
@@ -116,7 +117,7 @@
 
 ## 5. サービス一覧（誰が何を担当するか）
 
-`docker-compose.yml` には28サービスが定義されています（DB・Redis・MinIO・初期化用・イメージのビルド専用を含む）。このほかに、Aurora-Link を使うとき（`.env` で `COMPOSE_PROFILES=aurora`）だけ動く `aurora-edge`・`aurora-core` の2つがあります（5.5）。**役割別にグループ化して覚えると分かりやすい**です。
+`docker-compose.yml` には30サービスが定義されています（DB・Redis・MinIO・初期化用・イメージのビルド専用・画面の `frontend-web` を含む）。このほかに、Aurora-Link を使うとき（`.env` で `COMPOSE_PROFILES=aurora`）だけ動く `aurora-edge`・`aurora-core` の2つがあります（5.5）。**役割別にグループ化して覚えると分かりやすい**です。
 
 ### 5.1. ユーザー向け（直接アクセスされるもの）
 | サービス | 役割 | 入口パス |
@@ -133,8 +134,9 @@
 | `video-upload-api` + `video-worker` | upload-api: 動画の受け付け・HLS変換（内部goroutine）・削除。video-worker: 一覧・詳細・更新 | `/api/videos/*` |
 | `game-upload-api` + `game-worker` | ゲームの受け付け＋展開 | `/api/games/*` |
 | `static-site-upload-api` + `static-site-worker` | 静的サイトの受け付け＋展開 | `/api/static-sites/*` |
+| `music-api` | 音楽の受け付け・HLS（音声だけ）への変換（内部goroutine）・一覧・詳細・更新・削除。1サービスですべて行う（[`Docs/Music.md`](Docs/Music.md)） | `/api/music/*` |
 
-> **ペア構造に注意:** 各コンテンツは「upload-api（受け付け）」と「worker（処理）」の2つで1セット。workerはRedis経由でスキャン完了イベントを受け取ります。ただし動画だけは役割が違い、完了イベント（HLS変換）は `video-upload-api` が処理し、`video-worker` は参照・更新APIが中心です。
+> **ペア構造に注意:** 各コンテンツは「upload-api（受け付け）」と「worker（処理）」の2つで1セット。workerはRedis経由でスキャン完了イベントを受け取ります。ただし動画だけは役割が違い、完了イベント（HLS変換）は `video-upload-api` が処理し、`video-worker` は参照・更新APIが中心です。音楽はペアにせず、`music-api` が完了イベント（`music` / `music-cover`）も自分で処理します。
 
 ### 5.3. セキュリティ（隔離された中核）
 | サービス | 役割 |
@@ -149,7 +151,7 @@
 | 種別 | 内容 |
 |---|---|
 | **DB (PostgreSQL ×5)** | `auth-db`(ユーザー), `app-db`(コンテンツメタ), `profile-db`(プロフィール), `team-db`(チーム), `sfsp-db`(スキャン結果) |
-| **MinIO ×1** | 1インスタンス（`minio:9000`）。バケット: `videos`, `games`, `static-sites`, `user-profiles`, `raw-files`, `clean-files`, `quarantine`。サービスごとに別ユーザー・別ポリシー |
+| **MinIO ×1** | 1インスタンス（`minio:9000`）。バケット: `videos`, `games`, `static-sites`, `music`, `user-profiles`, `raw-files`, `clean-files`, `quarantine`。サービスごとに別ユーザー・別ポリシー |
 | **Redis** | ジョブキュー＋完了イベント＋JWTブロックリスト＋OAuthの一時コード（`requirepass` あり） |
 | **初期化用** | `secret-check`（`.env` の秘密値が空・見本のままなら起動を止める）, `minio-init`（バケット・ユーザー・ポリシー作成）, `db-role-init`（DBロールのパスワード設定） |
 | **monitoring-service** | 運用ダッシュボード（任意。別composeで起動、Basic認証あり） |
@@ -177,7 +179,7 @@
 
 ### 6.1. ゲームアップロード（最も重要・非同期）
 
-🔑 **このフローが理解できれば、動画・静的サイトも同じパターンです。**
+🔑 **このフローが理解できれば、動画・静的サイト・音楽も同じパターンです。**
 
 ```
 ユーザー → frontend → game-upload-api
@@ -206,9 +208,9 @@
 ```
 
 🔑 **設計の核心:**
-1. **受け付けと処理は分離**: apiは即座に`gameId`を返す（202）。重い処理はworkerが裏で行う。アップロードには上限があり、超えると413（ゲーム1GiB・静的サイト500MiB・動画1GiB・画像10MiBが既定）。
+1. **受け付けと処理は分離**: apiは即座に`gameId`を返す（202）。重い処理はworkerが裏で行う。アップロードには上限があり、超えると413（ゲーム1GiB・静的サイト500MiB・動画1GiB・音楽500MiB・画像10MiBが既定）。
 2. **スキャンは必須**: すべてのアップロードはSFSPによりスキャンされる。`clean`以外は公開されない。
-3. **ステータス遷移**: `scanning → processing → public`（スキャン結果や処理エラーによっては `quarantined` / `failed` / `invalid`。動画・静的サイトでは `error` もある）。フロントはこの状態をポーリングして表示を切り替える。
+3. **ステータス遷移**: `scanning → processing → public`（スキャン結果や処理エラーによっては `quarantined` / `failed` / `invalid`。動画・静的サイト・音楽では `error` もある）。フロントはこの状態をポーリングして表示を切り替える。
 4. **Redisが接続役**: apiとworkerはRedisキューで繋がる。これで両者は直接呼び合わず、分離されたまま協調できる。
 5. **公開範囲**: 投稿者・管理者以外には `status='public'` のものだけが見える。`team_id` が付いた投稿は、さらにチームの `can_view` を満たす人だけが見られる（一覧の `?team=` も同様）。
 
@@ -248,7 +250,7 @@ upload-api ──POST /api/v1/files（X-SFSP-API-Key 付き）──▶ sfsp-api
                      malicious / suspicious → MinIO quarantine
                                 │
                     Redis: sfsp:completed:<target> にイベント
-                    （game / static-site / stream / profile / *-thumbnail など）
+                    （game / static-site / stream / music / profile / *-thumbnail / music-cover など）
 ```
 
 🔑 **なぜこんなにも分離しているか:** マルウェアを処理するため、スキャンに関わるサービスを専用ネットワークに分けています。`sfsp-isolated-net`・`sfsp-db-network`・`sfsp-docker-guard-net`・`sfsp-docker-net` はすべて `internal: true`（外向き通信なし）で、sfsp-db は sfsp-api と sfsp-worker だけ、Docker APIは sfsp-worker が `sfsp-docker-guard`（本文まで検査）経由でだけ使えます。ただし `sfsp-isolated-net` には、スキャン依頼を出すアップロードAPI・workerや Redis・MinIO も参加しています（完全に独立した島ではありません）。スキャナーを実際に動かすサンドボックスのコンテナだけが `NetworkMode: none`（ネットワークなし）です。
@@ -266,7 +268,7 @@ AIが変更を行う際、特に注意すべき**プロジェクト固有の制�
 - 補足: 正規表現の `location` は書いた順に評価され、最初に一致したものが使われる。また `location` 内で `add_header` を1つでも書くと、serverレベルの `add_header`（メインのCSP）は継承されない。
 
 ### ⚠️ Trap 2: Goの `shared` 依存とDockerビルド
-- 多くのGoサービス（profile-worker・video-*・game-*・static-site-*・SFSP）は `github.com/atmosidea/shared` を共有する（auth-worker・mypage-worker・team-worker は使わないので `replace` も無い）。
+- 多くのGoサービス（profile-worker・video-*・game-*・static-site-*・music-api・SFSP）は `github.com/atmosidea/shared` を共有する（auth-worker・mypage-worker・team-worker は使わないので `replace` も無い）。
 - shared を使う `go.mod` には末尾に `replace github.com/atmosidea/shared => ../../shared`（サービスの階層に合わせた相対パス）が必要。**忘れると `exit status 128`（GitHub認証エラー）でビルド失敗。**
 - Dockerビルドは **常にルートコンテキスト** で `COPY . .` 後 `WORKDIR /app/<パス>`。どのDockerfileも `go mod download` → `go build` だけを行い、`go mod tidy` は実行しない（全モジュールの `go.sum` はコミット済み）。依存を追加・削除したら、ローカルで `go mod tidy` して `go.mod` / `go.sum` をコミットすること（しないと `missing go.sum entry` でビルド失敗）。
 - `.env` はイメージにコピーしない（ルートの `.dockerignore` が除外）。設定は `docker-compose.yml` の各サービスの `environment:` から実行時に渡る。`env_file: .env` は使わず、各サービスにはそのコードが読む変数だけを書く。
@@ -291,10 +293,12 @@ AIが変更を行う際、特に注意すべき**プロジェクト固有の制�
 - 動画HLSは**MinIOの `videos` バケット**に置かれ、Nginxが `/api/videos/<id>/stream/*` を MinIO の `videos/<id>/*` へプロキシ（rewrite）して配信する。ローカルファイルを `alias` で配信しているわけではない（`upload_workdir` は変換中の一時領域にすぎない）。
 - HLS変換（FFmpeg）は `video-worker` ではなく、**`video-upload-api` 内のgoroutine**が `sfsp:completed:stream` を処理して行う。
 - **AIの対応**: 動画配信関連を編集する際、`location ~ '^/api/videos/([a-z0-9]{10})/stream/(.*)$'` のMinIOプロキシと、変換を行う `video-upload-api` の両方を確認。
+- 音楽も同じ形で、`music` バケットの `<id>/stream/*`・`<id>/cover/*` を Nginx が `/api/music/<id>/stream/*`・`/api/music/<id>/cover/*` で中継し、変換は `music-api` 内のgoroutineが `sfsp:completed:music` を処理して行う（[`Docs/Music.md`](Docs/Music.md)）。
 
 ### ⚠️ Trap 7: 動画APIが2つのサービスに分かれている
 - `/api/videos/:id` は `GET`・`PUT` が video-worker、`DELETE` が video-upload-api と、サービスが分かれている。Nginxの `if ($request_method = ...)` は「予期せぬ挙動の原因（if is evil）」なので使わず、削除専用のURL `/api/videos/delete/:id` を用意し、`/api/videos/:id` に rewrite して video-upload-api に転送している。サムネイル削除（`DELETE /api/videos/:id/thumbnail`）にも専用の `location` がある。
 - **AIの対応**: video-upload-api 側に新しいエンドポイントを追加したら、専用の `location` も追加すること（追加しないと `/api/videos` に吸われて video-worker に転送され、404になる）。
+- 音楽はAPIを `music-api` 1つにまとめたので、この振り分けは要らない（`/api/music` はすべて music-api。配信の `stream/`・`cover/` と分割アップロードだけ別の location）。
 
 ---
 
@@ -377,7 +381,7 @@ AIが変更を行う際、特に注意すべき**プロジェクト固有の制�
 
 ## 12. まとめ（記憶すべき核心）
 
-1. **Atomosidea = 動画・ゲーム・静的サイトを人がアップロードして公開するプラットフォーム。**
+1. **Atomosidea = 動画・ゲーム・静的サイト・音楽を人がアップロードして公開するプラットフォーム。**
 2. **マイクロサービス**: 各機能は独立したコンテナ。独立してスケール・隔離できる。
 3. **API/worker分離**: 受け付けと重い処理はRedisキューで分離。
 4. **SFSP**: すべてのアップロードをスキャン。Docker Sandboxで隔離実行。

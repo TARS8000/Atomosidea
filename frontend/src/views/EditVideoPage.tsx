@@ -222,7 +222,7 @@ const EditVideoPage = () => {
             新しいサムネイルを選択
             <input type="file" hidden accept="image/*" onChange={handleThumbnailChange} />
           </Button>
-          {thumbnail && <Typography sx={{ ml: 2, display: 'inline' }}>{thumbnail.name}</Typography>}
+          {thumbnail && <Typography sx={{ ml: 2, display: 'inline', wordBreak: 'break-all' }}>{thumbnail.name}</Typography>}
         </Box>
         {/* 表示中のサムネイル。スキャン中は画像の上に半透明のオーバーレイを重ねる */}
         {thumbnailUrl && (

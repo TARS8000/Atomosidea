@@ -130,7 +130,7 @@ docker compose --env-file ../.env -f docker-compose.monitoring.yml up -d --build
 | Storage | `minio` / `storage` を含む | `minio` |
 | その他 | 上記以外 | |
 
-**機能**（`getFeature`）: サービス名が `auth` / `profile` / `team` / `mypage` / `game` / `video` / `static-site` / `sfsp` のいずれか、またはそれに `-` が続く名前ならその機能（`FEATURES`）。どれにも当たらないもの（`frontend` / `app-db` / `redis` / `minio` / `db-role-init` / `minio-init`）は「共通基盤」。
+**機能**（`getFeature`）: サービス名が `auth` / `profile` / `team` / `mypage` / `game` / `video` / `music` / `static-site` / `sfsp` のいずれか、またはそれに `-` が続く名前ならその機能（`FEATURES`）。どれにも当たらないもの（`frontend` / `app-db` / `redis` / `minio` / `db-role-init` / `minio-init`）は「共通基盤」。
 
 ### 状態
 

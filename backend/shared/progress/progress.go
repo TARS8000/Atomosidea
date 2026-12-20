@@ -1,11 +1,11 @@
-// Package progress は、時間のかかる後処理（動画の変換、ゲーム・静的サイトの展開など）の進み具合を
+// Package progress は、時間のかかる後処理（動画・音楽の変換、ゲーム・静的サイトの展開など）の進み具合を
 // Redis に置き、詳細 API から画面へ返すための小さな仕組み。
 //
 // 書く側（変換・展開をする goroutine や worker）は Tracker を使い、段階が変わったら Stage、
 // 進んだら Update を呼ぶ。Update は数秒に 1 回だけ Redis に書く（呼ぶ回数は気にしなくてよい）。
 // 読む側（詳細 API）は Get で取り出し、応答の "progress" に入れる。
 //
-// キーは progress:<kind>:<id>（kind は video / game / static-site）。値は Progress の JSON。
+// キーは progress:<kind>:<id>（kind は video / game / static-site / music）。値は Progress の JSON。
 // キーには TTL を付け、書くたびに延ばす。処理が終わったら Clear で消す（消し忘れても TTL で消える）。
 //
 // Redis に書けなくても処理は止めない（進み具合は表示のためだけのもの）。
@@ -27,6 +27,7 @@ const (
 	KindVideo      = "video"
 	KindGame       = "game"
 	KindStaticSite = "static-site"
+	KindMusic      = "music"
 )
 
 // TTL は進み具合のキーの寿命。書くたびに延ばす。

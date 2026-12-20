@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { Alert, Box, Button, IconButton, Paper, Tooltip } from '@mui/material';
 import FullscreenIcon from '@mui/icons-material/Fullscreen';
 import FullscreenExitIcon from '@mui/icons-material/FullscreenExit';
 import { AuroraApp, isSafeAppUrl } from '../api/aurora';
 import { appFrameAllowed, isFramed } from '../api/auroraAppPage';
+import { useElementWidth } from '../hooks/useElementWidth';
+import { useFrameFullscreen, PSEUDO_FULLSCREEN_SX } from '../hooks/useFrameFullscreen';
 
 /**
  * iframe の sandbox（Docs/AuroraLink.md 4.13.10）。
@@ -31,35 +33,14 @@ const DEFAULT_H = 600;
  * isSafeAppUrl が通らなければ何も出さない。この画面は message のイベントを聞かず、postMessage もしない
  * （枠の中身から何も受け取らない）。
  * ゲームは GameDetailPage と同じ 800×450 の枠に元の大きさで描き、scale・offset_x・offset_y で動かす（「全画面」は
- * この鯖の枠を全画面にする）。静的サイトは幅いっぱい・高さ 70vh。
+ * この鯖の枠を全画面にする。iPhone は疑似フルスクリーン）。枠が 800px より狭いとき（スマホ）は、見た目が同じになるよう
+ * 全体を「枠幅 / 800」倍に縮める。静的サイトは幅いっぱい・高さ 70vh。
  */
 const AuroraAppFrame = ({ app }: { app: AuroraApp }) => {
-  const boxRef = useRef<HTMLDivElement>(null);
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight });
-
-  useEffect(() => {
-    const onChange = () => {
-      setIsFullscreen(!!document.fullscreenElement && document.fullscreenElement === boxRef.current);
-      setWindowSize({ width: window.innerWidth, height: window.innerHeight });
-    };
-    document.addEventListener('fullscreenchange', onChange);
-    window.addEventListener('resize', onChange);
-    return () => {
-      document.removeEventListener('fullscreenchange', onChange);
-      window.removeEventListener('resize', onChange);
-    };
-  }, []);
-
-  const toggleFullscreen = () => {
-    const el = boxRef.current;
-    if (!el) return;
-    if (!document.fullscreenElement) {
-      el.requestFullscreen?.().catch(() => undefined);
-    } else {
-      document.exitFullscreen?.().catch(() => undefined);
-    }
-  };
+  // 枠（実際の表示幅を測る・全画面にする対象）
+  const [boxEl, setBoxEl] = useState<HTMLDivElement | null>(null);
+  const frameWidth = useElementWidth(boxEl, FRAME_W);
+  const { isFullscreen, isPseudoFullscreen, toggleFullscreen, windowSize } = useFrameFullscreen(boxEl);
 
   // URL を出す直前にもう一度確かめる（通らなければ枠を出さない）
   if (!isSafeAppUrl(app.url, app.kind, app.node_id, app.id)) return null;
@@ -125,7 +106,7 @@ const AuroraAppFrame = ({ app }: { app: AuroraApp }) => {
   if (app.kind === 'site') {
     return (
       <Paper
-        ref={boxRef}
+        ref={setBoxEl}
         elevation={3}
         sx={{
           width: '100%',
@@ -134,6 +115,7 @@ const AuroraAppFrame = ({ app }: { app: AuroraApp }) => {
           overflow: 'hidden',
           position: 'relative',
           '&:fullscreen': { width: '100%', height: '100%' },
+          ...(isPseudoFullscreen && PSEUDO_FULLSCREEN_SX),
         }}
       >
         {iframe}
@@ -151,18 +133,19 @@ const AuroraAppFrame = ({ app }: { app: AuroraApp }) => {
     const scale = Math.min(windowSize.width / nativeWidth, windowSize.height / nativeHeight);
     transform = `scale(${scale})`;
   } else {
+    const fit = frameWidth / FRAME_W;
     const base = Math.min(FRAME_W / nativeWidth, FRAME_H / nativeHeight);
-    transform = `translate(${app.offset_x}px, ${app.offset_y}px) scale(${base * app.scale})`;
+    transform = `translate(${app.offset_x * fit}px, ${app.offset_y * fit}px) scale(${base * app.scale * fit})`;
   }
 
   return (
     <Paper
-      ref={boxRef}
+      ref={setBoxEl}
       elevation={3}
       sx={{
-        width: `${FRAME_W}px`,
-        height: `${FRAME_H}px`,
-        maxWidth: '100%',
+        width: '100%',
+        maxWidth: FRAME_W,
+        aspectRatio: `${FRAME_W} / ${FRAME_H}`,
         mx: 'auto',
         mb: 2,
         overflow: 'hidden',
@@ -171,7 +154,8 @@ const AuroraAppFrame = ({ app }: { app: AuroraApp }) => {
         display: 'flex',
         justifyContent: 'center',
         alignItems: 'center',
-        '&:fullscreen': { width: '100%', height: '100%', maxWidth: '100%' },
+        '&:fullscreen': { width: '100%', height: '100%', maxWidth: '100%', aspectRatio: 'auto' },
+        ...(isPseudoFullscreen && PSEUDO_FULLSCREEN_SX),
       }}
     >
       <Box

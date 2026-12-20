@@ -16,7 +16,7 @@ type File struct {
 	SHA256        string    `json:"sha256"`
 	StoragePath   string    `json:"storage_path"`
 	FileType      string    `json:"file_type"`      // 例: "video", "html", "zip", "other"
-	TargetService string    `json:"target_service"` // 例: "static-site", "game", "stream", "other"
+	TargetService string    `json:"target_service"` // 例: "static-site", "game", "stream", "music", "other"
 	CreatedAt     time.Time `json:"created_at"`
 }
 
