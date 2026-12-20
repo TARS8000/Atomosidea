@@ -74,6 +74,10 @@ func (f *fakeHome) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	switch {
+	case found && reason == "unknown_peer":
+		// こちらの edge の答え（この鯖で相手を消した）
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"unknown_peer"}`))
 	case !ok || !found:
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"error":"not_found"}`))
@@ -177,6 +181,21 @@ func TestRegrantKeepsNewSession(t *testing.T) {
 	}
 	if s := homeState(); s != "ok" {
 		t.Errorf("home_state = %q after revoke, want ok", s)
+	}
+
+	// この鯖の管理者が相手（ホーム鯖）を消した（こちらの edge の 404 unknown_peer）：そのセッションだけを消し、
+	// 同じ許可のほかのセッションと home_state はそのまま
+	g4 := uuid.New()
+	home.set(g4, "unknown_peer")
+	s4a, s4b := newSession(g4), newSession(g4)
+	if r := refresh(s4a); r != "peer removed here" || alive(s4a) {
+		t.Fatalf("peer removed: revoke=%q alive=%v", r, alive(s4a))
+	}
+	if !alive(s4b) {
+		t.Error("peer removed here ended other sessions too")
+	}
+	if s := homeState(); s != "ok" {
+		t.Errorf("home_state = %q after peer removed here, want ok", s)
 	}
 
 	// ホーム鯖でアカウントが無くなったときは gone にする

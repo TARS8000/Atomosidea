@@ -289,6 +289,18 @@ func (n *Node) handleLoginRelay(w http.ResponseWriter, r *http.Request, rest str
 		writeError(w, http.StatusForbidden, "not_shared")
 		return
 	}
+	// ログインの依頼は、hello・心拍で login を名乗った相手にだけ送る。共通ログインを知らない古い版の相手に送ると、
+	// 知らないパスとしてこちらの点数にされるため。まだ何も聞いていない（起動の直後）なら「届かない」として断り、
+	// 聞いたうえで login が無い（相手がオフ・古い版）なら「共有していない」として断る
+	switch heard, on := n.remoteLoginState(node); {
+	case !heard:
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "peer_unknown")
+		return
+	case !on:
+		writeError(w, http.StatusForbidden, "remote_off")
+		return
+	}
 	if !n.outRL.Allow(node) {
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, "busy")

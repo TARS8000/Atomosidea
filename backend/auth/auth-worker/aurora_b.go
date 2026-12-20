@@ -671,6 +671,11 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 			redisClient.Set(ctx, bGrantOKKey(gid.String()), 1, aurora.cacheOK)
 			_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_sessions SET last_check_ok_at = now(), last_check_at = now() WHERE grant_id = $1", gid)
 			return v, nil
+		case st == http.StatusNotFound && code == "unknown_peer":
+			// こちらの edge が「その相手はもういない」（この鯖の管理者が相手を消した）。鯖A の答えではないので、
+			// このセッションだけを消し、アカウントの状態（home_state）は変えない（5 章）
+			v.revoke = "peer removed here"
+			return v, nil
 		case st == http.StatusNotFound:
 			v.revoke = "grant not found (" + code + ")"
 			return v, nil

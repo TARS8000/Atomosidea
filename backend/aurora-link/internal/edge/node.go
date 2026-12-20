@@ -567,6 +567,17 @@ func (n *Node) forgetRemoteShares(nodeID string) {
 	n.mu.Unlock()
 }
 
+// remoteLoginState は、相手から hello・心拍をもう聞いたか（heard）と、そこで login を名乗ったか（on）。
+func (n *Node) remoteLoginState(nodeID string) (heard, on bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	if r == nil {
+		return false, false
+	}
+	return r.remoteVersion != "", r.remoteLogin
+}
+
 // loginShared は相手 p とのログイン共有をこちらでオンにしているか（Docs/AuroraLogin.md）：全体が有効・孤立していない・
 // 相手が有効で未隔離・招待の相手・その相手の「ログイン共有」（allow_login）。相手の側のオンは相手の edge が見る。
 func (n *Node) loginShared(snap store.State, p store.Peer) bool {
