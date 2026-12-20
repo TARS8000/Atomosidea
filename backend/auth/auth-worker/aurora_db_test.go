@@ -5,6 +5,10 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -215,7 +219,8 @@ func TestRegrantKeepsNewSession(t *testing.T) {
 // この鯖がホーム鯖になれなくても（署名の鍵が無くても）受ける。
 func TestHomeEndSessions(t *testing.T) {
 	ctx := testDB(t)
-	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40)} // 署名の鍵なし
+	// 共通ログインがオフ・署名の鍵なしでも受ける（相手を外したときの切断を失敗にしない）
+	aurora = auroraConfig{enabled: false, authKey: strings.Repeat("s", 40)}
 	h := peerHandlerAny(peerEndSessions)
 
 	mkUser := func(home string) (uuid.UUID, uuid.UUID) {
@@ -280,5 +285,64 @@ func TestHomeEndSessions(t *testing.T) {
 	}
 	if n := count("SELECT count(*) FROM auth_aurora_audit WHERE kind = 'home_ended_sessions' AND peer_node_id = $1", testHome); n != 1 {
 		t.Errorf("audit rows: %d", n)
+	}
+}
+
+// TestApproveDecidedLeavesNoGrant：許可を押したときに要求がもう待ちでなければ（拒否・取り消しと競り合った）、409 にし、
+// 許可の行も残さない。待ちなら、許可の行を書いて要求を「許可した」にする。
+func TestApproveDecidedLeavesNoGrant(t *testing.T) {
+	ctx := testDB(t)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), signKey: priv, codeTTL: 10 * time.Minute, asrtTTL: 2 * time.Minute}
+	userID := uuid.New()
+	if _, err := dbAuth.Exec(ctx, `INSERT INTO users (id, username, email) VALUES ($1, 'taro', $2)`, userID, userID.String()+"@x"); err != nil {
+		t.Fatal(err)
+	}
+	peer := testSelf
+	grants := func() int {
+		var n int
+		if err := dbAuth.QueryRow(ctx, "SELECT count(*) FROM auth_aurora_grants WHERE user_id = $1 AND revoked_at IS NULL", userID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	put := func(state string) approveTarget {
+		req := aReq{Peer: peer, RID: uuid.NewString(), CodeHash: strings.Repeat("ab", 32), State: state, Created: time.Now().Unix(), Exp: time.Now().Add(5 * time.Minute).Unix()}
+		b, _ := json.Marshal(req)
+		if err := redisClient.Set(ctx, aReqKey(peer, req.RID), b, 10*time.Minute).Err(); err != nil {
+			t.Fatal(err)
+		}
+		req.State = "pending" // 画面が読んだときは待ちだった
+		return approveTarget{req: req, self: loginPeers{Self: testHome}}
+	}
+
+	// 読んだあとに拒否された（もう待ちでない）：409 になり、許可の行は書かない
+	if _, err := grantAndApprove(ctx, userID, "taro", put("denied")); !errors.Is(err, errAReqDecided) {
+		t.Fatalf("decided: %v", err)
+	}
+	if n := grants(); n != 0 {
+		t.Fatalf("grant left after 409: %d", n)
+	}
+	// 読んだあとに要求が消えた（相手が取り下げた）：同じ
+	gone := put("pending")
+	redisClient.Del(ctx, aReqKey(peer, gone.req.RID))
+	if _, err := grantAndApprove(ctx, userID, "taro", gone); !errors.Is(err, errAReqDecided) || grants() != 0 {
+		t.Fatalf("gone: %v grants=%d", err, grants())
+	}
+	// 待ちのまま：許可の行を書き、要求は「許可した」になる
+	ok := put("pending")
+	gid, err := grantAndApprove(ctx, userID, "taro", ok)
+	if err != nil || grants() != 1 {
+		t.Fatalf("approve: %v grants=%d", err, grants())
+	}
+	v, found, err := loadAReq(ctx, peer, ok.req.RID)
+	if err != nil || !found || v.State != "approved" || v.Assertion == "" {
+		t.Fatalf("request after approve: %+v %v %v", v, found, err)
+	}
+	if gid == uuid.Nil {
+		t.Fatal("no grant id")
 	}
 }

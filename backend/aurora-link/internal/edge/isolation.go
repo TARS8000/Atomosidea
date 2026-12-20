@@ -114,6 +114,11 @@ func (n *Node) selfIsolate(reason, source string) {
 		_ = n.tun.Down()
 	}
 	n.dropAllClients()
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：この鯖にいる、ほかの鯖の人のログインをその場で切る
+	// （相手の側は、孤立化の知らせを受けてこちらを隔離するときに、この鯖の人のログインを切る）
+	if before.Settings.Enabled {
+		n.goAsync(func(ctx context.Context) { n.endAllLogins(ctx, before, "孤立化", false, true) })
+	}
 
 	n.mu.Lock()
 	n.relFails = 0

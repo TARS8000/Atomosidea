@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -328,7 +329,9 @@ func (lp loginPeers) find(node string) (loginPeer, bool) {
 // ---- 鯖どうし用の待ち受け（core からだけ。相手 → この鯖） ----
 
 func startAuroraPeerServer() {
-	if !aurora.enabled {
+	// 共通ログインがオフでも、core との鍵があれば待ち受ける：相手を外したときの「ログインを終える」（5.1）を
+	// 失敗にしないため（オフのあいだ、ほかの口は not_home で断る。peerHandler）
+	if !aurora.enabled && (len(aurora.authKey) < 32 || len(aurora.authKey) > 512) {
 		return
 	}
 	mux := http.NewServeMux()
@@ -842,18 +845,39 @@ func approveHandler(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "このアカウントでは許可できません。"})
 		return
 	}
-	newID := uuid.New()
+	gid, err := grantAndApprove(ctx, userID, displayName, t)
+	if err != nil {
+		if errors.Is(err, errAReqDecided) {
+			saveAReqFailed(c, err)
+			return
+		}
+		log.Printf("ERROR: aurora approve: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return
+	}
+	redisClient.Del(ctx, aCodeKey(t.req.CodeHash))
+	auroraAudit(ctx, "approved", t.req.Peer, &userID, "grant "+gid.String())
+	c.JSON(http.StatusOK, gin.H{"state": "approved", "name": t.peer.Name})
+}
+
+// grantAndApprove は許可の行を書き（取り消したものは ID を替えて出し直す）、証明に署名して、要求を「許可した」にする。
+// 許可の行は、要求を書けたときだけ残す：取り消し・2 回目の決定と競り合って要求が待ちでなくなっていたら（errAReqDecided）、
+// 許可の行は書かない（トランザクションを戻す）。
+func grantAndApprove(ctx context.Context, userID uuid.UUID, displayName string, t approveTarget) (uuid.UUID, error) {
+	tx, err := dbAuth.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // コミット後の Rollback は何もしない
 	var gid uuid.UUID
-	err := dbAuth.QueryRow(ctx, `INSERT INTO auth_aurora_grants (id, user_id, peer_node_id) VALUES ($1, $2, $3)
+	err = tx.QueryRow(ctx, `INSERT INTO auth_aurora_grants (id, user_id, peer_node_id) VALUES ($1, $2, $3)
 		ON CONFLICT (user_id, peer_node_id) DO UPDATE SET
 		  id = CASE WHEN auth_aurora_grants.revoked_at IS NULL THEN auth_aurora_grants.id ELSE EXCLUDED.id END,
 		  created_at = CASE WHEN auth_aurora_grants.revoked_at IS NULL THEN auth_aurora_grants.created_at ELSE now() END,
 		  revoked_at = NULL, revoked_reason = NULL, last_used_at = now()
-		RETURNING id`, newID, userID, t.req.Peer).Scan(&gid)
+		RETURNING id`, uuid.New(), userID, t.req.Peer).Scan(&gid)
 	if err != nil {
-		log.Printf("ERROR: aurora grant: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
-		return
+		return uuid.Nil, fmt.Errorf("grant: %w", err)
 	}
 	now := time.Now()
 	tok, err := signAssertion(aurora.signKey, auroraAssertion{
@@ -862,18 +886,19 @@ func approveHandler(c *gin.Context) {
 		Iat: now.Unix(), Exp: now.Add(aurora.asrtTTL).Unix(), Jti: uuid.NewString(),
 	})
 	if err != nil {
-		log.Printf("ERROR: aurora sign: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
-		return
+		return uuid.Nil, fmt.Errorf("sign: %w", err)
 	}
-	t.req.State, t.req.Assertion = "approved", tok
-	if err := saveAReq(ctx, t.req); err != nil {
-		saveAReqFailed(c, err)
-		return
+	req := t.req
+	req.State, req.Assertion = "approved", tok
+	if err := saveAReq(ctx, req); err != nil {
+		return uuid.Nil, err
 	}
-	redisClient.Del(ctx, aCodeKey(t.req.CodeHash))
-	auroraAudit(ctx, "approved", t.req.Peer, &userID, "grant "+gid.String())
-	c.JSON(http.StatusOK, gin.H{"state": "approved", "name": t.peer.Name})
+	if err := tx.Commit(ctx); err != nil {
+		// 証明は書いたが許可の行が無い：要求を消して渡さない（渡しても許可の確かめで 404 になり、すぐ切れる）
+		redisClient.Del(ctx, aReqKey(req.Peer, req.RID))
+		return uuid.Nil, fmt.Errorf("commit: %w", err)
+	}
+	return gid, nil
 }
 
 // errAReqDecided は、書こうとした要求が、もう待ちでない（決まった・消えた）こと。

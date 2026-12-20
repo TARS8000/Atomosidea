@@ -584,8 +584,9 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 			plan = loginEndPlan{peer: cur, local: true}
 		}
 	}
+	// 管理者が画面を閉じても（依頼の ctx が取り消されても）知らせと切断は続ける（削除と同じく n.ctx）
 	if plan.remote {
-		n.endPeerLogins(r.Context(), plan.peer, "停止")
+		n.endPeerLogins(n.ctx, plan.peer, "停止")
 		plan.remote = false
 	}
 	errLoginPublic := errors.New("login sharing requires an invited peer")
@@ -651,7 +652,7 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		if req.Enabled == nil || *req.Enabled {
 			why = "ログイン共有をオフ"
 		}
-		plan.run(r.Context(), n, why)
+		plan.run(n.ctx, n, why)
 	}
 	if req.Enabled != nil && !*req.Enabled {
 		n.dropClient(nodeID)
@@ -776,6 +777,13 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "quarantine_threshold must be 10-10000")
 		return
 	}
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：Aurora-Link 全体をオフにするなら、外す前に相手全員へ知らせ、
+	// あとでこの鯖にいる相手の人のログインも切る
+	before := n.st.Snapshot()
+	turningOff := req.Enabled != nil && !*req.Enabled && before.Settings.Enabled && !n.isIsolated(before)
+	if turningOff {
+		n.endAllLogins(n.ctx, before, "Aurora-Link をオフ", true, false)
+	}
 	err := n.st.Update(func(s *store.State) error {
 		if req.Enabled != nil {
 			s.Settings.Enabled = *req.Enabled
@@ -830,6 +838,9 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	n.mon.Log("", monitor.KindInfo, "settings changed")
 	n.applyAfterAdmin()
+	if turningOff {
+		n.endAllLogins(n.ctx, before, "Aurora-Link をオフ", false, true)
+	}
 	writeJSON(w, http.StatusOK, n.status())
 }
 
