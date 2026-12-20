@@ -356,7 +356,8 @@ const MyPage = () => {
       )}
       <Typography variant="h5" component="h2" gutterBottom>投稿したコンテンツ</Typography>
       <Box sx={{ borderBottom: 1, borderColor: 'divider' }}>
-        <Tabs value={tabIndex} onChange={handleTabChange} aria-label="content tabs" variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile sx={{ '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}>
+        {/* 「ほかの鯖」タブは Aurora-Link の確かめのあとに出るので、出たときに組み直して選んだタブまで列を送る */}
+        <Tabs key={auroraInstalled ? 'aurora' : 'plain'} value={tabIndex} onChange={handleTabChange} aria-label="content tabs" variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile sx={{ '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}>
           <Tab label="すべて" />
           <Tab label="動画" />
           <Tab label="ゲーム" />

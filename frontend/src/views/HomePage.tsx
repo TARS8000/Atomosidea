@@ -187,15 +187,15 @@ const HomePage = () => {
               <Box sx={{ position: 'absolute', top: 8, right: 8, backgroundColor: 'rgba(100, 100, 100, 0.7)', borderRadius: 1, p: '2px 4px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 0.5 }}>
                 {content.type === 'video' ? <VideocamIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'game' ? <SportsEsportsIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'music' ? <MusicNoteIcon sx={{ fontSize: 18, color: 'white' }} /> : <PublicIcon sx={{ fontSize: 18, color: 'white' }} />}
               </Box>
-              {/* ほかの鯖（Aurora-Link）にも見せている作品には、右下に小さく「ほかの鯖にも公開」と出す
+              {/* ほかの鯖（Aurora-Link）にも見せている作品には、右下に小さく「ほかの鯖にも見せる」と出す
                   （ほかの鯖から来た作品の印（右上の Hub）と取り違えないよう、形を変える） */}
               {auroraInstalled && content.aurora_share && (
                 <Chip
                   size="small"
                   variant="outlined"
-                  label="ほかの鯖にも公開"
+                  label="ほかの鯖にも見せる"
                   title="ほかの鯖（Aurora-Link）にも見せています"
-                  sx={{ position: 'absolute', right: 8, bottom: 8, height: 20, fontSize: 11, bgcolor: 'background.paper' }}
+                  sx={{ position: 'absolute', right: 8, bottom: 8, height: 22, fontSize: 12, bgcolor: 'background.paper' }}
                 />
               )}
             </Card>

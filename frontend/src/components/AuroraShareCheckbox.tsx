@@ -98,7 +98,7 @@ export const AuroraSharePanel = ({ target, initial, selectable, disabledReason }
         busy={busy}
       />
       <Typography variant="caption" color="text.secondary" component="p" sx={{ ml: 4, mt: 0.5 }}>
-        チェックを変えるとすぐ保存されます（「更新」「保存」を押す必要はありません）。
+        チェックを変えるとすぐ保存されます。
       </Typography>
       {error && (
         <Alert severity="error" sx={{ mt: 1 }}>
