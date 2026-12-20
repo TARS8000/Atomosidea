@@ -116,8 +116,8 @@ interface Feature {
 
 const AURORA_SHOT: Shot = {
   name: 'aurora',
-  pc: [1400, 572],
-  sp: [780, 952],
+  pc: [1400, 500],
+  sp: [780, 855],
   alt: 'Aurora のページ。つながっている 3 台の鯖（映像サークルの部室・まちの音楽室・ゲーム制作部）と、それぞれの鯖の動画が並んでいる',
 };
 
@@ -132,7 +132,7 @@ const FEATURES: Feature[] = [
     key: 'music',
     title: ['聴きながら、', 'ほかの作品も見られる'],
     body: 'MP3・FLAC・WAV などの音声を、ジャケット画像と一緒に投稿できます。再生中の曲は画面の下に残り、ページを移っても止まりません。',
-    shot: { name: 'musicbar', pc: [1400, 585], sp: [780, 728], alt: '作品一覧を見ているところ。画面の下に、再生中の曲「雨の日のピアノ」のバーが出ている' },
+    shot: { name: 'musicbar', pc: [1400, 510], sp: [780, 432], alt: '作品一覧の音楽を見ているところ。画面の下に、再生中の曲「雨の日のピアノ」のバーが出ている' },
   },
 ];
 
@@ -140,8 +140,6 @@ const FEATURES: Feature[] = [
 const MORE: [string, string][] = [
   ['ゲーム', 'Unity の WebGL を ZIP で上げると、ブラウザで遊べます。'],
   ['Web サイト', 'HTML・CSS・JS をまとめた ZIP を、そのままサイトとして公開できます。'],
-  ['チーム', '仲間を招待して、メンバーだけに見せる投稿ができます。'],
-  ['リンク限定', '一覧に出さず、リンクを渡した人だけに見せられます。'],
 ];
 
 // 見出しの大きさはテーマの文字の大きさを使い、スマホでは 1 段小さくする
@@ -151,13 +149,13 @@ const heroTitleSx = (t: Theme) => ({
   lineHeight: 1.35,
 });
 const sectionTitleSx = (t: Theme) => ({
-  fontWeight: 500,
+  fontWeight: 400,
   fontSize: { xs: t.typography.h5.fontSize, md: t.typography.h4.fontSize },
   lineHeight: 1.45,
 });
 const bodySx = { mt: 2, lineHeight: 1.9, maxWidth: 520 } as const;
 // 節と節のあいだ（区切りは余白だけで付ける）
-const sectionPy = { xs: 7, md: 10 } as const;
+const sectionPy = { xs: 4, md: 6 } as const;
 
 const LandingPage = () => {
   const { isAuthenticated } = useAuth();
@@ -201,11 +199,10 @@ const LandingPage = () => {
               )}
             </Typography>
           </Box>
-          {/* PC では画面の右端へ少しはみ出させて、大きく見せる */}
-          <Box sx={{ width: { md: 'calc(100% + 10vw)' } }}>
+          <Box>
             <Screenshot
               eager
-              shot={{ name: 'explore', pc: [1400, 692], sp: [780, 797], alt: 'Atmosidea の作品一覧。動画・ゲーム・Web サイト・音楽の作品が、サムネイル付きで並んでいる' }}
+              shot={{ name: 'explore', pc: [1400, 559], sp: [780, 797], alt: 'Atmosidea の作品一覧。動画・ゲーム・Web サイト・音楽の作品が、サムネイル付きで並んでいる' }}
             />
           </Box>
         </Box>
@@ -228,17 +225,16 @@ const LandingPage = () => {
           </Box>
         </Box>
 
-        {/* ===== 動画・音楽：文と画面を左右に ===== */}
-        {FEATURES.map((f, i) => {
-          const flip = i % 2 === 1;
+        {/* ===== 動画・音楽：文を左、画面を右に ===== */}
+        {FEATURES.map((f) => {
           return (
             <Box
               key={f.key}
               id={f.key}
               component="section"
-              sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: flip ? '7fr 5fr' : '5fr 7fr' }, gap: { xs: 4, md: 8 }, alignItems: 'center', py: sectionPy }}
+              sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '5fr 7fr' }, gap: { xs: 4, md: 8 }, alignItems: 'center', py: sectionPy }}
             >
-              <Box sx={{ order: { md: flip ? 1 : 0 } }}>
+              <Box>
                 <Typography component="h2" sx={sectionTitleSx}>
                   <Phrases parts={f.title} />
                 </Typography>
@@ -254,9 +250,9 @@ const LandingPage = () => {
         {/* ===== そのほか：一行ずつ ===== */}
         <Box component="section" sx={{ py: sectionPy }}>
           <Typography component="h2" sx={sectionTitleSx}>
-            ほかに投稿・共有できるもの
+            <Phrases parts={['ゲームと Web サイトも', '公開できる']} />
           </Typography>
-          <Box component="dl" sx={{ m: 0, mt: { xs: 3, md: 4 }, display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, columnGap: 8 }}>
+          <Box component="dl" sx={{ m: 0, mt: { xs: 3, md: 4 }, display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, columnGap: 8, borderBottom: { md: 1 }, borderColor: 'divider' }}>
             {MORE.map(([name, text]) => (
               <Box key={name} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '7em 1fr' }, gap: { xs: 0.25, sm: 2 }, py: 2, borderTop: 1, borderColor: 'divider' }}>
                 <Typography component="dt" sx={{ fontWeight: 700 }}>
@@ -268,15 +264,18 @@ const LandingPage = () => {
               </Box>
             ))}
           </Box>
+          <Typography sx={{ ...bodySx, mt: { xs: 3, md: 4 }, maxWidth: 640 }}>
+            見せる相手も選べます。チームを作ってメンバーだけに見せたり、リンクを知っている人だけに見せたりできます。
+          </Typography>
         </Box>
 
         {/* ===== 最後に ===== */}
-        <Box component="section" sx={{ pt: sectionPy, pb: { xs: 10, md: 16 }, textAlign: 'center' }}>
+        <Box component="section" sx={{ pt: sectionPy, pb: { xs: 8, md: 12 }, textAlign: 'center' }}>
           <Typography component="h2" sx={sectionTitleSx}>
             {isAuthenticated ? '次の作品を投稿する' : <Phrases parts={['アカウントを作って、', '投稿を始める']} />}
           </Typography>
           <Typography color="text.secondary" sx={{ mt: 1.5, mb: 4 }}>
-            {isAuthenticated ? '動画・音楽・ゲーム・Web サイトを、同じ画面から投稿できます。' : '登録は無料で、Google アカウントでもできます。'}
+            {isAuthenticated ? '動画・音楽・ゲーム・Web サイトを、同じ画面から投稿できます。' : '登録は無料です。'}
           </Typography>
           <Button component={RouterLink} to={primary.to} variant="contained" size="large" sx={{ px: 4, width: { xs: '100%', sm: 'auto' } }}>
             {primary.label}
