@@ -715,7 +715,7 @@ rem Windows（タスク スケジューラ。毎日 3:15）
 schtasks /Create /SC DAILY /ST 03:15 /TN "Atomosidea backup" /TR "C:\path\to\Atomosidea\backup.bat"
 ```
 
-`update` の前と、共通ログインを初めてオンにする前にも取ってください。3 か月に 1 回は `./restore.sh --check <ファイル>` で開けるか確かめます（管理画面の「最後に戻せるか確かめた日」に記録されます）。
+`update` の前と、共通ログインを初めてオンにする前にも取ってください。3 か月に 1 回は `./restore.sh --check <ファイル>` で開けるか確かめます（管理画面の「戻せるか確かめた日」に記録されます）。
 
 **新しい機械に戻す**
 

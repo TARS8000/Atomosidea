@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link as RouterLink, useLocation } from 'react-router-dom';
-import { Alert, AlertTitle, Box, Link, Stack, Typography } from '@mui/material';
+import { Alert, AlertTitle, Container, Link, Stack, Typography } from '@mui/material';
 import { useAuth } from '../context/AuthContext';
 import { BACKUP_BLOCKS_TEXT, BACKUP_HOWTO, BackupState, backupApi, backupNoticeText } from '../api/backup';
 
@@ -11,14 +11,14 @@ import { BACKUP_BLOCKS_TEXT, BACKUP_HOWTO, BackupState, backupApi, backupNoticeT
  *  - BackupStatusLine：「ログイン共有」を ON にする確かめの文に足す 1 行
  */
 
-const fmtDate = (sec: number | null) => (sec ? new Date(sec * 1000).toLocaleString('ja-JP') : 'まだ無い');
+const fmtDate = (sec: number | null) => (sec ? new Date(sec * 1000).toLocaleString('ja-JP') : 'まだありません');
 
 export const BackupAlerts = ({ state }: { state: BackupState }) => (
   <Stack spacing={1}>
     {state.notices.map((n) => (
       <Alert key={n.code} severity={n.level === 'alert' ? 'error' : 'warning'}>
         {backupNoticeText(n)}
-        {(n.code === 'none' || n.code === 'key_changed') && state.blocks_approve && <> {BACKUP_BLOCKS_TEXT}</>}
+        {(n.code === 'none' || n.code === 'key_changed') && state.blocks_approve && <>{BACKUP_BLOCKS_TEXT}</>}
       </Alert>
     ))}
     {state.notices.length > 0 && (
@@ -63,16 +63,17 @@ export const BackupBanner = () => {
   const top = state.notices.find((n) => n.level === 'alert') ?? state.notices[0];
   if (!top) return null;
   return (
-    <Box sx={{ mb: 2 }}>
+    // 各ページと同じ Container で包み、左右の端を本文にそろえる
+    <Container sx={{ mb: 2 }}>
       <Alert severity={state.warn === 'alert' ? 'error' : 'warning'}>
         <AlertTitle sx={{ mb: 0.5 }}>バックアップ（管理者だけに出ています）</AlertTitle>
         {backupNoticeText(top)}
-        {(top.code === 'none' || top.code === 'key_changed') && state.blocks_approve && <> {BACKUP_BLOCKS_TEXT}</>}{' '}
+        {(top.code === 'none' || top.code === 'key_changed') && state.blocks_approve && <>{BACKUP_BLOCKS_TEXT}</>}
         <Link component={RouterLink} to="/admin/aurora">
           くわしく
         </Link>
       </Alert>
-    </Box>
+    </Container>
   );
 };
 

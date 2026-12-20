@@ -2068,7 +2068,7 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
           {backup && (
             <>
               <InfoRow label="最後のバックアップ">{backupSummary(backup).last}</InfoRow>
-              <InfoRow label="最後に戻せるか確かめた日">{backupSummary(backup).check}</InfoRow>
+              <InfoRow label="戻せるか確かめた日">{backupSummary(backup).check}</InfoRow>
             </>
           )}
           {info.enabled && (

@@ -420,7 +420,7 @@ do_record_check() {
   wait_db auth-db auth_db
   record check "$(json_get "$m" node_id)" "$(json_get "$m" login_kid)" "$(json_get "$m" scope)" \
     "$(stat -c %s "/out/$BACKUP_FILE_NAME")" "$(json_get "$m" commit)" "$BACKUP_FILE_NAME"
-  echo "backup: 確かめたことを記録しました（管理画面の「最後に確かめた日」）。"
+  echo "backup: 確かめたことを記録しました（管理画面の「戻せるか確かめた日」）。"
 }
 
 case "${1:-}" in

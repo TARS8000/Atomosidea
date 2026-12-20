@@ -78,7 +78,7 @@ auth_db_running() { [ -f .env ] && docker compose ps --status running --services
 
 if [ "$check" -eq 1 ]; then
   standalone check
-  # この機械の鯖が動いていれば、確かめたことを記録する（管理画面の「最後に確かめた日」）
+  # この機械の鯖が動いていれば、確かめたことを記録する（管理画面の「戻せるか確かめた日」）
   if auth_db_running; then
     # shellcheck disable=SC2086
     docker compose run --rm --no-deps $tty_flag backup record-check >/dev/null || echo "restore: 注意：記録は書けませんでした。" >&2
