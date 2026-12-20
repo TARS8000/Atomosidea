@@ -678,12 +678,15 @@ func (n *Node) handleReleasePeer(w http.ResponseWriter, nodeID string) {
 
 func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Enabled             *bool    `json:"enabled"`
-		ShareEnabled        *bool    `json:"share_enabled"`
-		AppsViewEnabled     *bool    `json:"apps_view_enabled"`
-		AppsShareEnabled    *bool    `json:"apps_share_enabled"`
-		TeamsViewEnabled    *bool    `json:"teams_view_enabled"`
-		TeamsShareEnabled   *bool    `json:"teams_share_enabled"`
+		Enabled           *bool `json:"enabled"`
+		ShareEnabled      *bool `json:"share_enabled"`
+		AppsViewEnabled   *bool `json:"apps_view_enabled"`
+		AppsShareEnabled  *bool `json:"apps_share_enabled"`
+		TeamsViewEnabled  *bool `json:"teams_view_enabled"`
+		TeamsShareEnabled *bool `json:"teams_share_enabled"`
+		// 音楽・静的サイト（4.17。前の版では動画・ゲームと 1 つの切り替え）
+		MusicShareEnabled   *bool    `json:"music_share_enabled"`
+		SitesShareEnabled   *bool    `json:"sites_share_enabled"`
 		NodeName            *string  `json:"node_name"`
 		AlertPolicy         *string  `json:"alert_policy"`
 		AlertThreshold      *int     `json:"alert_threshold"`
@@ -722,6 +725,15 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 	err := n.st.Update(func(s *store.State) error {
 		if req.Enabled != nil {
 			s.Settings.Enabled = *req.Enabled
+		}
+		// 音楽・静的サイトは送られたときだけ書く（ポインターは作り直す。Snapshot の写しと分け合わない）
+		if req.MusicShareEnabled != nil {
+			v := *req.MusicShareEnabled
+			s.Settings.MusicShareEnabled = &v
+		}
+		if req.SitesShareEnabled != nil {
+			v := *req.SitesShareEnabled
+			s.Settings.SitesShareEnabled = &v
 		}
 		if req.ShareEnabled != nil {
 			s.Settings.ShareEnabled = *req.ShareEnabled

@@ -16,7 +16,7 @@ import (
 	"aurora-link/internal/protocol"
 )
 
-// ---- ほかの鯖に見せる印（aurora_share。4.17）による絞り込み ----
+// ---- ほかの鯖に見せる印（aurora_share）は見ない（4.17） ----
 
 // shareSite は印を切り替えられる偽の Atomosidea（動画・ゲーム・チーム・曲を 2 つずつ：印あり・印なし）。
 // 詳細はわざと印なしのものも 200 で返し（サイトの API の約束どおり）、HLS・サムネイル・ジャケットは ID を知っていれば返す。
@@ -139,13 +139,14 @@ func (s *shareSite) handler() http.HandlerFunc {
 	}
 }
 
-func TestExportOnlyAuroraShared(t *testing.T) {
+// TestExportIgnoresAuroraShare：作品ごとの印（aurora_share）は見ない（4.17：どのジャンルを見せるかは edge の設定で決める）。
+// 印の無い公開の作品・チームも一覧に出て、詳細・中身も読める。サイトには ?aurora= を送らない。
+func TestExportIgnoresAuroraShare(t *testing.T) {
 	site := newShareSite()
 	h := newHarness(t, nil, site.handler())
 	hd := exportHdr()
 	get := func(p string) *httptest.ResponseRecorder { return serve(h.exp, "GET", p, "", hd) }
 
-	// 一覧：印のあるものだけ
 	for _, c := range []struct{ path, on, off string }{
 		{"/export/v1/videos", shVideoOn, shVideoOff},
 		{"/export/v1/games", shGameOn, shGameOff},
@@ -153,11 +154,10 @@ func TestExportOnlyAuroraShared(t *testing.T) {
 		{"/export/v1/music", shMusicOn, shMusicOff},
 	} {
 		w := get(c.path)
-		if w.Code != 200 || !strings.Contains(w.Body.String(), c.on) || strings.Contains(w.Body.String(), c.off) {
+		if w.Code != 200 || !strings.Contains(w.Body.String(), c.on) || !strings.Contains(w.Body.String(), c.off) {
 			t.Fatalf("%s: %d %s", c.path, w.Code, w.Body)
 		}
 	}
-	// 詳細・中身：印のないものは 404（サイトは詳細を 200 で返すが、aurora_share:false）
 	for _, p := range []string{
 		"/export/v1/videos/" + shVideoOff, "/export/v1/videos/" + shVideoOff + "/hls/playlist.m3u8",
 		"/export/v1/videos/" + shVideoOff + "/hls/360p/segment001.ts", "/export/v1/videos/" + shVideoOff + "/thumbnail",
@@ -166,71 +166,13 @@ func TestExportOnlyAuroraShared(t *testing.T) {
 		"/export/v1/music/" + shMusicOff, "/export/v1/music/" + shMusicOff + "/cover",
 		"/export/v1/music/" + shMusicOff + "/hls/playlist.m3u8", "/export/v1/music/" + shMusicOff + "/hls/64k/segment000.ts",
 	} {
-		if w := get(p); w.Code != 404 {
-			t.Fatalf("%s: want 404 got %d %s", p, w.Code, w.Body)
-		}
-	}
-	for _, c := range h.site.list() {
-		if strings.Contains(c.Path, "/stream/") && (strings.Contains(c.Path, shVideoOff) || strings.Contains(c.Path, shMusicOff)) ||
-			strings.Contains(c.Path, "thumbnails/"+shVideoOff) || strings.Contains(c.Path, "thumbnails/"+shGameOff) ||
-			strings.Contains(c.Path, shMusicOff+"/cover/") {
-			t.Fatalf("file of a non-shared item was read: %s", c.Path)
-		}
-	}
-	// 印のあるものは見える
-	for _, p := range []string{
-		"/export/v1/videos/" + shVideoOn, "/export/v1/videos/" + shVideoOn + "/hls/playlist.m3u8",
-		"/export/v1/videos/" + shVideoOn + "/hls/360p/segment001.ts", "/export/v1/videos/" + shVideoOn + "/thumbnail",
-		"/export/v1/games/" + shGameOn, "/export/v1/games/" + shGameOn + "/thumbnail",
-		"/export/v1/teams/" + shTeamOn, "/export/v1/teams/" + shTeamOn + "/posts",
-		"/export/v1/music/" + shMusicOn, "/export/v1/music/" + shMusicOn + "/cover",
-		"/export/v1/music/" + shMusicOn + "/hls/playlist.m3u8", "/export/v1/music/" + shMusicOn + "/hls/64k/playlist.m3u8",
-		"/export/v1/music/" + shMusicOn + "/hls/64k/segment000.ts",
-	} {
 		if w := get(p); w.Code != 200 {
 			t.Fatalf("%s: want 200 got %d %s", p, w.Code, w.Body)
 		}
 	}
-
-	// 印を外す：一覧・詳細はすぐ、HLS・サムネイル・ジャケット（覚えた結果を使う）は publicOKTTL のうちに 404
-	for _, id := range []string{shVideoOn, shGameOn, shTeamOn, shMusicOn} {
-		site.set(id, false)
-	}
-	for _, p := range []string{"/export/v1/videos", "/export/v1/games", "/export/v1/teams", "/export/v1/music"} {
-		w := get(p)
-		if w.Code != 200 || strings.Contains(w.Body.String(), "share0001") || strings.Contains(w.Body.String(), shTeamOn) ||
-			strings.Contains(w.Body.String(), shMusicOn) {
-			t.Fatalf("%s after unshare: %d %s", p, w.Code, w.Body)
-		}
-	}
-	for _, p := range []string{"/export/v1/videos/" + shVideoOn, "/export/v1/games/" + shGameOn,
-		"/export/v1/teams/" + shTeamOn, "/export/v1/music/" + shMusicOn} {
-		if w := get(p); w.Code != 404 {
-			t.Fatalf("%s after unshare: want 404 got %d", p, w.Code)
-		}
-	}
-	media := []string{
-		"/export/v1/videos/" + shVideoOn + "/hls/360p/segment001.ts", "/export/v1/videos/" + shVideoOn + "/thumbnail",
-		"/export/v1/games/" + shGameOn + "/thumbnail", "/export/v1/teams/" + shTeamOn + "/posts",
-		"/export/v1/music/" + shMusicOn + "/cover", "/export/v1/music/" + shMusicOn + "/hls/64k/segment000.ts",
-	}
-	if publicOKTTL > 5*time.Second || publicNGTTL > 5*time.Second {
-		t.Fatalf("public cache TTL too long: %v / %v", publicOKTTL, publicNGTTL)
-	}
-	h.clock.Advance(publicOKTTL)
-	for _, p := range media {
-		if w := get(p); w.Code != 404 {
-			t.Fatalf("%s after TTL: want 404 got %d", p, w.Code)
-		}
-	}
-	// 印を付け直せば publicNGTTL のうちに見える
-	for _, id := range []string{shVideoOn, shGameOn, shTeamOn, shMusicOn} {
-		site.set(id, true)
-	}
-	h.clock.Advance(publicNGTTL)
-	for _, p := range media {
-		if w := get(p); w.Code != 200 {
-			t.Fatalf("%s after reshare: want 200 got %d", p, w.Code)
+	for _, c := range h.site.list() {
+		if strings.Contains(c.Query, "aurora=") {
+			t.Fatalf("aurora= sent to the site: %s?%s", c.Path, c.Query)
 		}
 	}
 }
@@ -243,7 +185,7 @@ func TestExportMusicShape(t *testing.T) {
 	hd := exportHdr()
 	w := serve(h.exp, "GET", "/export/v1/music?q=%E7%8C%AB", "", hd)
 	l := decode[protocol.MusicList](t, w)
-	if w.Code != 200 || len(l.Music) != 1 || l.Music[0].ID != shMusicOn || l.Music[0].Artist != "A" ||
+	if w.Code != 200 || len(l.Music) != 2 || l.Music[0].ID != shMusicOn || l.Music[0].Artist != "A" ||
 		l.Music[0].DurationSeconds != 123.5 || !l.Music[0].HasCover {
 		t.Fatalf("list: %d %s", w.Code, w.Body)
 	}
@@ -253,7 +195,7 @@ func TestExportMusicShape(t *testing.T) {
 		}
 	}
 	for _, c := range h.site.list() {
-		if c.Path == "/api/music" && c.Query != "aurora=1&q=%E7%8C%AB" {
+		if c.Path == "/api/music" && c.Query != "q=%E7%8C%AB" {
 			t.Fatalf("music list query: %q", c.Query)
 		}
 	}

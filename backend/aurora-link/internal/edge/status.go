@@ -119,6 +119,9 @@ type SettingsStatus struct {
 	AppsShareEnabled  bool `json:"apps_share_enabled"`
 	TeamsViewEnabled  bool `json:"teams_view_enabled"`
 	TeamsShareEnabled bool `json:"teams_share_enabled"`
+	// 音楽・静的サイト（4.17）。決めていなければ動画・ゲームと同じ値
+	MusicShareEnabled bool `json:"music_share_enabled"`
+	SitesShareEnabled bool `json:"sites_share_enabled"`
 }
 
 // PeerStatus は相手 1 件の状態。
@@ -200,7 +203,8 @@ func (n *Node) status() Status {
 		Endpoints:     append([]string{}, n.cfg.PublicEndpoints...),
 		Listening:     Listening{UDP: n.cfg.UDPPort, TCP: n.cfg.TCPPort, Up: n.tun.IsUp()},
 		Settings: SettingsStatus{Settings: snap.Settings, AppsViewEnabled: snap.Settings.AppsViewEnabled, AppsShareEnabled: snap.Settings.AppsShareEnabled,
-			TeamsViewEnabled: snap.Settings.TeamsViewEnabled, TeamsShareEnabled: snap.Settings.TeamsShareEnabled},
+			TeamsViewEnabled: snap.Settings.TeamsViewEnabled, TeamsShareEnabled: snap.Settings.TeamsShareEnabled,
+			MusicShareEnabled: snap.Settings.MusicShared(), SitesShareEnabled: snap.Settings.SitesShared()},
 		Isolation: IsolationStatus{
 			Isolated: n.isIsolated(snap),
 			Reason:   snap.Isolation.Reason,

@@ -1,10 +1,8 @@
 package siteclient
 
 // ゲーム・静的サイト（アプリ。Docs/AuroraLink.md 4.13.6）。動画と同じく、この鯖の nginx の匿名の公開 API だけを読む：
-//   - 一覧：GET /api/games?aurora=1&q=・/api/static-sites?aurora=1&q=（匿名なら status='public' かつ team_id IS NULL。
-//     aurora=1 で aurora_share の付いたものだけ。各項目の aurora_share もここでもう一度確かめる）
-//   - 詳細：GET /api/games/<id>・/api/static-sites/<id>（匿名。公開でない・チームのものは 403・404。aurora_share が
-//     true でなければ ErrNotFound）
+//   - 一覧：GET /api/games?q=・/api/static-sites?q=（匿名なら status='public' かつ team_id IS NULL かつリンク限定でない）
+//   - 詳細：GET /api/games/<id>・/api/static-sites/<id>（匿名。公開でない・チーム・リンク限定のものは 403・404）
 //   - サムネイル：thumbnail_url（"/games/thumbnails/<名前>"・"/static-sites/thumbnails/<名前>" の形だけ）
 //   - ファイル：GET /<path> を Host "<id>.<AURORA_STATIC_SITE_DOMAIN>" で（nginx の server 1。呼び出し側が先に公開を確かめる）
 
@@ -72,12 +70,10 @@ type SiteApp struct {
 	OffsetX       int
 	OffsetY       int
 	CreatedAt     time.Time
-	// AuroraShare は投稿者か管理者が「ほかの鯖に見せる」印を付けたか
-	AuroraShare bool
 }
 
-// IsPublic はほかの鯖に見せてよいものか（公開・チームなし・aurora_share）。
-func (a SiteApp) IsPublic() bool { return a.Status == StatusPublic && a.TeamID == "" && a.AuroraShare }
+// IsPublic はほかの鯖に見せてよいものか（公開・チームなし）。
+func (a SiteApp) IsPublic() bool { return a.Status == StatusPublic && a.TeamID == "" }
 
 // HasThumbnail は外に出してよい形のサムネイルがあるか。
 func (a SiteApp) HasThumbnail() bool { return ValidAppThumbnailPath(a.Kind, a.ThumbnailPath) }
@@ -116,7 +112,6 @@ type siteGame struct {
 	NativeWidth  int       `json:"native_width"`
 	NativeHeight int       `json:"native_height"`
 	CreatedAt    time.Time `json:"created_at"`
-	AuroraShare  bool      `json:"aurora_share"`
 }
 
 func (g siteGame) app() SiteApp {
@@ -124,7 +119,7 @@ func (g siteGame) app() SiteApp {
 		Kind: protocol.AppGame, ID: g.ID, Title: g.Title, Description: g.Description, Status: g.Status,
 		TeamID: g.TeamID, ThumbnailPath: g.ThumbnailURL, Entry: AppEntryGame,
 		Width: g.NativeWidth, Height: g.NativeHeight, Scale: g.Scale, OffsetX: g.OffsetX, OffsetY: g.OffsetY,
-		CreatedAt: g.CreatedAt, AuroraShare: g.AuroraShare,
+		CreatedAt: g.CreatedAt,
 	}
 }
 
@@ -138,7 +133,6 @@ type siteSite struct {
 	EntryPointPath string    `json:"entry_point_path"`
 	ThumbnailURL   *string   `json:"thumbnail_url"`
 	CreatedAt      time.Time `json:"created_at"`
-	AuroraShare    bool      `json:"aurora_share"`
 }
 
 func (s siteSite) app() SiteApp {
@@ -148,7 +142,7 @@ func (s siteSite) app() SiteApp {
 	}
 	return SiteApp{
 		Kind: protocol.AppSite, ID: s.ID, Title: s.Title, Description: s.Description, Status: s.Status,
-		TeamID: s.TeamID, ThumbnailPath: thumb, Entry: s.EntryPointPath, CreatedAt: s.CreatedAt, AuroraShare: s.AuroraShare,
+		TeamID: s.TeamID, ThumbnailPath: thumb, Entry: s.EntryPointPath, CreatedAt: s.CreatedAt,
 	}
 }
 
@@ -172,7 +166,7 @@ func (c *Client) ListApps(ctx context.Context, kind, q string) ([]protocol.App, 
 	if len(q) > protocol.MaxQueryRunes*4 || utf8.RuneCountInString(q) > protocol.MaxQueryRunes {
 		return nil, errors.New("siteclient: query too long")
 	}
-	vals := url.Values{"aurora": {"1"}}
+	vals := url.Values{}
 	if q != "" {
 		vals.Set("q", q)
 	}

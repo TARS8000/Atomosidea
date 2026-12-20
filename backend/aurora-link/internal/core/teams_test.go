@@ -347,7 +347,7 @@ func TestExportTeams(t *testing.T) {
 		t.Fatalf("q: %s", w.Body)
 	}
 	for _, c := range h.site.list() {
-		if c.Path == "/api/teams" && c.Query != "aurora=1" {
+		if c.Path == "/api/teams" && c.Query != "" {
 			t.Fatalf("q sent to site: %q", c.Query)
 		}
 	}

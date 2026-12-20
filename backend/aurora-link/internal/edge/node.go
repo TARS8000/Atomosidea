@@ -19,6 +19,7 @@ import (
 	"aurora-link/internal/apps"
 	"aurora-link/internal/identity"
 	"aurora-link/internal/monitor"
+	"aurora-link/internal/protocol"
 	"aurora-link/internal/store"
 	"aurora-link/internal/tunnel"
 )
@@ -481,11 +482,20 @@ func (n *Node) peerActive(snap store.State, p store.Peer) bool {
 	return !q
 }
 
-// appsShared は相手 p にこの鯖のゲーム・静的サイトを見せるか（4.13.1）：全体が有効・孤立していない・相手が有効で未隔離・
-// 全体の「見せる」（apps_share_enabled）・その相手の「アプリを見せる」（allow_apps_share）。
+// appShared は相手 p にこの鯖のゲーム（app=game）・静的サイト（app=site）を見せるか（4.13.1・4.17）：全体が有効・
+// 孤立していない・相手が有効で未隔離・そのジャンルを公開している（apps_share_enabled・sites_share_enabled）・
+// その相手の「アプリを見せる」（allow_apps_share）。
+func (n *Node) appShared(snap store.State, p store.Peer, app string) bool {
+	genre := snap.Settings.AppsShareEnabled
+	if app == protocol.AppSite {
+		genre = snap.Settings.SitesShared()
+	}
+	return genre && snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) && p.AllowAppsShare
+}
+
+// appsShared は相手 p にゲームか静的サイトのどちらかを見せるか（hello・心拍の apps）。
 func (n *Node) appsShared(snap store.State, p store.Peer) bool {
-	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) &&
-		snap.Settings.AppsShareEnabled && p.AllowAppsShare
+	return n.appShared(snap, p, protocol.AppGame) || n.appShared(snap, p, protocol.AppSite)
 }
 
 // appsViewable はこの鯖の利用者が相手 p のゲーム・静的サイトを見てよいか（edge の側の条件。4.13.1）：全体が有効・
@@ -554,11 +564,12 @@ func (n *Node) forgetRemoteShares(nodeID string) {
 	n.mu.Unlock()
 }
 
-// musicShared は相手 p にこの鯖の音楽を見せるか（4.16.1）：動画と同じ条件（全体が有効・孤立していない・相手が有効で未隔離・
-// 全体の「見せる」（share_enabled）・その相手の「見せる」（allow_share））。hello・心拍の music はこれ（音楽の口を持つ印も兼ねる）。
+// musicShared は相手 p にこの鯖の音楽を見せるか（4.16.1・4.17）：全体が有効・孤立していない・相手が有効で未隔離・
+// 音楽を公開している（music_share_enabled。決めていなければ share_enabled）・その相手の「見せる」（allow_share）。
+// hello・心拍の music はこれ（音楽の口を持つ印も兼ねる）。
 func (n *Node) musicShared(snap store.State, p store.Peer) bool {
 	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) &&
-		snap.Settings.ShareEnabled && p.AllowShare
+		snap.Settings.MusicShared() && p.AllowShare
 }
 
 // musicViewable はこの鯖の利用者が相手 p の音楽を見てよいか（4.16.1）：全体が有効・孤立していない・相手が有効で未隔離・

@@ -52,7 +52,7 @@ const (
 // Settings は管理者が画面で変えられる設定。
 type Settings struct {
 	Enabled             bool    `json:"enabled"`              // false なら Aurora-Link 全体を止める（ポートも閉じる）
-	ShareEnabled        bool    `json:"share_enabled"`        // false ならどの相手にも自分の動画を見せない
+	ShareEnabled        bool    `json:"share_enabled"`        // false ならどの相手にも自分の動画を見せない（音楽は MusicShared）
 	NodeName            string  `json:"node_name"`            // 相手に見せる名前（64 文字まで）
 	AlertPolicy         string  `json:"alert_policy"`         // AlertOff / AlertWarn / AlertAuto
 	AlertThreshold      int     `json:"alert_threshold"`      // 1〜10
@@ -60,12 +60,34 @@ type Settings struct {
 	// ゲーム・静的サイト（アプリ。Docs/AuroraLink.md 4.13.1）。既定は OFF。omitempty なので、OFF のあいだは
 	// 保存する中身が前の版と同じ（前の版の edge に戻せる。ON にしたまま戻すと知らない項目で起動しない）
 	AppsViewEnabled  bool `json:"apps_view_enabled,omitempty"`  // この鯖の利用者が、ほかの鯖のアプリを見る（全体）
-	AppsShareEnabled bool `json:"apps_share_enabled,omitempty"` // この鯖のアプリを相手に見せる（全体）
+	AppsShareEnabled bool `json:"apps_share_enabled,omitempty"` // この鯖のゲームを相手に見せる（全体。静的サイトは SitesShared）
 	// チーム（team-service。4.15.1）。既定は OFF。omitempty なので OFF のあいだは前の版と同じ中身
 	TeamsViewEnabled  bool `json:"teams_view_enabled,omitempty"`  // この鯖の利用者が、ほかの鯖のチームを見る（全体）
 	TeamsShareEnabled bool `json:"teams_share_enabled,omitempty"` // この鯖のチームを相手に見せる（全体）
 	// PublicMode は自動公開モード（4.14）。既定は OFF。omitempty なので OFF のあいだは前の版と同じ中身
 	PublicMode bool `json:"public_mode,omitempty"`
+	// 公開するコンテンツのジャンル（4.17）。ShareEnabled は動画、AppsShareEnabled はゲーム、TeamsShareEnabled はチーム。
+	// 音楽と静的サイトは、前の版ではそれぞれ動画・ゲームと 1 つの切り替えだった。nil（前の版の state.json・まだ別に決めていない）の
+	// あいだは動画・ゲームの値に従う（MusicShared・SitesShared。前の版の画面・API で動画・ゲームを変えると一緒に変わる）。
+	// 設定の API で値を送ったら、それからは別々（画面は保存のたびに 2 つとも送る）。
+	MusicShareEnabled *bool `json:"music_share_enabled,omitempty"` // この鯖の音楽を相手に見せる（全体）
+	SitesShareEnabled *bool `json:"sites_share_enabled,omitempty"` // この鯖の静的サイトを相手に見せる（全体）
+}
+
+// MusicShared はこの鯖の音楽を見せるか（決めていなければ動画と同じ）。
+func (s Settings) MusicShared() bool {
+	if s.MusicShareEnabled != nil {
+		return *s.MusicShareEnabled
+	}
+	return s.ShareEnabled
+}
+
+// SitesShared はこの鯖の静的サイトを見せるか（決めていなければゲームと同じ）。
+func (s Settings) SitesShared() bool {
+	if s.SitesShareEnabled != nil {
+		return *s.SitesShareEnabled
+	}
+	return s.AppsShareEnabled
 }
 
 // Peer は登録した相手。

@@ -205,10 +205,9 @@ func StatusSummary(dataDir string) (string, error) {
 	}
 	fmt.Fprintf(&b, "  名前            : %s\n", st.Name)
 	fmt.Fprintf(&b, "  全体            : %s\n", onOff(st.Settings.Enabled))
-	fmt.Fprintf(&b, "  共有            : %s\n", onOff(st.Settings.ShareEnabled))
-	fmt.Fprintf(&b, "  アプリ          : 見る %s・見せる %s", onOff(st.Settings.AppsViewEnabled), onOff(st.Settings.AppsShareEnabled))
-	fmt.Fprintln(&b)
-	fmt.Fprintf(&b, "  チーム          : 見る %s・見せる %s\n", onOff(st.Settings.TeamsViewEnabled), onOff(st.Settings.TeamsShareEnabled))
+	fmt.Fprintf(&b, "  公開するもの    : 動画 %s・音楽 %s・ゲーム %s・静的サイト %s・チーム %s\n", onOff(st.Settings.ShareEnabled),
+		onOff(st.Settings.MusicShared()), onOff(st.Settings.AppsShareEnabled), onOff(st.Settings.SitesShared()), onOff(st.Settings.TeamsShareEnabled))
+	fmt.Fprintf(&b, "  見る            : アプリ %s・チーム %s\n", onOff(st.Settings.AppsViewEnabled), onOff(st.Settings.TeamsViewEnabled))
 	fmt.Fprintf(&b, "  自動公開モード  : %s（ブロック %d 件）\n", onOff(st.Settings.PublicMode), len(st.PublicBlocked))
 	fmt.Fprintf(&b, "  知らせの方針    : %s（しきい値 %d）、隔離の点数 %.0f\n",
 		st.Settings.AlertPolicy, st.Settings.AlertThreshold, st.Settings.QuarantineThreshold)

@@ -145,8 +145,8 @@ func TestExportVisibility(t *testing.T) {
 		t.Fatalf("list: %+v", list)
 	}
 	for _, c := range h.site.list() {
-		if c.Path == "/api/videos" && c.Query != "aurora=1&q=%E9%A1%8C" {
-			t.Fatalf("only aurora=1 and q may be forwarded: %q", c.Query)
+		if c.Path == "/api/videos" && c.Query != "q=%E9%A1%8C" {
+			t.Fatalf("only q may be forwarded: %q", c.Query)
 		}
 	}
 	for _, leak := range []string{"secret.mp4", "11111111", "team-1", "internal", "uploader", "filename", "status"} {

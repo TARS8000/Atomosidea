@@ -303,8 +303,8 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 		n.servePublicPeers(w, peer, snap)
 	default:
 		if route.Kind.IsApp() {
-			// ゲーム・静的サイトは動画の「見せる」とは別の条件（4.13.1）。見せていなければ 403（点数なし）
-			if !n.appsShared(snap, peer) {
+			// ゲーム・静的サイトは動画の「見せる」とは別の条件で、ジャンルごと（4.13.1・4.17）。見せていなければ 403（点数なし）
+			if !n.appShared(snap, peer, route.App) {
 				writeError(w, http.StatusForbidden, "not shared")
 				return
 			}
@@ -315,7 +315,7 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else if route.Kind.IsMusic() {
-			// 音楽は動画の「見せる」に従う（4.16.1）。見せていなければ 403（点数なし）
+			// 音楽は音楽のジャンルの「公開」と、相手ごとの「見せる」に従う（4.16.1・4.17）。見せていなければ 403（点数なし）
 			if !n.musicShared(snap, peer) {
 				writeError(w, http.StatusForbidden, "not shared")
 				return

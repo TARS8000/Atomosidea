@@ -12,9 +12,9 @@ import (
 	"aurora-link/internal/protocol"
 )
 
-// ---- ほかの鯖に見せる印（aurora_share。4.17）：一覧の項目に印が無い・false なら落とし、詳細は ErrNotFound ----
+// ---- ほかの鯖に見せる印（aurora_share）は見ない（4.17：どのジャンルを見せるかは edge の設定で決める）。?aurora=1 も付けない ----
 
-func TestAuroraShareFilter(t *testing.T) {
+func TestAuroraShareIgnored(t *testing.T) {
 	ctx := context.Background()
 	share := func(v any) string {
 		if v == nil {
@@ -45,8 +45,8 @@ func TestAuroraShareFilter(t *testing.T) {
 	}
 	_, c := newSite(t, func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if r.URL.Query().Get("aurora") != "1" && (p == "/api/videos" || p == "/api/games" || p == "/api/teams" || p == "/api/music") {
-			t.Errorf("list without aurora=1: %s?%s", p, r.URL.RawQuery)
+		if r.URL.Query().Has("aurora") {
+			t.Errorf("aurora= must not be sent: %s?%s", p, r.URL.RawQuery)
 		}
 		var i int
 		switch {
@@ -77,44 +77,32 @@ func TestAuroraShareFilter(t *testing.T) {
 		}
 	})
 	vs, err := c.ListPublic(ctx, "")
-	if err != nil || len(vs) != 1 || vs[0].ID != "vvvvvvvvv0" {
+	if err != nil || len(vs) != 3 {
 		t.Fatalf("videos: %v %+v", err, vs)
 	}
 	as, err := c.ListApps(ctx, protocol.AppGame, "")
-	if err != nil || len(as) != 1 || as[0].ID != "gggggggg00" {
+	if err != nil || len(as) != 3 {
 		t.Fatalf("games: %v %+v", err, as)
 	}
 	ts, err := c.ListTeams(ctx, "")
-	if err != nil || len(ts) != 1 || ts[0].Token != teamToken(0) {
+	if err != nil || len(ts) != 3 {
 		t.Fatalf("teams: %v %+v", err, ts)
 	}
 	ms, err := c.ListMusic(ctx, "")
-	if err != nil || len(ms) != 1 || ms[0].ID != "mmmmmmmmm0" {
+	if err != nil || len(ms) != 3 {
 		t.Fatalf("music: %v %+v", err, ms)
 	}
-	if _, err := c.PublicVideo(ctx, "vvvvvvvvv0"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.PublicApp(ctx, protocol.AppGame, "gggggggg00"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.PublicTeam(ctx, teamToken(0)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.PublicMusic(ctx, "mmmmmmmmm0"); err != nil {
-		t.Fatal(err)
-	}
-	for i := 1; i < 3; i++ {
-		if _, err := c.PublicVideo(ctx, fmt.Sprintf("vvvvvvvvv%d", i)); !errors.Is(err, ErrNotFound) {
+	for i := 0; i < 3; i++ {
+		if _, err := c.PublicVideo(ctx, fmt.Sprintf("vvvvvvvvv%d", i)); err != nil {
 			t.Fatalf("video %d: %v", i, err)
 		}
-		if _, err := c.PublicApp(ctx, protocol.AppGame, fmt.Sprintf("gggggggg0%d", i)); !errors.Is(err, ErrNotFound) {
+		if _, err := c.PublicApp(ctx, protocol.AppGame, fmt.Sprintf("gggggggg0%d", i)); err != nil {
 			t.Fatalf("game %d: %v", i, err)
 		}
-		if _, err := c.PublicTeam(ctx, teamToken(i)); !errors.Is(err, ErrNotFound) {
+		if _, err := c.PublicTeam(ctx, teamToken(i)); err != nil {
 			t.Fatalf("team %d: %v", i, err)
 		}
-		if _, err := c.PublicMusic(ctx, fmt.Sprintf("mmmmmmmmm%d", i)); !errors.Is(err, ErrNotFound) {
+		if _, err := c.PublicMusic(ctx, fmt.Sprintf("mmmmmmmmm%d", i)); err != nil {
 			t.Fatalf("music %d: %v", i, err)
 		}
 	}
@@ -153,7 +141,7 @@ func TestListMusic(t *testing.T) {
 		}, ",")+"]")
 	})
 	ms, err := c.ListMusic(context.Background(), "猫")
-	if err != nil || len(ms) != 3 {
+	if err != nil || len(ms) != 4 {
 		t.Fatalf("%v %+v", err, ms)
 	}
 	m := ms[0]
@@ -161,10 +149,11 @@ func TestListMusic(t *testing.T) {
 		m.DurationSeconds != 215.4 || m.CreatedAt != "2026-12-01T01:00:00Z" {
 		t.Fatalf("first: %+v", m)
 	}
-	if ms[1].ID != "aaaaaaaaa6" || ms[1].HasCover || ms[2].ID != "aaaaaaaaa7" || ms[2].HasCover {
+	// 印（aurora_share:false）の曲も出す（4.17）
+	if ms[1].ID != "aaaaaaaaa4" || ms[2].ID != "aaaaaaaaa6" || ms[2].HasCover || ms[3].ID != "aaaaaaaaa7" || ms[3].HasCover {
 		t.Fatalf("cover paths: %+v", ms[1:])
 	}
-	if q := fs.requests()[0].Query; q != "aurora=1&q=%E7%8C%AB" {
+	if q := fs.requests()[0].Query; q != "q=%E7%8C%AB" {
 		t.Fatalf("query %q", q)
 	}
 	if _, err := c.ListMusic(context.Background(), strings.Repeat("x", protocol.MaxQueryRunes+1)); err == nil {

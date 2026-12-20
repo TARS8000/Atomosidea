@@ -70,7 +70,6 @@ import {
   shortNodeId,
 } from '../api/aurora';
 import { copyText } from '../utils/clipboard';
-import AuroraShareList, { AuroraShareTeamList } from '../components/AuroraShareList';
 
 // 自動で読み直す間隔
 const REFRESH_MS = 15000;
@@ -382,11 +381,23 @@ const ThisNodeSection = ({ status, notify }: { status: AuroraStatus; notify: Not
 
 // --- 設定 ---
 
+/** 公開するコンテンツ（ジャンル。4.17）。key は設定の項目 */
+type GenreKey = 'share_enabled' | 'music_share_enabled' | 'apps_share_enabled' | 'sites_share_enabled' | 'teams_share_enabled';
+const GENRES: { key: GenreKey; label: string; help: string }[] = [
+  { key: 'share_enabled', label: '動画', help: '全体公開の動画' },
+  { key: 'music_share_enabled', label: '音楽', help: '全体公開の曲' },
+  { key: 'apps_share_enabled', label: 'ゲーム', help: '全体公開のゲーム' },
+  { key: 'sites_share_enabled', label: '静的サイト', help: '全体公開の静的サイト' },
+  { key: 'teams_share_enabled', label: 'チーム', help: '公開チームの名前・説明・メンバーの数・投稿' },
+];
+
 interface SettingsForm {
   enabled: boolean;
   share_enabled: boolean;
+  music_share_enabled: boolean;
   apps_view_enabled: boolean;
   apps_share_enabled: boolean;
+  sites_share_enabled: boolean;
   teams_view_enabled: boolean;
   teams_share_enabled: boolean;
   public_mode: boolean;
@@ -399,8 +410,10 @@ interface SettingsForm {
 const toForm = (s: AuroraSettings): SettingsForm => ({
   enabled: s.enabled,
   share_enabled: s.share_enabled,
+  music_share_enabled: s.music_share_enabled,
   apps_view_enabled: s.apps_view_enabled,
   apps_share_enabled: s.apps_share_enabled,
+  sites_share_enabled: s.sites_share_enabled,
   teams_view_enabled: s.teams_view_enabled,
   teams_share_enabled: s.teams_share_enabled,
   public_mode: s.public_mode,
@@ -480,8 +493,13 @@ const SettingsSection = ({
   const onOff = (v: boolean) => (v ? 'ON' : 'OFF');
   const changes: { label: string; from: string; to: string; risky: boolean }[] = [];
   if (form.enabled !== settings.enabled) changes.push({ label: 'Aurora-Link を使う', from: onOff(settings.enabled), to: onOff(form.enabled), risky: true });
-  if (form.share_enabled !== settings.share_enabled)
-    changes.push({ label: 'この鯖の動画・音楽を見せる', from: onOff(settings.share_enabled), to: onOff(form.share_enabled), risky: true });
+  // 公開するコンテンツ（古い edge では、音楽は動画・静的サイトはゲームと同じ値で、別には変えられない）
+  const genreSplit = settings.genres_split;
+  for (const g of GENRES) {
+    if (!genreSplit && (g.key === 'music_share_enabled' || g.key === 'sites_share_enabled')) continue;
+    if (form[g.key] !== settings[g.key])
+      changes.push({ label: `公開するコンテンツ：${g.label}`, from: onOff(settings[g.key]), to: onOff(form[g.key]), risky: form[g.key] });
+  }
   if (form.apps_view_enabled !== settings.apps_view_enabled)
     changes.push({
       label: 'ほかの鯖のゲーム・静的サイトを見られるようにする',
@@ -489,26 +507,12 @@ const SettingsSection = ({
       to: onOff(form.apps_view_enabled),
       risky: form.apps_view_enabled,
     });
-  if (form.apps_share_enabled !== settings.apps_share_enabled)
-    changes.push({
-      label: 'この鯖のゲーム・静的サイトを見せる',
-      from: onOff(settings.apps_share_enabled),
-      to: onOff(form.apps_share_enabled),
-      risky: form.apps_share_enabled,
-    });
   if (form.teams_view_enabled !== settings.teams_view_enabled)
     changes.push({
       label: 'チームを見る',
       from: onOff(settings.teams_view_enabled),
       to: onOff(form.teams_view_enabled),
       risky: form.teams_view_enabled,
-    });
-  if (form.teams_share_enabled !== settings.teams_share_enabled)
-    changes.push({
-      label: 'チームを見せる',
-      from: onOff(settings.teams_share_enabled),
-      to: onOff(form.teams_share_enabled),
-      risky: form.teams_share_enabled,
     });
   if (form.public_mode !== settings.public_mode)
     changes.push({ label: '自動公開モード', from: onOff(settings.public_mode), to: onOff(form.public_mode), risky: form.public_mode });
@@ -524,6 +528,8 @@ const SettingsSection = ({
     changes.push({ label: '知らせのしきい値（鯖の数）', from: String(settings.alert_threshold), to: String(alertThreshold), risky: true });
   if (!quarantineError && quarantineThreshold !== settings.quarantine_threshold)
     changes.push({ label: '隔離する点数', from: String(settings.quarantine_threshold), to: String(quarantineThreshold), risky: true });
+  // 新しく公開するジャンル
+  const genresOn = GENRES.filter((g) => (genreSplit || (g.key !== 'music_share_enabled' && g.key !== 'sites_share_enabled')) && form[g.key] && !settings[g.key]);
   // 守りを弱める変更（自動の隔離をやめる・しきい値を上げる）
   const weakens =
     (settings.alert_policy === 'auto' && form.alert_policy !== 'auto') ||
@@ -558,6 +564,9 @@ const SettingsSection = ({
         // チームの 2 つも、変えたときだけ送る（古い edge は知らない項目を断る）
         ...(form.teams_view_enabled !== settings.teams_view_enabled ? { teams_view_enabled: form.teams_view_enabled } : {}),
         ...(form.teams_share_enabled !== settings.teams_share_enabled ? { teams_share_enabled: form.teams_share_enabled } : {}),
+        // 音楽・静的サイトは保存のたびに 2 つとも送る（edge は送られるまで動画・ゲームの値に従うので、ここで別々に決める。
+        // 古い edge は知らない項目を断るので送らない）
+        ...(genreSplit ? { music_share_enabled: form.music_share_enabled, sites_share_enabled: form.sites_share_enabled } : {}),
         // 自動公開モードも、変えたときだけ送る（古い edge は知らない項目を 400 で断る）
         ...(publicSupported && form.public_mode !== settings.public_mode ? { public_mode: form.public_mode } : {}),
         node_name: name,
@@ -595,18 +604,71 @@ const SettingsSection = ({
           </FormHelperText>
         </Box>
         <Box>
-          <FormControlLabel
-            control={<Switch checked={form.share_enabled} onChange={(e) => change('share_enabled', e.target.checked)} />}
-            label="この鯖の動画・音楽を見せる"
-          />
-          <FormHelperText sx={{ mt: 0 }}>
-            見せるのは、ログインしていない人にも見える動画（公開・チームなし）だけです。相手ごとの「見せる」も ON のときだけ見せます。
-          </FormHelperText>
+          <Typography variant="subtitle1" component="h3" fontWeight="bold">
+            公開するコンテンツ
+          </Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+            ✓ を付けたジャンルの、ログインしていない人にも見える作品をすべて、つながっている鯖に見せます（チーム限定・リンク限定・非公開は見せません）。
+            相手ごとの「見せる」「アプリを見せる」「チームを見せる」も ON の相手にだけ見せます。
+          </Typography>
+          <TableContainer sx={{ border: 1, borderColor: 'divider', borderRadius: 1, maxWidth: 640 }}>
+            <Table size="small" aria-label="公開するコンテンツ">
+              <TableHead>
+                <TableRow>
+                  <TableCell>ジャンル</TableCell>
+                  <TableCell sx={{ display: { xs: 'none', sm: 'table-cell' } }}>見せるもの</TableCell>
+                  <TableCell align="center" sx={{ width: 72 }}>
+                    公開
+                  </TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {GENRES.map((g) => {
+                  // 古い edge では、音楽は動画・静的サイトはゲームと同じ値（別には変えられない）
+                  const linkedTo: GenreKey | null =
+                    genreSplit ? null : g.key === 'music_share_enabled' ? 'share_enabled' : g.key === 'sites_share_enabled' ? 'apps_share_enabled' : null;
+                  const checked = form[linkedTo ?? g.key];
+                  const id = `aurora-genre-${g.key}`;
+                  return (
+                    <TableRow key={g.key} hover sx={{ '&:last-child td': { borderBottom: 0 } }}>
+                      <TableCell component="th" scope="row">
+                        <Box component="label" htmlFor={id} sx={{ cursor: linkedTo ? 'default' : 'pointer' }}>
+                          <Typography variant="body2" fontWeight="medium">
+                            {g.label}
+                          </Typography>
+                          <Typography variant="caption" color="text.secondary" sx={{ display: { xs: 'block', sm: 'none' } }}>
+                            {g.help}
+                          </Typography>
+                          {linkedTo && (
+                            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                              この edge では{linkedTo === 'share_enabled' ? '動画' : 'ゲーム'}と同じ
+                            </Typography>
+                          )}
+                        </Box>
+                      </TableCell>
+                      <TableCell sx={{ display: { xs: 'none', sm: 'table-cell' }, color: 'text.secondary' }}>{g.help}</TableCell>
+                      <TableCell align="center" padding="checkbox">
+                        <Checkbox
+                          id={id}
+                          checked={checked}
+                          disabled={!!linkedTo}
+                          onChange={(e) => change(g.key, e.target.checked)}
+                        />
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </TableContainer>
         </Box>
         <Box>
+          <Typography variant="subtitle1" component="h3" fontWeight="bold">
+            ほかの鯖のものを見る
+          </Typography>
           <FormControlLabel
             control={
-              <Switch
+              <Checkbox
                 checked={form.apps_view_enabled}
                 // 出す先（AURORA_APPS_ORIGIN）が無ければ ON にできない（OFF に戻すことはできる）
                 disabled={appsConfigured === false && !form.apps_view_enabled}
@@ -627,31 +689,12 @@ const SettingsSection = ({
         </Box>
         <Box>
           <FormControlLabel
-            control={<Switch checked={form.apps_share_enabled} onChange={(e) => change('apps_share_enabled', e.target.checked)} />}
-            label="この鯖のゲーム・静的サイトを見せる"
-          />
-          <FormHelperText sx={{ mt: 0 }}>
-            見せるのは、ログインしていない人にも遊べる・見られるもの（公開・チームなし）だけです。相手ごとの「アプリを見せる」も ON のときだけ見せます。
-          </FormHelperText>
-        </Box>
-        <Box>
-          <FormControlLabel
-            control={<Switch checked={form.teams_view_enabled} onChange={(e) => change('teams_view_enabled', e.target.checked)} />}
+            control={<Checkbox checked={form.teams_view_enabled} onChange={(e) => change('teams_view_enabled', e.target.checked)} />}
             label="チームを見る"
           />
           <FormHelperText sx={{ mt: 0 }}>
             ほかの鯖の公開チーム（名前・説明・メンバーの数・投稿）を、この鯖の利用者が読めるようにします。読むだけで、加入・投稿はできません。
             相手ごとの「チームを見る」も ON のときだけです。
-          </FormHelperText>
-        </Box>
-        <Box>
-          <FormControlLabel
-            control={<Switch checked={form.teams_share_enabled} onChange={(e) => change('teams_share_enabled', e.target.checked)} />}
-            label="チームを見せる"
-          />
-          <FormHelperText sx={{ mt: 0 }}>
-            見せるのは、ログインしていない人にも見える公開チームの名前・説明・メンバーの数・投稿（新しい 50 件。投稿者は表示名だけ）です。
-            非公開チーム・メンバーの一覧は見せません。相手ごとの「チームを見せる」も ON のときだけ見せます。
           </FormHelperText>
         </Box>
         {publicSupported && (
@@ -740,8 +783,7 @@ const SettingsSection = ({
           publicOn ||
           (settings.enabled && !form.enabled) ||
           (!settings.apps_view_enabled && form.apps_view_enabled) ||
-          (!settings.apps_share_enabled && form.apps_share_enabled) ||
-          (!settings.teams_share_enabled && form.teams_share_enabled)
+          genresOn.length > 0
             ? 'warning'
             : 'primary'
         }
@@ -766,24 +808,19 @@ const SettingsSection = ({
           {settings.enabled && !form.enabled && (
             <Alert severity="warning">止めると、待ち受けのポートを閉じ、どの相手ともやり取りしなくなります。</Alert>
           )}
-          {!settings.share_enabled && form.share_enabled && (
-            <Alert severity="info">相手ごとの「見せる」が ON の相手に、この鯖の公開動画を見せ始めます。</Alert>
+          {genresOn.length > 0 && (
+            <Alert severity="warning">
+              {genresOn.map((g) => g.label).join('・')}の、ログインしていない人にも見える作品を、相手ごとの設定が ON の相手に見せ始めます。
+              {genresOn.some((g) => g.key === 'teams_share_enabled') && 'チームは投稿（投稿者の表示名を含む）も見せます。'}
+            </Alert>
           )}
           {!settings.apps_view_enabled && form.apps_view_enabled && (
             <Alert severity="warning">
               ほかの鯖の利用者が作ったプログラムを、この鯖の利用者のブラウザーで動かすようになります（この鯖とは別のサイトに閉じ込めます）。
             </Alert>
           )}
-          {!settings.apps_share_enabled && form.apps_share_enabled && (
-            <Alert severity="warning">相手ごとの「アプリを見せる」が ON の相手に、この鯖の公開ゲーム・静的サイトを見せ始めます。</Alert>
-          )}
           {!settings.teams_view_enabled && form.teams_view_enabled && (
             <Alert severity="info">相手ごとの「チームを見る」が ON の相手の公開チームを、この鯖の利用者が読めるようになります。</Alert>
-          )}
-          {!settings.teams_share_enabled && form.teams_share_enabled && (
-            <Alert severity="warning">
-              相手ごとの「チームを見せる」が ON の相手に、この鯖の公開チームと、その投稿（投稿者の表示名を含む）を見せ始めます。
-            </Alert>
           )}
           {weakens && (
             <Alert severity="warning">
@@ -797,7 +834,7 @@ const SettingsSection = ({
                 <li>招待コードなしで、知らない鯖（自動公開モードの鯖）とつながります。</li>
                 <li>この鯖の名前・ノード ID・接続先が、だれにでも見えるようになります（紹介で知らない鯖にも伝わります）。</li>
                 <li>
-                  この鯖の公開動画・音楽を、自動の相手にも見せます（全体の「この鯖の動画・音楽を見せる」が ON のとき）。ゲーム・静的サイトは、相手ごとに ON
+                  「公開するコンテンツ」で ✓ を付けた動画・音楽を、自動の相手にも見せます。ゲーム・静的サイト・チームは、相手ごとに ON
                   にしない限り見せません。
                 </li>
                 <li>自動の相手は {maxPublicPeers} までです。つながらない・隔離した自動の相手は自動で消します。</li>
@@ -850,7 +887,7 @@ const TOGGLES: { key: ToggleKey; label: string; help: string; on: string; off: s
     key: 'allow_share',
     label: '見せる',
     help: '相手にこの鯖の動画・音楽を見せる',
-    on: '相手の鯖に、この鯖の公開動画（ログインしていない人にも見える動画）を見せます。',
+    on: '相手の鯖に、この鯖の公開動画・音楽（ログインしていない人にも見えるもの）を見せます。「公開するコンテンツ」で ✓ を付けたジャンルだけです。',
     off: '相手の鯖に、この鯖の動画を見せなくなります。',
   },
   {
@@ -868,7 +905,7 @@ const TOGGLES: { key: ToggleKey; label: string; help: string; on: string; off: s
     help: '相手にこの鯖のゲーム・静的サイトを見せる',
     on:
       '相手の鯖に、この鯖の公開ゲーム・静的サイト（ログインしていない人にも見えるもの）を見せます。' +
-      '全体の「この鯖のゲーム・静的サイトを見せる」も ON のときだけ見せます。',
+      '「公開するコンテンツ」で ✓ を付けたジャンル（ゲーム・静的サイト）だけです。',
     off: '相手の鯖に、この鯖のゲーム・静的サイトを見せなくなります（相手の鯖のキャッシュに 10 分ほど残ることがあります）。',
   },
   {
@@ -886,7 +923,7 @@ const TOGGLES: { key: ToggleKey; label: string; help: string; on: string; off: s
     help: '相手にこの鯖の公開チームを見せる',
     on:
       '相手の鯖に、この鯖の公開チーム（ログインしていない人にも見えるもの）の名前・説明・メンバーの数・投稿（投稿者の表示名を含む）を見せます。' +
-      '全体の「チームを見せる」も ON のときだけ見せます。',
+      '「公開するコンテンツ」でチームに ✓ を付けたときだけ見せます。',
     off: '相手の鯖に、この鯖のチームを見せなくなります。',
   },
 ];
@@ -1884,27 +1921,6 @@ const EventsSection = ({ events, error, nameOf }: { events: AuroraEvent[]; error
 );
 
 /**
- * ほかの鯖に見せる作品・チーム（aurora_share の印）。この鯖の全体公開の作品と公開チームを ✓ で選ぶ（管理者はどれでも外せる）。
- */
-const ShareSection = () => (
-  <Section title="ほかの鯖に見せる作品">
-    <AuroraShareList
-      all
-      filters
-      emptyText="この鯖に全体公開の作品はまだありません。"
-    />
-    <Divider sx={{ my: 3 }} />
-    <Typography variant="subtitle1" fontWeight="bold" gutterBottom>
-      公開チーム
-    </Typography>
-    <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-      ✓ を付けた公開チームは、Aurora-Link でつながっている鯖の人も見られるようになります。
-    </Typography>
-    <AuroraShareTeamList />
-  </Section>
-);
-
-/**
  * Aurora-Link の管理画面（/admin/aurora、管理者だけ）。
  * この鯖の情報と招待コード、設定、相手の表（切り替え・隔離の解除・削除）、相手の追加、緊急の孤立化と解除、出来事の記録。
  * 15 秒ごとに状態と出来事を読み直す。権限の判定はサーバー（aurora-core が /api/auth/me で確かめる）が行う。
@@ -2126,7 +2142,6 @@ const AuroraAdminPage = () => {
         />
         <PeersSection status={status} onPeer={applyPeer} reload={load} notify={notify} nameOf={nameOf} />
         <AddPeerSection status={status} reload={load} notify={notify} />
-        <ShareSection />
         {status.public && (status.settings.public_mode || status.public.blocked.length > 0) && (
           <PublicSection status={status} reload={load} notify={notify} nameOf={nameOf} />
         )}

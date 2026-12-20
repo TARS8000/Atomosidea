@@ -1,12 +1,12 @@
 package siteclient
 
 // 音楽（music-api。Docs/AuroraLink.md 4.16.4）。動画と同じく、この鯖の nginx の匿名の公開 API だけを読む：
-//   - 一覧：GET /api/music?aurora=1&q=（匿名なら status='public' かつ team_id なし。aurora=1 で aurora_share の付いたものだけ。新しい順 50 件）
-//   - 詳細：GET /api/music/<id>（匿名なら公開・チームなしだけ。違えば 404。aurora_share が付く）
+//   - 一覧：GET /api/music?q=（匿名なら status='public' かつ team_id なし。新しい順 50 件）
+//   - 詳細：GET /api/music/<id>（匿名なら公開・チームなしだけ。違えば 404）
 //   - ジャケット：cover_path（"/api/music/<id>/cover/<名前>" の形だけ。nginx → MinIO）
 //   - HLS：GET /api/music/<id>/stream/<path>（nginx → MinIO。ID を知っていれば読めてしまうので、必ず先に詳細で確かめる）
 //
-// 外に出すのは「公開・チームなし・aurora_share が true」の曲だけ（IsPublic）。一覧も各項目をもう一度確かめる。
+// 外に出すのは「公開・チームなし」の曲だけ（IsPublic）。一覧も各項目をもう一度確かめる。音楽を出すかは edge の設定で決める（4.17）。
 
 import (
 	"context"
@@ -45,13 +45,11 @@ type SiteMusic struct {
 	CoverPath       string    `json:"cover_path"`
 	DurationSeconds float64   `json:"duration_seconds"`
 	CreatedAt       time.Time `json:"created_at"`
-	// AuroraShare は投稿者か管理者が「ほかの鯖に見せる」印を付けたか（無い版の music-api なら false ＝出さない）
-	AuroraShare bool `json:"aurora_share"`
 }
 
-// IsPublic はほかの鯖に見せてよい曲か（公開・チームなし・aurora_share）。
+// IsPublic はほかの鯖に見せてよい曲か（公開・チームなし）。
 func (m SiteMusic) IsPublic() bool {
-	return m.Status == StatusPublic && m.TeamID == "" && m.AuroraShare
+	return m.Status == StatusPublic && m.TeamID == ""
 }
 
 // HasCover は外に出してよい形のジャケットがあるか。
@@ -74,13 +72,13 @@ func (m SiteMusic) ToProtocol() (protocol.Music, error) {
 	return pm, nil
 }
 
-// ListMusic はほかの鯖に見せてよい曲の一覧（?aurora=1 で読み、各項目の status・team_id・aurora_share をもう一度確かめる。
+// ListMusic はほかの鯖に見せてよい曲の一覧（各項目の status・team_id をもう一度確かめる。
 // 形の違う項目・重複は落とす。100 件そろったら読むのをやめる）。
 func (c *Client) ListMusic(ctx context.Context, q string) ([]protocol.Music, error) {
 	if len(q) > protocol.MaxQueryRunes*4 || utf8.RuneCountInString(q) > protocol.MaxQueryRunes {
 		return nil, errors.New("siteclient: query too long")
 	}
-	vals := url.Values{"aurora": {"1"}}
+	vals := url.Values{}
 	if q != "" {
 		vals.Set("q", q)
 	}
