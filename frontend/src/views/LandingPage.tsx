@@ -34,8 +34,6 @@ const Screenshot = ({ shot, eager = false }: { shot: Shot; eager?: boolean }) =>
       display: 'block',
       borderRadius: 2,
       overflow: 'hidden',
-      border: 1,
-      borderColor: 'divider',
       bgcolor: 'background.default',
     }}
   >
@@ -151,7 +149,7 @@ const heroTitleSx = (t: Theme) => ({
   letterSpacing: '-0.01em',
 });
 const sectionTitleSx = (t: Theme) => ({
-  fontWeight: 400,
+  fontWeight: 700,
   fontSize: { xs: t.typography.h5.fontSize, md: t.typography.h4.fontSize },
   lineHeight: 1.45,
 });
@@ -175,9 +173,8 @@ const LandingPage = () => {
             <br />
             <Phrases parts={['自分たちの', '場所で。']} />
           </Typography>
-          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '5fr 7fr' }, gap: { xs: 4, md: 8 }, alignItems: 'start', mt: { xs: 3, md: 5 } }}>
-          <Box>
-            <Typography sx={{ ...bodySx, mt: 0, mb: 4, fontSize: { md: '1.1rem' } }}>
+          <Box sx={{ mt: { xs: 3, md: 4 } }}>
+            <Typography sx={{ ...bodySx, mt: 0, mb: 4, maxWidth: 640, fontSize: { md: '1.1rem' } }}>
               Atmosidea は、だれでも自分のサーバーに立てられる作品投稿サイトです。見るだけならログインはいりません。
             </Typography>
             <Button component={RouterLink} to={primary.to} variant="contained" size="large" sx={{ px: 4, width: { xs: '100%', sm: 'auto' } }}>
@@ -199,12 +196,12 @@ const LandingPage = () => {
               )}
             </Typography>
           </Box>
-          <Box>
+          {/* 作品一覧は横幅いっぱいに（カードが一覧の画面と同じくらいの大きさになる） */}
+          <Box sx={{ mt: { xs: 5, md: 6 } }}>
             <Screenshot
               eager
               shot={{ name: 'explore', pc: [1400, 382], sp: [780, 742], alt: 'Atmosidea の作品一覧。動画・ゲーム・Web サイト・音楽の作品が、サムネイル付きで並んでいる' }}
             />
-          </Box>
           </Box>
         </Box>
 
@@ -231,22 +228,22 @@ const LandingPage = () => {
         {FEATURES.map((f) => {
           return (
             <Fragment key={f.key}>
-            <Divider />
-            <Box
-              id={f.key}
-              component="section"
-              sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '5fr 7fr' }, gap: { xs: 4, md: 8 }, alignItems: 'center', py: sectionPy }}
-            >
-              <Box>
-                <Typography component="h2" sx={sectionTitleSx}>
-                  <Phrases parts={f.title} />
-                </Typography>
-                <Typography sx={bodySx}>{f.body}</Typography>
+              <Divider />
+              <Box
+                id={f.key}
+                component="section"
+                sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '5fr 7fr' }, gap: { xs: 4, md: 8 }, alignItems: 'center', py: sectionPy }}
+              >
+                <Box>
+                  <Typography component="h2" sx={sectionTitleSx}>
+                    <Phrases parts={f.title} />
+                  </Typography>
+                  <Typography sx={bodySx}>{f.body}</Typography>
+                </Box>
+                <Reveal>
+                  <Screenshot shot={f.shot} />
+                </Reveal>
               </Box>
-              <Reveal>
-                <Screenshot shot={f.shot} />
-              </Reveal>
-            </Box>
             </Fragment>
           );
         })}
@@ -259,7 +256,7 @@ const LandingPage = () => {
           </Typography>
           <Box component="dl" sx={{ m: 0, mt: { xs: 3, md: 4 }, display: 'grid', gridTemplateColumns: '1fr' }}>
             {MORE.map(([name, text]) => (
-              <Box key={name} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '10em 1fr' }, gap: { xs: 0.25, sm: 2 }, py: 2, borderTop: 1, borderColor: 'divider' }}>
+              <Box key={name} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '10em 1fr' }, gap: { xs: 0.25, sm: 2 }, py: 1.25 }}>
                 <Typography component="dt" sx={{ fontWeight: 700 }}>
                   {name}
                 </Typography>
@@ -276,7 +273,7 @@ const LandingPage = () => {
 
         <Divider />
         {/* ===== 最後に ===== */}
-        <Box component="section" sx={{ pt: sectionPy, pb: { xs: 8, md: 12 }, textAlign: 'center' }}>
+        <Box component="section" sx={{ pt: sectionPy, pb: { xs: 8, md: 12 } }}>
           <Typography component="h2" sx={sectionTitleSx}>
             {isAuthenticated ? '次の作品を投稿する' : <Phrases parts={['アカウントを作って、', '投稿を始める']} />}
           </Typography>
