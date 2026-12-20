@@ -59,8 +59,19 @@ func (s *Server) PublicHandler() http.Handler {
 	mux.HandleFunc("GET /api/aurora/peers/{node}/teams", s.handlePeerTeams)
 	mux.HandleFunc("GET /api/aurora/peers/{node}/teams/{token}", s.handlePeerTeam)
 	mux.HandleFunc("GET /api/aurora/peers/{node}/teams/{token}/posts", s.handlePeerTeamPosts)
+	// 音楽（Docs/AuroraLink.md 4.16.5）
+	mux.HandleFunc("GET /api/aurora/music", s.handleAllMusic)
+	mux.HandleFunc("GET /api/aurora/peers/{node}/music", s.handlePeerMusicList)
+	mux.HandleFunc("GET /api/aurora/peers/{node}/music/{id}", s.handlePeerMusic)
+	mux.HandleFunc("GET /api/aurora/peers/{node}/music/{id}/cover", func(w http.ResponseWriter, r *http.Request) {
+		s.handleMusicMedia(w, r, false)
+	})
+	mux.HandleFunc("GET /api/aurora/peers/{node}/music/{id}/hls/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		s.handleMusicMedia(w, r, true)
+	})
 	// {path...} があると ServeMux は末尾の / の無い形をリダイレクトするので、404 にしておく
 	mux.HandleFunc("/api/aurora/peers/{node}/videos/{id}/hls", notFound)
+	mux.HandleFunc("/api/aurora/peers/{node}/music/{id}/hls", notFound)
 	s.registerAdmin(mux)
 	mux.HandleFunc("/", notFound)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -86,10 +97,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			Enabled   bool          `json:"enabled"`
 			Apps      appsStatusJS  `json:"apps"`
 			Teams     teamsStatusJS `json:"teams"`
+			Music     teamsStatusJS `json:"music"`
 		}{Apps: appsStatusJS{Configured: s.apps != nil}})
 		return
 	}
-	online, appsOnline, teamsOnline := 0, 0, 0
+	online, appsOnline, teamsOnline, musicOnline := 0, 0, 0, 0
 	for _, p := range st.Peers {
 		if p.Online && p.viewable() {
 			online++
@@ -100,6 +112,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if p.Online && teamsViewable(st, p) {
 			teamsOnline++
 		}
+		if p.Online && musicViewable(st, p) {
+			musicOnline++
+		}
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Available   bool          `json:"available"`
@@ -109,9 +124,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		PeersOnline int           `json:"peers_online"`
 		Apps        appsStatusJS  `json:"apps"`
 		Teams       teamsStatusJS `json:"teams"`
+		// Music は音楽（teams と同じ形。PeersOnline は曲を聴ける＝相手が音楽を知っていて見せている鯖の数）
+		Music teamsStatusJS `json:"music"`
 	}{true, st.Settings.Enabled, st.Isolation.Isolated, st.Name, online,
 		appsStatusJS{Configured: s.apps != nil, Enabled: s.appsEnabled(st), PeersOnline: appsOnline},
-		teamsStatusJS{Enabled: teamsEnabled(st), PeersOnline: teamsOnline}})
+		teamsStatusJS{Enabled: teamsEnabled(st), PeersOnline: teamsOnline},
+		teamsStatusJS{Enabled: musicEnabled(st), PeersOnline: musicOnline}})
 }
 
 // teamsStatusJS は GET /api/aurora/status の teams（4.15.5）。
@@ -133,10 +151,11 @@ type publicPeer struct {
 	Name          string `json:"name"`
 	Online        bool   `json:"online"`
 	// Videos はこの相手の動画を見てよいか、Apps はゲーム・静的サイトを見てよいか（4.13.1）、Teams はチームを
-	// 見てよいか（4.15.1）。オンラインかは問わない
+	// 見てよいか（4.15.1）、Music は音楽を見てよいか（4.16.1）。オンラインかは問わない
 	Videos bool `json:"videos"`
 	Apps   bool `json:"apps"`
 	Teams  bool `json:"teams"`
+	Music  bool `json:"music"`
 }
 
 // GET /api/aurora/peers
@@ -154,7 +173,7 @@ func (s *Server) handlePeers(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		peers = append(peers, publicPeer{p.NodeID, identity.FormatNodeID(p.NodeID), p.Name,
-			p.Online && st.Settings.Enabled && !st.Isolation.Isolated, videos, apps, teams})
+			p.Online && st.Settings.Enabled && !st.Isolation.Isolated, videos, apps, teams, musicViewable(st, p)})
 	}
 	writeJSON(w, http.StatusOK, map[string][]publicPeer{"peers": peers})
 }
@@ -472,8 +491,9 @@ func fairMergeBy[T any](per [][]T, max int, newerItem func(a, b T) bool) []T {
 // 中身は書き換えない（分け合う）。
 type listData struct {
 	videos []protocol.Video
-	apps   []protocol.App  // ゲーム・静的サイトの一覧のとき（videos は nil）
-	teams  []protocol.Team // チームの一覧のとき（videos は nil）
+	apps   []protocol.App   // ゲーム・静的サイトの一覧のとき（videos は nil）
+	teams  []protocol.Team  // チームの一覧のとき（videos は nil）
+	music  []protocol.Music // 曲の一覧のとき（videos は nil）
 	size   int64
 	refs   int // listFlights.mu で守る
 }
@@ -683,6 +703,7 @@ func (s *Server) runListFlight(ctx context.Context, f *listFlight, key, cacheKey
 		vs      []protocol.Video
 		as      []protocol.App
 		ts      []protocol.Team
+		ms      []protocol.Music
 		release func()
 		msg     string
 	)
@@ -691,6 +712,8 @@ func (s *Server) runListFlight(ctx context.Context, f *listFlight, key, cacheKey
 		vs, release, _, msg = s.fetchList(ctx, node, q)
 	case listKindTeam:
 		ts, release, _, msg = s.fetchTeamList(ctx, node, q)
+	case listKindMusic:
+		ms, release, _, msg = s.fetchMusicList(ctx, node, q)
 	default:
 		as, release, _, msg = s.fetchAppList(ctx, kind, node, q)
 	}
@@ -712,6 +735,8 @@ func (s *Server) runListFlight(ctx context.Context, f *listFlight, key, cacheKey
 			d = &listData{videos: vs, size: videosBytes(vs), refs: f.waiters}
 		case listKindTeam:
 			d = &listData{teams: ts, size: teamsBytes(ts), refs: f.waiters}
+		case listKindMusic:
+			d = &listData{music: ms, size: musicBytes(ms), refs: f.waiters}
 		default:
 			d = &listData{apps: as, size: appsBytes(as), refs: f.waiters}
 		}
@@ -811,7 +836,7 @@ func mediaRoute(r *http.Request, isHLS bool) (string, protocol.Route, bool) {
 }
 
 func mediaTimeout(route protocol.Route) time.Duration {
-	if route.Kind == protocol.KindSegment {
+	if route.Kind == protocol.KindSegment || route.Kind == protocol.KindMusicSegment {
 		return 120 * time.Second
 	}
 	return 30 * time.Second
@@ -819,7 +844,8 @@ func mediaTimeout(route protocol.Route) time.Duration {
 
 // mediaURIRe は nginx が X-Original-URI で渡す配信の URI（相手のノード ID を取り出す）。
 // アプリ（ゲーム・静的サイト）のサムネイルも受ける（4.13.7。m[4] が games・sites）。
-var mediaURIRe = regexp.MustCompile(`^/api/aurora/peers/([a-z2-7]{32})/(videos/[a-z0-9]{10}/(hls/|thumbnail$)|(games|sites)/[a-z0-9]{10}/thumbnail$)`)
+// 曲のジャケット・HLS も受ける（4.16.5。m[5] が music）。
+var mediaURIRe = regexp.MustCompile(`^/api/aurora/peers/([a-z2-7]{32})/(videos/[a-z0-9]{10}/(hls/|thumbnail$)|(games|sites)/[a-z0-9]{10}/thumbnail$|(music)/[a-z0-9]{10}/(hls/|cover$))`)
 
 // GET /api/aurora/media-auth（nginx の auth_request だけが使う。外からは nginx が 404）
 //
@@ -856,6 +882,12 @@ func (s *Server) handleMediaAuth(w http.ResponseWriter, r *http.Request) {
 			deny()
 			return
 		}
+	} else if m[5] != "" {
+		// 曲は動画の「見る」条件 ∧ 相手が音楽を見せている（4.16.1）
+		if !musicViewable(st, p) {
+			deny()
+			return
+		}
 	} else if !p.viewable() {
 		deny()
 		return
@@ -874,6 +906,11 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request, isHLS bool)
 		notFound(w, r)
 		return
 	}
+	s.serveMedia(w, r, node, route)
+}
+
+// serveMedia は相手の配信（動画のサムネイル・HLS、曲のジャケット・HLS）を edge から読み、確かめて流す。
+func (s *Server) serveMedia(w http.ResponseWriter, r *http.Request, node string, route protocol.Route) {
 	ctx, cancel := context.WithTimeout(r.Context(), mediaTimeout(route))
 	defer cancel()
 	resp, err := s.edge.fetch(ctx, node, route, "")
@@ -896,7 +933,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request, isHLS bool)
 	}
 
 	switch route.Kind {
-	case protocol.KindThumbnail:
+	case protocol.KindThumbnail, protocol.KindMusicCover:
 		// edge の言う種類が許す画像で、中身もその種類のときだけ返す
 		ct := allowedImageType(resp.Header.Get("Content-Type"))
 		if ct == "" {
@@ -920,7 +957,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request, isHLS bool)
 		}
 		streamBody(w, prefix, markupGuard(prefix, resp.Body), max, resp.ContentLength)
 
-	case protocol.KindPlaylist:
+	case protocol.KindPlaylist, protocol.KindMusicPlaylist:
 		// 丸ごと読む枠（JSON とは別の plBuf）は、ヘッダーが届いてから大きさの分だけ取る
 		release, ok := s.plBuf.acquire(ctx, bufSize(resp.ContentLength, max), s.bufWait)
 		if !ok {
@@ -933,7 +970,11 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request, isHLS bool)
 			writeError(w, http.StatusBadGateway, "bad_response")
 			return
 		}
-		pl, err := validatePlaylist(data, route.HLSPath)
+		validate := validatePlaylist
+		if route.Kind == protocol.KindMusicPlaylist {
+			validate = validateMusicPlaylist
+		}
+		pl, err := validate(data, route.HLSPath)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "bad_response")
 			return
@@ -945,7 +986,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request, isHLS bool)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(pl)
 
-	case protocol.KindSegment:
+	case protocol.KindSegment, protocol.KindMusicSegment:
 		prefix, ok := readMediaPrefix(resp.Body, tsPrefixLen)
 		if !ok || checkTSPrefix(prefix) != nil {
 			writeError(w, http.StatusBadGateway, "bad_response")

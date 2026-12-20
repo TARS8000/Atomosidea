@@ -140,7 +140,9 @@ type PeerStatus struct {
 	AllowTeamsView  bool `json:"allow_teams_view"`
 	AllowTeamsShare bool `json:"allow_teams_share"`
 	// RemoteTeams は相手が最後の心拍・hello で「この鯖にチームを見せている」と知らせてきたか（メモリだけ。4.15.1）
-	RemoteTeams      bool         `json:"remote_teams"`
+	RemoteTeams bool `json:"remote_teams"`
+	// RemoteMusic は相手が最後の心拍・hello で「この鯖に音楽を見せている」と知らせてきたか（メモリだけ。4.16.1）
+	RemoteMusic      bool         `json:"remote_music"`
 	Quarantined      bool         `json:"quarantined"`
 	QuarantineReason string       `json:"quarantine_reason"`
 	QuarantinedAt    int64        `json:"quarantined_at"`
@@ -279,6 +281,7 @@ func (n *Node) peerStatus(snap store.State, p store.Peer, stats map[[32]byte]tun
 		ps.RemoteVersion = r.remoteVersion
 		ps.RemoteApps = r.remoteApps
 		ps.RemoteTeams = r.remoteTeams
+		ps.RemoteMusic = r.remoteMusic
 		ps.RemotePublic = r.remotePublic
 	}
 	n.mu.Unlock()

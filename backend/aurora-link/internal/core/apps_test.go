@@ -725,7 +725,7 @@ func TestMediaAuthAppThumbnails(t *testing.T) {
 func siteGameJSON(id, status, team string) string {
 	return fmt.Sprintf(`{"id":%q,"title":"g-%s","description":"d","status":%q,"game_url":"http://x/","thumbnail_url":"/games/thumbnails/%s.png",`+
 		`"uploader_id":"u1","team_id":%q,"scale":1.25,"offset_x":2,"offset_y":3,"native_width":960,"native_height":600,`+
-		`"processing_details":"secret","created_at":"2026-01-02T03:04:05Z"}`, id, id, status, id, team)
+		`"processing_details":"secret","aurora_share":true,"created_at":"2026-01-02T03:04:05Z"}`, id, id, status, id, team)
 }
 
 // fakeAppSite は偽の Atomosidea（ゲーム・静的サイトの API と nginx の server 1）。

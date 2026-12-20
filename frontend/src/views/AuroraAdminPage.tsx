@@ -70,6 +70,7 @@ import {
   shortNodeId,
 } from '../api/aurora';
 import { copyText } from '../utils/clipboard';
+import AuroraShareList, { AuroraShareTeamList } from '../components/AuroraShareList';
 
 // 自動で読み直す間隔
 const REFRESH_MS = 15000;
@@ -480,7 +481,7 @@ const SettingsSection = ({
   const changes: { label: string; from: string; to: string; risky: boolean }[] = [];
   if (form.enabled !== settings.enabled) changes.push({ label: 'Aurora-Link を使う', from: onOff(settings.enabled), to: onOff(form.enabled), risky: true });
   if (form.share_enabled !== settings.share_enabled)
-    changes.push({ label: 'この鯖の動画を見せる', from: onOff(settings.share_enabled), to: onOff(form.share_enabled), risky: true });
+    changes.push({ label: 'この鯖の動画・音楽を見せる', from: onOff(settings.share_enabled), to: onOff(form.share_enabled), risky: true });
   if (form.apps_view_enabled !== settings.apps_view_enabled)
     changes.push({
       label: 'ほかの鯖のゲーム・静的サイトを見られるようにする',
@@ -596,7 +597,7 @@ const SettingsSection = ({
         <Box>
           <FormControlLabel
             control={<Switch checked={form.share_enabled} onChange={(e) => change('share_enabled', e.target.checked)} />}
-            label="この鯖の動画を見せる"
+            label="この鯖の動画・音楽を見せる"
           />
           <FormHelperText sx={{ mt: 0 }}>
             見せるのは、ログインしていない人にも見える動画（公開・チームなし）だけです。相手ごとの「見せる」も ON のときだけ見せます。
@@ -796,7 +797,7 @@ const SettingsSection = ({
                 <li>招待コードなしで、知らない鯖（自動公開モードの鯖）とつながります。</li>
                 <li>この鯖の名前・ノード ID・接続先が、だれにでも見えるようになります（紹介で知らない鯖にも伝わります）。</li>
                 <li>
-                  この鯖の公開動画を、自動の相手にも見せます（全体の「この鯖の動画を見せる」が ON のとき）。ゲーム・静的サイトは、相手ごとに ON
+                  この鯖の公開動画・音楽を、自動の相手にも見せます（全体の「この鯖の動画・音楽を見せる」が ON のとき）。ゲーム・静的サイトは、相手ごとに ON
                   にしない限り見せません。
                 </li>
                 <li>自動の相手は {maxPublicPeers} までです。つながらない・隔離した自動の相手は自動で消します。</li>
@@ -841,14 +842,14 @@ const TOGGLES: { key: ToggleKey; label: string; help: string; on: string; off: s
   {
     key: 'allow_view',
     label: '見る',
-    help: 'この鯖の利用者が相手の動画を見る',
+    help: 'この鯖の利用者が相手の動画・音楽を見る',
     on: 'この鯖の利用者が、相手の鯖の動画（題・説明・サムネイル・動画）を見られるようにします。相手が送るデータをこの鯖で表示します。',
     off: 'この鯖の利用者は、相手の鯖の動画を見られなくなります。',
   },
   {
     key: 'allow_share',
     label: '見せる',
-    help: '相手にこの鯖の動画を見せる',
+    help: '相手にこの鯖の動画・音楽を見せる',
     on: '相手の鯖に、この鯖の公開動画（ログインしていない人にも見える動画）を見せます。',
     off: '相手の鯖に、この鯖の動画を見せなくなります。',
   },
@@ -1348,11 +1349,11 @@ const AddPeerSection = ({ status, reload, notify }: { status: AuroraStatus; relo
       <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} sx={{ mt: 1 }}>
         <FormControlLabel
           control={<Checkbox checked={allowView} onChange={(e) => setAllowView(e.target.checked)} />}
-          label="相手の動画を見る"
+          label="相手の動画・音楽を見る"
         />
         <FormControlLabel
           control={<Checkbox checked={allowShare} onChange={(e) => setAllowShare(e.target.checked)} />}
-          label="相手にこの鯖の動画を見せる"
+          label="相手にこの鯖の動画・音楽を見せる"
         />
       </Stack>
       {inspectError && (
@@ -1883,6 +1884,27 @@ const EventsSection = ({ events, error, nameOf }: { events: AuroraEvent[]; error
 );
 
 /**
+ * ほかの鯖に見せる作品・チーム（aurora_share の印）。この鯖の全体公開の作品と公開チームを ✓ で選ぶ（管理者はどれでも外せる）。
+ */
+const ShareSection = () => (
+  <Section title="ほかの鯖に見せる作品">
+    <AuroraShareList
+      all
+      filters
+      emptyText="この鯖に全体公開の作品はまだありません。"
+    />
+    <Divider sx={{ my: 3 }} />
+    <Typography variant="subtitle1" fontWeight="bold" gutterBottom>
+      公開チーム
+    </Typography>
+    <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+      ✓ を付けた公開チームは、Aurora-Link でつながっている鯖の人も見られるようになります。
+    </Typography>
+    <AuroraShareTeamList />
+  </Section>
+);
+
+/**
  * Aurora-Link の管理画面（/admin/aurora、管理者だけ）。
  * この鯖の情報と招待コード、設定、相手の表（切り替え・隔離の解除・削除）、相手の追加、緊急の孤立化と解除、出来事の記録。
  * 15 秒ごとに状態と出来事を読み直す。権限の判定はサーバー（aurora-core が /api/auth/me で確かめる）が行う。
@@ -2104,6 +2126,7 @@ const AuroraAdminPage = () => {
         />
         <PeersSection status={status} onPeer={applyPeer} reload={load} notify={notify} nameOf={nameOf} />
         <AddPeerSection status={status} reload={load} notify={notify} />
+        <ShareSection />
         {status.public && (status.settings.public_mode || status.public.blocked.length > 0) && (
           <PublicSection status={status} reload={load} notify={notify} nameOf={nameOf} />
         )}

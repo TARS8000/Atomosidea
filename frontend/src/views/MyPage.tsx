@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { Container, Typography, Box, Tab, Tabs, Card, CardActionArea, CardContent, CardMedia, Grid, CircularProgress, Alert, CardActions, IconButton, Avatar, Paper, Button as MuiButton, Dialog, DialogContent, DialogTitle, DialogActions, useTheme } from '@mui/material';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { CARD_GRID_SX } from '../components/cardGrid';
 import EditIcon from '@mui/icons-material/Edit';
 import DeleteIcon from '@mui/icons-material/Delete';
@@ -16,6 +16,11 @@ import CopyIcon from '@mui/icons-material/ContentCopy';
 import LinkIcon from '@mui/icons-material/Link';
 import GroupIcon from '@mui/icons-material/Group';
 import { teamApi, Team } from '../api/team';
+import { useAuroraInstalled } from '../api/auroraShare';
+import AuroraShareList from '../components/AuroraShareList';
+
+// 「ほかの鯖に見せる」タブの番号（Aurora-Link が動いている鯖でだけ出す）
+const AURORA_SHARE_TAB = 5;
 
 // マイページに表示するコンテンツ 1 件（/api/my/* の結果に種別を付けたもの）。
 interface Content {
@@ -62,7 +67,36 @@ const MyPage = () => {
   const [error, setError] = useState('');
   // 所属チームのうち公開チームだけ（非公開チームはプロフィールに出さない）
   const [publicTeams, setPublicTeams] = useState<Team[]>([]);
-  const [tabIndex, setTabIndex] = useState(0);
+  const [searchParams] = useSearchParams();
+  // ?tab=aurora-share で「ほかの鯖に見せる」のタブを開く
+  const [tabIndex, setTabIndex] = useState(() => (searchParams.get('tab') === 'aurora-share' ? AURORA_SHARE_TAB : 0));
+  // この鯖で Aurora-Link が動いているか（動いていなければ「ほかの鯖に見せる」のタブを出さない）
+  const auroraInstalled = useAuroraInstalled();
+  // 「ほかの鯖」タブは Aurora-Link の確かめのあとに出る。スマホではタブの列が横に送られるので、
+  // 出たあと（と選び直したとき）に、選んだタブが列の中で見える位置まで送る
+  const tabsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!auroraInstalled) return;
+    const reveal = () => {
+      const root = tabsRef.current;
+      const scroller = root?.querySelector<HTMLElement>('.MuiTabs-scroller');
+      const selected = root?.querySelector<HTMLElement>('.Mui-selected');
+      if (!scroller || !selected) return;
+      const left = selected.offsetLeft;
+      const right = left + selected.offsetWidth;
+      if (left < scroller.scrollLeft) {
+        scroller.scrollLeft = left;
+      } else if (right > scroller.scrollLeft + scroller.clientWidth) {
+        scroller.scrollLeft = right - scroller.clientWidth;
+      }
+    };
+    // MUI の Tabs 自身の送りと重ならないよう、少し待ってから（念のため 2 回）
+    const timers = [300, 900].map((ms) => window.setTimeout(reveal, ms));
+    return () => timers.forEach((t) => window.clearTimeout(t));
+  }, [auroraInstalled, tabIndex]);
+  useEffect(() => {
+    if (auroraInstalled === false) setTabIndex((t) => (t === AURORA_SHARE_TAB ? 0 : t));
+  }, [auroraInstalled]);
   const [isBioDialogOpen, setIsBioDialogOpen] = useState(false);
   // 自己紹介が 3 行分の表示枠からはみ出しているか（「さらに表示」ボタンの表示判定）
   const [isBioOverflowing, setIsBioOverflowing] = useState(false);
@@ -344,12 +378,13 @@ const MyPage = () => {
       )}
       <Typography variant="h5" component="h2" gutterBottom>投稿したコンテンツ</Typography>
       <Box sx={{ borderBottom: 1, borderColor: 'divider' }}>
-        <Tabs value={tabIndex} onChange={handleTabChange} aria-label="content tabs" variant="scrollable" scrollButtons={false} sx={{ '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}>
+        <Tabs ref={tabsRef} value={tabIndex === AURORA_SHARE_TAB && !auroraInstalled ? false : tabIndex} onChange={handleTabChange} aria-label="content tabs" variant="scrollable" scrollButtons="auto" allowScrollButtonsMobile sx={{ '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}>
           <Tab label="すべて" />
           <Tab label="動画" />
           <Tab label="ゲーム" />
           <Tab label="静的サイト" />
           <Tab label="音楽" />
+          {auroraInstalled && <Tab label="ほかの鯖" title="ほかの鯖（Aurora-Link）に見せる作品" value={AURORA_SHARE_TAB} />}
         </Tabs>
       </Box>
       <Box sx={{ pt: 3 }}>
@@ -358,6 +393,9 @@ const MyPage = () => {
         {tabIndex === 2 && renderContentCards(games)}
         {tabIndex === 3 && renderContentCards(staticSites)}
         {tabIndex === 4 && renderContentCards(music)}
+        {tabIndex === AURORA_SHARE_TAB && auroraInstalled && (
+          <AuroraShareList emptyText="全体公開の作品はまだありません。公開した作品がここに並び、✓ でほかの鯖に見せるかを選べます。" />
+        )}
       </Box>
     </Container>
   );

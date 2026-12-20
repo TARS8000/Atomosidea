@@ -15,7 +15,7 @@ import (
 
 func siteJSON(i int, status string) string {
 	return fmt.Sprintf(`{"id":"s%09d","user_id":"u","title":"t%d","description":"","minio_path":"m","entry_point_path":"index.html",`+
-		`"thumbnail_url":null,"status":%q,"created_at":"2026-01-01T00:00:00Z"}`, i, i, status)
+		`"thumbnail_url":null,"status":%q,"aurora_share":true,"created_at":"2026-01-01T00:00:00Z"}`, i, i, status)
 }
 
 // 静的サイトの一覧は件数の上限が無いので、通った項目が 100 件そろったら読むのをやめる。

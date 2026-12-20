@@ -4,6 +4,8 @@ import axios from 'axios';
 import { Container, TextField, Button, Typography, Box, CircularProgress, Alert } from '@mui/material';
 import MusicNoteIcon from '@mui/icons-material/MusicNote';
 import { useAuth } from '../context/AuthContext';
+import { AuroraSharePanel } from '../components/AuroraShareCheckbox';
+import { AuroraShareDetail, auroraShareFromDetail } from '../api/auroraShare';
 
 /** GET /api/music/:id のうち、この画面で使う項目（Docs/Music.md 8 章）。 */
 interface MusicForEdit {
@@ -63,6 +65,8 @@ const EditMusicPage = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [loading, setLoading] = useState(true);
+  // 「ほかの鯖に見せる」の今の値と、選べるか（全体公開か）。読み込めるまで null
+  const [auroraShare, setAuroraShare] = useState<AuroraShareDetail | null>(null);
   const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -87,6 +91,7 @@ const EditMusicPage = () => {
         const data = res.data;
         setMusic(data);
         setTitle(data.title || '');
+        setAuroraShare(auroraShareFromDetail(data));
         setArtist(data.artist || '');
         setDescription(data.description || '');
       })
@@ -323,6 +328,15 @@ const EditMusicPage = () => {
         {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
         {success && <Alert severity="success" sx={{ mt: 2 }}>{success}</Alert>}
       </form>
+      {/* ほかの鯖（Aurora-Link）にも見せる。その場で保存する（Aurora-Link が動いていない鯖では出ない） */}
+      {auroraShare && id && (
+        <AuroraSharePanel
+          target={{ kind: 'music', id }}
+          initial={auroraShare.initial}
+          selectable={auroraShare.selectable}
+          disabledReason={auroraShare.disabledReason}
+        />
+      )}
     </Container>
   );
 };

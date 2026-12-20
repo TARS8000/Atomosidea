@@ -890,6 +890,17 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 			writeError(w, http.StatusForbidden, "teams not shared")
 			return
 		}
+	} else if route.Kind.IsMusic() {
+		// 音楽は動画の「見る」に従うが、相手が「見せている」（音楽の口がある）と知らせてきていなければ送らない
+		// （音楽を知らない古い版の相手に送ると unknown_path の点数にされる。4.16.1）
+		if !n.peerActive(snap, peer) || !peer.AllowView {
+			writeError(w, http.StatusForbidden, "peer not available")
+			return
+		}
+		if !n.musicViewable(snap, peer) {
+			writeError(w, http.StatusForbidden, "music not shared")
+			return
+		}
 	} else if !n.peerActive(snap, peer) || !peer.AllowView {
 		writeError(w, http.StatusForbidden, "peer not available")
 		return
@@ -940,7 +951,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		return
 	}
 	defer relOut()
-	if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail || route.Kind == protocol.KindAppThumbnail {
+	if isMediaKind(route.Kind) {
 		// 動画は相手の受ける上限（peerMediaConcurrency）より少なく
 		relMedia, ok := n.outMedia.acquire(r.Context(), node, outInflightWait)
 		if !ok {
@@ -1029,6 +1040,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		rt.remoteVersion = hello.Version
 		rt.remoteApps = hello.Apps
 		rt.remoteTeams = hello.Teams
+		rt.remoteMusic = hello.Music
 		rt.remotePublic = hello.Public
 		n.mu.Unlock()
 		if hello.Status == protocol.StatusIsolating {
@@ -1047,7 +1059,7 @@ func busy(w http.ResponseWriter) {
 // fetchTimeout は相手への取り次ぎの時間の上限（JSON は core の一覧の待ち時間（8 秒）に合わせる）。
 func fetchTimeout(k protocol.Kind) time.Duration {
 	switch k {
-	case protocol.KindSegment, protocol.KindThumbnail, protocol.KindAppThumbnail:
+	case protocol.KindSegment, protocol.KindThumbnail, protocol.KindAppThumbnail, protocol.KindMusicSegment, protocol.KindMusicCover:
 		return upstreamTimeout(k)
 	case protocol.KindAppFile:
 		return 300 * time.Second

@@ -27,7 +27,7 @@ func TestTeamsDeterministic(t *testing.T) {
 	a, _ := newSite("site-b", modeNormal)
 	b, _ := newSite("site-b", modeNormal)
 	c, _ := newSite("site-a", modeNormal)
-	if len(a.teams) != 3 {
+	if len(a.teams) != 4 {
 		t.Fatalf("teams: %d", len(a.teams))
 	}
 	for i := range a.teams {
@@ -51,7 +51,7 @@ func TestTeamsAnonymous(t *testing.T) {
 	pub, pub2, priv := teamBySlot(t, s, "tpub"), teamBySlot(t, s, "tpub2"), teamBySlot(t, s, "tpriv")
 
 	// 一覧：公開チームだけ、新しい順、member_count と外に出してはいけない項目つき（本物と同じ）
-	code, hdr, body := get(t, srv.URL+"/api/teams?q=nothing-matches", "")
+	code, hdr, body := get(t, srv.URL+"/api/teams?aurora=1&q=nothing-matches", "")
 	if code != 200 || hdr.Get("Content-Type") != "application/json; charset=utf-8" {
 		t.Fatalf("list: %d %s", code, hdr.Get("Content-Type"))
 	}
@@ -120,7 +120,7 @@ func TestTeamsAnonymous(t *testing.T) {
 // 悪い鯖（site-c）も同じチームを返す（チームの細工は試験の範囲の外。A が C を見るときに壊れないこと）。
 func TestTeamsEvilSiteSame(t *testing.T) {
 	s, srv := newTestServer(t, "site-c", modeEvil)
-	if len(s.teams) != 3 {
+	if len(s.teams) != 4 {
 		t.Fatalf("teams: %d", len(s.teams))
 	}
 	if code, _, _ := get(t, srv.URL+"/api/teams", ""); code != 200 {

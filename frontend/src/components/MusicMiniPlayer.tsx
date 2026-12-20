@@ -5,7 +5,7 @@ import PlayArrowIcon from '@mui/icons-material/PlayArrow';
 import PauseIcon from '@mui/icons-material/Pause';
 import CloseIcon from '@mui/icons-material/Close';
 import MusicNoteIcon from '@mui/icons-material/MusicNote';
-import { formatTime, useMusicPlayer } from '../context/MusicPlayerContext';
+import { formatTime, trackDetailPath, useMusicPlayer } from '../context/MusicPlayerContext';
 
 // 再生バーの高さ（px。進み具合の線 3px を含む）。本文の下にこの分の余白を取り、バーが本文に重ならないようにする
 const BAR_HEIGHT = 67;
@@ -13,7 +13,7 @@ const BAR_HEIGHT = 67;
 /**
  * 画面の下に出す再生バー（Docs/Music.md 10 章）。
  * 曲がプレイヤーに入っているあいだ、サイトのどのページにも出す。ただし、その曲の詳細ページでは
- * 同じ操作が上に大きく出ているので出さない。曲名を押すと詳細ページへ移り、× で止めてバーを消す。
+ * 同じ操作が上に大きく出ているので出さない。曲名を押すと詳細ページ（ほかの鯖の曲は Aurora の詳細ページ）へ移り、× で止めてバーを消す。
  */
 const MusicMiniPlayer = () => {
   const { pathname } = useLocation();
@@ -27,8 +27,9 @@ const MusicMiniPlayer = () => {
   }, [coverUrl]);
 
   if (!track) return null;
-  const detailPath = `/music/${encodeURIComponent(track.id)}`;
-  if (pathname === detailPath || pathname === `/music/${track.id}`) return null;
+  // 曲名から開く詳細ページ（ほかの鯖の曲は /aurora/<ノード ID>/music/<曲の ID>）
+  const detailPath = trackDetailPath(track);
+  if (pathname === detailPath || (!track.detailPath && pathname === `/music/${track.id}`)) return null;
 
   const progress = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
   const subtitle = playError || track.artist;

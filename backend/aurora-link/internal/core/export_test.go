@@ -20,7 +20,7 @@ func siteVideo(id, status, team, thumb string) string {
 	b, _ := json.Marshal(map[string]any{
 		"id": id, "title": "題 " + id, "description": "説明", "filename": "secret.mp4", "uploader_id": "11111111-2222",
 		"thumbnail_path": thumb, "team_id": team, "status": status, "processing_details": "internal",
-		"created_at": "2026-12-01T10:00:00+09:00",
+		"created_at": "2026-12-01T10:00:00+09:00", "aurora_share": true,
 	})
 	return string(b)
 }
@@ -145,8 +145,8 @@ func TestExportVisibility(t *testing.T) {
 		t.Fatalf("list: %+v", list)
 	}
 	for _, c := range h.site.list() {
-		if c.Path == "/api/videos" && c.Query != "q=%E9%A1%8C" {
-			t.Fatalf("only q may be forwarded: %q", c.Query)
+		if c.Path == "/api/videos" && c.Query != "aurora=1&q=%E9%A1%8C" {
+			t.Fatalf("only aurora=1 and q may be forwarded: %q", c.Query)
 		}
 	}
 	for _, leak := range []string{"secret.mp4", "11111111", "team-1", "internal", "uploader", "filename", "status"} {
@@ -234,15 +234,16 @@ func TestExportPublicCache(t *testing.T) {
 	if n := detail(); n != 1 {
 		t.Fatalf("public check should be cached: %d detail calls", n)
 	}
-	h.clock.Advance(59 * time.Second)
+	// 覚えるのは publicOKTTL（5 秒）まで（印を外したらすぐ見えなくなるように。4.17.2）
+	h.clock.Advance(publicOKTTL - time.Second)
 	serve(h.exp, "GET", "/export/v1/videos/pub0000001/hls/360p/segment002.ts", "", hd)
 	if n := detail(); n != 1 {
-		t.Fatalf("still cached at 59s: %d", n)
+		t.Fatalf("still cached at 4s: %d", n)
 	}
 	h.clock.Advance(2 * time.Second)
 	serve(h.exp, "GET", "/export/v1/videos/pub0000001/hls/360p/segment003.ts", "", hd)
 	if n := detail(); n != 2 {
-		t.Fatalf("cache should expire after 60s: %d", n)
+		t.Fatalf("cache should expire after 5s: %d", n)
 	}
 	// 非公開も短く覚える
 	before := h.site.count("/api/videos/priv000001")

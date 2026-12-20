@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/atmosidea/shared/aurorashare"
 	"github.com/atmosidea/shared/config"
 	"github.com/atmosidea/shared/event"
 	"github.com/atmosidea/shared/progress"
@@ -86,6 +87,8 @@ type Video struct {
 	IsPrivate bool `json:"is_private"`
 	// ShareToken は共有リンクのトークン。投稿者本人にだけ返す。
 	ShareToken *string `json:"share_token,omitempty"`
+	// AuroraShare は「ほかの鯖（Aurora-Link）に見せる」印（backend/shared/aurorashare）。
+	AuroraShare bool `json:"aurora_share"`
 }
 
 // SfspUploadResponse は SFSP の POST /api/v1/files が返す応答のうち、ジョブ ID だけを受け取る構造体。
@@ -191,6 +194,12 @@ func main() {
 	for _, stmt := range sharelink.SchemaSQL {
 		if _, err := db.Exec(ctx, stmt); err != nil {
 			logger.Warnf("Share link schema (%s): %v", stmt, err)
+		}
+	}
+	// 「ほかの鯖に見せる」印（aurora_share）の列。share_token を使うので sharelink のあとに流す。
+	for _, stmt := range aurorashare.SchemaSQL {
+		if _, err := db.Exec(ctx, stmt); err != nil {
+			logger.Warnf("Aurora share schema: %v", err)
 		}
 	}
 
@@ -396,6 +405,7 @@ func teamCanView(c *gin.Context, teamToken string) bool {
 // 公開済み（status = 'public'）だけを返す。?team= が無ければ全体公開（team_id IS NULL）のみ、
 // ?team= があれば team-service で can_view を確認したうえでそのチーム限定の動画を返す。
 // リンク限定（share_token がある）の動画はどちらにも出さない。
+// ?aurora=1 なら「ほかの鯖に見せる」印（aurora_share）のあるものだけ（Aurora-Link が使う）。
 func listVideosHandler(c *gin.Context) {
 	searchTerm := c.Query("q")
 	teamToken := c.Query("team")
@@ -415,6 +425,9 @@ func listVideosHandler(c *gin.Context) {
 	} else {
 		whereConds = append(whereConds, "team_id IS NULL")
 	}
+	if aurorashare.WantsOnlyShared(c.Query("aurora")) {
+		whereConds = append(whereConds, "aurora_share")
+	}
 	if searchTerm != "" {
 		whereConds = append(whereConds, "title ILIKE $"+strconv.Itoa(argIdx))
 		args = append(args, "%"+searchTerm+"%")
@@ -425,7 +438,7 @@ func listVideosHandler(c *gin.Context) {
 	// 2. 検索を実行して結果を Video に詰める
 	// 💡 COALESCE(description, '') で NULL 対策を追加
 	rows, err := db.Query(c.Request.Context(),
-		`SELECT id, title, COALESCE(description, '') as description, filename, COALESCE(thumbnail_path, ''), uploader_id, 'Unknown User' as username, COALESCE(team_id, ''), status, COALESCE(processing_details, '') as processing_details, created_at
+		`SELECT id, title, COALESCE(description, '') as description, filename, COALESCE(thumbnail_path, ''), uploader_id, 'Unknown User' as username, COALESCE(team_id, ''), status, COALESCE(processing_details, '') as processing_details, created_at, aurora_share
          FROM videos
          `+whereClause+`
          ORDER BY created_at DESC LIMIT 50`, args...)
@@ -438,7 +451,7 @@ func listVideosHandler(c *gin.Context) {
 	videos := []Video{}
 	for rows.Next() {
 		var v Video
-		if err := rows.Scan(&v.ID, &v.Title, &v.Description, &v.Filename, &v.ThumbnailPath, &v.UploaderID, &v.UploaderName, &v.TeamID, &v.Status, &v.ProcessingDetails, &v.CreatedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.Title, &v.Description, &v.Filename, &v.ThumbnailPath, &v.UploaderID, &v.UploaderName, &v.TeamID, &v.Status, &v.ProcessingDetails, &v.CreatedAt, &v.AuroraShare); err != nil {
 			log.Printf("Error scanning video row: %v", err)
 			continue
 		}
@@ -461,9 +474,9 @@ func videoDetailsHandler(c *gin.Context) {
 	var v Video
 	// 💡 COALESCE(description, '') で NULL 対策を追加
 	err := db.QueryRow(c.Request.Context(),
-		`SELECT id, title, COALESCE(description, '') as description, filename, COALESCE(thumbnail_path, ''), uploader_id, 'Unknown User' as username, COALESCE(team_id, ''), status, COALESCE(processing_details, '') as processing_details, thumbnail_sfsp_job_id, created_at, share_token
+		`SELECT id, title, COALESCE(description, '') as description, filename, COALESCE(thumbnail_path, ''), uploader_id, 'Unknown User' as username, COALESCE(team_id, ''), status, COALESCE(processing_details, '') as processing_details, thumbnail_sfsp_job_id, created_at, share_token, aurora_share
         FROM videos
-        WHERE id = $1`, videoID).Scan(&v.ID, &v.Title, &v.Description, &v.Filename, &v.ThumbnailPath, &v.UploaderID, &v.UploaderName, &v.TeamID, &v.Status, &v.ProcessingDetails, &v.ThumbnailSfspJobID, &v.CreatedAt, &v.ShareToken)
+        WHERE id = $1`, videoID).Scan(&v.ID, &v.Title, &v.Description, &v.Filename, &v.ThumbnailPath, &v.UploaderID, &v.UploaderName, &v.TeamID, &v.Status, &v.ProcessingDetails, &v.ThumbnailSfspJobID, &v.CreatedAt, &v.ShareToken, &v.AuroraShare)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			logger.Errorf("videoDetailsHandler: query failed for ID %s: %v", videoID, err)

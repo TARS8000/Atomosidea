@@ -222,7 +222,7 @@ const LandingPage = () => {
             <Phrases parts={['鯖どうしが、', 'つながる']} />
           </Typography>
           <Typography sx={{ ...bodySx, maxWidth: 640 }}>
-            Atmosidea を立てたサーバー（鯖）どうしは、Aurora-Link でつながれます。つながった鯖で公開されている動画やゲーム、Web サイトも、ここから見られます。
+            Atmosidea を立てたサーバー（鯖）どうしは、Aurora-Link でつながれます。つながった鯖で公開されている動画や音楽、ゲーム、Web サイトも、ここから見たり聴いたりできます。
           </Typography>
           <Link component={RouterLink} to="/aurora" sx={{ display: 'inline-block', mt: 2 }}>
             つながっている鯖の作品を見る

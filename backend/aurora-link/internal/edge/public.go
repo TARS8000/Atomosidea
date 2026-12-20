@@ -102,7 +102,7 @@ func (n *Node) forgetAutoRemoteFlags(snap store.State) {
 	for i := range snap.Peers {
 		if p := &snap.Peers[i]; p.IsPublic() {
 			if r := n.rt[p.NodeID]; r != nil {
-				r.remoteApps, r.remoteTeams, r.remotePublic = false, false, false
+				r.remoteApps, r.remoteTeams, r.remotePublic, r.remoteMusic = false, false, false, false
 			}
 		}
 	}

@@ -10,6 +10,8 @@ export interface Team {
   is_public: boolean;
   auto_approve: boolean;
   allow_member_invite?: boolean;
+  /** ほかの鯖（Aurora-Link）にも見せるか（公開チームのときだけ効く） */
+  aurora_share?: boolean;
   created_by: string | null;
   created_at: string;
   // フロントエンド側で付ける「参加済み」フラグ（API の応答には含まれない）
@@ -46,7 +48,7 @@ export const teamApi = {
   create: (data: { name: string; description?: string; is_public?: boolean; auto_approve?: boolean }) =>
     axios.post<Team>('/api/teams', data),
   // チーム設定を部分更新する（PATCH）
-  update: (teamToken: string, data: { name?: string; description?: string; is_public?: boolean; auto_approve?: boolean; allow_member_invite?: boolean }) =>
+  update: (teamToken: string, data: { name?: string; description?: string; is_public?: boolean; auto_approve?: boolean; allow_member_invite?: boolean; aurora_share?: boolean }) =>
     axios.patch(`/api/teams/${teamToken}`, data),
   deleteTeam: (teamToken: string) => axios.delete(`/api/teams/${teamToken}`),
   // メンバー一覧を取得する

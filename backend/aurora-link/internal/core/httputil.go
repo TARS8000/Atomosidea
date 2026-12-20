@@ -78,6 +78,16 @@ func validatePlaylist(data []byte, hlsPath string) (out []byte, err error) {
 	return hls.ValidatePlaylist(data, hls.KindForPath(hlsPath))
 }
 
+// validateMusicPlaylist は曲の再生リストを hls.ValidatePlaylist で確かめる（落ちたら誤りにする）。
+func validateMusicPlaylist(data []byte, hlsPath string) (out []byte, err error) {
+	defer func() {
+		if recover() != nil {
+			out, err = nil, errHLSUnavailable
+		}
+	}()
+	return hls.ValidatePlaylist(data, hls.MusicKindForPath(hlsPath))
+}
+
 // checkTSPrefix は hls.CheckTSPrefix を呼ぶ（落ちたら誤りにする）。
 func checkTSPrefix(b []byte) (err error) {
 	defer func() {

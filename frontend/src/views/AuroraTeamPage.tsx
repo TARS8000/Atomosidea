@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link as RouterLink, useParams } from 'react-router-dom';
+import { Link as RouterLink, useLocation, useParams } from 'react-router-dom';
 import axios from 'axios';
 import { Alert, Box, Button, Chip, CircularProgress, Container, Paper, Stack, Typography } from '@mui/material';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
@@ -32,6 +32,9 @@ const formatDateTime = (s: string): string => {
  */
 const AuroraTeamPage = () => {
   const { node = '', token = '' } = useParams<{ node: string; token: string }>();
+  // チームの一覧（/teams）から開いたときは、そこへ戻る
+  const location = useLocation();
+  const fromTeams = (location.state as { from?: unknown } | null)?.from === 'teams';
   // URL の形が違えば API を呼ばずに「見つかりません」
   const valid = isNodeId(node) && isTeamToken(token);
 
@@ -79,10 +82,10 @@ const AuroraTeamPage = () => {
     return () => ctrl.abort();
   }, [node, token, valid]);
 
-  const backTo = isNodeId(node) ? `/aurora?kind=teams&node=${node}` : '/aurora?kind=teams';
+  const backTo = fromTeams ? '/teams' : isNodeId(node) ? `/aurora?kind=teams&node=${node}` : '/aurora?kind=teams';
   const backButton = (
     <Button component={RouterLink} to={backTo} startIcon={<ArrowBackIcon />} sx={{ mb: 2 }}>
-      Aurora の一覧へ
+      {fromTeams ? 'チームの一覧へ' : 'Aurora の一覧へ'}
     </Button>
   );
 
@@ -138,6 +141,11 @@ const AuroraTeamPage = () => {
         )}
       </Stack>
 
+      {/* 参加・申請のボタンは出さない（ほかの鯖のチームには、この鯖から参加できない） */}
+      <Typography variant="caption" color="text.secondary" component="p" sx={{ mb: 2 }}>
+        ほかの鯖のチームには参加できません（この鯖からは読むだけで、加入・投稿はできません）。
+      </Typography>
+
       {team.description && (
         <Typography variant="body1" sx={{ mb: 3, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
           {team.description}
@@ -176,7 +184,6 @@ const AuroraTeamPage = () => {
 
       <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 3 }}>
         このチームは Aurora-Link でつながっている別の鯖（{serverName}）のものです。内容はその鯖が管理しています。
-        この鯖からは読むだけで、加入・投稿はできません。
       </Typography>
     </Container>
   );

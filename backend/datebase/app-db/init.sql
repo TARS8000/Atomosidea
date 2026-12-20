@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS public.videos (
      -- リンク限定（プライベートリンク）のトークン。NULL なら通常（全体公開かチーム限定）。値があれば一覧に出さず、
      -- 詳細 API は ?share=<このトークン> のときだけ投稿者以外に見せる（backend/shared/sharelink）
      share_token VARCHAR(64),
+     -- ほかの鯖（Aurora-Link）に見せる印。公開かつ TRUE のものだけを出す（backend/shared/aurorashare）
+     aurora_share BOOLEAN NOT NULL DEFAULT FALSE,
      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
                               );
@@ -49,6 +51,8 @@ CREATE TABLE IF NOT EXISTS public.games (
      -- リンク限定（プライベートリンク）のトークン。NULL なら通常（全体公開かチーム限定）。値があれば一覧に出さず、
      -- 詳細 API は ?share=<このトークン> のときだけ投稿者以外に見せる（backend/shared/sharelink）
      share_token VARCHAR(64),
+     -- ほかの鯖（Aurora-Link）に見せる印。公開かつ TRUE のものだけを出す（backend/shared/aurorashare）
+     aurora_share BOOLEAN NOT NULL DEFAULT FALSE,
      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
                               );
@@ -73,6 +77,8 @@ CREATE TABLE IF NOT EXISTS public.static_sites (
      -- リンク限定（プライベートリンク）のトークン。NULL なら通常（全体公開かチーム限定）。値があれば一覧に出さず、
      -- 詳細 API は ?share=<このトークン> のときだけ投稿者以外に見せる（backend/shared/sharelink）
      share_token VARCHAR(64),
+     -- ほかの鯖（Aurora-Link）に見せる印。公開かつ TRUE のものだけを出す（backend/shared/aurorashare）
+     aurora_share BOOLEAN NOT NULL DEFAULT FALSE,
      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
                               );
@@ -103,6 +109,8 @@ CREATE TABLE IF NOT EXISTS public.music (
     team_id VARCHAR(24),
     -- アップロードした本体の大きさ（ユーザーごとの保存量の上限に使う。backend/shared/uploadguard）
     upload_bytes BIGINT NOT NULL DEFAULT 0,
+    -- ほかの鯖（Aurora-Link）に見せる印。公開かつ TRUE のものだけを出す（backend/shared/aurorashare）
+    aurora_share BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
 );

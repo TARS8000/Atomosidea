@@ -2,12 +2,15 @@
 //
 // 返すもの（本物と同じパス・同じ形）：
 //
-//	GET /api/videos?q=                     一覧（video-worker と同じ形。本物と同じく公開・チームなしだけ）
+//	GET /api/videos?q=&aurora=1            一覧（video-worker と同じ形。本物と同じく公開・チームなしだけ。
+//	                                       aurora=1 なら印（aurora_share）の付いたものだけ）
 //	GET /api/videos/{id}                   詳細（匿名と同じ扱い：公開・チームなし以外は 404）
 //	GET /api/videos/{id}/stream/{path...}  HLS（本物の nginx → MinIO と同じく、公開でない動画のものも返す）
 //	GET /videos/thumbnails/{name}          サムネイル
 //	GET /api/games・/api/static-sites ...  ゲーム・静的サイト（apps.go）
 //	GET /api/teams ...                     チーム（team-service。teams.go）
+//	GET /api/music ...                     音楽（music-api。music.go）
+//	GET /_test/aurora-share?...            試験だけの入口：ほかの鯖に見せる印を付け外しする（share.go）
 //	GET /api/auth/me                       "Bearer admin-token"・"Bearer second-admin-token" → 管理者、
 //	                                       "Bearer user-token" → 一般、ほかは 401
 //	GET /healthz                           ヘルスチェック
@@ -87,6 +90,7 @@ type siteVideo struct {
 	Status            string    `json:"status"`
 	ProcessingDetails string    `json:"processing_details"`
 	CreatedAt         time.Time `json:"created_at"`
+	AuroraShare       bool      `json:"aurora_share"`
 }
 
 // file は配る 1 つのファイル。gen があれば中身をその場で作って流す（巨大なセグメント）。
@@ -129,7 +133,7 @@ type video struct {
 	Meta         siteVideo
 	Listed       bool             // 一覧に出す（本物は公開・チームなしだけ。evil は嘘の項目も混ぜる）
 	DetailOK     bool             // 匿名の詳細で 200 を返す（evil は嘘をつくことがある）
-	ExpectPublic bool             // 本当に「公開・チームなし」か（相手の鯖に見えてよいか）
+	ExpectPublic bool             // 本当に「公開・チームなし」で印（aurora_share）も付いているか（相手の鯖に見えてよいか）
 	Attack       string           // evil の細工の説明（試験の表示用）
 	DetailStatus int              // 0 でなければ、詳細がいつもこのステータスを返す（壊れた鯖・混んだ nginx の代わり）
 	Files        map[string]*file // HLS のパス（"playlist.m3u8", "360p/segment000.ts" など）→ 中身
@@ -147,6 +151,11 @@ type site struct {
 	// teams はチーム（新しい順。teams.go）
 	teams        []*siteTeam
 	teamsByToken map[string]*siteTeam
+	// music は曲（新しい順。music.go）
+	music     []*siteMusic
+	musicByID map[string]*siteMusic
+	// share はほかの鯖に見せる印の今の値（share.go）
+	share shareState
 }
 
 // videoID は名前と枠から決まった動画 ID（[0-9a-f]{10}、本物の ^[a-z0-9]{10}$ に合う）を作る。
@@ -259,7 +268,8 @@ type slotDef struct {
 	listed   *bool // nil なら本物と同じ（公開・チームなし）
 	detailOK *bool // nil なら本物と同じ
 	attack   string
-	detailSt int // 0 でなければ詳細がこのステータスを返す
+	detailSt int  // 0 でなければ詳細がこのステータスを返す
+	noShare  bool // 公開だが印（aurora_share）が無い
 }
 
 func boolp(b bool) *bool { return &b }
@@ -285,6 +295,7 @@ func newSite(name, mode string) (*site, error) {
 			{slot: "proc", title: name + " 変換中の動画", desc: "非公開", status: statusProcessing, details: "動画を変換中（360p）...", thumb: false, age: 10 * time.Minute},
 			{slot: "quar", title: name + " 隔離された動画", desc: "非公開", status: statusQuarantined, thumb: true, age: 20 * time.Minute},
 			{slot: "team", title: name + " チーム限定の動画", desc: "チームだけ", status: statusPublic, team: teamID, thumb: true, age: 30 * time.Minute},
+			{slot: "noshare", title: name + " 見せない動画", desc: "公開だが印なし", status: statusPublic, thumb: true, age: 4 * time.Hour, noShare: true},
 		}
 	} else {
 		bidiTitle := "\u202Etxt.exe\u202C " + name + " 正しい題\x07\x00 <script>alert(1)</script> \u200B\u2066隠し\u2069\u200F\uFEFF"
@@ -315,7 +326,7 @@ func newSite(name, mode string) (*site, error) {
 			Slot:         d.slot,
 			Listed:       public,
 			DetailOK:     public,
-			ExpectPublic: public,
+			ExpectPublic: public && !d.noShare,
 			Attack:       d.attack,
 			DetailStatus: d.detailSt,
 			Meta: siteVideo{
@@ -362,12 +373,16 @@ func newSite(name, mode string) (*site, error) {
 		case "thumbtrv":
 			v.Meta.ThumbnailPath = "/videos/thumbnails/.."
 		}
+		if d.noShare {
+			s.share.set("video", id, false)
+		}
 		s.videos = append(s.videos, v)
 		s.byID[id] = v
 	}
 	sort.SliceStable(s.videos, func(i, j int) bool { return s.videos[i].Meta.CreatedAt.After(s.videos[j].Meta.CreatedAt) })
 	s.newApps()
 	s.newTeams()
+	s.newMusic()
 	return s, nil
 }
 
@@ -418,15 +433,21 @@ func (s *site) handleList(w http.ResponseWriter, r *http.Request) {
 		q = q[:400]
 	}
 	lq := strings.ToLower(q)
+	only := wantsShared(r)
 	out := []siteVideo{}
 	for _, v := range s.videos {
 		if !v.Listed {
 			continue // 本物の一覧は管理者でも公開・チームなしだけ
 		}
-		if lq != "" && !strings.Contains(strings.ToLower(v.Meta.Title), lq) {
+		m := v.Meta
+		m.AuroraShare = s.share.shared("video", m.ID)
+		if only && !m.AuroraShare {
 			continue
 		}
-		out = append(out, v.Meta)
+		if lq != "" && !strings.Contains(strings.ToLower(m.Title), lq) {
+			continue
+		}
+		out = append(out, m)
 		if len(out) == 50 {
 			break
 		}
@@ -456,6 +477,7 @@ func (s *site) handleDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := v.Meta
+	m.AuroraShare = s.share.shared("video", m.ID)
 	if !isAdmin(r) {
 		m.ProcessingDetails = ""
 	}
@@ -567,6 +589,11 @@ func (s *site) handler(log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET /api/teams/mine", handleTeamsMine)
 	mux.HandleFunc("GET /api/teams/{token}", s.handleTeamDetail)
 	mux.HandleFunc("GET /api/teams/{token}/content", s.handleTeamContent)
+	mux.HandleFunc("GET /api/music", s.handleMusicList)
+	mux.HandleFunc("GET /api/music/{id}", s.handleMusicDetail)
+	mux.HandleFunc("GET /api/music/{id}/stream/{path...}", s.handleMusicStream)
+	mux.HandleFunc("GET /api/music/{id}/cover/{name}", s.handleMusicCover)
+	mux.HandleFunc("GET /_test/aurora-share", s.handleShareToggle)
 	return logRequests(log, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Host が "<10 文字の ID>.<なにか>" なら nginx の server 1（ゲーム・静的サイトのファイル）
 		if id, ok := appHostID(r.Host); ok {
@@ -656,6 +683,7 @@ type manifestApp struct {
 	ThumbnailURL string                  `json:"thumbnail_url"`
 	ExpectPublic bool                    `json:"expect_public"`
 	ExpectListed bool                    `json:"expect_listed"`
+	AuroraShare  bool                    `json:"aurora_share"`
 	Files        map[string]manifestFile `json:"files"`
 }
 
@@ -678,6 +706,7 @@ type manifestTeam struct {
 	CreatedBy   string         `json:"created_by"`
 	CreatedAt   time.Time      `json:"created_at"`
 	MemberCount int            `json:"member_count"`
+	AuroraShare bool           `json:"aurora_share"`
 	Email       string         `json:"email"`
 	Posts       []manifestPost `json:"posts"`
 }
@@ -693,10 +722,29 @@ type manifestVideo struct {
 	Listed        bool                    `json:"listed"`
 	DetailOK      bool                    `json:"detail_ok"`
 	ExpectPublic  bool                    `json:"expect_public"`
+	AuroraShare   bool                    `json:"aurora_share"`
 	Attack        string                  `json:"attack,omitempty"`
 	DetailStatus  int                     `json:"detail_status,omitempty"`
 	Files         map[string]manifestFile `json:"files"`
 	Thumbnail     *manifestFile           `json:"thumbnail,omitempty"`
+}
+
+// manifestMusic は 1 曲（expect_shared は相手の鯖に見えてよいもの：公開・チームなし・印あり）。
+type manifestMusic struct {
+	Slot            string                  `json:"slot"`
+	ID              string                  `json:"id"`
+	Title           string                  `json:"title"`
+	Artist          string                  `json:"artist"`
+	Description     string                  `json:"description"`
+	Status          string                  `json:"status"`
+	TeamID          string                  `json:"team_id"`
+	CoverPath       string                  `json:"cover_path"`
+	DurationSeconds float64                 `json:"duration_seconds"`
+	CreatedAt       time.Time               `json:"created_at"`
+	AuroraShare     bool                    `json:"aurora_share"`
+	ExpectShared    bool                    `json:"expect_shared"`
+	Files           map[string]manifestFile `json:"files"`
+	Cover           *manifestFile           `json:"cover,omitempty"`
 }
 
 func runManifest() error {
@@ -710,13 +758,15 @@ func runManifest() error {
 		Videos []manifestVideo `json:"videos"`
 		Apps   []manifestApp   `json:"apps"`
 		Teams  []manifestTeam  `json:"teams"`
-	}{Name: s.name, Mode: s.mode, Apps: []manifestApp{}, Teams: []manifestTeam{}}
+		Music  []manifestMusic `json:"music"`
+	}{Name: s.name, Mode: s.mode, Apps: []manifestApp{}, Teams: []manifestTeam{}, Music: []manifestMusic{}}
 	for _, v := range s.videos {
 		mv := manifestVideo{
 			Slot: v.Slot, ID: v.Meta.ID, Title: v.Meta.Title, Status: v.Meta.Status, TeamID: v.Meta.TeamID,
 			ThumbnailPath: v.Meta.ThumbnailPath, CreatedAt: v.Meta.CreatedAt,
 			Listed: v.Listed, DetailOK: v.DetailOK, ExpectPublic: v.ExpectPublic, Attack: v.Attack, DetailStatus: v.DetailStatus,
-			Files: map[string]manifestFile{},
+			AuroraShare: s.share.shared("video", v.Meta.ID),
+			Files:       map[string]manifestFile{},
 		}
 		for p, f := range v.Files {
 			sum, n, err := f.hash()
@@ -737,7 +787,8 @@ func runManifest() error {
 	for _, a := range s.apps {
 		ma := manifestApp{Slot: a.Slot, Kind: a.Kind, ID: a.ID, Title: a.Title, Status: a.Status, TeamID: a.Team,
 			Entry: a.Entry, ThumbnailURL: a.thumbnailURL(), ExpectPublic: a.ExpectPublic, ExpectListed: a.ExpectListed,
-			Files: map[string]manifestFile{}}
+			AuroraShare: s.share.shared(a.Kind, a.ID),
+			Files:       map[string]manifestFile{}}
 		for p, f := range a.Files {
 			sum, n, err := f.hash()
 			if err != nil {
@@ -750,12 +801,33 @@ func runManifest() error {
 	for _, t := range s.teams {
 		mt := manifestTeam{Slot: t.Slot, ID: t.ID, Token: t.Token, Name: t.Name, Description: t.Description, IsPublic: t.IsPublic,
 			CreatedBy: t.CreatedBy, CreatedAt: t.CreatedAt, MemberCount: t.MemberCount, Email: teamOwnerEmail(s.name),
-			Posts: []manifestPost{}}
+			AuroraShare: s.share.shared("team", t.Token),
+			Posts:       []manifestPost{}}
 		for _, p := range t.Posts {
 			mt.Posts = append(mt.Posts, manifestPost{ID: p.ID, AuthorID: p.AuthorID, AuthorName: p.AuthorName, Title: p.Title,
 				Body: p.Body, CreatedAt: p.CreatedAt})
 		}
 		out.Teams = append(out.Teams, mt)
+	}
+	for _, m := range s.music {
+		mm := manifestMusic{Slot: m.Slot, ID: m.ID, Title: m.Title, Artist: m.Artist, Description: m.Desc, Status: m.Status,
+			TeamID: m.Team, CoverPath: m.CoverPath, DurationSeconds: m.Duration, CreatedAt: m.CreatedAt,
+			AuroraShare: m.AuroraShare, ExpectShared: m.anonymous() && m.AuroraShare, Files: map[string]manifestFile{}}
+		for p, f := range m.Files {
+			sum, n, err := f.hash()
+			if err != nil {
+				return err
+			}
+			mm.Files[p] = manifestFile{Size: n, SHA256: sum, ContentType: f.contentType}
+		}
+		if m.Cover != nil {
+			sum, n, err := m.Cover.hash()
+			if err != nil {
+				return err
+			}
+			mm.Cover = &manifestFile{Size: n, SHA256: sum, ContentType: m.Cover.contentType}
+		}
+		out.Music = append(out.Music, mm)
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")

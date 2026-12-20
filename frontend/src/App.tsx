@@ -26,6 +26,7 @@ import TeamDetailPage from './views/TeamDetailPage'; // 新しく追加したペ
 import SecuritySettingsPage from './views/SecuritySettingsPage';
 import AuroraPage from './views/AuroraPage';
 import AuroraVideoPage from './views/AuroraVideoPage';
+import AuroraMusicPage from './views/AuroraMusicPage';
 import AuroraGamePage from './views/AuroraGamePage';
 import AuroraTeamPage from './views/AuroraTeamPage';
 import AuroraSitePage from './views/AuroraSitePage';
@@ -131,6 +132,7 @@ function App() {
                 {/* Aurora-Link（つながっている他の鯖の動画と、管理者の設定） */}
                 <Route path="/aurora" element={<AuroraPage />} />
                 <Route path="/aurora/:node/videos/:id" element={<AuroraVideoPage />} />
+                <Route path="/aurora/:node/music/:id" element={<AuroraMusicPage />} />
                 <Route path="/aurora/:node/games/:id" element={<AuroraGamePage />} />
                 <Route path="/aurora/:node/sites/:id" element={<AuroraSitePage />} />
                 <Route path="/aurora/:node/teams/:token" element={<AuroraTeamPage />} />

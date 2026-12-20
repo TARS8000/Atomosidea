@@ -1,8 +1,9 @@
 package siteclient
 
 // チーム（team-service。Docs/AuroraLink.md 4.15.4）。動画・アプリと同じく、この鯖の nginx の匿名の公開 API だけを読む：
-//   - 一覧：GET /api/teams（匿名。公開チームだけを新しい順に。件数の上限が無いので要素を 1 つずつ読む）
-//   - 詳細：GET /api/teams/<token>（匿名。非公開チームも返すので、is_public とトークンを必ず確かめる）
+//   - 一覧：GET /api/teams?aurora=1（匿名。公開チームのうち aurora_share の付いたものだけを新しい順に。件数の上限が無いので
+//     要素を 1 つずつ読む。各項目の is_public・aurora_share もここでもう一度確かめる）
+//   - 詳細：GET /api/teams/<token>（匿名。非公開チームも返すので、is_public・aurora_share とトークンを必ず確かめる）
 //   - 投稿：GET /api/teams/<token>/content（匿名なら公開チームだけ。新しい順。呼び出し側が先に詳細で公開を確かめる）
 //
 // 詰め直すのは外に見せてよい項目だけ（チームの UUID・created_by・author_id・team_id・auto_approve・
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -32,7 +34,12 @@ type SiteTeam struct {
 	CreatedAt   time.Time `json:"created_at"`
 	// MemberCount はメンバーの数（公開チームのときだけ。無い版の team-service なら nil）
 	MemberCount *int `json:"member_count"`
+	// AuroraShare はチームの owner・admin かサイトの管理者が「ほかの鯖に見せる」印を付けたか（無い版なら false ＝出さない）
+	AuroraShare bool `json:"aurora_share"`
 }
+
+// Shared はほかの鯖に見せてよいチームか（公開・aurora_share）。
+func (t SiteTeam) Shared() bool { return t.IsPublic && t.AuroraShare }
 
 // ToProtocol は外に見せる項目だけの protocol.Team にし、Clean する。
 func (t SiteTeam) ToProtocol() (protocol.Team, error) {
@@ -68,7 +75,7 @@ func teamMatches(t protocol.Team, lowerQ string) bool {
 	return strings.Contains(strings.ToLower(t.Name), lowerQ) || strings.Contains(strings.ToLower(t.Description), lowerQ)
 }
 
-// ListTeams は公開チームの一覧（protocol.Team に詰め直し、is_public をもう一度確かめ、q で絞る。
+// ListTeams はほかの鯖に見せてよいチームの一覧（protocol.Team に詰め直し、is_public・aurora_share をもう一度確かめ、q で絞る。
 // 形の違う項目・重複は落とす。100 件そろったら読むのをやめる）。
 func (c *Client) ListTeams(ctx context.Context, q string) ([]protocol.Team, error) {
 	if len(q) > protocol.MaxQueryRunes*4 || utf8.RuneCountInString(q) > protocol.MaxQueryRunes {
@@ -77,13 +84,13 @@ func (c *Client) ListTeams(ctx context.Context, q string) ([]protocol.Team, erro
 	lowerQ := strings.ToLower(q)
 	out := make([]protocol.Team, 0, 16)
 	seen := map[string]bool{}
-	// team-service の一覧は ?q= を読まないので、送らずにここで絞る
-	err := c.streamArray(ctx, "/api/teams", nil, MaxTeamListJSONBytes, func(dec *json.Decoder) (bool, error) {
+	// team-service の一覧は ?q= を読まないので、送らずにここで絞る（?aurora=1 で印の付いたものだけ）
+	err := c.streamArray(ctx, "/api/teams", url.Values{"aurora": {"1"}}, MaxTeamListJSONBytes, func(dec *json.Decoder) (bool, error) {
 		var st SiteTeam
 		if err := dec.Decode(&st); err != nil {
 			return false, err
 		}
-		if !st.IsPublic || seen[st.Token] {
+		if !st.Shared() || seen[st.Token] {
 			return true, nil
 		}
 		t, err := st.ToProtocol()
@@ -100,7 +107,7 @@ func (c *Client) ListTeams(ctx context.Context, q string) ([]protocol.Team, erro
 	return out, nil
 }
 
-// PublicTeam は公開チーム 1 つ（公開でない・トークンが違う・無いものは ErrNotFound）。
+// PublicTeam はほかの鯖に見せてよいチーム 1 つ（公開でない・印が無い・トークンが違う・無いものは ErrNotFound）。
 // GET /api/teams/<token> は非公開チームも返すので、is_public を必ず確かめる。
 func (c *Client) PublicTeam(ctx context.Context, token string) (SiteTeam, error) {
 	if !protocol.TeamTokenRe.MatchString(token) {
@@ -115,7 +122,7 @@ func (c *Client) PublicTeam(ctx context.Context, token string) (SiteTeam, error)
 	if err != nil {
 		return SiteTeam{}, err
 	}
-	if t.Token != token || !t.IsPublic {
+	if t.Token != token || !t.Shared() {
 		return SiteTeam{}, ErrNotFound
 	}
 	return t, nil

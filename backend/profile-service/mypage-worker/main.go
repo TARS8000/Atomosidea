@@ -133,6 +133,9 @@ func authMiddleware() gin.HandlerFunc {
 		}
 
 		c.Set("userID", parsed.String())
+		// サイトの管理者か（ほかのサービスと同じく JWT の isAdmin。aurora-share の ?all=1 と、他人の作品の印の付け外しに使う）
+		isAdmin, _ := claims["isAdmin"].(bool)
+		c.Set("isAdmin", isAdmin)
 		c.Next()
 	}
 }
@@ -183,6 +186,9 @@ func main() {
 		}
 	}
 
+	// 「ほかの鯖（Aurora-Link）に見せる」印（aurora_share）の列（aurorashare.go）
+	migrateAuroraShare(context.Background())
+
 	// /api/my 以下はすべて authMiddleware を通し、ログイン中のユーザー自身の投稿だけを返す
 	r := gin.Default()
 	api := r.Group("/api/my")
@@ -192,6 +198,8 @@ func main() {
 		api.GET("/games", myGamesHandler)
 		api.GET("/static-sites", myStaticSitesHandler)
 		api.GET("/music", myMusicHandler)
+		api.GET("/aurora-share", listAuroraShareHandler)
+		api.PUT("/aurora-share", updateAuroraShareHandler)
 	}
 
 	log.Println("INFO: MyPage service starting on port 8083")

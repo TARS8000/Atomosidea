@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/atmosidea/shared/aurorashare"
 	"github.com/atmosidea/shared/config"
 	"github.com/atmosidea/shared/queue"
 	"github.com/atmosidea/shared/ratelimit"
@@ -153,6 +154,7 @@ var musicSchemaSQL = []string{
 		processing_details TEXT,
 		team_id VARCHAR(24),
 		upload_bytes BIGINT NOT NULL DEFAULT 0,
+		aurora_share BOOLEAN NOT NULL DEFAULT FALSE,
 		created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
 		updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
 	)`,
@@ -188,6 +190,11 @@ func initMusicTable(ctx context.Context, pool *pgxpool.Pool) error {
 		if _, err := pool.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("failed to initialize music table (%s): %w", firstLine(stmt), err)
 		}
+	}
+	// 「ほかの鯖に見せる」印（aurora_share）の列。music の分だけ（ほかのテーブルはそれぞれのサービスが sharelink のあとに流す）。
+	// 一覧・詳細はこの列を読むので、足せなければ起動しない
+	if _, err := pool.Exec(ctx, aurorashare.MusicSchemaSQL); err != nil {
+		return fmt.Errorf("failed to add music.aurora_share: %w", err)
 	}
 	logger.Info("Music table initialized successfully.")
 	return nil
