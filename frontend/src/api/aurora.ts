@@ -21,6 +21,14 @@ export const HLS_PATH_RE = /^(playlist\.m3u8|[0-9]{3,4}p\/(playlist\.m3u8|segmen
 export const isNodeId = (v: unknown): v is string => typeof v === 'string' && NODE_ID_RE.test(v);
 export const isVideoId = (v: unknown): v is string => typeof v === 'string' && VIDEO_ID_RE.test(v);
 
+// --- 音楽 ---
+
+/** 曲の ID（Atomosidea の music.id。16 進の小文字 10 文字だが、動画と同じく英小文字・数字 10 文字まで受ける）。 */
+export const MUSIC_ID_RE = /^[a-z0-9]{10}$/;
+// 曲の ID の下の HLS のファイル（音質のディレクトリは "64k" のような <kbps>k。backend/music-service の profileDir と同じ）
+export const MUSIC_HLS_PATH_RE = /^(playlist\.m3u8|[0-9]{2,4}k\/(playlist\.m3u8|segment[0-9]{3,6}\.ts))$/;
+export const isMusicId = (v: unknown): v is string => typeof v === 'string' && MUSIC_ID_RE.test(v);
+
 // --- ゲーム・静的サイト（アプリ。Docs/AuroraLink.md 4.13） ---
 
 /** アプリの種類（protocol.AppGame・AppSite）。 */
@@ -444,9 +452,14 @@ export interface AuroraPublicStatus {
    * peers_online は見られる鯖の数。
    */
   teams: { enabled: boolean; peers_online: number };
+  /**
+   * ほかの鯖の音楽。enabled はこの鯖の利用者が今聴けるか、peers_online は聴ける鯖の数。
+   * core が music を返さないときは動画と同じ条件とみなす（音楽は動画と同じ「見る」の扱い）。
+   */
+  music: { enabled: boolean; peers_online: number };
 }
 
-/** GET /api/aurora/peers の 1 件。videos・apps・teams は、その鯖の動画・ゲームと静的サイト・チームを見てよいか。 */
+/** GET /api/aurora/peers の 1 件。videos・apps・teams・music は、その鯖の動画・ゲームと静的サイト・チーム・音楽を見てよいか。 */
 export interface AuroraPeerSummary {
   node_id: string;
   name: string;
@@ -454,6 +467,7 @@ export interface AuroraPeerSummary {
   videos: boolean;
   apps: boolean;
   teams: boolean;
+  music: boolean;
 }
 
 /**
@@ -531,6 +545,24 @@ export interface AuroraVideoList {
   errors: AuroraPeerError[];
 }
 
+/** 相手の鯖の曲（protocol の Music ＋ どの鯖のものか）。duration_seconds の 0 は「分からない」。 */
+export interface AuroraMusic {
+  id: string;
+  node_id: string;
+  node_name: string;
+  title: string;
+  artist: string;
+  description: string;
+  created_at: string;
+  duration_seconds: number;
+  has_cover: boolean;
+}
+
+export interface AuroraMusicList {
+  music: AuroraMusic[];
+  errors: AuroraPeerError[];
+}
+
 const UNAVAILABLE: AuroraPublicStatus = {
   installed: false,
   available: false,
@@ -540,6 +572,7 @@ const UNAVAILABLE: AuroraPublicStatus = {
   peers_online: 0,
   apps: { configured: false, enabled: false, peers_online: 0 },
   teams: { enabled: false, peers_online: 0 },
+  music: { enabled: false, peers_online: 0 },
 };
 
 const toVideo = (v: unknown, fallbackNode?: string): AuroraVideo | null => {
@@ -573,6 +606,46 @@ const toVideoList = (data: unknown, fallbackNode?: string): AuroraVideoList => {
     .filter((e) => isNodeId(e.node_id))
     .map((e) => ({ node_id: e.node_id as string, error: cleanText(e.error, 200) }));
   return { videos, errors };
+};
+
+// 曲の長さの上限（秒。24 時間。これより長い値は「分からない」とする）
+const MAX_MUSIC_SECONDS = 24 * 60 * 60;
+export const MAX_ARTIST_LEN = 200;
+
+const toMusic = (v: unknown, fallbackNode?: string): AuroraMusic | null => {
+  const o = obj(v);
+  if (!isMusicId(o.id)) return null;
+  const node = isNodeId(o.node_id) ? o.node_id : fallbackNode;
+  if (!isNodeId(node)) return null;
+  const d = num(o.duration_seconds);
+  return {
+    id: o.id,
+    node_id: node,
+    node_name: cleanText(o.node_name, MAX_NAME_LEN),
+    title: cleanText(o.title, MAX_TITLE_LEN) || '(無題)',
+    artist: cleanText(o.artist, MAX_ARTIST_LEN),
+    description: cleanText(o.description, MAX_DESC_LEN, true),
+    created_at: cleanText(o.created_at, 64),
+    duration_seconds: d > 0 && d <= MAX_MUSIC_SECONDS ? d : 0,
+    has_cover: bool(o.has_cover),
+  };
+};
+
+const toMusicList = (data: unknown, fallbackNode?: string): AuroraMusicList => {
+  const o = ensureObject(data);
+  const seen = new Set<string>();
+  const music: AuroraMusic[] = [];
+  for (const item of list(o.music, 2000)) {
+    const m = toMusic(item, fallbackNode);
+    if (!m || seen.has(`${m.node_id}/${m.id}`)) continue;
+    seen.add(`${m.node_id}/${m.id}`);
+    music.push(m);
+  }
+  const errors = list(o.errors, 100)
+    .map((e) => obj(e))
+    .filter((e) => isNodeId(e.node_id))
+    .map((e) => ({ node_id: e.node_id as string, error: cleanText(e.error, 200) }));
+  return { music, errors };
 };
 
 // 数を範囲に収める（範囲の外・数でないものは def。clamp なら端に寄せる）
@@ -779,6 +852,61 @@ export const auroraHlsFetchSetup =
     });
   };
 
+/** 相手の曲の API の基点（ID の形が違えば null）。 */
+export const auroraMusicPath = (node: string, id: string): string | null =>
+  isNodeId(node) && isMusicId(id) ? `/api/aurora/peers/${node}/music/${id}` : null;
+
+/** 曲の再生リスト（マスター）の URL（ID の形が違えば null）。 */
+export const auroraMusicPlaylistUrl = (node: string, id: string): string | null => {
+  const base = auroraMusicPath(node, id);
+  return base ? `${base}/hls/playlist.m3u8` : null;
+};
+
+/** この鯖の画面での、相手の曲の詳細ページのパス（ID の形が違えば null）。 */
+export const auroraMusicPagePath = (node: string, id: string): string | null =>
+  isNodeId(node) && isMusicId(id) ? `/aurora/${node}/music/${id}` : null;
+
+/** hls.js が読もうとしている URL が、この曲の HLS の決まった形か（動画の isAllowedHlsUrl と同じ考え）。 */
+export const isAllowedMusicHlsUrl = (url: string, node: string, id: string): boolean => {
+  const base = auroraMusicPath(node, id);
+  if (!base) return false;
+  try {
+    const u = new URL(url, window.location.origin);
+    if (u.origin !== window.location.origin || u.search || u.hash) return false;
+    const prefix = `${base}/hls/`;
+    return u.pathname.startsWith(prefix) && MUSIC_HLS_PATH_RE.test(u.pathname.slice(prefix.length));
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * 曲の HLS を読む hls.js の FetchLoader の fetchSetup（動画の auroraHlsFetchSetup と同じ決まり）。
+ * この曲の HLS の決まった形の URL だけを、ログインの情報を付けずに、同じオリジンにだけ読みに行く。
+ */
+export const auroraMusicHlsFetchSetup =
+  (node: string, id: string) =>
+  (context: { url: string }, initParams: RequestInit): Request | Promise<Request> => {
+    if (!isAllowedMusicHlsUrl(context.url, node, id)) return Promise.reject(new Error('blocked url'));
+    const headers = new Headers(initParams.headers);
+    headers.delete('Authorization');
+    return new Request(new URL(context.url, window.location.origin).toString(), {
+      ...initParams,
+      headers,
+      mode: 'same-origin',
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+    });
+  };
+
+/** 曲の誤りの文。 */
+export const auroraMusicErrorText = (err: unknown): string =>
+  auroraErrorText(err, '曲を読み込めませんでした。', {
+    403: 'この鯖の音楽は今は聴けません。',
+    404: 'その曲は見つからないか、今は聴けません。',
+  });
+
 // サムネイルとして受け取る画像（core の allowedImageType と同じ。SVG などは受け取らない）
 const THUMBNAIL_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 // core は 5 MiB を超えるサムネイルを返さない
@@ -832,6 +960,16 @@ export const auroraApi = {
           const enabled = bool(t.enabled);
           return { enabled, peers_online: enabled ? Math.max(0, Math.floor(num(t.peers_online))) : 0 };
         })(),
+        // music を返さない core は、動画と同じ条件（全体が有効・孤立していない）とみなす
+        music: (() => {
+          if (!isObject(d.music)) {
+            const on = d.available !== false && bool(d.enabled) && !bool(d.isolated);
+            return { enabled: on, peers_online: on ? Math.max(0, Math.floor(num(d.peers_online))) : 0 };
+          }
+          const m = d.music;
+          const enabled = bool(m.enabled);
+          return { enabled, peers_online: enabled ? Math.max(0, Math.floor(num(m.peers_online))) : 0 };
+        })(),
       };
     } catch (err) {
       if (isCoreMissing(err)) return UNAVAILABLE;
@@ -857,6 +995,8 @@ export const auroraApi = {
         videos: p.videos !== false,
         apps: bool(p.apps),
         teams: bool(p.teams),
+        // music を返さない core は、動画を見てよい鯖を音楽も聴ける鯖とみなす
+        music: p.music === undefined ? p.videos !== false : bool(p.music),
       });
     }
     return out;
@@ -893,6 +1033,38 @@ export const auroraApi = {
     const url = auroraThumbnailUrl(node, id);
     if (!url) throw new Error('bad id');
     return fetchThumbnail(url, signal);
+  },
+
+  // --- 音楽（status().music.enabled のときだけ呼ぶ） ---
+
+  /** つながっている鯖すべての曲（新しい順）。 */
+  music: async (q: string, signal?: AbortSignal): Promise<AuroraMusicList> => {
+    const res = await publicHttp.get('/api/aurora/music', { params: queryParams(q), signal, timeout: 30000 });
+    return toMusicList(res.data);
+  },
+
+  /** 1 つの鯖の曲。 */
+  peerMusic: async (node: string, q: string, signal?: AbortSignal): Promise<AuroraMusicList> => {
+    const res = await publicHttp.get(`/api/aurora/peers/${needNode(node)}/music`, { params: queryParams(q), signal, timeout: 20000 });
+    return toMusicList(res.data, node);
+  },
+
+  /** 曲 1 件。 */
+  musicTrack: async (node: string, id: string, signal?: AbortSignal): Promise<AuroraMusic> => {
+    const base = auroraMusicPath(node, id);
+    if (!base) throw new Error('bad id');
+    const res = await publicHttp.get(base, { signal, timeout: 20000 });
+    const m = toMusic(ensureObject(res.data), node);
+    // 別の曲・別の鯖の曲が返ってきたら使わない
+    if (!m || m.id !== id || m.node_id !== node) throw new AuroraUnavailableError();
+    return m;
+  },
+
+  /** ジャケット画像（Blob）。動画のサムネイルと同じ決まりで、ログインの情報を送らない口で読む。 */
+  musicCover: async (node: string, id: string, signal?: AbortSignal): Promise<Blob> => {
+    const base = auroraMusicPath(node, id);
+    if (!base) throw new Error('bad id');
+    return fetchThumbnail(`${base}/cover`, signal);
   },
 
   // --- ゲーム・静的サイト（4.13.7。status().apps.enabled のときだけ呼ぶ） ---

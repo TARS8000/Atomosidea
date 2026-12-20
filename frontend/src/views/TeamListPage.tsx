@@ -1,18 +1,82 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
+import axios from 'axios';
 import {
   Container, Typography, Box, Paper, Card, CardActionArea, Grid, Button, TextField,
   Dialog, DialogTitle, DialogContent, DialogActions, FormControlLabel, Checkbox,
   Alert, Chip, CircularProgress, useTheme,
 } from '@mui/material';
 import GroupIcon from '@mui/icons-material/Group';
+import HubIcon from '@mui/icons-material/Hub';
 import { teamApi, Team } from '../api/team';
 import { useAuth } from '../context/AuthContext';
+import {
+  AuroraPeerSummary,
+  AuroraTeam,
+  auroraApi,
+  formatDate,
+  formatNodeId,
+  isCoreMissing,
+  peerDisplayNames,
+  shortNodeId,
+} from '../api/aurora';
+import { teamMemberText } from '../components/AuroraTeamCard';
+
+// つながっている鯖のチームを待つ長さ（ミリ秒）。これを過ぎたら出さない（この鯖のチームは先に出ている）
+const AURORA_TIMEOUT_MS = 15000;
+
+/** つながっている鯖のチームの読み込みの様子。 */
+type AuroraTeamsState =
+  | { state: 'idle' }
+  | { state: 'done'; teams: AuroraTeam[]; names: Map<string, string>; partial: boolean }
+  | { state: 'failed' };
+
+/**
+ * Aurora-Link でつながっている鯖の公開チームを読む（この鯖のチームとは別に、時間を区切って）。
+ * Aurora-Link が無い（502 など）・止まっている・孤立中・チームを見られないときは何もしない（idle のまま）。
+ * 相手の鯖ごとの遅れ・誤りは core が区切り、読めた鯖の分だけ返る（partial）。/api/aurora/teams は匿名で読めるので、
+ * ログインしていない人にも、この鯖の公開チームと同じく出す。
+ */
+const useAuroraTeams = (): AuroraTeamsState => {
+  const [result, setResult] = useState<AuroraTeamsState>({ state: 'idle' });
+  useEffect(() => {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), AURORA_TIMEOUT_MS);
+    (async () => {
+      try {
+        const st = await auroraApi.status();
+        if (ctrl.signal.aborted) return;
+        if (!st.available || !st.enabled || st.isolated || !st.teams.enabled || st.teams.peers_online === 0) return;
+        const [res, peers] = await Promise.all([
+          auroraApi.teams('', ctrl.signal),
+          auroraApi.peers().catch(() => [] as AuroraPeerSummary[]),
+        ]);
+        if (ctrl.signal.aborted) return;
+        const teams = [...res.teams].sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
+        setResult({ state: 'done', teams, names: peerDisplayNames(peers, st.name ? [st.name] : []), partial: res.errors.length > 0 });
+      } catch (err) {
+        // 時間切れ・取り消しは何も出さない。Aurora-Link が無い鯖（502 など）も静かに
+        if (axios.isCancel(err) || ctrl.signal.aborted || isCoreMissing(err)) return;
+        console.warn('[Aurora] Failed to load teams of connected servers:', err);
+        setResult({ state: 'failed' });
+      } finally {
+        window.clearTimeout(timer);
+      }
+    })();
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, []);
+  return result;
+};
 
 /**
  * チーム一覧ページ。
  * 公開チームと自分が所属するチーム（非公開含む）をまとめてカード表示し、
  * ダイアログから新しいチームを作成できる。
+ * その下に、Aurora-Link でつながっている鯖の公開チーム（見るだけ）を「つながっている鯖のチーム」として別に並べる。
+ * この鯖のチームとは別に読み込むので、相手が落ちている・遅いときも、この鯖のチームはすぐ出る。
  */
 const TeamListPage = () => {
   const { isAuthenticated } = useAuth();
@@ -30,6 +94,11 @@ const TeamListPage = () => {
   const [description, setDescription] = useState('');
   const [isPublic, setIsPublic] = useState(true);
   const [autoApprove, setAutoApprove] = useState(false);
+  // つながっている鯖のチーム（Aurora-Link）
+  const aurora = useAuroraTeams();
+  const auroraTeams = useMemo(() => (aurora.state === 'done' ? aurora.teams : []), [aurora]);
+  const peerName = (t: AuroraTeam): string =>
+    (aurora.state === 'done' ? aurora.names.get(t.node_id) : undefined) || t.node_name || `${shortNodeId(t.node_id)}…`;
 
   /**
    * 公開チームと所属チームを並行取得し、ID で重複を除いて作成日の新しい順に並べる。
@@ -123,7 +192,15 @@ const TeamListPage = () => {
 
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
         あなたが作成または参加したチーム（非公開含む）と、公開チームを表示します。
+        {auroraTeams.length > 0 && 'その下に、Aurora-Link でつながっている鯖の公開チームも並べます。'}
       </Typography>
+
+      {/* つながっている鯖のチームがあるときだけ、この鯖のチームにも見出しを付けて分ける */}
+      {auroraTeams.length > 0 && (
+        <Typography variant="h5" component="h2" sx={{ mb: 2 }}>
+          この鯖のチーム
+        </Typography>
+      )}
 
       {/* 読み込み中・0件・一覧の表示切り替え */}
       {loading ? (
@@ -170,6 +247,89 @@ const TeamListPage = () => {
             </Grid>
           ))}
         </Grid>
+      )}
+
+      {/* つながっている鯖のチーム（Aurora-Link）。カードはこの鯖のチームと同じ形で、どの鯖のものかを添える */}
+      {auroraTeams.length > 0 && (
+        <Box component="section" aria-label="つながっている鯖のチーム" sx={{ mt: 5 }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
+            <HubIcon color="primary" />
+            <Typography variant="h5" component="h2">
+              つながっている鯖のチーム
+            </Typography>
+          </Box>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+            Aurora-Link でつながっている鯖の公開チームです。見るだけで、この鯖から参加・申請はできません。
+          </Typography>
+          <Grid container spacing={3}>
+            {auroraTeams.map((team) => {
+              const members = teamMemberText(team.member_count);
+              const created = formatDate(team.created_at);
+              const server = peerName(team);
+              return (
+                <Grid item xs={12} sm={6} md={4} key={`${team.node_id}/${team.token}`}>
+                  <Card sx={{ height: '100%' }}>
+                    <CardActionArea
+                      onClick={() => navigate(`/aurora/${team.node_id}/teams/${team.token}`, { state: { from: 'teams' } })}
+                      sx={{ height: '100%' }}
+                    >
+                      <Box sx={{ p: 3 }}>
+                        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 1 }}>
+                          <Typography variant="h6" component="h3" noWrap title={team.name}>{team.name}</Typography>
+                          <Chip
+                            size="small"
+                            color="secondary"
+                            variant="outlined"
+                            icon={<HubIcon />}
+                            label="ほかの鯖"
+                            sx={{ flexShrink: 0 }}
+                          />
+                        </Box>
+                        {team.description && (
+                          <Typography
+                            variant="body2"
+                            color="text.secondary"
+                            sx={{
+                              whiteSpace: 'pre-wrap',
+                              wordBreak: 'break-word',
+                              display: '-webkit-box',
+                              WebkitLineClamp: 3,
+                              WebkitBoxOrient: 'vertical',
+                              overflow: 'hidden',
+                            }}
+                          >
+                            {team.description}
+                          </Typography>
+                        )}
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, mt: 2, minWidth: 0 }} title={formatNodeId(team.node_id)}>
+                          <HubIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
+                          <Typography variant="body2" color="text.secondary" noWrap>
+                            {server}
+                          </Typography>
+                        </Box>
+                        {(members || created) && (
+                          <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                            {[members, created && `作った日: ${created}`].filter(Boolean).join('・')}
+                          </Typography>
+                        )}
+                      </Box>
+                    </CardActionArea>
+                  </Card>
+                </Grid>
+              );
+            })}
+          </Grid>
+          {aurora.state === 'done' && aurora.partial && (
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
+              読み込めなかった鯖があります。
+            </Typography>
+          )}
+        </Box>
+      )}
+      {aurora.state === 'failed' && (
+        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 3 }}>
+          いまはつながっている鯖のチームを読み込めませんでした。
+        </Typography>
       )}
 
       {/* チーム作成ダイアログ */}

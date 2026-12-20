@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, ReactNode } from 'react';
-import Hls from 'hls.js';
+import Hls, { FetchLoader, HlsConfig } from 'hls.js';
+import { auroraApi, auroraMusicHlsFetchSetup, isAllowedMusicHlsUrl } from '../api/aurora';
 
 /**
  * サイト全体で 1 つの音楽プレイヤー（Docs/Music.md 10 章）。
@@ -9,6 +10,7 @@ import Hls from 'hls.js';
 
 /** プレイヤーで鳴らす曲。 */
 export interface PlayerTrack {
+  /** 曲を見分ける ID（ほかの鯖の曲は "aurora:<ノード ID>:<曲の ID>" にして、この鯖の曲とぶつからないようにする） */
   id: string;
   title: string;
   artist: string;
@@ -18,7 +20,43 @@ export interface PlayerTrack {
   streamUrl: string;
   /** API が返した曲の長さ（秒。<audio> が長さを読めるまでの代わり。分からなければ 0） */
   durationSeconds: number;
+  /** 再生バーの曲名から開く詳細ページ（無ければ /music/<id>） */
+  detailPath?: string;
+  /**
+   * Aurora-Link でつながっている鯖の曲（Docs/AuroraLink.md）。あるときは、HLS を決まった形の URL だけ・ログインの情報を付けずに読み
+   * （動画の再生ページと同じ）、ジャケット画像もプレイヤーがログインの情報を送らない口で読む（coverUrl は使わない）。
+   */
+  aurora?: { node: string; id: string; hasCover: boolean };
 }
+
+/** 曲の詳細ページのパス。 */
+export const trackDetailPath = (track: PlayerTrack): string => track.detailPath || `/music/${encodeURIComponent(track.id)}`;
+
+// hls.js の FetchLoader が使えるか（fetch・ReadableStream・AbortController）
+const canFetch = (): boolean =>
+  typeof self.fetch === 'function' &&
+  typeof self.AbortController === 'function' &&
+  typeof self.ReadableStream === 'function' &&
+  typeof self.Request === 'function';
+
+/**
+ * ほかの鯖の曲を読む hls.js の設定（AuroraVideoPage と同じ）。この曲の HLS の決まった形の URL だけを、
+ * fetch でログインの情報（Authorization ヘッダー・Cookie）を付けずに読む。HLS の使わない機能は切る。
+ */
+const auroraHlsConfig = (node: string, id: string): Partial<HlsConfig> => ({
+  enableInterstitialPlayback: false,
+  enableDateRangeMetadataCues: false,
+  enableEmsgMetadataCues: false,
+  enableID3MetadataCues: false,
+  enableWebVTT: false,
+  enableIMSC1: false,
+  ...(canFetch() ? { loader: FetchLoader, fetchSetup: auroraMusicHlsFetchSetup(node, id) } : {}),
+  // fetch が使えない古いブラウザーだけ XHR（同じオリジンなので Cookie は送られるが、Authorization ヘッダーは付けない）
+  xhrSetup: (xhr, url) => {
+    if (!isAllowedMusicHlsUrl(url, node, id)) throw new Error('blocked url');
+    xhr.withCredentials = false;
+  },
+});
 
 /** 音質の選択肢。level は hls.js のレベルの番号（-1 は「自動」）。 */
 export interface Quality {
@@ -143,11 +181,11 @@ export const MusicPlayerProvider = ({ children }: { children: ReactNode }) => {
    * 読み込みを止めることがあり、ロック画面での再生（音楽の主な使い方）が途中で止まるため。
    * つなげなければ false を返す。
    */
-  const attachSource = useCallback((el: HTMLAudioElement, url: string): boolean => {
+  const attachSource = useCallback((el: HTMLAudioElement, url: string, aurora?: PlayerTrack['aurora']): boolean => {
     const nativeHls = el.canPlayType('application/vnd.apple.mpegurl') !== '';
     const hasClassicMse = typeof window !== 'undefined' && 'MediaSource' in window;
     if (Hls.isSupported() && !(nativeHls && !hasClassicMse)) {
-      const hls = new Hls();
+      const hls = new Hls(aurora ? auroraHlsConfig(aurora.node, aurora.id) : undefined);
       hlsRef.current = hls;
       let networkRetries = 0;
       let mediaRecovered = false;
@@ -228,7 +266,7 @@ export const MusicPlayerProvider = ({ children }: { children: ReactNode }) => {
     setCurrentTime(0);
     setMediaDuration(0);
 
-    if (!attachSource(el, next.streamUrl)) {
+    if (!attachSource(el, next.streamUrl, next.aurora)) {
       setPlayError('お使いのブラウザは HLS の再生に対応していません。');
       return;
     }
@@ -243,9 +281,14 @@ export const MusicPlayerProvider = ({ children }: { children: ReactNode }) => {
     const current = trackRef.current;
     if (!current || current.id !== next.id) return;
     if (current.title === next.title && current.artist === next.artist && current.coverUrl === next.coverUrl
-      && current.durationSeconds === next.durationSeconds) return;
-    // ストリームの URL は替えない（替えると再生が途切れる）
-    const merged = { ...next, streamUrl: current.streamUrl };
+      && current.durationSeconds === next.durationSeconds && current.detailPath === next.detailPath
+      && current.aurora?.hasCover === next.aurora?.hasCover) return;
+    // ストリームの URL（とほかの鯖の曲の読み方）は替えない（替えると再生が途切れる）
+    const merged: PlayerTrack = {
+      ...next,
+      streamUrl: current.streamUrl,
+      aurora: current.aurora && next.aurora ? { ...current.aurora, hasCover: next.aurora.hasCover } : current.aurora,
+    };
     trackRef.current = merged;
     setTrack(merged);
   }, []);
@@ -334,11 +377,46 @@ export const MusicPlayerProvider = ({ children }: { children: ReactNode }) => {
     return () => document.removeEventListener('play', onOtherPlay, true);
   }, []);
 
+  // --- ほかの鯖の曲のジャケット画像 ---
+  // <img src> で読むと Cookie が付くので、ログインの情報を送らない口で読み、Blob の URL にする（AuroraVideoCard と同じ）。
+  // 曲が入っているあいだはプレイヤーが持ち、曲が替わる・空になるときに捨てる
+  const auroraNode = track?.aurora?.node;
+  const auroraId = track?.aurora?.id;
+  const auroraHasCover = !!track?.aurora?.hasCover;
+  const auroraKey = auroraNode && auroraId ? `${auroraNode}/${auroraId}` : '';
+  const [auroraCover, setAuroraCover] = useState<{ key: string; url: string } | null>(null);
+  useEffect(() => {
+    if (!auroraNode || !auroraId || !auroraHasCover) return;
+    const ctrl = new AbortController();
+    const key = `${auroraNode}/${auroraId}`;
+    let objectUrl: string | null = null;
+    auroraApi
+      .musicCover(auroraNode, auroraId, ctrl.signal)
+      .then((blob) => {
+        if (ctrl.signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setAuroraCover({ key, url: objectUrl });
+      })
+      .catch(() => undefined);
+    return () => {
+      ctrl.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      setAuroraCover((c) => (c?.key === key ? null : c));
+    };
+  }, [auroraNode, auroraId, auroraHasCover]);
+
+  // 画面に渡す曲（ほかの鯖の曲は、ジャケットをプレイヤーが読んだ Blob の URL にする）
+  const shownTrack = useMemo<PlayerTrack | null>(() => {
+    if (!track || !track.aurora) return track;
+    const url = auroraCover && auroraCover.key === auroraKey ? auroraCover.url : '';
+    return track.coverUrl === url ? track : { ...track, coverUrl: url };
+  }, [track, auroraCover, auroraKey]);
+
   // --- Media Session（ロック画面・通知の曲名とジャケット、再生ボタン）。使えるブラウザだけ ---
-  const trackId = track?.id;
-  const trackTitle = track?.title;
-  const trackArtist = track?.artist;
-  const trackCover = track?.coverUrl;
+  const trackId = shownTrack?.id;
+  const trackTitle = shownTrack?.title;
+  const trackArtist = shownTrack?.artist;
+  const trackCover = shownTrack?.coverUrl;
   useEffect(() => {
     if (!trackId) return;
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
@@ -382,11 +460,11 @@ export const MusicPlayerProvider = ({ children }: { children: ReactNode }) => {
   const duration = mediaDuration > 0 ? mediaDuration : track?.durationSeconds || 0;
 
   const value = useMemo<MusicPlayerContextValue>(() => ({
-    track, isPlaying, buffering, currentTime, duration, volume, isMuted, volumeSettable,
+    track: shownTrack, isPlaying, buffering, currentTime, duration, volume, isMuted, volumeSettable,
     qualities, selectedLevel, activeLevelLabel, playError,
     playTrack, updateTrack, togglePlayPause, seek, skip, setVolume, toggleMute, setQuality, stop,
   }), [
-    track, isPlaying, buffering, currentTime, duration, volume, isMuted, volumeSettable,
+    shownTrack, isPlaying, buffering, currentTime, duration, volume, isMuted, volumeSettable,
     qualities, selectedLevel, activeLevelLabel, playError,
     playTrack, updateTrack, togglePlayPause, seek, skip, setVolume, toggleMute, setQuality, stop,
   ]);

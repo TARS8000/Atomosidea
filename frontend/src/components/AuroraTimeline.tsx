@@ -1,18 +1,26 @@
 import { Box } from '@mui/material';
 import { CARD_GRID_SX } from './cardGrid';
-import { AuroraApp, AuroraVideo } from '../api/aurora';
+import { AuroraApp, AuroraMusic, AuroraVideo } from '../api/aurora';
 import AuroraVideoCard from './AuroraVideoCard';
 import AuroraAppCard from './AuroraAppCard';
+import AuroraMusicCard from './AuroraMusicCard';
 
-/** ほかの鯖の動画・ゲーム・静的サイトを 1 つに混ぜた一覧の 1 件。 */
-export type AuroraTimelineItem = { type: 'video'; item: AuroraVideo } | { type: 'app'; item: AuroraApp };
+/** ほかの鯖の動画・ゲーム・静的サイト・音楽を 1 つに混ぜた一覧の 1 件。 */
+export type AuroraTimelineItem =
+  | { type: 'video'; item: AuroraVideo }
+  | { type: 'app'; item: AuroraApp }
+  | { type: 'music'; item: AuroraMusic };
 
-/** 動画とアプリ（ゲーム・静的サイト）を混ぜて、新しい順に並べる（この鯖のトップページの「すべて」と同じ並び）。 */
-export const mergeTimeline = (videos: AuroraVideo[], apps: AuroraApp[]): AuroraTimelineItem[] =>
+/** 動画とアプリ（ゲーム・静的サイト）と音楽を混ぜて、新しい順に並べる（この鯖のトップページの「すべて」と同じ並び）。 */
+export const mergeTimeline = (videos: AuroraVideo[], apps: AuroraApp[], music: AuroraMusic[] = []): AuroraTimelineItem[] =>
   [
     ...videos.map((v): AuroraTimelineItem => ({ type: 'video', item: v })),
     ...apps.map((a): AuroraTimelineItem => ({ type: 'app', item: a })),
+    ...music.map((m): AuroraTimelineItem => ({ type: 'music', item: m })),
   ].sort((a, b) => (Date.parse(b.item.created_at) || 0) - (Date.parse(a.item.created_at) || 0));
+
+const itemKey = (x: AuroraTimelineItem): string =>
+  `${x.type === 'app' ? x.item.kind : x.type}/${x.item.node_id}/${x.item.id}`;
 
 /**
  * 混ぜた一覧のカードの並び。この鯖のトップページ（HomePage）と同じ CARD_GRID_SX で並べ、
@@ -27,9 +35,11 @@ const AuroraTimeline = ({
 }) => (
   <Box sx={CARD_GRID_SX}>
     {items.map((x) => (
-      <Box key={`${x.type === 'video' ? 'video' : x.item.kind}/${x.item.node_id}/${x.item.id}`}>
+      <Box key={itemKey(x)}>
         {x.type === 'video' ? (
           <AuroraVideoCard video={x.item} peerName={peerName(x.item)} />
+        ) : x.type === 'music' ? (
+          <AuroraMusicCard music={x.item} peerName={peerName(x.item)} />
         ) : (
           <AuroraAppCard app={x.item} peerName={peerName(x.item)} />
         )}
