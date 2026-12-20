@@ -690,6 +690,15 @@ func lookupApprove(c *gin.Context, userID uuid.UUID, rawCode string) (approveTar
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": "コードの間違いが続いたため、しばらく入れられません。15 分ほどしてからお試しください。"})
 		return t, false
 	}
+	// 今の鍵の入ったバックアップが無ければ許可しない（Docs/AuroraLoginMove.md 3.7。コードを数える前に断る）
+	self, err := auroraLoginPeers(ctx)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "Aurora-Link に届きません。しばらくしてからお試しください。"})
+		return t, false
+	}
+	if !requireCurrentBackup(c, self.Self) {
+		return t, false
+	}
 	code, ok := normalizeLoginCode(rawCode)
 	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "コードは 8 文字です（例：KDPF-7QXM）。"})
@@ -730,18 +739,13 @@ func lookupApprove(c *gin.Context, userID uuid.UUID, rawCode string) (approveTar
 		c.JSON(http.StatusConflict, gin.H{"error": "このコードの要求は、もう決まっています。"})
 		return t, false
 	}
-	peers, err := auroraLoginPeers(ctx)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "Aurora-Link に届きません。しばらくしてからお試しください。"})
-		return t, false
-	}
-	p, ok := peers.find(req.Peer)
+	p, ok := self.find(req.Peer)
 	if !ok {
 		// こちらがログイン共有をオフにした・つながりを外した
 		c.JSON(http.StatusForbidden, gin.H{"error": "その鯖とのログイン共有は、いまは使えません。"})
 		return t, false
 	}
-	t.req, t.peer, t.self = req, p, peers
+	t.req, t.peer, t.self = req, p, self
 	return t, true
 }
 

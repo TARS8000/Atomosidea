@@ -501,6 +501,8 @@ func main() {
 		authRoutes.GET("/admin/aurora/keys", authMiddleware(), adminAuroraKeysHandler)
 		authRoutes.POST("/admin/aurora/keys/:node/accept", authMiddleware(), adminAuroraAcceptKeyHandler)
 		authRoutes.GET("/admin/aurora/audit", authMiddleware(), adminAuroraAuditHandler)
+		// バックアップの記録（backup.go。Docs/AuroraLoginMove.md 3.6）
+		authRoutes.GET("/admin/backup", authMiddleware(), adminBackupHandler)
 	}
 
 	// 9. HTTP サーバーを起動する

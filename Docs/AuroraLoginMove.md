@@ -1,6 +1,7 @@
 # 共通ログイン：ホーム鯖が無くなったとき（バックアップ・引っ越し・管理者による救済）
 
-> **設計書だけです（2026-12-20）。コードはまだありません。**
+> **2026-12-20 時点：3 章（バックアップ。9 章の M1）だけ作った。ほかはまだ設計だけ。** 作って分かったこと・設計から変えたことは 3.8。
+> オーナーは 8 章の 16 項目を推奨案のまま認め、「バックアップから作る」と決めた（2026-12-20）。
 > [AuroraLogin.md](AuroraLogin.md)（共通ログイン。ホーム鯖で承認する方式）に足す設計です。読む前提として、同じ文書の 3〜5 章（流れ・データ・ログインのあと）を読んでください。
 > オーナーの決定（2026-12-20）：次の 3 つを設計する。**回復キーはあとで**（12 章）。
 > 1. 鍵とデータのバックアップを必須にする（3 章）
@@ -105,8 +106,9 @@
 
 **`backup.sh`（Linux・Mac）・`backup.bat`（Windows）**：リポジトリの一番上に置く（`setup.sh` と同じ場所）。
 
-1. `docker compose cp aurora-edge:/data/identity.json`・`state.json`・`release-code.txt`（あれば）を一時ディレクトリへ（Landlock の edge の中では何も動かさない。`docker cp` はコンテナの外から読む）。
-2. `docker exec atmosidea-auth-db pg_dump -Fc -U "$POSTGRES_USER" auth_db`（`--all` ならほかの DB と `backend/storage_data` も）。
+1. `aurora_edge_data` の `identity.json`・`state.json`・`release-code.txt`（あれば）を一時置き場へ（Landlock の edge の中では何も動かさない。
+   作ったもの：edge のコンテナは使わず、同じボリュームを載せた補助のコンテナから読む。3.8）。
+2. `pg_dump -Fc auth_db`（`--all` なら app_db・profile_db・team_db と `backend/storage_data` も。作ったもの：補助のコンテナから `backend-db-network` 越しに。3.8）。
 3. `.env` を写す。
 4. **目録** `manifest.json` を作る：時刻、リポジトリのコミット、ノード ID、ログインの鍵の指紋（`kid`）、auth_db の `users` と `auth_aurora_*` の行数。**秘密値は入れない**（指紋とノード ID は秘密ではない）。
 5. 全部を 1 つの tar にして暗号化する。ホストに道具を入れなくてよいように、`setup.bat` と同じく小さなコンテナ（`alpine` の `openssl enc -aes-256-cbc -pbkdf2` か `age`）で行う。
@@ -120,7 +122,7 @@
 
 | テーブル | 列 | 内容 |
 |---|---|---|
-| `site_backups` | `id BIGSERIAL`、`at`、`node_id`、`login_kid`、`scope`（`keys`・`all`）、`bytes`、`commit` | バックアップを取った記録。`backup.sh` が書き、auth-service は読むだけ。auth-worker が表を作る（`backup.sh` は表が無ければ書かずに注意だけ出す） |
+| `site_backups` | `id BIGSERIAL`、`at`、`kind`（`backup`・`check`）、`node_id`、`login_kid`、`scope`（`keys`・`all`）、`bytes`、`git_commit`、`file` | バックアップを取った・戻せるか確かめた記録。`backup.sh`・`restore.sh --check` が書き、auth-service は読むだけ。auth-worker が表を作る（`backup.sh` は表が無ければ書かずに注意だけ出す）。作ったもの：`commit` は SQL の言葉なので `git_commit`、`--check` の記録のため `kind`、管理画面に出すため `file` を足した |
 
 ### 3.4 戻し方
 
@@ -189,6 +191,47 @@
 
 鯖B の側（ログインを受ける側）はバックアップが無くても止めない。鯖B の `identity.json` を無くしても、鯖B の auth_db があれば
 ひもづけは `home_node_id`（鯖A のノード ID）で残るので、相手につなぎ直せば入れる。知らせ（3.6）だけ出す。
+
+### 3.8 作ったもの（M1）と、作って分かったこと
+
+**ファイル**
+
+| どこ | 何 |
+|---|---|
+| `backup.sh`・`backup.bat`・`restore.sh`・`restore.bat` | 入口（引数と設定を読み、compose を呼ぶだけ） |
+| `backup/tool.sh` | 本体。`postgres:16` のコンテナの中で `pg_dump`・`pg_restore`・`openssl`・`tar` だけを使う |
+| `backup/compose.yml` | 本体の compose に重ねる補助のサービス `backup`（`profiles: ["backup"]` なので `up` では起きない）。`aurora_edge_data`・`backend-db-network`・`.env`・合言葉・置き場所を載せる |
+| `backup/standalone.yml` | `restore` の 1 段目（開いて確かめ、`.env` を置く）。`.env` が無いと本体の compose を読めないので、`setup/compose.yml` と同じく別のファイル。ネットワークなし |
+| `backup/test/test-tool.sh` | スクリプトの試験（11 章） |
+| `backend/auth/auth-worker/backup.go` | `site_backups`、`GET /api/auth/admin/backup`、許可の前の確かめ |
+| `frontend/src/components/BackupNotice.tsx` | 管理画面の知らせ・どの画面でも出る帯・ログイン共有を ON にする確かめの 1 行 |
+
+**設計から変えたこと**
+
+| 設計 | 作ったもの | 理由 |
+|---|---|---|
+| `docker compose cp aurora-edge:/data/...`・`docker exec atmosidea-auth-db pg_dump` | 補助のコンテナ（`backup/compose.yml`）が `aurora_edge_data` を載せて読み、`pg_dump -h auth-db` で書き出す | コンテナ名・ボリューム名・ネットワーク名は環境で違う（試しの P1 は `container_name` を変え、`aurora_edge_data` は外のボリューム）。compose に重ねれば、`COMPOSE_FILE`・`COMPOSE_PROJECT_NAME` のままで正しいものを指す。edge が止まっていても読める。平文は無名ボリューム（`run --rm` で消える）と tmpfs にだけ置き、ホストのディスクには置かない |
+| 暗号は `openssl enc` か `age` | `openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256`。改ざんと壊れは、目録の各ファイルの SHA-256 で見つける | `age` は `postgres:16` に無い（ホストに道具を入れない）。CBC は改ざんを見つけないので、目録で補う |
+| 合言葉のファイル | 1 行目だけを使い、CR と改行を落とす。12 文字以上。`backup.sh` は 600 か 400 でなければ止める。置き場所の中なら止める | Windows で作ったファイル（CRLF）でも同じ合言葉になるように |
+| 目録の行数は auth_db から数える | **書き出し（ダンプ）の中から数える** | 取っている最中にアカウントが増えると、戻したあとの確かめが合わなくなるため |
+| — | **戻したとき、元にしたバックアップの行を `site_backups` に書く**（取った日時で） | 記録は書き出しのあとに書くので、戻した DB にはそのバックアップの行が無い。無いままだと 3.7 で、戻した直後から許可が止まる |
+| `restore.sh` が 3.4 の 1〜5 を行う | 既定は 4 まで（起動しない）。`--start` で `docker compose up -d --build` と、動いている edge のノード ID の確かめまで | 戻したあと、古い機械が止まっているか・`AURORA_PUBLIC_ENDPOINTS` を直すかを人が確かめてから起こすため（3.4 の「2 台同時に動かさない」） |
+| — | `.env` がある・`users` に行がある・別のノード ID の `identity.json` がある機械では、`--force` 無しで止める。`--force` のとき前の `.env` は `.env.before-restore-*`（`.gitignore` の `.env.*` に入る） | 動いている鯖に間違えて流さないように |
+| 同じディスクは不可 | 注意を出すだけ（止めない） | `df` では NAS のマウントか外付けのディスクかを確かに見分けられない |
+| 残す数 | 範囲（`keys`・`all`）ごとに、日・ISO 週・月ごとにいちばん新しいものを新しい順に残す。`atomosidea-<日時>-<範囲>.tar.enc` の形のファイルだけを消す | ほかのファイルを消さないように |
+| 帯は管理者が開くどの画面でも | ホーム鯖になれる鯖（`AURORA_LOGIN_ENABLED=true` と署名の鍵がある）でだけ、どの画面でも出す。ほかの鯖は `/admin/aurora` の「ほかの鯖のアカウント」の上にだけ出す | 共通ログインを使わない鯖で、毎画面に赤い帯を出すのは強すぎる |
+| 戻す練習が 90 日無い | 1 回も確かめていないときも黄 | 最初のバックアップのあと、1 回は `--check` を流してもらうため |
+| 3.7 の確かめの場所 | `approve/lookup`・`approve` の中で、コードを引く前に確かめる | バックアップが無いせいでコードの間違いとして数えないように |
+| `GET /api/auth/admin/backup` は `{last_at, last_node_id_ok, last_kid_ok, last_check_at, warn}` | それに `current_ok`（3.7 の条件）・`blocks_approve`・`notices`（`none`・`key_changed`・`old`・`no_check`）・`node_id`・`kid`・日数などを足した（[Auth.md](Auth.md)） | 画面が文を組み立てるため |
+
+**分かったこと**
+
+- `docker-compose.yml` のネットワークは `name:` で名前を固定している。同じ機械で 2 つ目のプロジェクトを起こすと、1 つ目のネットワークに入ってしまい、
+  `auth-db` などの名前が 1 つ目のコンテナにも届く。空の環境に戻す試しでは、P1 の override と同じく、ネットワークの名前と範囲を変える override が要った
+  （最初は変えずに起こして、atmtest の DB にパスワード違いのログインが 2 回届いた。変更は無し）。本番は 1 台に 1 つなので困らない。
+- `aurora-edge status --json` は `/data` を読むだけで、トンネルを起こさない。戻したボリュームのノード ID を、edge のコードそのもので確かめられる（`--network none` で）。
+- `postgres` のイメージは `VOLUME` を持つので、`docker rm -f` だけだと無名ボリュームが残る（試験は `rm -fv`）。
+- 毎日動かすための cron・タスクスケジューラは、スクリプトが自分では入れない（README に例だけ書く。入れるのはオーナー）。
 
 ---
 
@@ -664,7 +707,7 @@ INSERT INTO auth_aurora_rescues (...) VALUES (...);
 | 段階 | やること | 量（ざっくり） | 日数 |
 |---|---|---|---|
 | M0 | オーナーが 8 章を選ぶ。この文書を直す | — | — |
-| M1 **バックアップ** | `backup.sh`・`restore.sh`・`.bat`、`site_backups`、`GET /api/auth/admin/backup`、管理画面の知らせ、許可の前の確かめ（3.7）、README・[Auth.md](Auth.md) の手順。deskmini の別のディレクトリで、空の機械に戻す試し（Aurora-Link は起こさない） | スクリプト 400 行、Go 150 行、画面 150 行 | 2〜3 日 |
+| M1 **バックアップ**（**作った**。3.8） | `backup.sh`・`restore.sh`・`.bat`、`site_backups`、`GET /api/auth/admin/backup`、管理画面の知らせ、許可の前の確かめ（3.7）、README・[Auth.md](Auth.md) の手順。deskmini の別のディレクトリで、空の機械に戻す試し（Aurora-Link は起こさない） | スクリプト 400 行、Go 150 行、画面 150 行（作ったもの：スクリプト 1250 行（.bat 280 行・試験 220 行を含む）、Go 420 行（試験 210 行を含む）、画面 190 行） | 2〜3 日 |
 | M2 **救済** | `auth_aurora_home_status`（届いた時刻を書く）、救済の API と表、`findOrCreateAuroraAccount` の直し（7.5）、profile-service の表示名の内部 API、管理画面（条件・ダイアログ・手引き）、試験（条件・ALTER しない UPDATE・鯖A が戻ったときの 403・管理者にならない） | Go 400 行（profile-service 60 行を含む）、画面 250 行、試験 300 行 | 2〜3 日 |
 | M3 **引っ越し（本体）** | protocol・edge（`login_move`、`purpose`・`to_sub`、`scheduled`、`moves`、`login/moves/{mid}`、上限）、鯖A（予約・3 日の見回り・署名・取り消し・`moved`）、鯖C（始める・受け取る・鎖を添える）、鯖B（確かめ・付け替え・表示名）、画面（鯖C の始める画面、鯖A の承認画面の引っ越し版と帯、鯖B の帯）、試験（署名・鎖・文脈・古い edge と混ざったとき） | Go 1500 行（edge 300・auth 1200）、画面 600 行、試験 800 行 | 6〜8 日 |
 | M4 同じ人のアカウントが 2 つ | 選ぶ画面と `superseded`、付け替えを戻す（6.5） | Go 300 行、画面 250 行 | 2 日 |
@@ -703,7 +746,7 @@ M3 からは、引っ越しに対応しない古い鯖と混ざっても点数�
 | 付け替え | 表の 4 つの場面（4.8）、`is_admin` が変わらない、作品の持ち主（`users.id`）が変わらない、古いセッションが消える、同じ `mid` は 1 回 |
 | 救済 | 条件（7 日・管理者・止めている）、`users` の UPDATE のあとローカルのログインで入れる、パスワードの変更を求める、鯖A の証明で 403、新しいアカウントができない、`is_admin` が `FALSE` |
 | 古い版と混ざる | `login_move` を名乗らない相手に新しい項目を送らない、古い edge が新しい応答で点数を付けない |
-| バックアップ | `restore.sh --check` が壊れたファイル・違う合言葉・目録と違う鍵で止まる、`site_backups` が無いと許可が 403 |
+| バックアップ（**入れた**） | `restore.sh --check` が壊れたファイル・違う合言葉・目録と違う鍵で止まる、`site_backups` が無いと許可が 403。作ったもの：`backup/test/test-tool.sh`（取る・確かめる・空の DB とボリュームに戻す・途中で切れたファイル・目録と合わない中身・`--force` 無しで上書きしない・`--all`・残す数・記録）と、`backup_test.go`（知らせの組み立て、許可の 403・別の鍵の行では通らない・古いだけなら通る・管理者だけ） |
 
 ---
 

@@ -132,6 +132,7 @@ auth-worker が起動のたびに `CREATE TABLE IF NOT EXISTS` で作る（`init
 | `auth_recovery_codes` | 予備コードの HMAC と使った日時 |
 | `auth_password_state` | 仮パスワードのままか（`must_change`）と、変えた日時 |
 | `auth_retired_login_ids` | 削除したローカルのアカウントのユーザー名（同じ名前で登録させない） |
+| `site_backups` | バックアップを取った・戻せるか確かめた記録（`kind` が `backup`・`check`、ノード ID、ログインの鍵の指紋、範囲、大きさ、コミット、ファイル名）。`backup.sh`・`restore.sh --check` が書き、auth-service は読むだけ（下の「バックアップ」） |
 
 ### Redis のキー
 
@@ -174,6 +175,8 @@ Redis への接続・読み書きのタイムアウトは 2 秒。
 | POST | `/sessions/revoke-others` | JWT | — | `{"revoked"}`（`sid` の無い古いトークンから呼ぶと全部消える） |
 | POST | `/admin/temp-password` | JWT（管理者。DB の `is_admin` で確かめる） | `{"username", "reset_mfa", "admin_password", "admin_code"?}`（`username` は相手のユーザー名。古いアカウントはメールアドレス。`"email"` のキーでも受け付ける） | `{"temp_password", "mfa_reset"}` / 400（相手の名前が空・管理者本人の確認に失敗・相手が削除済み）/ 403（管理者でない・相手が管理者・Google の管理者で再ログインが要る）/ 404（そのユーザー名のローカルのアカウントが無い） |
 
+| GET | `/admin/backup` | JWT（管理者） | — | `{"home", "node_id", "kid", "last_at", "last_scope", "last_bytes", "last_file", "last_node_id_ok", "last_kid_ok", "current_ok", "last_check_at", "warn", "notices": [{"code", "level", "days"}], "warn_days", "alert_days", "check_days", "blocks_approve"}`。`warn` は `""`・`warn`（黄）・`alert`（赤）。`code` は `none`・`key_changed`・`old`・`no_check`（[AuroraLoginMove.md](AuroraLoginMove.md) 3.6） |
+
 - `/admin/temp-password` は、乗っ取られた管理者のログインで使われないよう、管理者本人を確かめ直す。
   ユーザー名で登録した管理者は自分のパスワード（`admin_password`）、二段階認証があれば 6 桁のコードか予備コード（`admin_code`）も要る。
   Google の管理者は、その端末で 10 分以内にログインし直していること（でなければ 403 `reauth_required`）。
@@ -195,6 +198,8 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 | `REFRESH_TOKEN_TTL_DAYS` | `30` | 更新用 Cookie の寿命（最後に使ってからの日数） |
 | `SESSION_MAX_DAYS` | `90` | ログインしてからの最長日数（使い続けていても切れる） |
 | `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_MINUTES` | `10` / `15` | ログイン（2 段目・今のパスワードの確認を含む）の失敗がこの回数続いたら、その分だけロック |
+| `BACKUP_WARN_DAYS` / `BACKUP_ALERT_DAYS` | `2` / `7` | 最後のバックアップからこの日数で、管理画面の知らせを黄・赤にする |
+| `BACKUP_CHECK_DAYS` | `90` | 戻せるかの確かめ（`restore.sh --check`）がこの日数無ければ、黄の知らせ |
 
 `MFA_ENCRYPTION_KEY` は `secret-check` も見る。入れるなら 32 文字未満だと何も起動しない。`setup.sh` / `setup.bat` は、ほかの秘密値と同じくランダムな値を入れる（空なら、既存の `.env` でも埋める）。
 
@@ -215,11 +220,23 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 ### 今ある環境に `MFA_ENCRYPTION_KEY` を入れる
 
 1. ランダムな値を作る：`openssl rand -hex 32`（64 文字）。
-2. `.env` に `MFA_ENCRYPTION_KEY=<その値>` を書く。**`.env` のバックアップにも入れておく**（無くすと下の「鍵を無くしたとき」になる）。
+2. `.env` に `MFA_ENCRYPTION_KEY=<その値>` を書く。**入れたら `./backup.sh` でバックアップを取り直す**（`.env` ごと入る。無くすと下の「鍵を無くしたとき」になる）。
 3. `docker compose up -d`（`secret-check` と auth-service が作り直される）。
 4. auth-service の起動ログに `WARNING: MFA_ENCRYPTION_KEY is not set` が出ていないことを確かめる。
 
 一度入れたら替えない。替えると、二段階認証を有効にしている人は 6 桁のコードでも予備コードでもログインできなくなる。
+
+### バックアップ（鍵・`.env`・auth_db）
+
+`.env`（`JWT_SECRET`・`MFA_ENCRYPTION_KEY`・`AURORA_LOGIN_SIGNING_KEY` など）と auth_db を無くすと、二段階認証が全部使えなくなり、
+共通ログインではほかの鯖にいるこの鯖の利用者が全員入れなくなる。毎日 `./backup.sh`（Windows は `backup.bat`）で取る。
+置き場所・合言葉・毎日動かす方法・戻し方は README の「バックアップと戻し方」、設計は [AuroraLoginMove.md](AuroraLoginMove.md) 3 章。
+
+- 取るたびに `site_backups` に 1 行書く。管理画面（`/admin/aurora`）と、管理者が開くどの画面でも、無い・古い・鍵が変わった・戻せるか確かめていない、を知らせる。
+- 共通ログインのホーム鯖では、**今の鍵（ノード ID と `AURORA_LOGIN_SIGNING_KEY` の指紋）の入ったバックアップが 1 つも無いと、
+  ほかの鯖へのログインを許可できない**（`approve/lookup`・`approve` が 403 `{"code": "backup_required"}`）。古いだけなら知らせだけ。
+  もう許可した人の確かめは止めない。管理者が自分で行を書けば通ってしまうが、それは管理者の責任とする（忘れないための仕組み）。
+- 戻すときは `setup.sh` を流さない（`.env` を作り直すと鍵が全部変わる）。`restore.sh` が `.env` を戻す。
 
 ### 「パスワードを忘れた」と言われたとき
 

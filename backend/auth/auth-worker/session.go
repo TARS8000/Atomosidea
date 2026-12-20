@@ -93,7 +93,10 @@ func ensureAuthSchema(ctx context.Context) error {
 	if _, err := dbAuth.Exec(ctx, authSchemaSQL); err != nil {
 		return err
 	}
-	_, err := dbAuth.Exec(ctx, auroraSchemaSQL)
+	if _, err := dbAuth.Exec(ctx, auroraSchemaSQL); err != nil {
+		return err
+	}
+	_, err := dbAuth.Exec(ctx, backupSchemaSQL)
 	return err
 }
 
