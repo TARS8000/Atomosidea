@@ -51,26 +51,40 @@ export const SiteClosingBanner = ({ bare = false }: { bare?: boolean }) => {
   const { user, isAuthenticated } = useAuth();
   const n = useSiteNotice();
   if (!n?.closing || user?.isAdmin) return null;
+  // 閉じる日を過ぎてもまだ動いている（見直し L-6）
+  const past = n.closing.at * 1000 <= Date.now();
+  // ほかの鯖のアカウントで入っている人には、引っ越しの話は当てはまらない（見直し L-3）
+  const guest = user?.provider === 'aurora';
   const alert = (
     <Alert severity="warning">
-      <AlertTitle sx={{ mb: 0.5 }}>この鯖は {closingDateText(n.closing.at)} に閉じます</AlertTitle>
+      <AlertTitle sx={{ mb: 0.5 }}>
+        {past
+          ? `この鯖は ${closingDateText(n.closing.at)} に閉じる予定でした（まだ動いています）`
+          : `この鯖は ${closingDateText(n.closing.at)} に閉じます`}
+      </AlertTitle>
       {n.closing.message && (
         <Typography variant="body2" sx={{ mb: 0.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
           {n.closing.message}
         </Typography>
       )}
-      <Typography variant="body2">
-        {'ほかの鯖も使っているなら、引っ越し先の鯖で「ほかの鯖から引っ越してくる」から引っ越してください。閉じたあとは、この鯖のアカウントでほかの鯖に入れなくなります。'}
-        {isAuthenticated ? (
-          <Link component={RouterLink} to="/settings/security">
-            引っ越しの説明と、あなたが許可している鯖
-          </Link>
-        ) : (
-          <Link component={RouterLink} to="/login">
-            ログインして、許可している鯖を確かめる
-          </Link>
-        )}
-      </Typography>
+      {guest ? (
+        <Typography variant="body2">
+          {'この鯖にある作品は、閉じると見られなくなります。あなたのアカウントは、あなたのホーム鯖のものなので、そのまま使えます。'}
+        </Typography>
+      ) : (
+        <Typography variant="body2">
+          {'ほかの鯖も使っているなら、引っ越し先の鯖で「ほかの鯖から引っ越してくる」から引っ越してください。閉じたあとは、この鯖のアカウントでほかの鯖に入れなくなります。'}
+          {isAuthenticated ? (
+            <Link component={RouterLink} to="/settings/security">
+              引っ越しの説明と、あなたが許可している鯖
+            </Link>
+          ) : (
+            <Link component={RouterLink} to="/login">
+              ログインして、許可している鯖を確かめる
+            </Link>
+          )}
+        </Typography>
+      )}
     </Alert>
   );
   if (bare) {

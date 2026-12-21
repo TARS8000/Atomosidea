@@ -3209,13 +3209,22 @@ const SiteSettingsSection = ({ notify }: { notify: Notify }) => {
       <Divider sx={{ my: 2 }} />
       <SubHeading>この鯖を閉じる予定</SubHeading>
       {st.closing ? (
-        <Alert
-          severity="warning"
-          sx={{ mb: 2 }}
-          action={
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          <AlertTitle sx={{ mb: 0.5 }}>この鯖は {closingDateText(st.closing.at)} に閉じる予定です</AlertTitle>
+          {st.closing.at * 1000 <= Date.now() && (
+            <Box sx={{ mb: 0.5, fontWeight: 'bold' }}>日付を過ぎています。取り下げるか、日を延ばしてください。</Box>
+          )}
+          {'管理者でない全員に、どの画面にも帯を出しています。つながっている鯖にも、この鯖の人のログインの確かめのときに知らせています（その鯖が閉鎖の予告に対応していれば）。'}
+          {st.moves_closed && `閉じる日が近いので、新しい引っ越しの予約は受けていません（予約してから決まるまで ${st.delay_hours} 時間かかるため）。`}
+          {st.closing.message && (
+            <Box sx={{ mt: 0.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>一言：{st.closing.message}</Box>
+          )}
+          {/* スマホの幅でタイトルを押しつぶさないよう、ボタンは本文の下に置く（見直し L-5） */}
+          <Box sx={{ mt: 1 }}>
             <Button
               color="inherit"
               size="small"
+              variant="outlined"
               sx={{ whiteSpace: 'nowrap' }}
               onClick={() => {
                 setConfirmError('');
@@ -3224,14 +3233,7 @@ const SiteSettingsSection = ({ notify }: { notify: Notify }) => {
             >
               取り下げる
             </Button>
-          }
-        >
-          <AlertTitle sx={{ mb: 0.5 }}>この鯖は {closingDateText(st.closing.at)} に閉じる予定です</AlertTitle>
-          {'管理者でない全員に、どの画面にも帯を出しています。つながっている鯖にも、この鯖の人のログインの確かめのときに知らせています（その鯖が閉鎖の予告に対応していれば）。'}
-          {st.moves_closed && `閉じる日が近いので、新しい引っ越しの予約は受けていません（予約してから決まるまで ${st.delay_hours} 時間かかるため）。`}
-          {st.closing.message && (
-            <Box sx={{ mt: 0.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>一言：{st.closing.message}</Box>
-          )}
+          </Box>
         </Alert>
       ) : (
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>

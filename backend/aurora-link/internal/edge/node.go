@@ -570,6 +570,9 @@ func (n *Node) forgetRemoteShares(nodeID string) {
 	n.mu.Lock()
 	r := n.rtLocked(nodeID)
 	r.remoteApps, r.remoteTeams, r.remoteMusic, r.remoteLogin, r.remoteLoginMove, r.remoteLoginClose = false, false, false, false, false, false
+	// 版も忘れる（次の hello・心拍までは「版を知らない」として、ログインの結果・許可の確かめを 503 にする。
+	// 版だけ残ると、login_move・login_close を名乗らない古い版として項目を落とした答えを返してしまう。M5 の見直し M-1）
+	r.remoteVersion = ""
 	n.mu.Unlock()
 }
 

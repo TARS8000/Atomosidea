@@ -24,16 +24,23 @@ func TestClosingLastOK(t *testing.T) {
 		name    string
 		lastOK  *time.Time
 		closing *time.Time
+		seen    *time.Time // その日を初めて受け取った
+		confirm *time.Time // その日を最後に受け取った
 		want    *time.Time
 	}{
-		{"予告なし", at(-2 * day), nil, at(-2 * day)},
-		{"届いた記録なし", nil, &closing, nil},
-		{"閉じる 2 日前まで届いた → 閉じる日から", at(-2 * day), &closing, at(-7 * day)},
-		{"閉じる日ちょうどまで届いた", at(0), &closing, at(-7 * day)},
-		{"閉じる 10 日前から届いていない → いつもどおり（早いほう）", at(-10 * day), &closing, at(-10 * day)},
-		{"閉じる日のあとも届いた → いつもどおり", at(time.Hour), &closing, at(time.Hour)},
+		{"予告なし", at(-2 * day), nil, nil, nil, at(-2 * day)},
+		{"届いた記録なし", nil, &closing, at(-30 * day), at(-day), nil},
+		{"閉じる 2 日前まで届いた → 閉じる日から", at(-2 * day), &closing, at(-30 * day), at(-3 * day), at(-7 * day)},
+		{"閉じる日ちょうどまで届いた", at(0), &closing, at(-30 * day), at(0), at(-7 * day)},
+		{"閉じる 10 日前から届いていない → いつもどおり（早いほう）", at(-10 * day), &closing, at(-30 * day), at(-10 * day), at(-10 * day)},
+		{"閉じる日のあとも届いた → いつもどおり", at(time.Hour), &closing, at(-30 * day), at(-day), at(time.Hour)},
+		// 最後の 7 日に初めて知った日では早めない（見直し M-1。帯には出す）
+		{"最後の 7 日に初めて知った → いつもどおり", at(-2 * day), &closing, at(-3 * day), at(-2 * day), at(-2 * day)},
+		{"知った時刻が無い → いつもどおり", at(-2 * day), &closing, nil, at(-2 * day), at(-2 * day)},
+		// 最後の 7 日に同じ日を受け取り直していない（取り下げ・延期を知らないかもしれない）→ 早めない（見直し S-1）
+		{"最後の 7 日に受け取り直していない → いつもどおり", at(-2 * day), &closing, at(-30 * day), at(-8 * day), at(-2 * day)},
 	} {
-		h := homeWatch{LastOK: c.lastOK, Closing: c.closing}
+		h := homeWatch{LastOK: c.lastOK, Closing: c.closing, ClosingSeen: c.seen, ClosingConfirm: c.confirm}
 		got := h.closingLastOK()
 		if (got == nil) != (c.want == nil) || (got != nil && !got.Equal(*c.want)) {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
@@ -73,6 +80,15 @@ func TestClosingDate(t *testing.T) {
 	if p := moveClosingProblem(&siteClosing{At: now.Add(71 * time.Hour)}, now); !strings.Contains(p, "予約は受けていません") {
 		t.Errorf("closing before the move is decided: %q", p)
 	}
+	// 待ち時間が 7 日より長ければ、いちばん近い日は待ち時間で決まる（見直し L-1）
+	moveDelay = 10 * 24 * time.Hour
+	if d := closingMinDate(now); d.Format("2006-01-02") != "2027-01-12" {
+		t.Errorf("min date with a 10-day move delay: %v", d)
+	}
+	if _, msg := parseClosingDate("2027-01-10", now); !strings.Contains(msg, "待ち時間") {
+		t.Errorf("a date before the move delay: %q", msg)
+	}
+	moveDelay = 72 * time.Hour
 	if closingDateText(time.Date(2027, 2, 1, 0, 0, 0, 0, jst)) != "2027/2/1" {
 		t.Error("date text")
 	}
@@ -156,6 +172,24 @@ func TestSiteClosingA(t *testing.T) {
 	// 許可の確かめに closing_at（edge が login_close を名乗らない相手には落とす）
 	if st, m := callPeer(peerGrantStatus, b.node, "gid", gid.String()); st != 200 || m["active"] != true || int64(m["closing_at"].(float64)) != want.Unix() {
 		t.Fatalf("grant: %d %v", st, m)
+	}
+	// 閉じる予定を読めないときは、許可の確かめごと 503（closing_at を落として「取り下げ」と読ませない。見直し M-1）
+	if _, err := dbAuth.Exec(ctx, "ALTER TABLE auth_site_closing RENAME TO auth_site_closing_hidden"); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := callPeer(peerGrantStatus, b.node, "gid", gid.String())
+	if _, err := dbAuth.Exec(ctx, "ALTER TABLE auth_site_closing_hidden RENAME TO auth_site_closing"); err != nil {
+		t.Fatal(err)
+	}
+	if st != 503 {
+		t.Fatalf("grant while the closing cannot be read: %d", st)
+	}
+	// 閉じる予定の鯖へは引っ越してこられない（見直し S-2）
+	if p, err := moveInEligible(ctx, x); err != nil || !strings.Contains(p, "閉じる予定なので") {
+		t.Fatalf("move in to a closing site: %q %v", p, err)
+	}
+	if w := callH(moveStartHandler, x, map[string]string{"from": c.node}); w.Code != 403 || !strings.Contains(w.Body.String(), "閉じる予定なので") {
+		t.Fatalf("move start on a closing site: %d %s", w.Code, w.Body)
 	}
 	// 管理画面の数：許可があって引っ越していない人 1
 	m = decodeBody(t, callH(adminClosingGetHandler, admin, nil))
@@ -276,13 +310,25 @@ func TestHomeClosingB(t *testing.T) {
 	if n := moveNotices(ctx, f.userID, "aurora"); n["home_closing"] != nil || n["home_moving"] == nil {
 		t.Fatalf("notice while moving: %v", n)
 	}
-	// おかしな値は覚えない（前の値のまま）。先すぎる日・過ぎた日・7 日より近い新しい日
-	for _, bad := range []time.Duration{20 * 365 * 24 * time.Hour, -time.Hour, 2 * 24 * time.Hour} {
-		home.set(`{"active":true,"closing_at":` + formatInt(time.Now().Add(bad).Unix()) + `}`)
-		refresh()
-		if c := closingOf(); c == nil || !c.Equal(at) {
-			t.Fatalf("closing_at after a bad value (%v) %v", bad, c)
+	// 先すぎる日は覚えない（前の値のまま）
+	home.set(`{"active":true,"closing_at":` + formatInt(time.Now().Add(20*365*24*time.Hour).Unix()) + `}`)
+	refresh()
+	if c := closingOf(); c == nil || !c.Equal(at) {
+		t.Fatalf("closing_at after a too far date %v", c)
+	}
+	// 同じ日を受け取り直すと「最後に受け取った時刻」だけ進み、「初めて受け取った時刻」は変わらない
+	seenOf := func() (seen, confirm time.Time) {
+		t.Helper()
+		if err := dbAuth.QueryRow(ctx, "SELECT closing_seen_at, closing_confirmed_at FROM auth_aurora_home_status WHERE node_id = $1", node).Scan(&seen, &confirm); err != nil {
+			t.Fatal(err)
 		}
+		return
+	}
+	f.exec("UPDATE auth_aurora_home_status SET closing_seen_at = now() - interval '5 days', closing_confirmed_at = now() - interval '5 days' WHERE node_id = $1", node)
+	home.set(`{"active":true,"closing_at":` + formatInt(at.Unix()) + `}`)
+	refresh()
+	if seen, confirm := seenOf(); time.Since(seen) < 4*24*time.Hour || time.Since(confirm) > time.Minute {
+		t.Fatalf("seen %v confirm %v", seen, confirm)
 	}
 	// 管理画面：閉じる日と付け替え済みの人数
 	admin := newLocalUser(t, ctx, "管理者")
@@ -314,6 +360,18 @@ func TestHomeClosingB(t *testing.T) {
 	if n := moveNotices(ctx, f.userID, "aurora"); n["home_closing"] != nil {
 		t.Fatalf("notice after withdraw: %v", n)
 	}
+	// 最後の 7 日に一度消えても、また受け取れば覚え直し、帯も戻る（見直し M-1）。過ぎた日も帯のために覚える
+	for _, d := range []time.Duration{2 * 24 * time.Hour, -time.Hour} {
+		near := time.Now().Add(d).Truncate(time.Second)
+		home.set(`{"active":true,"closing_at":` + formatInt(near.Unix()) + `}`)
+		refresh()
+		if c := closingOf(); c == nil || !c.Equal(near) {
+			t.Fatalf("closing_at after relearning a near date (%v) %v", d, c)
+		}
+		if n := moveNotices(ctx, f.userID, "aurora"); n["home_closing"] == nil || n["home_closing"].(gin.H)["at"] != near.Unix() {
+			t.Fatalf("notice after relearning (%v): %v", d, n)
+		}
+	}
 
 	// 救済：閉じる日を過ぎ、そのあと届いていない → 最後に届いてから 7 日たっていなくても救済できる
 	ready := func() string {
@@ -328,7 +386,8 @@ func TestHomeClosingB(t *testing.T) {
 	if p := ready(); p != "home_recent" {
 		t.Fatalf("without closing: %q", p)
 	}
-	f.exec("UPDATE auth_aurora_home_status SET closing_at = now() + interval '1 day' WHERE node_id = $1", node)
+	f.exec(`UPDATE auth_aurora_home_status SET closing_at = now() + interval '1 day', closing_seen_at = now() - interval '30 days',
+		closing_confirmed_at = now() - interval '2 days' WHERE node_id = $1`, node)
 	if p := ready(); p != "home_recent" {
 		t.Fatalf("before closing: %q", p)
 	}
@@ -336,6 +395,18 @@ func TestHomeClosingB(t *testing.T) {
 	if p := ready(); p != "" {
 		t.Fatalf("after closing: %q", p)
 	}
+	// 閉じる日を最後の 7 日に初めて知った（近い日を送ってから消えた鯖A）→ 帯は出すが、救済は早めない（見直し M-1）
+	f.exec("UPDATE auth_aurora_home_status SET closing_seen_at = now() - interval '3 days' WHERE node_id = $1", node)
+	if p := ready(); p != "home_recent" {
+		t.Fatalf("closing first seen in the last 7 days: %q", p)
+	}
+	// 閉じる日の 7 日前より後に受け取り直していない（取り下げ・延期を知らないかもしれない）→ 早めない（見直し S-1）
+	f.exec(`UPDATE auth_aurora_home_status SET closing_seen_at = now() - interval '30 days', closing_confirmed_at = now() - interval '10 days'
+		WHERE node_id = $1`, node)
+	if p := ready(); p != "home_recent" {
+		t.Fatalf("closing not confirmed in the last 7 days: %q", p)
+	}
+	f.exec("UPDATE auth_aurora_home_status SET closing_confirmed_at = now() - interval '2 days' WHERE node_id = $1", node)
 	// 閉じる日のあとも届いた（鯖A がまだ動いている）→ いつもどおり
 	f.exec("UPDATE auth_aurora_home_status SET last_ok_at = now() - interval '10 minutes' WHERE node_id = $1", node)
 	if p := ready(); p != "home_recent" {
@@ -345,5 +416,25 @@ func TestHomeClosingB(t *testing.T) {
 	f.exec("UPDATE auth_aurora_home_status SET last_ok_at = now() - interval '2 days', quarantined_at = now() - interval '3 days' WHERE node_id = $1", node)
 	if p := ready(); p != "home_quarantined" {
 		t.Fatalf("quarantined: %q", p)
+	}
+}
+
+// TestPlainText（見直し L-4）：一言・連絡先は、改行の数と、制御文字・向きを変える文字を断る。
+func TestPlainText(t *testing.T) {
+	for s, ok := range map[string]bool{
+		"ありがとうございました":         true,
+		"1\n2\n3\n4\n5":       true,
+		"1\n2\n3\n4\n5\n6":    false,
+		"管理者\u202eexample.jp": false, // 向きを変える
+		"タブ\tあり":              false,
+		"ゼロ幅\u200bあり":         false,
+		"\xff":                false,
+	} {
+		if plainText(s, closingMessageLines) != ok {
+			t.Errorf("%q: want %v", s, ok)
+		}
+	}
+	if !plainText(strings.Repeat("a\n", 9)+"a", siteContactLines) || plainText(strings.Repeat("a\n", 10)+"a", siteContactLines) {
+		t.Error("contact lines")
 	}
 }

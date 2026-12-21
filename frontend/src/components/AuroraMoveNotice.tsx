@@ -100,7 +100,8 @@ export const AuroraMoveBanner = () => {
       {n.home_closing && (
         <Container sx={{ mb: 2 }}>
           <Alert severity="warning">
-            {`ホーム鯖（${n.home_closing.home_name || 'ほかの鯖'}）は ${closingDateText(n.home_closing.at)} に閉じます。` +
+            {`ホーム鯖（${n.home_closing.home_name || 'ほかの鯖'}）は ${closingDateText(n.home_closing.at)} ` +
+              (n.home_closing.at * 1000 <= Date.now() ? 'に閉じる予定でした（まだ動いています）。' : 'に閉じます。') +
               'それまでに引っ越さないと、閉じたあと、このアカウントに入れなくなります。' +
               'ほかの鯖にもアカウントがあるなら、その鯖の「ほかの鯖から引っ越してくる」から引っ越してください。'}
           </Alert>

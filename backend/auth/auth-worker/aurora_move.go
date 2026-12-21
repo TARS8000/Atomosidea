@@ -744,6 +744,14 @@ func moveInEligible(ctx context.Context, userID uuid.UUID) (string, error) {
 	case status != "active":
 		return "このアカウントは使えません。", nil
 	}
+	// 閉じる予定の鯖へは引っ越してこられない（決まったあとすぐ閉じ、もう一度引っ越すこともできないため。M5 の見直し S-2）
+	cl, err := loadSiteClosing(ctx, dbAuth)
+	if err != nil {
+		return "", err
+	}
+	if cl != nil {
+		return fmt.Sprintf("この鯖は %s に閉じる予定なので、引っ越してくることはできません。", closingDateText(cl.At)), nil
+	}
 	return "", nil
 }
 

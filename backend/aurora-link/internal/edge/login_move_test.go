@@ -211,6 +211,15 @@ func TestLoginCloseOnlyToNewPeers(t *testing.T) {
 	if got := get(); !strings.Contains(got, `"closing_at":1900000000`) {
 		t.Fatalf("new: %s", got)
 	}
+	// 隔離・無効から戻した直後（次の心拍の前）は、項目を落とした答えではなく 503（M5 の見直し M-1）
+	b.n.forgetRemoteShares(a.id.NodeID)
+	if resp, data, err := peerRaw(t, fn, a.id.TunnelIP, cert, b, "GET /aurora/v1/login/grants/"+loginRID+" HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil || resp.StatusCode != 503 {
+		t.Fatalf("after forgetting the peer: %v %s %v", resp, data, err)
+	}
+	hb(true, true)
+	if got := get(); !strings.Contains(got, `"closing_at":1900000000`) {
+		t.Fatalf("after the next heartbeat: %s", got)
+	}
 	// 心拍で名乗らなくなったら（版を戻した）、また落とす
 	hb(true, false)
 	if got := get(); strings.Contains(got, "closing_at") {

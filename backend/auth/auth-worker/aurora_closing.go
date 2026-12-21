@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -53,12 +54,28 @@ const (
 	closingMinLead       = 7 * 24 * time.Hour
 	closingRecommendLead = 30 * 24 * time.Hour
 	// closingConfirmWord は閉じる予定を入れるときの打ち込み
-	closingConfirmWord = "閉じる"
-	closingMessageMax  = 200
-	siteContactMax     = 500
+	closingConfirmWord  = "閉じる"
+	closingMessageMax   = 200
+	closingMessageLines = 5
+	siteContactMax      = 500
+	siteContactLines    = 10
 	// closingAtMax は鯖B が受け取る閉じる日の上限（今から。おかしな値を覚えない）
 	closingAtMax = 10 * 365 * 24 * time.Hour
 )
+
+// plainText は、帯・ログインの画面に出す文として使えるか（正しい UTF-8・改行は maxLines 行まで・改行のほかの制御文字
+// （Cc）と、向きを変える文字などの書式文字（Cf）は使わない。見直し L-4）。
+func plainText(s string, maxLines int) bool {
+	if !utf8.ValidString(s) || strings.Count(s, "\n") >= maxLines {
+		return false
+	}
+	for _, r := range s {
+		if r != '\n' && (unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r)) {
+			return false
+		}
+	}
+	return true
+}
 
 // siteClosing はこの鯖の閉鎖の予告。
 type siteClosing struct {
@@ -179,9 +196,14 @@ func closingDay(t time.Time) time.Time {
 }
 
 // closingMinDate は入れられるいちばん近い日（その日の 0 時が今から 7 日より先）。
+// 引っ越しの待ち時間が 7 日より長い鯖では、待ち時間より先（今ある予約が閉じる日より前に決まるように。見直し L-1）。
 func closingMinDate(now time.Time) time.Time {
-	d := closingDay(now.Add(closingMinLead))
-	if !d.After(now.Add(closingMinLead)) {
+	lead := closingMinLead
+	if moveDelay > lead {
+		lead = moveDelay
+	}
+	d := closingDay(now.Add(lead))
+	if !d.After(now.Add(lead)) {
 		d = d.AddDate(0, 0, 1)
 	}
 	return d
@@ -194,7 +216,7 @@ func parseClosingDate(s string, now time.Time) (time.Time, string) {
 		return time.Time{}, "日付の形が違います。"
 	}
 	if d.Before(closingMinDate(now)) {
-		return time.Time{}, fmt.Sprintf("閉じる日は %s 以降にしてください（7 日より近い日は入れられません。30 日以上先を勧めます）。",
+		return time.Time{}, fmt.Sprintf("閉じる日は %s 以降にしてください（7 日と引っ越しの待ち時間より近い日は入れられません。30 日以上先を勧めます）。",
 			closingDateText(closingMinDate(now)))
 	}
 	if d.After(now.Add(closingAtMax)) {
@@ -229,8 +251,8 @@ func adminClosingSetHandler(c *gin.Context) {
 		return
 	}
 	message := strings.TrimSpace(body.Message)
-	if utf8.RuneCountInString(message) > closingMessageMax || !utf8.ValidString(message) || strings.ContainsAny(message, "\x00") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("一言は %d 字までにしてください。", closingMessageMax)})
+	if utf8.RuneCountInString(message) > closingMessageMax || !plainText(message, closingMessageLines) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("一言は %d 字・%d 行までにしてください（制御文字は使えません）。", closingMessageMax, closingMessageLines)})
 		return
 	}
 	if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_site_closing (id, closing_at, message, set_at, set_by) VALUES (1, $1, $2, now(), $3)
@@ -279,8 +301,8 @@ func adminSiteContactHandler(c *gin.Context) {
 		return
 	}
 	contact := strings.TrimSpace(strings.ReplaceAll(body.Contact, "\r\n", "\n"))
-	if utf8.RuneCountInString(contact) > siteContactMax || !utf8.ValidString(contact) || strings.ContainsAny(contact, "\x00") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("連絡先は %d 字までにしてください。", siteContactMax)})
+	if utf8.RuneCountInString(contact) > siteContactMax || !plainText(contact, siteContactLines) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("連絡先は %d 字・%d 行までにしてください（制御文字は使えません）。", siteContactMax, siteContactLines)})
 		return
 	}
 	if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_site_settings (id, contact, updated_at, updated_by) VALUES (1, $1, now(), $2)
@@ -293,12 +315,13 @@ func adminSiteContactHandler(c *gin.Context) {
 }
 
 // grantClosingAt は許可の確かめの応答に足す閉じる日（Unix 秒。予告が無ければ 0）。
-func grantClosingAt(ctx context.Context) int64 {
+// 読めなければ誤りを返す（許可の確かめごと 503 にし、closing_at の無い答えを「取り下げ」と読ませない。見直し M-1）。
+func grantClosingAt(ctx context.Context) (int64, error) {
 	cl, err := loadSiteClosing(ctx, dbAuth)
 	if err != nil || cl == nil {
-		return 0
+		return 0, err
 	}
-	return cl.At.Unix()
+	return cl.At.Unix(), nil
 }
 
 // closingMoveSummary は鯖A の本人に見せる、閉じる予定と、許可を出している鯖の数・引っ越しの状態（6.4 の 2。セキュリティ設定）。
@@ -317,28 +340,27 @@ func closingMoveSummary(ctx context.Context, userID uuid.UUID, cl *siteClosing, 
 
 // ---- 鯖B ----
 
-// recordHomeClosing は許可の確かめで受け取ったホーム鯖の閉じる日を覚える（0 なら取り下げ）。おかしな値は覚えない。
-// 覚えている日と違う日は、今から 7 日より先のときだけ覚える（鯖A は 7 日より近い日を入れられない）。過ぎた日・近い日を送ってから
-// 消えた鯖A の人を、届いてから 7 日たたないうちに救済できるようにしないため（8 章の 11「飛ばす道は作らない」）。
+// recordHomeClosing は許可の確かめで受け取ったホーム鯖の閉じる日を覚える（0 なら取り下げ）。10 年より先は覚えない。
+// 帯と管理画面のため、形の正しい日はいつも覚える（近い日・過ぎた日でも。一度消えても覚え直せるように。見直し M-1）。
+// 救済に閉じる日を使ってよいかは、別に覚える 2 つの時刻で決める（closingLastOK）：
+//   - closing_seen_at：その日を初めて受け取った時刻（違う日を受け取ったら今にする）
+//   - closing_confirmed_at：その日を最後に受け取った時刻
 func recordHomeClosing(ctx context.Context, home string, at int64) {
-	var v *time.Time
-	if at > 0 {
-		t := time.Unix(at, 0)
-		if t.After(time.Now().Add(closingAtMax)) {
-			return
-		}
-		if t.Before(time.Now().Add(closingMinLead)) {
-			// 近い日：覚えている日と同じなら何もしない（そのまま）。違えば覚えない
-			return
-		}
-		v = &t
-	}
-	if v == nil {
-		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_home_status SET closing_at = NULL WHERE node_id = $1 AND closing_at IS NOT NULL", home)
+	if at <= 0 {
+		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_home_status SET closing_at = NULL, closing_seen_at = NULL, closing_confirmed_at = NULL
+			WHERE node_id = $1 AND closing_at IS NOT NULL`, home)
 		return
 	}
-	if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_home_status AS h (node_id, closing_at) VALUES ($1, $2)
-		ON CONFLICT (node_id) DO UPDATE SET closing_at = EXCLUDED.closing_at WHERE h.closing_at IS DISTINCT FROM EXCLUDED.closing_at`, home, *v); err != nil {
+	t := time.Unix(at, 0)
+	if t.After(time.Now().Add(closingAtMax)) {
+		return
+	}
+	if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_home_status AS h (node_id, closing_at, closing_seen_at, closing_confirmed_at) VALUES ($1, $2, now(), now())
+		ON CONFLICT (node_id) DO UPDATE SET
+		  closing_seen_at = CASE WHEN h.closing_at IS DISTINCT FROM EXCLUDED.closing_at THEN now() ELSE h.closing_seen_at END,
+		  closing_at = EXCLUDED.closing_at, closing_confirmed_at = now()
+		WHERE h.closing_at IS DISTINCT FROM EXCLUDED.closing_at OR h.closing_confirmed_at IS NULL
+		   OR h.closing_confirmed_at < now() - interval '1 minute'`, home, t); err != nil {
 		log.Printf("WARN: aurora home closing %s: %v", home, err)
 	}
 }
