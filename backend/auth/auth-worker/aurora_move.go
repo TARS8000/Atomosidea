@@ -711,9 +711,9 @@ func moveStatusHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "読み込めませんでした。"})
 		return
 	}
-	// 決まる時刻を過ぎていれば、本人が開いたときにも受け取りに行く（10 秒に 1 回まで）
-	if in != nil && in.State == "waiting" && in.EffectiveAt != nil && !time.Now().Before(*in.EffectiveAt) &&
-		(in.LastTryAt == nil || time.Since(*in.LastTryAt) > 10*time.Second) {
+	// 予約中なら、本人が開いたときにも聞きに行く（10 秒に 1 回まで）：決まる時刻を過ぎていれば受け取り、
+	// 引っ越し元で取り消されていれば cancelled にする（取り消しを 3 日待たずに知り、始め直せるように）
+	if in != nil && in.State == "waiting" && (in.LastTryAt == nil || time.Since(*in.LastTryAt) > 10*time.Second) {
 		fetchMoveIn(ctx, in)
 		if in, err = loadMoveIn(ctx, userID); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "読み込めませんでした。"})
@@ -795,7 +795,13 @@ func moveStartHandler(c *gin.Context) {
 		return
 	}
 	now := time.Now()
-	if in, err := loadMoveIn(ctx, userID); err != nil {
+	in, err := loadMoveIn(ctx, userID)
+	if err == nil && in != nil && in.State == "waiting" && in.blocks(now) {
+		// 予約中：引っ越し元で取り消されていないか聞いてから決める
+		fetchMoveIn(ctx, in)
+		in, err = loadMoveIn(ctx, userID)
+	}
+	if err != nil {
 		busy()
 		return
 	} else if in != nil && in.blocks(now) {
@@ -1143,11 +1149,11 @@ func runAuroraMoves(ctx context.Context) {
 }
 
 // pollMoveIns は鯖C として、許可を待っている要求（ブラウザーを閉じても予約を取りこぼさないように）と、
-// 決まる時刻を過ぎた引っ越し（1 時間ごと）を聞きに行く。
+// 予約中の引っ越し（1 時間ごと。決まっていれば受け取り、引っ越し元で取り消されていれば cancelled にする）を聞きに行く。
 func pollMoveIns(ctx context.Context) {
 	rows, err := dbAuth.Query(ctx, `SELECT user_id FROM auth_aurora_moves_in
 		WHERE state = 'requested'
-		   OR (state = 'waiting' AND effective_at <= now() AND (last_try_at IS NULL OR last_try_at < now() - $1::interval))
+		   OR (state = 'waiting' AND (last_try_at IS NULL OR last_try_at < now() - $1::interval))
 		LIMIT 100`, fmt.Sprintf("%d seconds", int(moveFetchEvery.Seconds())))
 	if err != nil {
 		log.Printf("WARN: aurora moves in: %v", err)

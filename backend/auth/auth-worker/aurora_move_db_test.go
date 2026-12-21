@@ -436,6 +436,15 @@ func TestMoveIn(t *testing.T) {
 	if in2.blocks(time.Now()) {
 		t.Fatal("a cancelled move blocks a new start")
 	}
+	// 決まる前に引っ越し元で取り消された：本人が開くと（3 日待たずに）cancelled になり、始め直せる
+	q := newLocalUser(t, ctx, "さくら")
+	mid3 := uuid.New()
+	_, _ = dbAuth.Exec(ctx, `INSERT INTO auth_aurora_moves_in (user_id, mid, from_node_id, from_name, effective_at, state) VALUES ($1, $2, $3, '鯖A', now() + interval '3 days', 'waiting')`, q, mid3, a.node)
+	core.set("GET "+a.node+"/moves/"+mid3.String(), 200, `{"state":"cancelled"}`)
+	w = callH(moveStatusHandler, q, nil)
+	if !strings.Contains(w.Body.String(), `"state":"cancelled"`) || !strings.Contains(w.Body.String(), `"can_start":true`) {
+		t.Fatalf("cancelled before the effective time: %s", w.Body)
+	}
 }
 
 func formatInt(n int64) string {
