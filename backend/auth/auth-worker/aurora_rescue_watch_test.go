@@ -21,9 +21,15 @@ func held(nodes ...string) *[]heldLoginPeer {
 	return &out
 }
 
+func netYes() *bool { v := true; return &v }
+func netNo() *bool  { v := false; return &v }
+
 func observe(t *testing.T, ctx context.Context, lp loginPeers) {
 	t.Helper()
 	lp.Self = testSelf
+	if lp.NetOK == nil {
+		lp.NetOK = netYes()
+	}
 	if err := observeAuroraHomes(ctx, lp); err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +165,7 @@ func TestRescueWatchStale(t *testing.T) {
 	refusedWith(t, "watch stale", try(), h.LastSeen.In(jst).Format("2006-01-02 15:04"))
 
 	// 2. この鯖の edge が孤立中・古い edge（自動の隔離が分からない）は、見回りの失敗にする（成功の時刻を進めない）
-	if err := observeAuroraHomes(ctx, loginPeers{Self: testSelf, Isolated: true, Quarantined: held()}); !errors.Is(err, errWatchIsolated) {
+	if err := observeAuroraHomes(ctx, loginPeers{Self: testSelf, Isolated: true, Quarantined: held(), NetOK: netNo()}); !errors.Is(err, errWatchIsolated) {
 		t.Fatalf("isolated: %v", err)
 	}
 	if err := observeAuroraHomes(ctx, loginPeers{Self: testSelf}); !errors.Is(err, errWatchOldEdge) {
@@ -210,5 +216,71 @@ func TestRescueWatchStaleHomeAlive(t *testing.T) {
 	observe(t, ctx, loginPeers{Quarantined: held(), Peers: []loginPeer{{NodeID: f.home, Online: true}}})
 	if h := watchOf(t, ctx, f.home); h.LastOK == nil || !near(*h.LastOK) || h.problem(time.Now()) != "home_recent" {
 		t.Fatalf("home alive: %+v", h)
+	}
+}
+
+// N-1：鯖B の回線が切れていて edge だけ動いている（どの相手とも最近握手できていない＝net_ok が偽）あいだは、見回りの失敗。
+// last_seen_at を進めず、5 分で断り、戻ったら戻った時刻から数え直す。鯖A は動いていたかもしれないので、戻ったあとも救済できない。
+func TestRescueWatchNoNet(t *testing.T) {
+	ctx := testDB(t)
+	aurora = auroraConfig{grace: 7 * 24 * time.Hour}
+	setWatchStarted(t, ctx, 30*24*time.Hour)
+	f := newAuroraAccount(t, ctx, randomNodeID(t), "nonet@A")
+	// 回線が切れたのは 8 日前。そのときまで鯖A には届いていた（握手が古くなり、オフラインに見える）
+	f.exec("INSERT INTO auth_aurora_home_status (node_id, last_ok_at) VALUES ($1, now() - interval '8 days')", f.home)
+	f.exec("UPDATE auth_aurora_watch SET last_seen_at = now() - interval '8 days', fail_reason = NULL WHERE id = 1")
+	offline := loginPeers{Self: testSelf, Quarantined: held(), NetOK: netNo(), Peers: []loginPeer{{NodeID: f.home, Online: false}}}
+	if err := observeAuroraHomes(ctx, offline); !errors.Is(err, errWatchNoNet) {
+		t.Fatalf("no net: %v", err)
+	}
+	if watchFailReason(errWatchNoNet) != "no_net" {
+		t.Fatal("reason code")
+	}
+	f.exec("UPDATE auth_aurora_watch SET fail_reason = $1 WHERE id = 1", watchFailReason(errWatchNoNet))
+	h := watchOf(t, ctx, f.home)
+	if near(*h.LastSeen) || h.problem(time.Now()) != "watch_stale" || h.FailReason != "no_net" {
+		t.Fatalf("no net counted as a watch: %+v %s", h, h.problem(time.Now()))
+	}
+	hash, _ := bcrypt.GenerateFromPassword([]byte("temp-password-1"), bcrypt.MinCost)
+	_, err := rescueAccount(ctx, f.userID, uuid.New(), randomLoginID(t, "n"), string(hash), "test", time.Now())
+	refusedWith(t, "no net", err, "握手できていない")
+	refusedWith(t, "no net", err, "鯖A だけ")
+	// 回線が戻った：戻った時刻から 7 日を数え直す（鯖A がまだオフラインでも）。理由は消える
+	observe(t, ctx, loginPeers{Quarantined: held(), Peers: []loginPeer{{NodeID: f.home, Online: false}}})
+	h = watchOf(t, ctx, f.home)
+	if h.Resumed == nil || !near(*h.Resumed) || h.FailReason != "" || h.problem(time.Now()) != "home_recent" {
+		t.Fatalf("net back: %+v %s", h, h.problem(time.Now()))
+	}
+	// 古い edge（net_ok を送らない）も失敗
+	if err := observeAuroraHomes(ctx, loginPeers{Self: testSelf, Quarantined: held()}); !errors.Is(err, errWatchOldEdge) {
+		t.Fatalf("edge without net_ok: %v", err)
+	}
+}
+
+// N-2：画面に出す隔離の始まりは edge の時刻（since）。数え始め（quarantined_at）は auth が見た時刻のまま。
+func TestRescueQuarantineSince(t *testing.T) {
+	ctx := testDB(t)
+	aurora = auroraConfig{grace: 7 * 24 * time.Hour}
+	setWatchStarted(t, ctx, 30*24*time.Hour)
+	f := newAuroraAccount(t, ctx, randomNodeID(t), "since@A")
+	edgeAt := time.Now().Add(-3 * time.Hour).Truncate(time.Second)
+	observe(t, ctx, loginPeers{Quarantined: &[]heldLoginPeer{{NodeID: f.home, By: "auto", Kind: "report", Since: edgeAt.Unix()}}})
+	h := watchOf(t, ctx, f.home)
+	if h.QuarantineSince == nil || !h.QuarantineSince.Equal(edgeAt) || !near(*h.Quarantined) || !h.quarantineShownAt().Equal(edgeAt) {
+		t.Fatalf("since: %+v", h)
+	}
+	if txt := rescueProblemText("home_quarantined", h); !strings.Contains(txt, edgeAt.In(jst).Format("2006-01-02 15:04")) {
+		t.Fatalf("text: %s", txt)
+	}
+	// 先の時刻・0 は使わない（auth が見た時刻を出す）
+	g := newAuroraAccount(t, ctx, randomNodeID(t), "future@A")
+	observe(t, ctx, loginPeers{Quarantined: &[]heldLoginPeer{{NodeID: g.home, By: "auto", Since: time.Now().Add(time.Hour).Unix()}, {NodeID: f.home, By: "auto", Since: edgeAt.Unix()}}})
+	if h := watchOf(t, ctx, g.home); h.QuarantineSince != nil || !near(h.quarantineShownAt()) {
+		t.Fatalf("future since: %+v", h)
+	}
+	// 解けたら消す
+	observe(t, ctx, loginPeers{Quarantined: held()})
+	if h := watchOf(t, ctx, f.home); h.QuarantineSince != nil || h.Quarantined != nil {
+		t.Fatalf("released: %+v", h)
 	}
 }

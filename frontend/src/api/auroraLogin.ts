@@ -78,10 +78,13 @@ export interface AuroraHomeWatch {
   watch_stale: boolean;
   /** 見回りが最後に成功した時刻 */
   watch_last_seen_at?: number;
+  /** 見回りが失敗している理由（文。回線が切れている・孤立・edge に届かない など） */
+  watch_fail_reason?: string;
   /** 止まっていた見回りが戻った時刻（ここから日数を数え直す） */
   watch_resumed_at?: number;
   /** edge が自動で隔離している（通報・相手の孤立化など。管理者の操作でない）。そのあいだは救済できず、日数も数えない */
   auto_quarantined: boolean;
+  /** 自動の隔離の始まり（edge が隔離した時刻） */
   quarantined_at?: number;
   /** 自動の隔離のきっかけ（文） */
   quarantine_kind?: string;

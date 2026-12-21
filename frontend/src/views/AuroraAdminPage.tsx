@@ -1955,7 +1955,9 @@ const homeReachText = (w: AuroraHomeWatch): string => {
 
 /** 見回りが止まっているときの文（S-3。オーナー決定 2026-12-21）。 */
 const watchStaleText = (w: AuroraHomeWatch): string =>
-  `見張れていない（${w.watch_last_seen_at ? `${formatUnixTime(w.watch_last_seen_at)} から` : 'まだ一度も見張れていない'}）`;
+  `見張れていない（${w.watch_last_seen_at ? `${formatUnixTime(w.watch_last_seen_at)} から` : 'まだ一度も見張れていない'}${
+    w.watch_fail_reason ? `・${w.watch_fail_reason}` : ''
+  }）`;
 
 /** 自動の隔離の文（S-2。オーナー決定 2026-12-21）。 */
 const autoQuarantineText = (w: AuroraHomeWatch): string =>
@@ -1965,7 +1967,7 @@ const autoQuarantineText = (w: AuroraHomeWatch): string =>
 const rescueHoldText = (w: AuroraHomeWatch | undefined, days: number): string => {
   if (!w) return '';
   if (w.watch_stale)
-    return `この鯖は、いまホーム鯖を${watchStaleText(w)}ので、切り替えられません。Aurora-Link（edge・core）が動いているか確かめてください。見張れるようになった時刻から ${days} 日を数え直します。`;
+    return `この鯖は、いまホーム鯖を${watchStaleText(w)}ので、切り替えられません。Aurora-Link（edge・core）が動いているか、この鯖が外とつながっているかを確かめてください。見張れるようになった時刻から ${days} 日を数え直します。Aurora-Link の相手が鯖A だけで、鯖A が落ちているときは、どの相手とも握手できないので救済できません。`;
   if (w.auto_quarantined)
     return `この鯖の Aurora-Link が、ホーム鯖を${autoQuarantineText(w)}。隔離が解けた時刻か、管理者がつながりを消した・止めた時刻から ${days} 日を数えます。`;
   return '';
@@ -2131,6 +2133,7 @@ const RescueDialog = ({
                 <li>依頼が来た道だけで決めない。以前からやり取りのある連絡先でも確かめる。</li>
                 <li>急がせる・脅す・「ホーム鯖の管理者に頼まれた」は疑う。1 人から何人分も頼まれたら特に慎重に。</li>
                 <li>ホーム鯖の元の管理者に聞けるなら、上の ID の人がだれかを確かめてもらう。</li>
+                <li>この鯖の回線が最近切れていなかったか確かめる（同じ LAN の相手とだけつながっていたあいだは、鯖A に届かなくても、この鯖には見分けられません）。</li>
                 <li>迷ったら切り替えない。作品は消えないので、待っても本人は困りません。</li>
               </Box>
             </Alert>
@@ -2505,9 +2508,10 @@ const LoginSharingSection = ({
                         {(a.rescue_ok || a.rescue_problem === 'watch_stale' || a.rescue_problem === 'home_quarantined') && (
                           <Button
                             size="small"
-                            color="warning"
-                            sx={{ whiteSpace: 'nowrap' }}
-                            title="ふつうのアカウントに切り替える"
+                            color={a.rescue_ok ? 'warning' : 'inherit'}
+                            // 救済できない行（見張れていない・自動で隔離中）は、押せないように見える色にする（押すと理由を見せる）
+                            sx={{ whiteSpace: 'nowrap', ...(a.rescue_ok ? {} : { color: 'text.disabled' }) }}
+                            title={a.rescue_ok ? 'ふつうのアカウントに切り替える' : 'いまは切り替えられません（押すと理由を出します）'}
                             onClick={() => setRescueTarget(a)}
                           >
                             切り替える（救済）

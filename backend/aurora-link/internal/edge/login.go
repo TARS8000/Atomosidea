@@ -22,6 +22,7 @@ import (
 	"aurora-link/internal/monitor"
 	"aurora-link/internal/protocol"
 	"aurora-link/internal/store"
+	"aurora-link/internal/tunnel"
 )
 
 const (
@@ -221,10 +222,25 @@ type heldLoginPeer struct {
 	Since  int64  `json:"since,omitempty"`
 }
 
+// netOKWindow は「この鯖は外とつながっている」と言える、相手との最後の握手からの時間（net_ok）。
+const netOKWindow = 5 * time.Minute
+
+// netOK は、どれかの相手（ログイン共有に限らない）と netOKWindow 以内に WireGuard の握手ができたか。
+// 鯖B の回線が切れていて edge だけが動いているあいだ、auth-service はこれで「見張れていない」と分かる
+// （Docs/AuroraLoginMove.md 7.1。第三者のサービスには問い合わせない）。
+func netOK(stats map[[32]byte]tunnel.PeerStats, now time.Time) bool {
+	for _, s := range stats {
+		if !s.LastHandshake.IsZero() && now.Sub(s.LastHandshake) <= netOKWindow && !s.LastHandshake.After(now.Add(time.Minute)) {
+			return true
+		}
+	}
+	return false
+}
+
 // handleLoginPeers は GET /internal/v1/login/peers：自分のノード ID と、こちらがログイン共有をオンにしている相手
 // （招待の相手・有効・未隔離）。全体が無効・孤立中なら空。
 // quarantined には、ログイン共有をオンにしている有効な招待の相手のうち、いま隔離しているもの（理由つき）を載せる。
-// isolated はこの鯖が孤立中か（そのあいだは相手を見張れない）。
+// isolated はこの鯖が孤立中か、net_ok はどれかの相手と最近握手できたか（どちらも、相手を見張れているかに使う）。
 func (n *Node) handleLoginPeers(w http.ResponseWriter) {
 	snap := n.st.Snapshot()
 	stats := n.statsByKey()
@@ -260,6 +276,7 @@ func (n *Node) handleLoginPeers(w http.ResponseWriter) {
 		"peers":        out,
 		"quarantined":  held,
 		"isolated":     isolated,
+		"net_ok":       !isolated && netOK(stats, now),
 	})
 }
 

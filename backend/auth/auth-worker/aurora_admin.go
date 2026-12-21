@@ -119,8 +119,11 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 		if w.Resumed != nil {
 			e["watch_resumed_at"] = w.Resumed.Unix()
 		}
+		if w.FailReason != "" {
+			e["watch_fail_reason"] = watchFailText(w.FailReason)
+		}
 		if w.Quarantined != nil {
-			e["quarantined_at"] = w.Quarantined.Unix()
+			e["quarantined_at"] = w.quarantineShownAt().Unix()
 			e["quarantine_kind"] = quarantineKindText(w.QuarantineKind)
 		}
 		if w.Released != nil {

@@ -8,10 +8,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"aurora-link/internal/monitor"
 	"aurora-link/internal/protocol"
 	"aurora-link/internal/store"
+	"aurora-link/internal/tunnel"
 )
 
 const (
@@ -289,6 +291,7 @@ func TestLoginPeersQuarantined(t *testing.T) {
 		} `json:"peers"`
 		Quarantined []held `json:"quarantined"`
 		Isolated    bool   `json:"isolated"`
+		NetOK       *bool  `json:"net_ok"`
 	}
 	get := func() list {
 		t.Helper()
@@ -299,9 +302,25 @@ func TestLoginPeersQuarantined(t *testing.T) {
 		}
 		return l
 	}
-	if l := get(); len(l.Peers) != 1 || len(l.Quarantined) != 0 || l.Isolated {
-		t.Fatalf("before: %+v", l)
+	if l := get(); len(l.Peers) != 1 || len(l.Quarantined) != 0 || l.Isolated || l.NetOK == nil || *l.NetOK {
+		t.Fatalf("before (no handshake yet: net_ok=false): %+v", l)
 	}
+	// どれかの相手と 5 分以内に握手した → net_ok。6 分前なら false（鯖B の回線が切れて edge だけ動いている）
+	b.tun.mu.Lock()
+	b.tun.stats = []tunnel.PeerStats{{PublicKey: m.id.WGPub, LastHandshake: b.clock.Now().Add(-4 * time.Minute)}}
+	b.tun.mu.Unlock()
+	if l := get(); !*l.NetOK {
+		t.Fatalf("handshake 4 min ago: %+v", l)
+	}
+	b.tun.mu.Lock()
+	b.tun.stats[0].LastHandshake = b.clock.Now().Add(-6 * time.Minute)
+	b.tun.mu.Unlock()
+	if l := get(); *l.NetOK {
+		t.Fatalf("handshake 6 min ago: %+v", l)
+	}
+	b.tun.mu.Lock()
+	b.tun.stats[0].LastHandshake = b.clock.Now().Add(-time.Minute)
+	b.tun.mu.Unlock()
 	b.updatePeer(mid, func(p *store.Peer) {
 		p.Quarantined, p.QuarantineKind, p.QuarantinedAt, p.QuarantineReason = true, kindReport, 1234, "3"+reasonReportsSuffix
 	})
@@ -323,7 +342,7 @@ func TestLoginPeersQuarantined(t *testing.T) {
 	}
 	b.updatePeer(mid, func(p *store.Peer) { p.AllowLogin = true; p.Unquarantine() })
 	b.n.forceIsolated.Store(true)
-	if l := get(); len(l.Peers) != 0 || len(l.Quarantined) != 0 || !l.Isolated {
+	if l := get(); len(l.Peers) != 0 || len(l.Quarantined) != 0 || !l.Isolated || *l.NetOK {
 		t.Fatalf("isolated: %+v", l)
 	}
 }

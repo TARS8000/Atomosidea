@@ -232,7 +232,7 @@ nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログイン�
 - 応答の検査（鯖B の edge）：JSON の形・大きさ（4 KiB）・`state` の値。違えば `KindInvalidResponse`。`assertion` の中身は edge では見ない
   （auth-service が確かめる。edge が隔離の点数にするのは形の誤りだけ）。
 - 4.7 の内部 API に、core 用の中継を足す：`GET /internal/v1/login/peers`（この鯖がログイン共有をオンにしている相手と、相手の印
-  `remote_login`。救済の条件のために、隔離中の相手 `quarantined`（`by` は `auto` か `admin`）と、この鯖の孤立 `isolated` も返す。
+  `remote_login`。救済の条件のために、隔離中の相手 `quarantined`（`by` は `auto` か `admin`）と、この鯖の孤立 `isolated`、どれかの相手と 5 分以内に握手できたか `net_ok` も返す。
   Docs/AuroraLoginMove.md 7.1）、`POST|GET|DELETE /internal/v1/login/{node}/requests[/{rid}]`、`GET /internal/v1/login/{node}/grants/{gid}`、
   `GET /internal/v1/login/{node}/key`。これら以外の `login` の形はトリップワイヤーの `core_violation` に数える。
   core は auth-service 用に同じ形を `:8083` の `/auth/v1/login/...` で受け、`X-Aurora-Auth-Key` を確かめて edge に送る。

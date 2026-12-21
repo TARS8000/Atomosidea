@@ -57,6 +57,7 @@ func markHomeReached(ctx context.Context, node string) {
 const watchGap = 5 * time.Minute
 
 var (
+	errWatchNoNet    = errors.New("the Aurora-Link edge has had no WireGuard handshake with any peer for 5 minutes (this server may be offline)")
 	errWatchIsolated = errors.New("the Aurora-Link edge of this server is isolated")
 	errWatchOldEdge  = errors.New("the Aurora-Link edge is too old to tell automatic quarantines (no \"quarantined\" in login peers)")
 )
@@ -69,8 +70,12 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 	if lp.Isolated {
 		return errWatchIsolated
 	}
-	if lp.Quarantined == nil {
+	if lp.Quarantined == nil || lp.NetOK == nil {
 		return errWatchOldEdge
+	}
+	// この鯖が外とつながっていると言えない（どの相手とも最近握手できていない）：相手を見張れていない（N-1。断る側に倒す）
+	if !*lp.NetOK {
+		return errWatchNoNet
 	}
 	listed := make([]string, 0, len(lp.Peers))
 	for _, p := range lp.Peers {
@@ -79,11 +84,12 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 			markHomeReached(ctx, p.NodeID)
 		}
 	}
-	held, kinds := []string{}, []string{}
+	held, kinds, since := []string{}, []string{}, []int64{}
 	for _, h := range *lp.Quarantined {
 		if h.By == "auto" && nodeIDRe.MatchString(h.NodeID) {
 			held = append(held, h.NodeID)
 			kinds = append(kinds, h.Kind)
+			since = append(since, h.Since)
 		}
 	}
 	seen := append(append([]string{}, listed...), held...)
@@ -99,18 +105,21 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 		// 一覧にある・自動で隔離しているホーム鯖は「消えた」でない
 		{`UPDATE auth_aurora_home_status SET removed_at = NULL WHERE removed_at IS NOT NULL AND node_id = ANY($1)`, []any{seen}},
 		// 自動の隔離の始まり（続いているあいだは始まりを動かさない）
-		{`INSERT INTO auth_aurora_home_status AS h (node_id, quarantined_at, quarantine_kind)
-			SELECT n, now(), k FROM unnest($1::text[], $2::text[]) AS x(n, k)
-			ON CONFLICT (node_id) DO UPDATE SET quarantined_at = COALESCE(h.quarantined_at, now()), quarantine_kind = EXCLUDED.quarantine_kind`, []any{held, kinds}},
+		// quarantine_since は edge が隔離した時刻（画面に出すだけ。0・先の時刻は使わない）
+		{`INSERT INTO auth_aurora_home_status AS h (node_id, quarantined_at, quarantine_kind, quarantine_since)
+			SELECT n, now(), k, CASE WHEN s > 0 AND to_timestamp(s) <= now() + interval '1 minute' THEN to_timestamp(s) END
+			FROM unnest($1::text[], $2::text[], $3::bigint[]) AS x(n, k, s)
+			ON CONFLICT (node_id) DO UPDATE SET quarantined_at = COALESCE(h.quarantined_at, now()), quarantine_kind = EXCLUDED.quarantine_kind,
+				quarantine_since = CASE WHEN h.quarantined_at IS NULL THEN EXCLUDED.quarantine_since ELSE COALESCE(h.quarantine_since, EXCLUDED.quarantine_since) END`, []any{held, kinds, since}},
 		// 自動の隔離が解けた（または管理者がつながりを消した・止めた）：その時刻から数える
-		{`UPDATE auth_aurora_home_status SET quarantined_at = NULL, released_at = now()
+		{`UPDATE auth_aurora_home_status SET quarantined_at = NULL, quarantine_since = NULL, released_at = now()
 			WHERE quarantined_at IS NOT NULL AND NOT (node_id = ANY($1))`, []any{held}},
 		{`INSERT INTO auth_aurora_home_status AS h (node_id, removed_at)
 			SELECT DISTINCT home_node_id, now() FROM auth_aurora_accounts WHERE NOT (home_node_id = ANY($1))
 			ON CONFLICT (node_id) DO UPDATE SET removed_at = now() WHERE h.removed_at IS NULL`, []any{seen}},
 		// 見回りの成功。前の成功から watchGap より長くあいていたら（初めても）、戻った時刻を書く
 		{`UPDATE auth_aurora_watch SET resumed_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < now() - $1::interval
-			THEN now() ELSE resumed_at END, last_seen_at = now() WHERE id = 1`, []any{fmt.Sprintf("%d seconds", int(watchGap.Seconds()))}},
+			THEN now() ELSE resumed_at END, last_seen_at = now(), fail_reason = NULL WHERE id = 1`, []any{fmt.Sprintf("%d seconds", int(watchGap.Seconds()))}},
 	}
 	for _, st := range steps {
 		if _, err := tx.Exec(ctx, st.sql, st.args...); err != nil {
@@ -118,6 +127,34 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+// watchFailReason は見回りの失敗の理由の記号（画面の文は watchFailText）。
+func watchFailReason(err error) string {
+	switch {
+	case errors.Is(err, errWatchNoNet):
+		return "no_net"
+	case errors.Is(err, errWatchIsolated):
+		return "isolated"
+	case errors.Is(err, errWatchOldEdge):
+		return "old_edge"
+	}
+	return "unreachable"
+}
+
+// watchFailText は見回りの失敗の理由を管理者に見せる文にする。
+func watchFailText(code string) string {
+	switch code {
+	case "no_net":
+		return "Aurora-Link がどの相手とも 5 分以上握手できていない（この鯖の回線が切れているかもしれない）"
+	case "isolated":
+		return "この鯖の Aurora-Link が孤立している"
+	case "old_edge":
+		return "aurora-edge が古い（新しくしてください）"
+	case "unreachable":
+		return "Aurora-Link（edge・core）に届かない"
+	}
+	return ""
 }
 
 // watchAuroraHomes は 1 分ごとに observeAuroraHomes を呼ぶ。共通ログインがオフでも、core との鍵があれば見る
@@ -137,6 +174,12 @@ func watchAuroraHomes(ctx context.Context) {
 		}
 		cancel()
 		// 見回れないあいだは、どの鯖にも「届いた」を書けない（そのあいだも 7 日に数える）。管理者が気づけるよう、1 時間に 1 回ログに出す
+		if err != nil {
+			// 画面に「なぜ見張れていないか」を出すため、理由を書く（書けなくても見回りは続ける）
+			c2, cancel2 := context.WithTimeout(ctx, 10*time.Second)
+			_, _ = dbAuth.Exec(c2, "UPDATE auth_aurora_watch SET fail_reason = $1 WHERE id = 1", watchFailReason(err))
+			cancel2()
+		}
 		if err != nil && time.Since(lastWarn) >= time.Hour {
 			lastWarn = time.Now()
 			log.Printf("WARN: aurora watch homes: cannot read the login peers from Aurora-Link (home servers are not marked reachable while this lasts): %v", err)
@@ -151,16 +194,18 @@ func watchAuroraHomes(ctx context.Context) {
 
 // homeWatch はホーム鯖ひとつの、救済の条件に使う時刻。
 type homeWatch struct {
-	LastOK         *time.Time
-	Removed        *time.Time
-	Blocked        *time.Time
-	Quarantined    *time.Time // edge が自動で隔離している（その始まり）
-	QuarantineKind string
-	Released       *time.Time // 自動の隔離が解けた時刻
-	LastSeen       *time.Time // 見回りが最後に成功した時刻（鯖B 全体で 1 つ）
-	Resumed        *time.Time // 止まっていた見回りが戻った時刻（鯖B 全体で 1 つ）
-	Started        time.Time
-	ClockFrom      time.Time // 7 日を数え始める時刻（上のうち、いちばん遅いもの）
+	LastOK          *time.Time
+	Removed         *time.Time
+	Blocked         *time.Time
+	Quarantined     *time.Time // edge が自動で隔離している（その始まり）
+	QuarantineKind  string
+	Released        *time.Time // 自動の隔離が解けた時刻
+	LastSeen        *time.Time // 見回りが最後に成功した時刻（鯖B 全体で 1 つ）
+	Resumed         *time.Time // 止まっていた見回りが戻った時刻（鯖B 全体で 1 つ）
+	FailReason      string     // 見回りが失敗している理由（鯖B 全体で 1 つ。成功していれば空）
+	QuarantineSince *time.Time // edge が隔離した時刻（画面に出すだけ）
+	Started         time.Time
+	ClockFrom       time.Time // 7 日を数え始める時刻（上のうち、いちばん遅いもの）
 }
 
 func (h homeWatch) readyAt() time.Time { return h.ClockFrom.Add(rescueWait()) }
@@ -171,6 +216,14 @@ func (h homeWatch) ready(now time.Time) bool {
 // watchStale は、見回りが watchGap より長く成功していない（または一度も成功していない）か。
 func (h homeWatch) watchStale(now time.Time) bool {
 	return h.LastSeen == nil || now.Sub(*h.LastSeen) > watchGap
+}
+
+// quarantineShownAt は画面に出す隔離の始まり（edge の時刻。無ければ auth が最初に見た時刻）。
+func (h homeWatch) quarantineShownAt() time.Time {
+	if h.QuarantineSince != nil {
+		return *h.QuarantineSince
+	}
+	return *h.Quarantined
 }
 
 // autoQuarantined は、edge がホーム鯖を自動で隔離しているあいだか。管理者がまとめて止めているときは、管理者の決めたことを先にする。
@@ -206,14 +259,17 @@ type singleRowQuerier interface {
 
 func loadHomeWatch(ctx context.Context, q singleRowQuerier, node string) (homeWatch, error) {
 	var h homeWatch
-	var kind *string
-	err := q.QueryRow(ctx, `SELECT w.started_at, w.last_seen_at, w.resumed_at, s.last_ok_at, s.removed_at, b.blocked_at,
-		s.quarantined_at, s.quarantine_kind, s.released_at FROM auth_aurora_watch w
+	var kind, fail *string
+	err := q.QueryRow(ctx, `SELECT w.started_at, w.last_seen_at, w.resumed_at, w.fail_reason, s.last_ok_at, s.removed_at, b.blocked_at,
+		s.quarantined_at, s.quarantine_kind, s.released_at, s.quarantine_since FROM auth_aurora_watch w
 		LEFT JOIN auth_aurora_home_status s ON s.node_id = $1
 		LEFT JOIN auth_aurora_home_blocks b ON b.node_id = $1 WHERE w.id = 1`, node).
-		Scan(&h.Started, &h.LastSeen, &h.Resumed, &h.LastOK, &h.Removed, &h.Blocked, &h.Quarantined, &kind, &h.Released)
+		Scan(&h.Started, &h.LastSeen, &h.Resumed, &fail, &h.LastOK, &h.Removed, &h.Blocked, &h.Quarantined, &kind, &h.Released, &h.QuarantineSince)
 	if kind != nil {
 		h.QuarantineKind = *kind
+	}
+	if fail != nil {
+		h.FailReason = *fail
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		// 記録を始めた時刻が無い（表を作れていない）：今から数える（すぐ救済できる扱いにしない）
@@ -266,13 +322,17 @@ func rescueProblemText(code string, h homeWatch) string {
 		if h.LastSeen != nil {
 			since = h.LastSeen.In(jst).Format("2006-01-02 15:04") + " から"
 		}
+		if t := watchFailText(h.FailReason); t != "" {
+			since += "・" + t
+		}
 		return fmt.Sprintf("この鯖は、いまホーム鯖を見張れていません（%s）。見張れないあいだに鯖A が動いていたかもしれないので、救済できません。"+
-			"Aurora-Link（edge・core）が動いているか確かめてください。見張れるようになったら、その時刻から %d 日を数え直します。",
+			"Aurora-Link（edge・core）が動いているか、この鯖が外とつながっているかを確かめてください。見張れるようになったら、その時刻から %d 日を数え直します。"+
+			"Aurora-Link の相手が鯖A だけで、鯖A が落ちているときは、どの相手とも握手できないので救済できません。",
 			since, int(rescueWait()/(24*time.Hour)))
 	case "home_quarantined":
 		return fmt.Sprintf("この鯖の Aurora-Link が、ホーム鯖を自動で隔離しています（%s から・%s）。自動の隔離のあいだは救済できず、日数も数えません。"+
 			"隔離が解けた時刻か、管理者がつながりを消した・止めた時刻から %d 日を数えます。",
-			h.Quarantined.In(jst).Format("2006-01-02 15:04"), quarantineKindText(h.QuarantineKind), int(rescueWait()/(24*time.Hour)))
+			h.quarantineShownAt().In(jst).Format("2006-01-02 15:04"), quarantineKindText(h.QuarantineKind), int(rescueWait()/(24*time.Hour)))
 	case "home_recent":
 		return fmt.Sprintf("ホーム鯖に届かなくなってから %d 日たっていません。%s 以降に切り替えられます（ホーム鯖が動いているあいだは、本人が引っ越しを使えます）。",
 			int(rescueWait()/(24*time.Hour)), h.readyAt().In(jst).Format("2006-01-02 15:04"))
