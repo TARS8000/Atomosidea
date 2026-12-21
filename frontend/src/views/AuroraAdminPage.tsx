@@ -1916,6 +1916,7 @@ const HOME_STATE: Record<string, string> = {
   gone: 'ホーム鯖にアカウントが無い',
   rescued: 'この鯖のふつうのアカウントに切り替えた（救済）',
   moved: 'ホーム鯖から引っ越した（本人は引っ越し先から入る）',
+  superseded: '本人がもう一方のアカウントを選んだため止めた',
 };
 
 const MOVE_STATE: Record<AuroraAdminMove['state'], { label: string; color: 'default' | 'success' | 'warning' | 'error' }> = {
@@ -1976,6 +1977,21 @@ const AccountStateInfo = ({ account: a }: { account: AuroraLinkedAccount }) => {
         <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-all' }}>
           {movedToText(a.moved_to)}
           {a.moved_to.known && !a.moved_to.registered && '・ログイン共有の相手にいない'}
+        </Typography>
+      )}
+      {a.superseded && (
+        <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
+          {formatUnixTime(a.superseded.at)}・使うほう：{a.superseded.kept_username || '(消したアカウント)'}
+        </Typography>
+      )}
+      {a.relink && (
+        <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
+          {formatUnixTime(a.relink.at)} に {a.relink.from_name || '(名前なし)'} から付け替えた（前の表示名：{a.relink.old_username || '—'}）
+        </Typography>
+      )}
+      {a.choice_pending && (
+        <Typography variant="caption" color="warning.main" display="block">
+          同じ人のアカウントがほかにもある。本人がまだ選んでいない
         </Typography>
       )}
       {a.rescue && (
@@ -2051,6 +2067,113 @@ const LoginWatchNotice = () => {
  * 本人確認の手引きを出し、新しいユーザー名・確かめたことのメモ・表示名の打ち込み・管理者のパスワードを入れさせる。
  * 仮パスワードは 1 回だけ出す。
  */
+/**
+ * 付け替えを戻す（Docs/AuroraLoginMove.md 6.5）・選び直させる（4.9 の 4）。管理者のパスワードと、表示名の打ち込みで確かめる。
+ */
+const RevertDialog = ({
+  kind,
+  account,
+  isLocalAdmin,
+  onClose,
+  onDone,
+}: {
+  kind: 'undo' | 'rechoose';
+  account: AuroraLinkedAccount;
+  isLocalAdmin: boolean;
+  onClose: () => void;
+  onDone: () => void;
+}) => {
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminCode, setAdminCode] = useState('');
+  const [needCode, setNeedCode] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const submit = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      const body = { admin_password: adminPassword, admin_code: adminCode };
+      if (kind === 'undo') await auroraLoginAdminApi.undoRelink(account.id, body);
+      else await auroraLoginAdminApi.rechoose(account.id, body);
+      onDone();
+      onClose();
+    } catch (err) {
+      const data = (err as { response?: { data?: { mfa_required?: boolean } } }).response?.data;
+      if (data?.mfa_required) setNeedCode(true);
+      setError(loginErrorText(err));
+    } finally {
+      setAdminPassword('');
+      setAdminCode('');
+      setBusy(false);
+    }
+  };
+  return (
+    <ConfirmDialog
+      open
+      title={kind === 'undo' ? '付け替えを戻す' : '選び直させる'}
+      confirmLabel={kind === 'undo' ? '戻す' : '選び直させる'}
+      color="warning"
+      busy={busy}
+      error={error}
+      disabled={isLocalAdmin && adminPassword === ''}
+      typeWord={account.username}
+      onConfirm={submit}
+      onClose={onClose}
+    >
+      {kind === 'undo' ? (
+        <>
+          <Typography variant="body2" sx={{ mb: 1 }}>
+            「{account.username}」を、引っ越しの前のホーム鯖（{account.relink?.from_name || '(名前なし)'}）のアカウントに戻します。
+            表示名も前のもの（{account.relink?.old_username || '—'}）に戻し、このアカウントのセッションは全部切れます。
+          </Typography>
+          <Typography variant="body2" sx={{ mb: 1 }}>
+            本人が「乗っ取られて付け替えられた」と言ってきたとき用です。この引っ越しの証明は、もう使いません（引っ越し先から入ると、別の新しいアカウントになります）。
+            本人が選ぶ画面で選んだ付け替えなら、そのとき止めたアカウントも元に戻します。
+          </Typography>
+          <Alert severity="info" sx={{ mb: 1 }}>
+            前のホーム鯖がもう無ければ、戻しても本人は入れません。そのときは救済（ふつうのアカウントに切り替える）を使ってください。
+          </Alert>
+        </>
+      ) : (
+        <>
+          <Typography variant="body2" sx={{ mb: 1 }}>
+            本人が選んだ結果を取り消し、選ぶ前に戻します（止めたアカウントを戻し、付け替えたアカウントも元のホーム鯖に戻します）。
+            本人が次に今のホーム鯖から入ると、もう一度、選ぶ画面が出ます。関わるアカウントのセッションは切れます。
+          </Typography>
+          <Typography variant="body2" sx={{ mb: 1 }} color="text.secondary">
+            本人から「選び間違えた」と連絡を受け、本人と確かめたときに使ってください。
+          </Typography>
+        </>
+      )}
+      {isLocalAdmin && (
+        <Stack spacing={1.5} sx={{ mt: 1 }}>
+          <TextField
+            label="あなた（管理者）のパスワード"
+            type="password"
+            value={adminPassword}
+            onChange={(e) => setAdminPassword(e.target.value)}
+            size="small"
+            fullWidth
+            required
+            autoComplete="current-password"
+          />
+          {needCode && (
+            <TextField
+              label="あなたの 6 桁のコード または 予備コード"
+              value={adminCode}
+              onChange={(e) => setAdminCode(e.target.value)}
+              size="small"
+              fullWidth
+              required
+              autoComplete="one-time-code"
+            />
+          )}
+        </Stack>
+      )}
+    </ConfirmDialog>
+  );
+};
+
 const RescueDialog = ({
   account,
   homeName,
@@ -2318,6 +2441,7 @@ const LoginSharingSection = ({
   const [homeWatch, setHomeWatch] = useState<AuroraHomeWatch[]>([]);
   const [rescueWaitDays, setRescueWaitDays] = useState(7);
   const [rescueTarget, setRescueTarget] = useState<AuroraLinkedAccount | null>(null);
+  const [revertTarget, setRevertTarget] = useState<{ kind: 'undo' | 'rechoose'; account: AuroraLinkedAccount } | null>(null);
   const [blocked, setBlocked] = useState<string[]>([]);
   const [keys, setKeys] = useState<AuroraPeerKey[]>([]);
   const [events, setEvents] = useState<AuroraLoginEvent[]>([]);
@@ -2596,7 +2720,17 @@ const LoginSharingSection = ({
                             切り替える（救済）
                           </Button>
                         )}
-                        {a.home_state !== 'rescued' && (
+                        {a.relink && (
+                          <Button size="small" color="warning" sx={{ whiteSpace: 'nowrap' }} onClick={() => setRevertTarget({ kind: 'undo', account: a })}>
+                            付け替えを戻す
+                          </Button>
+                        )}
+                        {a.choice_resettable && (
+                          <Button size="small" color="warning" sx={{ whiteSpace: 'nowrap' }} onClick={() => setRevertTarget({ kind: 'rechoose', account: a })}>
+                            選び直させる
+                          </Button>
+                        )}
+                        {a.home_state !== 'rescued' && a.home_state !== 'superseded' && (
                           <Button
                             size="small"
                             sx={{ whiteSpace: 'nowrap' }}
@@ -2770,6 +2904,20 @@ const LoginSharingSection = ({
             </TableBody>
           </Table>
         </TableContainer>
+      )}
+
+      {revertTarget && (
+        <RevertDialog
+          key={`${revertTarget.kind}-${revertTarget.account.id}`}
+          kind={revertTarget.kind}
+          account={revertTarget.account}
+          isLocalAdmin={isLocalAdmin}
+          onClose={() => setRevertTarget(null)}
+          onDone={() => {
+            notify('success', revertTarget.kind === 'undo' ? '付け替えを戻しました。' : '選び直せるようにしました。本人が次に入ると、選ぶ画面が出ます。');
+            load();
+          }}
+        />
       )}
 
       {/* 閉じたら部品ごと外す（仮パスワードを画面のメモリに残さない） */}

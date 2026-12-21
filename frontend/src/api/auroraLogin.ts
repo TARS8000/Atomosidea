@@ -97,6 +97,18 @@ export interface AuroraMoveNotices {
   moving_out?: { to_name: string; effective_at: number; acked?: boolean };
   home_moving?: { to_name: string; at: number };
   relinked?: { id: number; from_name: string; to_name: string };
+  /** 同じ人のアカウントが 2 つ以上あり、どれを使うか選んでほしい（Docs/AuroraLoginMove.md 4.9 の 4） */
+  choice?: { count: number };
+}
+
+/** 選ぶ画面のアカウント 1 つ */
+export interface AuroraChoiceAccount {
+  id: string;
+  username: string;
+  home_name: string;
+  home_node_id_display: string;
+  created_at: number;
+  last_login_at: number;
 }
 
 /** 管理者：この鯖からの引っ越し */
@@ -145,6 +157,14 @@ export interface AuroraLinkedAccount {
   moved_to?: { node_id: string; node_id_display: string; name: string; registered: boolean; known: boolean };
   /** 救済した記録 */
   rescue?: { at: number; login_id: string; note: string; old_username: string; by: string };
+  /** いちばん新しい付け替え（引っ越し）。「付け替えを戻す」に使う（Docs/AuroraLoginMove.md 6.5） */
+  relink?: { id: number; from_name: string; from_node_id_display: string; old_username: string; at: number };
+  /** 本人がもう一方のアカウントを選んだため止めた（4.9 の 4） */
+  superseded?: { at: number; kept_id: string; kept_username: string };
+  /** 選んだ結果に入っている（「選び直させる」が使える） */
+  choice_resettable?: boolean;
+  /** 本人がまだ選んでいない */
+  choice_pending?: boolean;
 }
 
 /** ホーム鯖ごとの「最後に届いた時刻」（救済の条件。Docs/AuroraLoginMove.md 7.1） */
@@ -256,6 +276,15 @@ export const auroraLoginApi = {
   relinkedSeen: async (): Promise<void> => {
     await axios.post('/api/auth/aurora/relinked/seen');
   },
+
+  // 同じ人のアカウントが 2 つ以上あるとき（4.9 の 4）
+  choice: async (): Promise<{ current: AuroraChoiceAccount; others: AuroraChoiceAccount[] }> =>
+    (await axios.get('/api/auth/aurora/choice')).data,
+  choose: async (keep: string): Promise<{ state: string; kept: string; token?: string; relogin?: boolean }> =>
+    (await axios.post('/api/auth/aurora/choice', { keep })).data,
+  chooseLater: async (): Promise<void> => {
+    await axios.post('/api/auth/aurora/choice/later');
+  },
 };
 
 export const auroraLoginAdminApi = {
@@ -271,6 +300,10 @@ export const auroraLoginAdminApi = {
     body: { login_id: string; note: string; confirm_name: string; admin_password: string; admin_code: string },
   ): Promise<AuroraRescueResult> =>
     (await axios.post(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}/rescue`, body)).data,
+  undoRelink: async (id: string, body: { admin_password: string; admin_code: string }) =>
+    axios.post(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}/undo-relink`, body),
+  rechoose: async (id: string, body: { admin_password: string; admin_code: string }) =>
+    axios.post(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}/rechoose`, body),
   suspend: async (id: string) => axios.post(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}/suspend`),
   resume: async (id: string) => axios.post(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}/resume`),
   remove: async (id: string) => axios.delete(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}`),
@@ -322,6 +355,11 @@ export const LOGIN_EVENT_LABELS: Record<string, string> = {
   move_failed: '引っ越し証明を受け取れなかった',
   move_rejected: '引っ越し証明を断った',
   relinked: '引っ越しでアカウントを付け替えた',
+  choice_offered: '同じ人のアカウントが 2 つ。本人に選ばせた',
+  account_chosen: '本人がアカウントを選んだ',
+  superseded: '本人が選ばなかったので止めた',
+  relink_undone: '管理者が付け替えを戻した',
+  choice_reset: '管理者が選び直させた',
 };
 
 /** 日時（引っ越しの帯・画面）。 */

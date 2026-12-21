@@ -115,7 +115,7 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 		{`UPDATE auth_aurora_home_status SET quarantined_at = NULL, quarantine_since = NULL, released_at = now()
 			WHERE quarantined_at IS NOT NULL AND NOT (node_id = ANY($1))`, []any{held}},
 		{`INSERT INTO auth_aurora_home_status AS h (node_id, removed_at)
-			SELECT DISTINCT home_node_id, now() FROM auth_aurora_accounts WHERE NOT (home_node_id = ANY($1))
+			SELECT DISTINCT home_node_id, now() FROM auth_aurora_accounts WHERE NOT (home_node_id = ANY($1)) AND home_node_id NOT LIKE 'superseded:%'
 			ON CONFLICT (node_id) DO UPDATE SET removed_at = now() WHERE h.removed_at IS NULL`, []any{seen}},
 		// 見回りの成功。前の成功から watchGap より長くあいていたら（初めても）、戻った時刻を書く
 		{`UPDATE auth_aurora_watch SET resumed_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < now() - $1::interval

@@ -546,7 +546,7 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 		}
 	}
 	if chain != nil && !chain.Pending {
-		if u, handled, err := relinkFromChain(ctx, v, a, *chain); handled || err != nil {
+		if u, handled, err := relinkFromChain(ctx, v, a, chain); handled || err != nil {
 			return u, err
 		}
 	}
@@ -568,7 +568,11 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 			// users の行が無い（救済したあと本人が消した、など）
 			auroraAudit(ctx, "login_refused", v.Home, &userID, "account deleted")
 			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では消されています。"}
-		case homeState == "rescued" || homeState == "superseded" || provider.String != "aurora":
+		case homeState == "superseded":
+			// 同じ人のもう 1 つのアカウントを選んだ（Docs/AuroraLoginMove.md 4.9 の 4）
+			auroraAudit(ctx, "login_refused", v.Home, &userID, "account superseded")
+			return sessionUser{}, &assertionRefusal{http.StatusForbidden, supersededMsg}
+		case homeState == "rescued" || provider.String != "aurora":
 			// 救済したアカウント（Docs/AuroraLoginMove.md 7.5）：鯖A が戻っても、鯖A の証明では入れない
 			auroraAudit(ctx, "login_refused", v.Home, &userID, "account rescued")
 			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖のふつうのアカウントに切り替えました。ユーザー名とパスワードで入ってください。"}
@@ -584,6 +588,7 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_accounts SET last_login_at = now(),
 			home_state = CASE WHEN home_state IN ('gone', 'revoked', 'moved') THEN 'ok' ELSE home_state END WHERE user_id = $1`, userID)
 		retryRelinkProfile(ctx, userID)
+		offerChoice(ctx, userID, v, homeUser, chain)
 		var created time.Time
 		if linkedAt != nil {
 			created = *linkedAt
@@ -668,6 +673,7 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 		log.Printf("ERROR: Failed to create profile for aurora account %s: %v", newID, err)
 	}
 	auroraAudit(ctx, "account_created", v.Home, &newID, "")
+	offerChoice(ctx, newID, v, homeUser, chain)
 	return sessionUser{ID: newID, Username: name, CreatedAt: createdAt, Home: v.Home, GrantID: gid}, nil
 }
 

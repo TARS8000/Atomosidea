@@ -99,6 +99,9 @@ func ensureAuthSchema(ctx context.Context) error {
 	if _, err := dbAuth.Exec(ctx, moveSchemaSQL); err != nil {
 		return err
 	}
+	if _, err := dbAuth.Exec(ctx, choiceSchemaSQL); err != nil {
+		return err
+	}
 	_, err := dbAuth.Exec(ctx, backupSchemaSQL)
 	return err
 }
@@ -663,6 +666,8 @@ func deleteAuthExtras(ctx context.Context, userID uuid.UUID) error {
 		// 鯖C として出していた、まだ予約されていない引っ越しの要求は消す
 		"DELETE FROM auth_aurora_moves_in WHERE user_id = $1 AND state NOT IN ('waiting', 'done')",
 		"DELETE FROM auth_aurora_account_moves WHERE user_id = $1",
+		// 選ぶ画面の待ち（M4）。選んだ結果・止めた記録は残す（管理者が戻すときに、消したことが分かるように）
+		"DELETE FROM auth_aurora_choices WHERE user_id = $1",
 	} {
 		if _, err := dbAuth.Exec(ctx, q, userID); err != nil {
 			return err

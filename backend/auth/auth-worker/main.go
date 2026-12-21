@@ -500,6 +500,11 @@ func main() {
 		authRoutes.POST("/aurora/move/in/cancel", authMiddleware(), cancelMoveInHandler)
 		authRoutes.POST("/aurora/move/out/cancel", authMiddleware(), cancelMoveOutHandler)
 		authRoutes.POST("/aurora/relinked/seen", authMiddleware(), relinkedSeenHandler)
+		authRoutes.GET("/aurora/choice", authMiddleware(), choiceGetHandler)
+		authRoutes.POST("/aurora/choice", authMiddleware(), choicePostHandler)
+		authRoutes.POST("/aurora/choice/later", authMiddleware(), choiceLaterHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/undo-relink", authMiddleware(), adminAuroraUndoRelinkHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/rechoose", authMiddleware(), adminAuroraRechooseHandler)
 		authRoutes.GET("/admin/aurora/moves", authMiddleware(), adminMovesHandler)
 		authRoutes.POST("/admin/aurora/moves/:id/cancel", authMiddleware(), adminCancelMoveHandler)
 		authRoutes.GET("/admin/aurora/info", authMiddleware(), adminAuroraInfoHandler)
@@ -1154,7 +1159,7 @@ func getMeHandler(c *gin.Context) {
 		// この人がほかの鯖へのログインを許可できるか（共通ログイン。管理者・ほかの鯖のアカウントは使えない）
 		"aurora_can_approve": aurora.homeCapable() && !isAdmin && provider != "aurora",
 		// 引っ越しの知らせ（Docs/AuroraLoginMove.md 4.5・4.8。予約中・ホーム鯖の予約・付け替えた）
-		"aurora_move": moveNotices(c.Request.Context(), userID.(uuid.UUID), provider),
+		"aurora_move": meMoveNotices(c, userID.(uuid.UUID), provider),
 	})
 }
 

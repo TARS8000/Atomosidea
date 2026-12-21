@@ -13,6 +13,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -142,6 +144,10 @@ type moveChainResult struct {
 	Blocked    bool
 	blockedMsg string
 	blockErr   error
+	// certs：確かめた鎖そのもの（選ぶ画面で、選ぶときにもう一度確かめる。M4）
+	certs []string
+	// offer：同じ人のアカウントが 2 つ以上あって、本人に選ばせるときの、引っ越し元のアカウント（4.9 の 4。M4）
+	offer []uuid.UUID
 }
 
 // errMoveKeyChanged は証明の鍵が控えと違う（key_changed と同じ扱い。鯖B の管理者が認めてから）。

@@ -49,6 +49,11 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "ホーム鯖の指定が違います。"})
 		return
 	}
+	ci, err := loadChoiceAdminInfo(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "読み込めませんでした。"})
+		return
+	}
 	rows, err := dbAuth.Query(ctx, `SELECT a.user_id, COALESCE(u.username, ''), a.home_node_id, a.home_name, a.created_at, a.last_login_at,
 		a.home_state, COALESCE(u.status, 'deleted_data'), COALESCE(u.provider, ''), COALESCE(u.is_admin, FALSE), a.home_user_id,
 		r.rescued_at, COALESCE(r.login_id, ''), COALESCE(r.note, ''), COALESCE(r.old_username, ''), COALESCE(ru.username, '')
@@ -83,9 +88,26 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 			&rescuedAt, &loginID, &note, &oldName, &rescuedBy); err != nil {
 			break
 		}
+		if o, ok := ci.origHome[id]; ok && isSupersededMark(node) {
+			// 止めた Y の行のホームは印なので、元のホームを出す（M4）
+			node, homeName = o[0], o[2]
+			homeUser, _ = uuid.Parse(o[1])
+		}
 		h := gin.H{"id": id.String(), "username": name, "home_node_id": node, "home_node_id_display": formatNodeID(node),
 			"home_name": homeName, "created_at": created.Unix(), "last_login_at": last.Unix(), "home_state": homeState, "status": userStatus,
 			"home_user_id": homeUser.String()}
+		if r, ok := ci.relink[id]; ok && homeState != "superseded" && provider == "aurora" {
+			h["relink"] = r
+		}
+		if s, ok := ci.superseded[id]; ok {
+			h["superseded"] = s
+		}
+		if _, ok := ci.results[id]; ok {
+			h["choice_resettable"] = true
+		}
+		if ci.pending[id] {
+			h["choice_pending"] = true
+		}
 		if rescuedAt != nil {
 			h["rescue"] = gin.H{"at": rescuedAt.Unix(), "login_id": loginID, "note": note, "old_username": oldName, "by": rescuedBy}
 		}
@@ -207,6 +229,11 @@ func auroraAccountOf(c *gin.Context) (uuid.UUID, string, string, bool) {
 
 // refuseRescued は救済したアカウント（もうこの鯖のふつうのアカウント）を、ほかの鯖のアカウントの「止める・戻す」で触らせない。
 func refuseRescued(c *gin.Context, state string) bool {
+	if state == "superseded" {
+		// 選ばなかったアカウント（M4）：戻すのは「選び直させる」「付け替えを戻す」
+		c.JSON(http.StatusConflict, gin.H{"error": "このアカウントは、本人がもう一方のアカウントを選んだため止めてあります。戻すには「選び直させる」を使ってください。"})
+		return true
+	}
 	if state != "rescued" {
 		return false
 	}
