@@ -196,6 +196,17 @@ Aurora-Link は、Atomosidea をセルフホストしている鯖同士を専用
 
 外に開くのは `aurora-edge` だけで、Atomosidea のほかのサービスには届きません。どちらのコンテナも FROM scratch・uid 65532・読み取り専用・capability なし・`ipc: none`・専用の seccomp（[`backend/aurora-link/seccomp/README.md`](backend/aurora-link/seccomp/README.md)）で動き、`docker exec atmosidea-aurora-edge /aurora-edge selfcheck`（core は `atmosidea-aurora-core /aurora-core selfcheck`）で守りが効いているかを中から確かめられます。仕組み・緊急時の孤立化と解除・環境変数・既知の制限は [`Docs/AuroraLink.md`](Docs/AuroraLink.md) を見てください。
 
+### （任意）Tailscale で外へ出す
+
+ポートを開けずに `https://<名前>.<tailnet>.ts.net/` で公開できます（既定は Funnel でインターネットへ、`--mode serve` で tailnet の中だけ）。compose に tailscale のサイドカーを足す方式で、ホストの tailscale には触れません。管理画面で要るのは、最初に API アクセストークンを 1 つ作ることだけです（tailnet で初めてなら HTTPS 証明書の同意を 1 回）。
+
+```sh
+tailscale/setup.sh --api-token-file ~/ts-api-token   # 準備（何度流してもよい）。.env の APP_URL を https の名前にする
+tailscale/run.sh                                      # 起動と公開
+```
+
+状態・公開をやめる・片付け、ゲーム・静的サイト（サブドメイン）が届かないことなどは [`Docs/Tailscale.md`](Docs/Tailscale.md) を見てください。
+
 ### 7. バックアップを取る（毎日）
 
 この鯖の鍵（Aurora-Link の `identity.json`）・`.env`・アカウントの DB（auth_db）を、毎日別のディスクか別の機械に取ります。

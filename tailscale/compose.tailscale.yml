@@ -1,0 +1,82 @@
+# Tailscale のサイドカー（Docs/Tailscale.md）。docker-compose.yml に重ねて使う：
+#   docker compose -f docker-compose.yml -f tailscale/compose.tailscale.yml up -d
+# ふだんは tailscale/run.sh が重ねる。値（ホスト名・タグ）は run.sh / setup.sh が環境変数で渡す。
+#
+# - ホストの tailscale には触れない。サイドカーが自分で tailnet の 1 台になり、Tailscale Serve / Funnel で
+#   https://<ホスト名>.<tailnet>.ts.net/ を frontend（nginx :80）へ送る。
+# - ユーザー空間のネットワーク（TS_USERSPACE。TUN もケーパビリティも要らない）。
+# - 公開のしかたは tailscale/state/serve/serve.json（setup.sh・run.sh が書く。書き換えるとすぐ反映される）。
+# - ノードの鍵は名前付きボリューム tailscale_state に置く（消すと tailnet では別の 1 台になる）。
+
+services:
+  tailscale:
+    image: tailscale/tailscale:v1.106.6
+    container_name: atmosidea-tailscale
+    hostname: ${ATOMOSIDEA_TS_HOSTNAME:-atomosidea-web}
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256m
+          pids: 128
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+      # containerboot がここに CLI 用のソケットへのリンクを作る（無いと docker exec ... tailscale status が届かない）
+      - /var/run/tailscale:size=1m,mode=0755
+    environment:
+      TS_HOSTNAME: ${ATOMOSIDEA_TS_HOSTNAME:-atomosidea-web}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_SOCKET: /tmp/tailscaled.sock
+      # 一度参加したら、起動のたびにログインし直さない（auth key は参加の 1 回だけ使う）
+      TS_AUTH_ONCE: "true"
+      # 参加のときだけ setup.sh が file:/run/secrets/ts_authkey を渡す。空ならログインの URL を出して待つ
+      TS_AUTHKEY: ${ATOMOSIDEA_TS_AUTHKEY_REF:-}
+      TS_EXTRA_ARGS: ${ATOMOSIDEA_TS_EXTRA_ARGS:-}
+      TS_SERVE_CONFIG: /config/serve.json
+      TS_ACCEPT_DNS: "false"
+      TS_ENABLE_HEALTH_CHECK: "true"
+      TS_LOCAL_ADDR_PORT: 127.0.0.1:9002
+    secrets:
+      - ts_authkey
+    volumes:
+      - tailscale_state:/var/lib/tailscale
+      # ディレクトリごと渡す（ファイル 1 つだと書き換えに気づかない）
+      - ./tailscale/state/serve:/config:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9002/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      # frontend とだけ。外（Tailscale の制御サーバー・DERP）へ出るのもここから
+      - tailscale-net
+
+  frontend:
+    networks:
+      - tailscale-net
+
+networks:
+  # サイドカーと frontend（nginx）だけ。名前は固定しない（compose のプロジェクトごとに別になる）
+  tailscale-net:
+    driver: bridge
+
+volumes:
+  tailscale_state:
+
+secrets:
+  ts_authkey:
+    # 参加の 1 回だけ中身が入る（参加したら空にする）。tailscale/state/（700）の中、.gitignore 済み
+    file: ./tailscale/state/authkey
