@@ -318,11 +318,17 @@ func closingMoveSummary(ctx context.Context, userID uuid.UUID, cl *siteClosing, 
 // ---- 鯖B ----
 
 // recordHomeClosing は許可の確かめで受け取ったホーム鯖の閉じる日を覚える（0 なら取り下げ）。おかしな値は覚えない。
+// 覚えている日と違う日は、今から 7 日より先のときだけ覚える（鯖A は 7 日より近い日を入れられない）。過ぎた日・近い日を送ってから
+// 消えた鯖A の人を、届いてから 7 日たたないうちに救済できるようにしないため（8 章の 11「飛ばす道は作らない」）。
 func recordHomeClosing(ctx context.Context, home string, at int64) {
 	var v *time.Time
 	if at > 0 {
 		t := time.Unix(at, 0)
 		if t.After(time.Now().Add(closingAtMax)) {
+			return
+		}
+		if t.Before(time.Now().Add(closingMinLead)) {
+			// 近い日：覚えている日と同じなら何もしない（そのまま）。違えば覚えない
 			return
 		}
 		v = &t

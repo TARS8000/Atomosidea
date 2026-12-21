@@ -276,11 +276,13 @@ func TestHomeClosingB(t *testing.T) {
 	if n := moveNotices(ctx, f.userID, "aurora"); n["home_closing"] != nil || n["home_moving"] == nil {
 		t.Fatalf("notice while moving: %v", n)
 	}
-	// おかしな値は覚えない（前の値のまま）
-	home.set(`{"active":true,"closing_at":` + formatInt(time.Now().Add(20*365*24*time.Hour).Unix()) + `}`)
-	refresh()
-	if c := closingOf(); c == nil || !c.Equal(at) {
-		t.Fatalf("closing_at after a bad value %v", c)
+	// おかしな値は覚えない（前の値のまま）。先すぎる日・過ぎた日・7 日より近い新しい日
+	for _, bad := range []time.Duration{20 * 365 * 24 * time.Hour, -time.Hour, 2 * 24 * time.Hour} {
+		home.set(`{"active":true,"closing_at":` + formatInt(time.Now().Add(bad).Unix()) + `}`)
+		refresh()
+		if c := closingOf(); c == nil || !c.Equal(at) {
+			t.Fatalf("closing_at after a bad value (%v) %v", bad, c)
+		}
 	}
 	// 管理画面：閉じる日と付け替え済みの人数
 	admin := newLocalUser(t, ctx, "管理者")
