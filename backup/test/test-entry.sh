@@ -31,7 +31,7 @@ down() { # ディレクトリ プロジェクト
 cleanup() {
   down "$T/src" "$P-src"
   down "$T/dst" "$P-dst"
-  docker rm -fv "$P-decoy" >/dev/null 2>&1 || true
+  docker rm -fv "$P-decoy" "$P-mon" "$P-other-db" >/dev/null 2>&1 || true
   docker network rm "$P-decoy-net" >/dev/null 2>&1 || true
   docker volume rm "$P-src_aurora_edge_data" "$P-dst_aurora_edge_data" >/dev/null 2>&1 || true
   rm -rf "$T"
@@ -52,7 +52,21 @@ printf 'COMPOSE_FILE=a.yml;b.yml\nCOMPOSE_PATH_SEPARATOR=;\n' >.env
 [ "$(files)" = "a.yml;b.yml;backup/compose.yml" ] && ok ".env の COMPOSE_FILE と区切り" || ng ".env の COMPOSE_FILE と区切り（$(files)）"
 [ "$(files COMPOSE_FILE=c.yml COMPOSE_PATH_SEPARATOR=:)" = "c.yml:backup/compose.yml" ] &&
   ok "環境変数の COMPOSE_FILE が先" || ng "環境変数の COMPOSE_FILE が先"
+# docker compose と同じく、export・= の前後の空白・引用符・後ろのコメントを読む
+for line in 'export COMPOSE_FILE=a.yml:b.yml' 'COMPOSE_FILE = a.yml:b.yml' '  export   COMPOSE_FILE =  "a.yml:b.yml"' "COMPOSE_FILE='a.yml:b.yml' # comment" 'COMPOSE_FILE=a.yml:b.yml   # comment'; do
+  printf '%s\n' "$line" >.env
+  [ "$(files)" = "a.yml:b.yml:backup/compose.yml" ] && ok ".env の「$line」" || ng ".env の「$line」（$(files)）"
+done
+rm -f .env
+# override は、base の名前に関係なく compose.override.yml → … → docker-compose.override.yaml の順で 1 つ
+: >compose.override.yaml
+[ "$(files)" = "docker-compose.yml:compose.override.yaml:backup/compose.yml" ] &&
+  ok "override を選ぶ順" || ng "override を選ぶ順（$(files)）"
+: >compose.yaml
+[ "$(files)" = "compose.yaml:compose.override.yaml:backup/compose.yml" ] && ok "base を選ぶ順" || ng "base を選ぶ順（$(files)）"
 cd "$repo"
+# 読み方が違うと、下で本体の名前のネットワーク（同じ機械のほかの環境）につないでしまうので、ここで止める
+[ "$fails" -eq 0 ] || { echo "lib.sh の試験が通らないので、ここでやめます。"; exit 1; }
 
 # ---- 取る側（src）と戻す側（dst）を作る
 copy_repo() {
@@ -89,8 +103,12 @@ write_override "$T/dst" "$P-dst" "$sub_dst"
 # sudo で動かしたときも、setup.sh・backup.sh はファイルを呼んだ人のものにする
 chown -R "${SUDO_UID:-$(id -u)}:${SUDO_GID:-$(id -g)}" "$T"
 (cd "$T/src" && ./setup.sh --no-start --yes >"$T/setup.log" 2>&1) || { echo "setup.sh failed"; tail -n 5 "$T/setup.log"; exit 1; }
-# override は .env で読ませる（入口が環境変数で COMPOSE_FILE を渡すと、これが落ちる）
-printf 'COMPOSE_PROJECT_NAME=%s\nCOMPOSE_FILE=docker-compose.yml:bke.override.yml\n' "$P-src" >>"$T/src/.env"
+# override は .env で読ませる（入口が環境変数で COMPOSE_FILE を渡すと、これが落ちる）。export と空白も付ける
+printf 'COMPOSE_PROJECT_NAME=%s\nexport COMPOSE_FILE = docker-compose.yml:bke.override.yml\n' "$P-src" >>"$T/src/.env"
+# docker compose 自身がこの行を読むこと（読めないと、下で本体の名前のネットワークにつないでしまう）
+[ "$(cd "$T/src" && docker compose config 2>/dev/null | sed -n 's/^name: //p' | head -n 1)" = "$P-src" ] &&
+  (cd "$T/src" && docker compose config 2>/dev/null | grep -q "name: $P-src-backend-db-network") ||
+  { echo "docker compose が .env の COMPOSE_FILE を読みません。ここでやめます。"; exit 1; }
 mkdir -p "$T/out" "$T/keys"
 chmod 700 "$T/out"
 head -c 24 /dev/urandom | base64 >"$T/keys/pass"
@@ -107,21 +125,51 @@ before=$(src_users)
 if out=$(cd "$T/src" && ./backup.sh --dir "$T/out" --pass "$T/keys/pass" 2>&1); then ok "backup.sh で取れる"; else ng "backup.sh で取れる：$(echo "$out" | tail -n 3)"; fi
 ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$src_db")
 echo "$out" | grep -q "つなぐ DB：auth-db = $ip（" && ok "つないだ DB はこの環境のコンテナ（$ip）" || ng "つないだ DB はこの環境のコンテナ：$out"
-echo "$out" | grep -q "プロジェクト $P-src、ファイル docker-compose.yml:bke.override.yml:backup/compose.yml" &&
-  ok "COMPOSE_FILE を .env から読む" || ng "COMPOSE_FILE を .env から読む：$out"
+echo "$out" | grep -q "プロジェクト $P-src、ファイル $T/src/docker-compose.yml:$T/src/bke.override.yml:backup/compose.yml（動いている auth-db から）" &&
+  ok "compose のファイルを、動いている auth-db のラベルから読む" || ng "compose のファイルを、動いている auth-db のラベルから読む：$out"
+echo "$out" | grep -q "取りました（Aurora-Link の鍵は入っていません" && ! echo "$out" | grep -q "できました" &&
+  ok "鍵の無いバックアップは「できました」と言わない" || ng "鍵の無いバックアップは「できました」と言わない：$out"
 f=$(ls "$T/out" | grep -E '^atomosidea-db[0-9a-f]{6}-[0-9]{8}-[0-9]{6}-keys\.tar\.enc$' | head -n 1)
 [ -n "$f" ] && ok "置いたファイル（$f）" || ng "置いたファイル（$(ls "$T/out")）"
 
-# 間違った compose のファイル：backend-db-network が、同じ名前の別の DB（おとり）のいるネットワークになる
+# 間違った compose のファイルを環境変数で渡しても（backend-db-network が、同じ名前の別の DB（おとり）のいる
+# ネットワークになる）、動いている auth-db が使ったファイルでつなぐ（別の DB に届くときに止まることは test-tool.sh）
 docker network create --internal "$P-decoy-net" >/dev/null
 docker run -d --name "$P-decoy" --network "$P-decoy-net" --network-alias auth-db postgres:16 sleep 600 >/dev/null
 printf 'networks:\n  backend-db-network:\n    name: %s\n    external: true\n' "$P-decoy-net" >"$T/src/bad.override.yml"
-if out=$(cd "$T/src" && COMPOSE_FILE=docker-compose.yml:bke.override.yml:bad.override.yml ./backup.sh --dir "$T/out" --pass "$T/keys/pass" 2>&1); then
-  ng "別の DB に届くなら止まる（通ってしまった）"
+if out=$(cd "$T/src" && COMPOSE_FILE=docker-compose.yml:bad.override.yml ./backup.sh --dir "$T/out" --pass "$T/keys/pass" 2>&1) &&
+  echo "$out" | grep -q "つなぐ DB：auth-db = $ip（"; then
+  ok "環境変数の COMPOSE_FILE が違っても、動いている auth-db が使ったファイルでつなぐ"
 else
-  echo "$out" | grep -q "この環境ではない DB" && ok "別の DB に届くなら止まる" || ng "別の DB に届くなら止まる：$(echo "$out" | tail -n 2)"
+  ng "環境変数の COMPOSE_FILE が違っても、動いている auth-db が使ったファイルでつなぐ：$(echo "$out" | tail -n 3)"
 fi
-[ "$(ls "$T/out" | grep -c 'tar\.enc$')" = 1 ] && ok "止まったときは何も置かない" || ng "止まったときは何も置かない"
+docker rm -fv "$P-decoy" >/dev/null
+
+# 監視サービス（mon-*。同じ .env の名前で、別のディレクトリから起こす）がいても止まらない
+docker run -d --name "$P-mon" --network none --label "com.docker.compose.project=$P-src" \
+  --label com.docker.compose.service=mon-nginx --label "com.docker.compose.project.working_dir=$T/src/monitoring-service" \
+  postgres:16 sleep 600 >/dev/null
+if out=$(cd "$T/src" && ./backup.sh --dir "$T/out" --pass "$T/keys/pass" 2>&1); then
+  ok "同じプロジェクト名の監視のコンテナがいても止まらない"
+else
+  ng "同じプロジェクト名の監視のコンテナがいても止まらない：$(echo "$out" | tail -n 2)"
+fi
+docker rm -fv "$P-mon" >/dev/null
+# 別のディレクトリに、同じプロジェクト名の DB のコンテナがあるときは止まる
+docker run -d --name "$P-other-db" --network none --label "com.docker.compose.project=$P-src" \
+  --label com.docker.compose.service=auth-db --label "com.docker.compose.project.working_dir=/elsewhere/atomosidea" \
+  postgres:16 sleep 600 >/dev/null
+n=$(ls "$T/out" | grep -c 'tar\.enc$')
+if out=$(cd "$T/src" && ./backup.sh --dir "$T/out" --pass "$T/keys/pass" 2>&1); then
+  ng "別のディレクトリの同じプロジェクト名の DB があれば止まる（通ってしまった）"
+else
+  echo "$out" | grep -q "別の場所" && ok "別のディレクトリの同じプロジェクト名の DB があれば止まる" || ng "別のディレクトリの同じプロジェクト名の DB があれば止まる：$(echo "$out" | tail -n 2)"
+fi
+[ "$(ls "$T/out" | grep -c 'tar\.enc$')" = "$n" ] && ok "止まったときは何も置かない" || ng "止まったときは何も置かない"
+docker rm -fv "$P-other-db" >/dev/null
+
+# 同じ日のものは一番新しいものだけ残る（prune）ので、戻す試しには一番新しいものを使う
+f=$(ls "$T/out" | grep -E '^atomosidea-db[0-9a-f]{6}-[0-9]{8}-[0-9]{6}-keys\.tar\.enc$' | sort | tail -n 1)
 
 # ---- restore.sh：戻した .env のプロジェクト名が、動いている元の環境（src）のもの
 if out=$(cd "$T/dst" && ./restore.sh --pass "$T/keys/pass" "$T/out/$f" 2>&1); then

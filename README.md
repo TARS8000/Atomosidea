@@ -699,6 +699,8 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 
 **古いものを消す**：残す数（`BACKUP_KEEP`）を超えたものは、取ったあとに消します。消すのは**この鯖の印**で、同じ範囲（`keys` か `all`）の名前のものだけです。置き場所を 2 つの鯖で分け合っても、相手のものは消しません。
 前の形の名前（印の無い `atomosidea-<日時>-<範囲>.tar.enc`）と、日付の読めない名前は消しません。新しい形のバックアップが取れて `./restore.sh --check` で確かめられたら、要らなくなった前の形のものは手で消してください（戻すことと確かめることは、前の形のままでもできます）。
+**鯖の印が変わったときも同じです**（Aurora-Link をあとで使い始めた（`db…` → ノード ID）、新しい機械に戻した（Aurora-Link の鍵の無い鯖は DB の識別子が変わる）など）。前の印のものは自動では消えないので、新しい印のものが取れて確かめられたら、手で消してください。
+Aurora-Link を使う設定（`COMPOSE_PROFILES` に `aurora`）なのに鯖の鍵が見つからないときは、バックアップを置かずに止まります（鍵の入らないバックアップを「できました」にしないため）。
 
 **設定**（引数・環境変数・`.env` のどれでも。どれも秘密ではありません）
 
@@ -735,9 +737,9 @@ schtasks /Create /SC DAILY /ST 03:15 /TN "Atomosidea backup" /TR "C:\path\to\Ato
 
 **同じ機械にほかの環境があるとき**（`COMPOSE_FILE`・`COMPOSE_PROJECT_NAME`・`docker-compose.override.yml` でネットワークや名前を替えている）
 
-- `backup.sh`・`restore.sh` は、compose のファイルを docker compose と同じ順で決めます：環境変数の `COMPOSE_FILE` → `.env` の `COMPOSE_FILE` → `docker-compose.yml`（と、あれば `docker-compose.override.yml`）。その後ろに `backup/compose.yml` を重ねます。
+- `backup.sh`・`restore.sh` は、この環境の auth-db が動いていれば、そのコンテナが覚えている compose のファイルの並び（docker compose が実際に使ったもの）を使います。動いていなければ docker compose と同じ順で決めます：環境変数の `COMPOSE_FILE` → `.env` の `COMPOSE_FILE`（`export` や `=` の前後の空白も読む）→ `compose.yaml`・`docker-compose.yml` などと、あれば `compose.override.yml`・`docker-compose.override.yml` など。その後ろに `backup/compose.yml` を重ねます。どちらで決めたかを表示します。
 - つなぐ DB は、この環境（compose のプロジェクト）の DB のコンテナだけです。`auth-db` の名前が別の環境の DB に届くとき（override が読まれず、本体の `backend-db-network` につながったときなど）は、つなぐ前に止まります。つないだ DB の IP を表示します。
-- `restore.sh` は、戻した `.env` の `COMPOSE_PROJECT_NAME`（か、環境変数）のプロジェクトが、この機械の**別のディレクトリ**で使われていれば止まります（元の鯖の DB を上書きしないように）。同じ機械で試すときは `COMPOSE_PROJECT_NAME=別の名前 ./restore.sh ...` で流し、ネットワークの名前も override で替えてください。
+- `restore.sh` は、戻した `.env` の `COMPOSE_PROJECT_NAME`（か、環境変数）のプロジェクトの DB のコンテナが、この機械の**別のディレクトリ**にあれば止まります（見るのは DB のコンテナだけ。監視サービスの `mon-*` は同じ `.env` で別のディレクトリから起こすので数えません）（元の鯖の DB を上書きしないように）。同じ機械で試すときは `COMPOSE_PROJECT_NAME=別の名前 ./restore.sh ...` で流し、ネットワークの名前も override で替えてください。
 - `restore.sh --check` が「戻せるか確かめた日」を記録するのは、バックアップのノード ID とログインの鍵の指紋が、この鯖の今のものと同じときだけです。
 
 スクリプトの試験は `sudo sh backup/test/test-tool.sh`（中身）と `sudo sh backup/test/test-entry.sh`（入口。リポジトリを一時ディレクトリに写し、名前を替えた別のプロジェクトで取って戻す）。

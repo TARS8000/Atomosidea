@@ -211,23 +211,30 @@ if errorlevel 1 (
     exit /b 1
 )
 docker compose ps --status running --services 2>nul | findstr /x "aurora-edge" >nul
-if not errorlevel 1 if not "!R_NODE!"=="" (
-    timeout /t 3 /nobreak >nul
-    set "R_RUNNING="
-    for /f "tokens=2 delims=:, " %%n in ('docker compose exec -T aurora-edge /aurora-edge status --json 2^>nul ^| findstr /c:"\"node_id\":"') do (
-        if not defined R_RUNNING set "R_RUNNING=%%~n"
-    )
-    if not "!R_RUNNING!"=="!R_NODE!" (
-        echo [ERROR] The running Aurora-Link node ID ^(!R_RUNNING!^) is not the one in the backup ^(!R_NODE!^).
-        exit /b 1
-    )
-    echo The running Aurora-Link node ID is the same as the backup.
+if errorlevel 1 goto STARTED
+if "!R_NODE!"=="" goto STARTED
+rem A just-started edge may not answer yet: look every 3 seconds, up to 10 times.
+rem (ping, not timeout: timeout fails at once when there is no console, e.g. in Task Scheduler)
+set "R_RUNNING="
+set "R_TRY=0"
+:WAIT_EDGE
+set /a R_TRY+=1
+ping -n 4 127.0.0.1 >nul
+for /f "tokens=2 delims=:, " %%n in ('docker compose exec -T aurora-edge /aurora-edge status --json 2^>nul ^| findstr /c:"\"node_id\":"') do (
+    if not defined R_RUNNING set "R_RUNNING=%%~n"
 )
+if not defined R_RUNNING if !R_TRY! lss 10 goto WAIT_EDGE
+if not "!R_RUNNING!"=="!R_NODE!" (
+    echo [ERROR] The running Aurora-Link node ID ^(!R_RUNNING!^) is not the one in the backup ^(!R_NODE!^).
+    exit /b 1
+)
+echo The running Aurora-Link node ID is the same as the backup.
+:STARTED
 echo Started. Check /admin/aurora: the node ID must match the backup and peers should connect within minutes.
 exit /b 0
 
 :MAIN_COMPOSE
-rem This site's compose files (COMPOSE_FILE in the environment or .env, docker-compose.override.yml) + backup\compose.yml
+rem This site's compose files (the running auth-db's label, else COMPOSE_FILE / .env / override) + backup\compose.yml
 set "COMPOSE_PROJECT_NAME=%R_PROJECT%"
 set "COMPOSE_FILE=%R_COMPOSE_FILE%"
 call backup\lib.bat COMPOSE

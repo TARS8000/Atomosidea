@@ -61,7 +61,7 @@ tool() {
     --cap-add DAC_OVERRIDE --cap-add FOWNER --security-opt no-new-privileges:true \
     -e PGUSER=postgres -e PGPASSWORD=testpw -e BACKUP_COMMIT=test1234 -e BACKUP_SCOPE="${SCOPE:-keys}" \
     -e BACKUP_KEEP="${KEEP:-7,4,3}" -e BACKUP_FILE_NAME="${FILE:-}" -e BACKUP_FORCE="${FORCE:-0}" \
-    -e BACKUP_DB_IPS="$DBIPS" -e BACKUP_CONFIRM_NODE="${CONFIRM:-}" \
+    -e BACKUP_DB_IPS="$DBIPS" -e BACKUP_CONFIRM_NODE="${CONFIRM:-}" -e BACKUP_PROFILES="${PROFILES:-}" \
     -v "$tool_dir:/tool:ro" -v "$ENVF:/env/.env:ro" -v "$work/pass:/run/backup-pass:ro" -v "$OUT:/out" \
     -v "$STORAGE:/storage" -v "$EDGE:/edge" -v "$WORKDIR:/work" -v /stage \
     "$IMG" bash /tool/tool.sh "$@"
@@ -135,6 +135,14 @@ mkdir -p "$work/e/out"
 EDGE=$P-edge3 OUT=$work/e/out tool backup >/dev/null 2>&1 || true
 ls "$work/e/out" | grep -qE '^atomosidea-db[0-9a-f]{6}-[0-9]{8}-[0-9]{6}-keys\.tar\.enc$' &&
   ok "鍵の無い鯖の名前（db と DB の識別子）" || ng "鍵の無い鯖の名前（$(ls "$work/e/out")）"
+# Aurora-Link を使う設定（COMPOSE_PROFILES に aurora）なのに鍵が無い（ボリュームを取り違えたときなど）
+mkdir -p "$work/e2/out"
+PROFILES=aurora EDGE=$P-edge3 OUT=$work/e2/out expect_fail "Aurora-Link を使う設定で鍵が無ければ止まる" "identity.json）が見つかりません" tool backup
+[ -z "$(ls "$work/e2/out")" ] && ok "鍵が無くて止まったときは何も置かない" || ng "鍵が無くて止まったときは何も置かない（$(ls "$work/e2/out")）"
+mkdir -p "$work/e3/out"
+if out=$(PROFILES=aurora OUT=$work/e3/out tool backup 2>&1) && echo "$out" | grep -q "できました"; then ok "鍵があれば「できました」"; else ng "鍵があれば「できました」：$out"; fi
+out=$(EDGE=$P-edge3 OUT=$work/e2/out tool backup 2>&1) || true
+echo "$out" | grep -q "できました" && ng "鍵の無いバックアップを「できました」と言った" || ok "鍵の無いバックアップは「できました」と言わない"
 [ "$(stat -c %a "$work/a/out/$f")" = 600 ] && ok "600 で置く" || ng "600 で置く"
 head -c 8 "$work/a/out/$f" | grep -q Salted__ && ok "暗号化されている" || ng "暗号化されている"
 row=$(sql "$P-db" "SELECT kind, node_id, login_kid, scope, git_commit, bytes > 0 FROM site_backups ORDER BY id LIMIT 1")
@@ -251,6 +259,10 @@ cp "$work/a/out/$fa" "$work/c/out/"
 sql "$P-db2" "DROP TABLE IF EXISTS users, auth_aurora_grants, site_backups"
 helper -v "$P-edge2:/d" "$IMG" sh -c 'rm -f /d/*'
 NET=$P-net2 OUT=$work/c/out EDGE=$P-edge2 STORAGE=$work/c/storage WORKDIR=$work/c/work FILE=$fa ENVF=$work/a/env DBIPS=$(dbips "$P-db2")
+# 作品の DB の中を確かめられない（psql が失敗する）なら、空とは見なさずに止まる
+sql "$P-db2" "DROP DATABASE team_db" postgres
+expect_fail "--all で、作品の DB の中を確かめられなければ止まる" "空かどうかを確かめられませんでした" tool restore
+sql "$P-db2" "CREATE DATABASE team_db" postgres
 sql "$P-db2" "CREATE TABLE notes (id INT); INSERT INTO notes VALUES (1)" team_db
 expect_fail "--all は、作品の DB にデータがあれば --force 無しで戻さない" "team_db には、もうデータがあります" tool restore
 sql "$P-db2" "DROP TABLE notes" team_db

@@ -132,11 +132,22 @@ dbh() { printf %s "${DBH[$1]:?$1 を先に確かめていません}"; }
 
 psql_auth() { psql -h "$(dbh auth-db)" -d auth_db -v ON_ERROR_STOP=1 -X -q -At "$@"; }
 
-# DB の public の表のうち、行があるものの数
+# DB の public の表のうち、行があるものの数。psql が失敗したら（空とは言えないので）止める
 nonempty_tables() {
-  psql -h "$1" -d "$2" -v ON_ERROR_STOP=1 -X -q -At <<'SQL' | grep -c . || true
+  local out
+  out=$(psql -h "$1" -d "$2" -v ON_ERROR_STOP=1 -X -q -At <<'SQL'
 SELECT format('SELECT 1 FROM %I.%I LIMIT 1', schemaname, tablename) FROM pg_tables WHERE schemaname = 'public' \gexec
 SQL
+) || refuse "$2 が空かどうかを確かめられませんでした（psql が失敗しました）。"
+  printf '%s' "$out" | grep -c . || true
+}
+
+# Aurora-Link を使う設定か（COMPOSE_PROFILES に aurora。backup/compose.yml が compose の解いた値を渡す）
+aurora_in_use() {
+  case ",${BACKUP_PROFILES:-}," in
+    *,aurora,* | *,\*,*) return 0 ;;
+  esac
+  return 1
 }
 
 # 平文の置き場所を決めて作る（mem はメモリ。tmpfs でなければ止める）
@@ -194,8 +205,11 @@ do_backup() {
   local node_id=""
   if [ -f "$STAGE/edge/identity.json" ]; then
     node_id=$(node_id_of "$STAGE/edge/identity.json")
+  elif aurora_in_use; then
+    # compose のファイル（ボリュームを替える override）を取り違えると、空のボリュームを読むことがある
+    refuse "Aurora-Link を使う設定（COMPOSE_PROFILES に aurora）なのに、鯖の鍵（identity.json）が見つかりません。鍵の入らないバックアップは置きません（compose のファイルと aurora_edge_data のボリュームを確かめてください。edge を一度も起こしていないなら、先に docker compose up -d）。"
   else
-    note "注意：Aurora-Link の鍵（identity.json）がありません（Aurora-Link を使っていなければ、このままで構いません）。"
+    note "注意：Aurora-Link の鍵（identity.json）がありません（COMPOSE_PROFILES に aurora が無いので、Aurora-Link を使っていない鯖として取ります）。"
   fi
 
   # 2. DB（auth_db。all ならほかの DB も）
@@ -264,7 +278,11 @@ do_backup() {
   # 7. 古いものを消す（この鯖の印のものだけ。毎日・毎週・毎月の数だけ残す）
   prune "$scope" "$label"
 
-  echo "backup: できました：$name（$bytes バイト、範囲 $scope）"
+  if [ -n "$node_id" ]; then
+    echo "backup: できました：$name（$bytes バイト、範囲 $scope。Aurora-Link の鍵が入っています）"
+  else
+    echo "backup: 取りました（Aurora-Link の鍵は入っていません。Aurora-Link を使っていない鯖として）：$name（$bytes バイト、範囲 $scope）"
+  fi
   echo "backup:   ノード ID：${node_id:-なし}　ログインの鍵の指紋：${kid:-なし}"
 }
 

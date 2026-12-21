@@ -85,7 +85,7 @@ project=$(project_name)
 elsewhere=$(project_elsewhere "$project")
 [ -z "$elsewhere" ] || die "compose のプロジェクト「$project」のコンテナは、別の場所（$(echo "$elsewhere" | head -n 1)）のものです。その環境の DB を、ここの .env と一緒に取ってしまうので止めました。"
 find_db_ips
-echo "backup: この環境：プロジェクト $project、ファイル $COMPOSE_FILE" >&2
+echo "backup: この環境：プロジェクト $project、ファイル $COMPOSE_FILE（$([ "$BACKUP_FILES_FROM" = label ] && echo 動いている auth-db から || echo 設定から)）" >&2
 
 # shellcheck disable=SC2046 # 1 語か空
 exec docker compose run --rm --no-deps --quiet-pull $([ -t 0 ] || echo -T) backup backup

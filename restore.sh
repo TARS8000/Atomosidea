@@ -132,12 +132,12 @@ if [ -n "$elsewhere" ]; then
   put_back_env
   die "compose のプロジェクト名「$project」は、この機械の別の場所（$(echo "$elsewhere" | head -n 1)）で使われています。そのまま戻すと、その環境の DB を上書きします。.env の COMPOSE_PROJECT_NAME を替えるか、COMPOSE_PROJECT_NAME=別の名前 を付けて流してください。"
 fi
-if [ "$force" -eq 0 ] && [ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$project" 2>/dev/null)" ] &&
+if [ "$force" -eq 0 ] && [ -z "$(project_db_containers "$project")" ] &&
   [ -n "$(project_volumes "$project")" ]; then
   put_back_env
   die "compose のプロジェクト「$project」のボリュームがもうあります（別の環境のものかもしれません）。確かめてから、上書きするなら --force。"
 fi
-echo "restore: この環境：プロジェクト $project、ファイル $COMPOSE_FILE"
+echo "restore: この環境：プロジェクト $project、ファイル $COMPOSE_FILE（$([ "$BACKUP_FILES_FROM" = label ] && echo 動いている auth-db から || echo 設定から)）"
 scope=$(echo "$out" | sed -n 's/.* scope=\([a-z]*\) .*/\1/p' | head -n 1)
 commit=$(echo "$out" | sed -n 's/.* commit=\([0-9A-Za-z._-]*\) .*/\1/p' | head -n 1)
 here=$(git rev-parse HEAD 2>/dev/null || echo unknown)
@@ -181,8 +181,13 @@ fi
 
 docker compose up -d --build || die "起動できませんでした。"
 if docker compose ps --status running --services 2>/dev/null | grep -qx aurora-edge; then
-  sleep 3
-  running=$(docker compose exec -T aurora-edge /aurora-edge status --json 2>/dev/null | sed -n 's/.*"node_id": *"\([a-z2-7]*\)".*/\1/p' | head -n 1)
+  # 起きたばかりの edge は、まだ答えないことがある。3 秒おきに 10 回まで見る
+  running=""
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 3
+    running=$(docker compose exec -T aurora-edge /aurora-edge status --json 2>/dev/null | sed -n 's/.*"node_id": *"\([a-z2-7]*\)".*/\1/p' | head -n 1)
+    [ -z "$running" ] || break
+  done
   want=$(echo "$out" | sed -n 's/.* node_id=\([a-z2-7]*\) .*/\1/p' | head -n 1)
   if [ -n "$want" ] && [ "$running" != "$want" ]; then
     die "動いている Aurora-Link のノード ID（${running:-読めない}）が、バックアップ（$want）と違います。"

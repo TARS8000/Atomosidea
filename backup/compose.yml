@@ -37,6 +37,8 @@ services:
       BACKUP_FORCE: ${BACKUP_FORCE:-0}
       BACKUP_CONFIRM_NODE: ${BACKUP_CONFIRM_NODE:-}
       BACKUP_DB_IPS: ${BACKUP_DB_IPS:-}
+      # Aurora-Link を使う設定なら、鍵（identity.json）が無いバックアップは置かない
+      BACKUP_PROFILES: ${COMPOSE_PROFILES:-}
       HOST_UID: ${BACKUP_HOST_UID:-0}
       HOST_GID: ${BACKUP_HOST_GID:-0}
     volumes:
