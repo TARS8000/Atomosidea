@@ -1121,6 +1121,38 @@ func TestRelinkBlockedHome(t *testing.T) {
 	stillAtA(g)
 	unblock(c.node)
 
+	// 元の行より前の鯖だけを止めている（X → A → C で鯖X を止めた。鯖B にあるのは鯖A のアカウント）：付け替えに効かないので、付け替える
+	x := newTestServer(t, 'x')
+	x.node = randomNodeID(t)
+	pre := newAuroraAccount(t, ctx, a.node, "くろう@鯖A")
+	block(x.node)
+	py := uuid.NewString()
+	pas := auroraAssertion{Iss: c.node, Sub: py, Gid: uuid.NewString(), Name: "くろう"}
+	pchain := checkMoveChain(ctx, c.node, pas, []string{certFor(t, x, uuid.NewString(), a, pre.homeUser.String(), eff), certFor(t, a, pre.homeUser.String(), c, py, eff)})
+	if pchain == nil || pchain.Blocked {
+		t.Fatalf("blocked server before the old home: %+v", pchain)
+	}
+	if u, err := findOrCreateAuroraAccount(ctx, v, pas, pchain); err != nil || u.ID != pre.userID {
+		t.Fatalf("relink with a blocked server before the old home: %+v %v", u, err)
+	}
+	if h := scalar[string](t, ctx, "SELECT home_node_id FROM auth_aurora_accounts WHERE user_id = $1", pre.userID); h != c.node {
+		t.Fatalf("not relinked: %s", h)
+	}
+	unblock(x.node)
+
+	// 元のホームと途中の鯖の両方を止めた（A → C → D で鯖A と鯖C）：元のホームを止めているので「7 日で救済」
+	g2 := newAuroraAccount(t, ctx, a.node, "とおる@鯖A")
+	block(a.node)
+	block(c.node)
+	c2, d2 := uuid.NewString(), uuid.NewString()
+	as2 := auroraAssertion{Iss: d.node, Sub: d2, Gid: uuid.NewString(), Name: "とおる"}
+	ch2 := checkMoveChain(ctx, d.node, as2, []string{certFor(t, a, g2.homeUser.String(), c, c2, eff), certFor(t, c, c2, d, d2, eff)})
+	u, err = findOrCreateAuroraAccount(ctx, bReq{Home: d.node, HomeName: "鯖D"}, as2, ch2)
+	refused403(tryRes{u, err})
+	stillAtA(g2)
+	unblock(a.node)
+	unblock(c.node)
+
 	// 元の行が引っ越し済み（moved）：救済は開かないので、連絡だけ
 	mv := newAuroraAccount(t, ctx, a.node, "はちろう@鯖A")
 	mv.exec("UPDATE auth_aurora_accounts SET home_state = 'moved' WHERE user_id = $1", mv.userID)

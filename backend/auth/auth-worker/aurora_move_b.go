@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,29 +33,16 @@ func checkMoveChain(ctx context.Context, home string, a auroraAssertion, moves [
 		auroraAudit(ctx, "move_rejected", home, nil, reason)
 		return nil
 	}
-	// 鎖の中に、この鯖がまとめて止めた鯖が 1 つでもあり、鎖の中の引っ越し元のアカウントがこの鯖にあれば、確かめずに Blocked を返す
+	// 鯖B にある元の行のホームから後ろの証明（付け替えに効くもの）に、この鯖がまとめて止めた鯖があれば、確かめずに Blocked を返す
 	// （鎖が通らなくても。4.8。オーナーの決定 2026-12-21：止めた鯖の署名で、この鯖にある誰かのアカウントを取らせない）。
-	// 引っ越し元のアカウントが無ければ、取られるものが無いので鎖を無いものとして扱う（ふつうのログイン）。
+	// 元の行より前の鯖だけ・元の行が無い（取られるものが無い）なら、今までどおり確かめる。
 	// 断るかどうかは findOrCreateAuroraAccount が決める（今のホーム鯖のアカウントがもうあれば、ふつうに入る）
-	nodes := moveChainNodes(moves)
-	blocked, err := blockedHomes(ctx, dbAuth, nodes)
-	if err != nil {
-		return &moveChainResult{Nodes: nodes, blockErr: err}
-	}
-	if len(blocked) > 0 {
-		srcs, err := chainLocalAccounts(ctx, moves)
-		if err != nil {
-			return &moveChainResult{Nodes: nodes, blockErr: err}
-		}
-		if len(srcs) == 0 {
-			return nil
-		}
-		log.Printf("WARN: Aurora-Link login: the move certificates from %s contain a blocked server (%s)", home, strings.Join(blocked, ", "))
-		msg := blockedMoveMsg
-		if len(srcs) == 1 {
-			msg = blockedMoveRefusal(blocked, srcs[0].node, srcs[0].state)
-		}
-		return &moveChainResult{Nodes: nodes, Blocked: true, blockedMsg: msg}
+	hops := parseMoveHops(moves)
+	if blocked, msg, err := chainBlocked(ctx, moves, hops); err != nil {
+		return &moveChainResult{hops: hops, blockErr: err}
+	} else if blocked != nil {
+		log.Printf("WARN: Aurora-Link login: the move certificates from %s pass a blocked server (%s)", home, strings.Join(blocked, ", "))
+		return &moveChainResult{hops: hops, Blocked: true, blockedMsg: msg}
 	}
 	keys, err := loadPinnedKeys(ctx)
 	if err != nil {
@@ -75,14 +63,14 @@ func checkMoveChain(ctx context.Context, home string, a auroraAssertion, moves [
 		reject(reason)
 		if keyProblem && chainHasLocalAccount(ctx, moves) {
 			// 鍵を認めていないだけで、引っ越し元のアカウントがこの鯖にある：新しいアカウントを作ると 2 つに割れるので待たせる（S-3）
-			return &moveChainResult{Pending: true, Nodes: nodes}
+			return &moveChainResult{Pending: true, hops: hops}
 		}
 		return nil
 	}
 	if len(res.Sources) == 0 {
 		return nil
 	}
-	res.Nodes = nodes
+	res.hops = hops
 	return &res
 }
 
@@ -95,10 +83,10 @@ const (
 		"入れないときは、止めた日から 7 日たつと、この鯖の管理者に救済を頼めます。"
 )
 
-// blockedMoveRefusal は断りの文を選ぶ。止めた鯖が元の行のホーム（srcNode）だけで、その行が救済の条件にそのまま当たる
+// blockedMoveRefusal は断りの文を選ぶ。止めた鯖に元の行のホーム（srcNode）が入っていて、その行が救済の条件にそのまま当たる
 // （引っ越した moved・救済した・選ばなかったでない）ときだけ「7 日で救済」。鎖の途中の鯖を止めた・moved のときは救済が開かないので、連絡だけ。
 func blockedMoveRefusal(blocked []string, srcNode, srcState string) string {
-	if len(blocked) == 1 && blocked[0] == srcNode {
+	if slices.Contains(blocked, srcNode) {
 		switch srcState {
 		case "moved", "rescued", "superseded":
 		default:
@@ -106,6 +94,44 @@ func blockedMoveRefusal(blocked []string, srcNode, srcState string) string {
 		}
 	}
 	return blockedMoveMsg
+}
+
+// chainBlocked は、鯖B にある元の行ごとに、その行のホームから後ろの証明に止めた鯖があるかを見る。
+// あれば止めた鯖と断りの文（元の行が 2 つ以上なら連絡だけ）。無ければ nil。
+func chainBlocked(ctx context.Context, moves []string, hops []moveHop) ([]string, string, error) {
+	all := moveNodesFrom(hops, "", "")
+	anyBlocked, err := blockedHomes(ctx, dbAuth, all)
+	if err != nil || len(anyBlocked) == 0 {
+		return nil, "", err
+	}
+	srcs, err := chainLocalAccounts(ctx, moves)
+	if err != nil {
+		return nil, "", err
+	}
+	var hit []string
+	var msg string
+	for _, src := range srcs {
+		var b []string
+		for _, n := range moveNodesFrom(hops, src.node, src.sub) {
+			if slices.Contains(anyBlocked, n) {
+				b = append(b, n)
+			}
+		}
+		if len(b) == 0 {
+			continue
+		}
+		if hit == nil {
+			msg = blockedMoveRefusal(b, src.node, src.state)
+		} else {
+			msg = blockedMoveMsg
+		}
+		for _, n := range b {
+			if !slices.Contains(hit, n) {
+				hit = append(hit, n)
+			}
+		}
+	}
+	return hit, msg, nil
 }
 
 // homeBlocksLock は「まとめて止める」と付け替えを順に並べるロック（pg_advisory_xact_lock の鍵）。
@@ -141,8 +167,8 @@ func chainHasLocalAccount(ctx context.Context, moves []string) bool {
 	return err != nil || len(srcs) > 0 // 読めなければ、作らないほうに倒す
 }
 
-// chainLocalAccount は鎖の中の引っ越し元にひもづいた、この鯖のアカウントの行（ホームと home_state）。
-type chainLocalAccount struct{ node, state string }
+// chainLocalAccount は鎖の中の引っ越し元にひもづいた、この鯖のアカウントの行（ホーム・ホームの users.id・home_state）。
+type chainLocalAccount struct{ node, sub, state string }
 
 // chainLocalAccounts は鎖の中の引っ越し元 (iss, sub)（署名を確かめる前の値）にひもづいた、この鯖のアカウントの行。
 func chainLocalAccounts(ctx context.Context, moves []string) ([]chainLocalAccount, error) {
@@ -155,13 +181,13 @@ func chainLocalAccounts(ctx context.Context, moves []string) ([]chainLocalAccoun
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	rows, err := dbAuth.Query(ctx, `SELECT home_node_id, home_state FROM auth_aurora_accounts WHERE (home_node_id || ':' || home_user_id::text) = ANY($1)`, keys)
+	rows, err := dbAuth.Query(ctx, `SELECT home_node_id, home_user_id::text, home_state FROM auth_aurora_accounts WHERE (home_node_id || ':' || home_user_id::text) = ANY($1)`, keys)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (chainLocalAccount, error) {
 		var a chainLocalAccount
-		err := r.Scan(&a.node, &a.state)
+		err := r.Scan(&a.node, &a.sub, &a.state)
 		return a, err
 	})
 }
@@ -303,7 +329,7 @@ func relinkAccount(ctx context.Context, v bReq, a auroraAssertion, src relinkCan
 		return sessionUser{}, &assertionRefusal{st, msg}
 	}
 	// 止めているかを、ここでもう一度見る（鎖を確かめたあとに止めた・同時に止めた。ロックは始めに取ってある）
-	blocked, err := blockedHomes(ctx, tx, append([]string{v.Home, cur.HomeNode}, chain.Nodes...))
+	blocked, err := blockedHomes(ctx, tx, append([]string{v.Home}, moveNodesFrom(chain.hops, cur.HomeNode, cur.HomeSub.String())...))
 	if err != nil {
 		return sessionUser{}, err
 	}
