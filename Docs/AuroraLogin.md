@@ -232,7 +232,8 @@ nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログイン�
 - 応答の検査（鯖B の edge）：JSON の形・大きさ（4 KiB）・`state` の値。違えば `KindInvalidResponse`。`assertion` の中身は edge では見ない
   （auth-service が確かめる。edge が隔離の点数にするのは形の誤りだけ）。
 - 4.7 の内部 API に、core 用の中継を足す：`GET /internal/v1/login/peers`（この鯖がログイン共有をオンにしている相手と、相手の印
-  `remote_login`）、`POST|GET|DELETE /internal/v1/login/{node}/requests[/{rid}]`、`GET /internal/v1/login/{node}/grants/{gid}`、
+  `remote_login`。救済の条件のために、隔離中の相手 `quarantined`（`by` は `auto` か `admin`）と、この鯖の孤立 `isolated`、どれかの相手と 5 分以内に握手できたか `net_ok` も返す。
+  Docs/AuroraLoginMove.md 7.1）、`POST|GET|DELETE /internal/v1/login/{node}/requests[/{rid}]`、`GET /internal/v1/login/{node}/grants/{gid}`、
   `GET /internal/v1/login/{node}/key`。これら以外の `login` の形はトリップワイヤーの `core_violation` に数える。
   core は auth-service 用に同じ形を `:8083` の `/auth/v1/login/...` で受け、`X-Aurora-Auth-Key` を確かめて edge に送る。
 - 鯖B の edge が中継の結果として返すもの：相手の答え（形を確かめたもの）、`403 not_shared`（こちらがオフ・自動の相手）、
@@ -777,8 +778,8 @@ Redis を使う試験の流し方（例）：`docker run -d --network host redis
 
 - ホーム鯖の引っ越し（ホーム鯖を替えても前のアカウントを使い続ける）。
 - 回復キー（ホーム鯖が無くなっても、ほかの鯖のアカウントに入れるようにする鍵）。
-- 鯖が無くなったときの救済（ホーム鯖が消えた人のアカウントを、鯖B で別の入り方に移す）。今は 7 日（`AURORA_LOGIN_OFFLINE_GRACE_DAYS`）で切れ、
-  アカウントと作品は鯖B に残るだけ（管理者が消せる）。
+- ~~鯖が無くなったときの救済~~ → 作った（[AuroraLoginMove.md](AuroraLoginMove.md) 7 章）。ホーム鯖に 7 日届かなければ、鯖B の管理者が本人を確かめて、
+  そのアカウントを鯖B のふつうのアカウント（ユーザー名とパスワード）に切り替えられる。
 - 段階 5：作品・チームの投稿者の名前の横の「鯖A」の札。[AuroraLink.md](AuroraLink.md)・[Auth.md](Auth.md)・README の表への細かい書き足し
   （両文書からこの文書へのリンクはある）。
 - 段階 6：心拍で本人の取り消しを知らせて 1 分以内に切る。今は最長 約 16 分（つながりを切るときは 5.1 でその場で切る）。

@@ -452,6 +452,11 @@ func pollHandler(c *gin.Context) {
 		return
 	}
 	token, _, err := issueTokens(c, u)
+	if errors.Is(err, errAuroraAccountSwitched) {
+		auroraAudit(ctx, "login_refused", v.Home, &u.ID, "account rescued")
+		fail(http.StatusForbidden, "このアカウントは、この鯖のふつうのアカウントに切り替えました。ユーザー名とパスワードで入ってください。")
+		return
+	}
 	if err != nil {
 		log.Printf("ERROR: aurora issue session for %s: %v", u.ID, err)
 		fail(http.StatusInternalServerError, "ログインの処理に失敗しました。")
@@ -503,6 +508,7 @@ func acceptAssertion(ctx context.Context, v bReq, rid, tok string) (auroraAssert
 		auroraAudit(ctx, "assertion_rejected", v.Home, nil, "jti reused")
 		return a, &assertionRefusal{http.StatusForbidden, "その証明はもう使われています。"}
 	}
+	markHomeReached(ctx, v.Home) // 鯖A が署名した証明が届いた（救済の条件。Docs/AuroraLoginMove.md 7.1）
 	return a, nil
 }
 
@@ -518,30 +524,49 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion) (
 	var (
 		userID    uuid.UUID
 		username  sql.NullString
-		status    string
-		createdAt time.Time
+		status    sql.NullString
+		provider  sql.NullString
+		homeState string
+		linkedAt  *time.Time
 	)
-	err := dbAuth.QueryRow(ctx, `SELECT u.id, u.username, u.status, u.created_at FROM auth_aurora_accounts a JOIN users u ON u.id = a.user_id
-		WHERE a.home_node_id = $1 AND a.home_user_id = $2`, v.Home, homeUser).Scan(&userID, &username, &status, &createdAt)
+	// ひもづきの行（auth_aurora_accounts）があれば、users の行が無くても・ふつうのアカウントに切り替えてあっても、新しく作らない
+	err := dbAuth.QueryRow(ctx, `SELECT a.user_id, a.home_state, u.username, u.status, u.provider, u.created_at
+		FROM auth_aurora_accounts a LEFT JOIN users u ON u.id = a.user_id
+		WHERE a.home_node_id = $1 AND a.home_user_id = $2`, v.Home, homeUser).Scan(&userID, &homeState, &username, &status, &provider, &linkedAt)
 	if err == nil {
 		switch {
-		case status == "deleted_data":
+		case !provider.Valid:
+			// users の行が無い（救済したあと本人が消した、など）
 			auroraAudit(ctx, "login_refused", v.Home, &userID, "account deleted")
 			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では消されています。"}
-		case !isLoginAllowedStatus(status):
+		case homeState == "rescued" || homeState == "superseded" || provider.String != "aurora":
+			// 救済したアカウント（Docs/AuroraLoginMove.md 7.5）：鯖A が戻っても、鯖A の証明では入れない
+			auroraAudit(ctx, "login_refused", v.Home, &userID, "account rescued")
+			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖のふつうのアカウントに切り替えました。ユーザー名とパスワードで入ってください。"}
+		case status.String == "deleted_data":
+			auroraAudit(ctx, "login_refused", v.Home, &userID, "account deleted")
+			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では消されています。"}
+		case !isLoginAllowedStatus(status.String):
 			auroraAudit(ctx, "login_refused", v.Home, &userID, "account suspended")
 			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では止められています。"}
 		}
-		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_accounts SET last_login_at = now(), home_state = 'ok' WHERE user_id = $1", userID)
-		return sessionUser{ID: userID, Username: username.String, CreatedAt: createdAt, Home: v.Home, GrantID: gid}, nil
+		// ホーム鯖が「無い・止めた」と言っていた状態だけを戻す（ほかの状態は、ここでは変えない）
+		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_accounts SET last_login_at = now(),
+			home_state = CASE WHEN home_state IN ('gone', 'revoked') THEN 'ok' ELSE home_state END WHERE user_id = $1`, userID)
+		var created time.Time
+		if linkedAt != nil {
+			created = *linkedAt
+		}
+		return sessionUser{ID: userID, Username: username.String, CreatedAt: created, Home: v.Home, GrantID: gid}, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return sessionUser{}, err
 	}
 
 	// 新しく作る：数の上限
+	var createdAt time.Time
 	var total int64
-	if err := dbAuth.QueryRow(ctx, "SELECT count(*) FROM auth_aurora_accounts").Scan(&total); err != nil {
+	if err := dbAuth.QueryRow(ctx, "SELECT count(*) FROM auth_aurora_accounts WHERE home_state <> 'rescued'").Scan(&total); err != nil {
 		return sessionUser{}, err
 	}
 	dayKey := "aurora_new_acct:" + v.Home + ":" + time.Now().UTC().Format("2006-01-02")
@@ -664,6 +689,7 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 				reachable = false
 				break
 			}
+			markHomeReached(ctx, home) // 鯖A が答えた（有効でも無効でも、動いている）
 			if !r.Active {
 				v.revoke = "home: " + r.Reason
 				return v, nil

@@ -273,6 +273,9 @@ func revokeSessions(ctx context.Context, where string, args ...any) (int, error)
 // issueTokens は新しいセッションを作り、更新用 Cookie を付けて、アクセストークンを返す。
 // 共通ログインのセッション（u.Home がある）は、ログインからの最長を AURORA_LOGIN_SESSION_MAX_DAYS（既定 30 日）にし、
 // auth_aurora_sessions にも控える（更新のたびに鯖A に許可を聞くため）。
+// errAuroraAccountSwitched は、共通ログインのセッションを作ろうとしたとき、アカウントがもうほかの鯖のアカウントでなかった（救済した）。
+var errAuroraAccountSwitched = errors.New("aurora account was switched to a local account")
+
 func issueTokens(c *gin.Context, u sessionUser) (string, uuid.UUID, error) {
 	ctx := c.Request.Context()
 	sid, err := uuid.NewRandom()
@@ -314,6 +317,17 @@ func issueTokens(c *gin.Context, u sessionUser) (string, uuid.UUID, error) {
 		return "", uuid.Nil, fmt.Errorf("insert session: %w", err)
 	}
 	if u.Home != "" {
+		// 救済（Docs/AuroraLoginMove.md 7 章）と重なったとき：アカウントがまだほかの鯖のアカウントのままかを、行を FOR SHARE で読んで確かめる。
+		// 救済が先に COMMIT していれば断る。こちらが先なら、救済は行のロックを待ってから、このセッションも消す
+		var one int
+		err := tx.QueryRow(ctx, `SELECT 1 FROM users u JOIN auth_aurora_accounts a ON a.user_id = u.id
+			WHERE u.id = $1 AND u.provider = 'aurora' AND a.home_state NOT IN ('rescued', 'superseded') FOR SHARE OF u, a`, u.ID).Scan(&one)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", uuid.Nil, errAuroraAccountSwitched
+		}
+		if err != nil {
+			return "", uuid.Nil, fmt.Errorf("check aurora account: %w", err)
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO auth_aurora_sessions (session_id, user_id, home_node_id, grant_id) VALUES ($1, $2, $3, $4)`,
 			sid, u.ID, u.Home, u.GrantID); err != nil {
 			return "", uuid.Nil, fmt.Errorf("insert aurora session: %w", err)
@@ -484,6 +498,13 @@ func refreshHandler(c *gin.Context) {
 		Scan(&username, &isAdmin, &status, &createdAt, &provider)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !isLoginAllowedStatus(status)) {
 		endSession("このアカウントは使えません。")
+		return
+	}
+	if err == nil && provider.String != "aurora" && verdict.aurora {
+		// 共通ログインのセッションなのに、アカウントはもうこの鯖のふつうのアカウント（救済した。Docs/AuroraLoginMove.md 7.5）。
+		// 鯖A の許可で入ったログインを、ふつうのログインとして続けない
+		log.Printf("WARN: refresh: aurora session %s of a non-aurora account %s (rescued?); ending session", sid, userID)
+		endSession("このアカウントは、この鯖のふつうのアカウントに切り替えました。ユーザー名とパスワードで入ってください。")
 		return
 	}
 	if err == nil && provider.String == "aurora" && !verdict.aurora {

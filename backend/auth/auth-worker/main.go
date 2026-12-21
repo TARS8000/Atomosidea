@@ -358,6 +358,7 @@ func main() {
 		log.Fatalf("Aurora-Link login: %v", err)
 	}
 	go cleanupAurora(context.Background())
+	go watchAuroraHomes(context.Background())
 	startAuroraPeerServer()
 	if !mfaAvailable() {
 		log.Println("WARNING: MFA_ENCRYPTION_KEY is not set (or shorter than 32 chars); two-factor authentication is disabled.")
@@ -496,6 +497,7 @@ func main() {
 		authRoutes.POST("/admin/aurora/accounts/:id/suspend", authMiddleware(), adminAuroraSuspendHandler)
 		authRoutes.POST("/admin/aurora/accounts/:id/resume", authMiddleware(), adminAuroraResumeHandler)
 		authRoutes.DELETE("/admin/aurora/accounts/:id", authMiddleware(), adminAuroraDeleteHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/rescue", authMiddleware(), adminAuroraRescueHandler)
 		authRoutes.POST("/admin/aurora/homes/:node/block", authMiddleware(), adminAuroraHomeBlockHandler(true))
 		authRoutes.POST("/admin/aurora/homes/:node/unblock", authMiddleware(), adminAuroraHomeBlockHandler(false))
 		authRoutes.GET("/admin/aurora/keys", authMiddleware(), adminAuroraKeysHandler)

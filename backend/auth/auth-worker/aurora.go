@@ -185,6 +185,51 @@ CREATE TABLE IF NOT EXISTS auth_aurora_home_blocks (
     node_id    TEXT PRIMARY KEY,
     blocked_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- ホーム鯖ごとの「最後に届いた時刻」（救済の条件。Docs/AuroraLoginMove.md 5 章・7.1）
+CREATE TABLE IF NOT EXISTS auth_aurora_home_status (
+    node_id     TEXT PRIMARY KEY,
+    last_ok_at  TIMESTAMPTZ,
+    removed_at  TIMESTAMPTZ,
+    closing_at  TIMESTAMPTZ,
+    moved_count INT NOT NULL DEFAULT 0,
+    quarantined_at  TIMESTAMPTZ,
+    quarantine_kind TEXT,
+    released_at     TIMESTAMPTZ,
+    quarantine_since TIMESTAMPTZ
+);
+-- 自動の隔離（edge が通報・相手の孤立化などで自分で隔離した）の始まりと、解けた時刻（7.1。オーナー決定 2026-12-21）
+ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS quarantined_at TIMESTAMPTZ;
+ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS quarantine_kind TEXT;
+ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS released_at TIMESTAMPTZ;
+-- 画面に出す隔離の始まり（edge が隔離した時刻。数え始めには使わない）
+ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS quarantine_since TIMESTAMPTZ;
+-- 届いた時刻を記録し始めた時刻（1 行だけ）。記録の無いホーム鯖は、ここから 7 日を数える
+CREATE TABLE IF NOT EXISTS auth_aurora_watch (
+    id         SMALLINT PRIMARY KEY CHECK (id = 1),
+    started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ,
+    resumed_at   TIMESTAMPTZ,
+    fail_reason  TEXT
+);
+-- 見回りが最後に成功した時刻と、止まっていた見回りが戻った時刻（7.1。オーナー決定 2026-12-21）
+ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS resumed_at TIMESTAMPTZ;
+-- 見回りが失敗している理由（no_net・isolated・old_edge・unreachable。成功したら消す）
+ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS fail_reason TEXT;
+INSERT INTO auth_aurora_watch (id) VALUES (1) ON CONFLICT DO NOTHING;
+-- 救済（ふつうのアカウントへの切り替え）の記録。消さない（Docs/AuroraLoginMove.md 7 章）
+CREATE TABLE IF NOT EXISTS auth_aurora_rescues (
+    user_id         UUID PRIMARY KEY,
+    home_node_id    TEXT NOT NULL,
+    home_user_id    UUID NOT NULL,
+    old_provider_id TEXT NOT NULL,
+    old_username    TEXT NOT NULL DEFAULT '',
+    login_id        TEXT NOT NULL,
+    rescued_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    admin_id        UUID NOT NULL,
+    note            TEXT NOT NULL DEFAULT '',
+    profile_synced  BOOLEAN NOT NULL DEFAULT FALSE
+);
 `
 
 // auroraAudit は記録を 1 件書く（コード・証明・Cookie は書かない。失敗してもログだけ）。
@@ -278,11 +323,26 @@ type loginPeer struct {
 	RemoteLogin   bool   `json:"remote_login"`
 }
 
+// heldLoginPeer は、ログイン共有をオンにしているが edge がいま隔離している相手（by は auto か admin）。
+type heldLoginPeer struct {
+	NodeID string `json:"node_id"`
+	By     string `json:"by"`
+	Kind   string `json:"kind"`
+	Since  int64  `json:"since"`
+}
+
 type loginPeers struct {
 	Self        string      `json:"self"`
 	SelfDisplay string      `json:"self_display"`
 	Name        string      `json:"name"`
 	Peers       []loginPeer `json:"peers"`
+	// Quarantined は隔離中の相手（古い edge は送らない＝nil。そのときは自動か管理者かが分からないので、見回りは失敗にする）
+	Quarantined *[]heldLoginPeer `json:"quarantined"`
+	// Isolated はこの鯖の edge が孤立中か（そのあいだは相手を見張れない）
+	Isolated bool `json:"isolated"`
+	// NetOK は、edge がどれかの相手と最近（5 分以内）握手できたか。偽なら、この鯖の回線が切れているかもしれない
+	// （そのあいだは相手を見張れない）。古い edge は送らない＝nil
+	NetOK *bool `json:"net_ok"`
 }
 
 var peersCache struct {

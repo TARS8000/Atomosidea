@@ -73,6 +73,7 @@ import { copyText } from '../utils/clipboard';
 import { BackupState, backupApi } from '../api/backup';
 import { BackupAlerts, BackupStatusLine, backupSummary } from '../components/BackupNotice';
 import {
+  AuroraHomeWatch,
   AuroraLinkedAccount,
   AuroraLoginEvent,
   AuroraLoginInfo,
@@ -1912,6 +1913,316 @@ const ACCOUNT_STATUS: Record<string, { label: string; color: 'default' | 'succes
 const HOME_STATE: Record<string, string> = {
   revoked: 'ホーム鯖で許可が取り消された',
   gone: 'ホーム鯖にアカウントが無い',
+  rescued: 'この鯖のふつうのアカウントに切り替えた（救済）',
+};
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const HIDE_XS = { display: { xs: 'none', sm: 'table-cell' } } as const;
+
+/** アカウントの状態の札と、ホーム鯖の状態・救済の記録（一覧の「状態」の列。スマホでは表示名の下）。 */
+const AccountStateInfo = ({ account: a }: { account: AuroraLinkedAccount }) => {
+  const st = ACCOUNT_STATUS[a.status] ?? { label: a.status, color: 'default' as const };
+  return (
+    <>
+      <Chip size="small" variant="outlined" color={st.color} label={st.label} />
+      {HOME_STATE[a.home_state] && (
+        <Typography variant="caption" color="text.secondary" display="block">
+          {HOME_STATE[a.home_state]}
+        </Typography>
+      )}
+      {a.rescue && (
+        <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
+          {formatUnixTime(a.rescue.at)}・{a.rescue.by || '(消した管理者)'}・ユーザー名 {a.rescue.login_id}
+          <br />
+          元の表示名：{a.rescue.old_username}
+          <br />
+          メモ：{a.rescue.note}
+        </Typography>
+      )}
+    </>
+  );
+};
+
+/** ホーム鯖に最後に届いた時刻の 1 行（救済の条件。Docs/AuroraLoginMove.md 7.1）。 */
+const homeReachText = (w: AuroraHomeWatch): string => {
+  if (w.last_ok_at) {
+    const days = Math.floor((Date.now() - w.last_ok_at * 1000) / DAY_MS);
+    return `最後に届いた：${days >= 1 ? `${formatUnixTime(w.last_ok_at)}（${days} 日前）` : formatAgo(w.last_ok_at)}`;
+  }
+  return `${formatUnixTime(w.watch_started_at)} から記録しているが、まだ届いていない`;
+};
+
+/** 見回りが止まっているときの文（S-3。オーナー決定 2026-12-21）。 */
+const watchStaleText = (w: AuroraHomeWatch): string =>
+  `見張れていない（${w.watch_last_seen_at ? `${formatUnixTime(w.watch_last_seen_at)} から` : 'まだ一度も見張れていない'}${
+    w.watch_fail_reason ? `・${w.watch_fail_reason}` : ''
+  }）`;
+
+/** 自動の隔離の文（S-2。オーナー決定 2026-12-21）。 */
+const autoQuarantineText = (w: AuroraHomeWatch): string =>
+  `自動で隔離中（救済までの日数は数えません。${w.quarantined_at ? `${formatUnixTime(w.quarantined_at)} から・` : ''}${w.quarantine_kind ?? ''}）`;
+
+/** 救済を断るホーム鯖の側の理由（見張れていない・自動で隔離中）。無ければ空。 */
+const rescueHoldText = (w: AuroraHomeWatch | undefined, days: number): string => {
+  if (!w) return '';
+  if (w.watch_stale)
+    return `この鯖は、いまホーム鯖を${watchStaleText(w)}ので、切り替えられません。Aurora-Link（edge・core）が動いているか、この鯖が外とつながっているかを確かめてください。見張れるようになった時刻から ${days} 日を数え直します。Aurora-Link の相手が鯖A だけで、鯖A が落ちているときは、どの相手とも握手できないので救済できません。`;
+  if (w.auto_quarantined)
+    return `この鯖の Aurora-Link が、ホーム鯖を${autoQuarantineText(w)}。隔離が解けた時刻か、管理者がつながりを消した・止めた時刻から ${days} 日を数えます。`;
+  return '';
+};
+
+/**
+ * Aurora-Link の状態が読めない（edge・core が止まっている）ときにも、共通ログインの見回りが止まっていることを出す（S-3）。
+ * そのときは下の共通ログインの欄が出ないので、ここで知らせる。
+ */
+const LoginWatchNotice = () => {
+  const [w, setW] = useState<AuroraHomeWatch | null>(null);
+  useEffect(() => {
+    let alive = true;
+    auroraLoginAdminApi
+      .accounts()
+      .then((a) => {
+        if (alive) setW((a.homes ?? []).find((h) => h.watch_stale) ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+  if (!w) return null;
+  return (
+    <Alert severity="warning" sx={{ mt: 2 }}>
+      {`共通ログイン：この鯖は、いまホーム鯖を${watchStaleText(w)}。そのあいだは救済（ふつうのアカウントへの切り替え）はできず、見張れるようになった時刻から日数を数え直します。`}
+    </Alert>
+  );
+};
+
+/**
+ * 救済（ほかの鯖のアカウントを、この鯖のふつうのアカウントに切り替える）のダイアログ。Docs/AuroraLoginMove.md 7.2〜7.4。
+ * 本人確認の手引きを出し、新しいユーザー名・確かめたことのメモ・表示名の打ち込み・管理者のパスワードを入れさせる。
+ * 仮パスワードは 1 回だけ出す。
+ */
+const RescueDialog = ({
+  account,
+  homeName,
+  isLocalAdmin,
+  watch,
+  waitDays,
+  onClose,
+  onDone,
+}: {
+  account: AuroraLinkedAccount | null;
+  homeName: string;
+  isLocalAdmin: boolean;
+  /** ホーム鯖の見張りの状態（見張れていない・自動で隔離中なら、理由を出して切り替えさせない） */
+  watch?: AuroraHomeWatch;
+  waitDays: number;
+  onClose: () => void;
+  onDone: () => void;
+}) => {
+  const [loginId, setLoginId] = useState('');
+  const [note, setNote] = useState('');
+  const [confirmName, setConfirmName] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminCode, setAdminCode] = useState('');
+  const [needCode, setNeedCode] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [result, setResult] = useState<{ temp: string; loginId: string; username: string; warning?: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!account) return;
+    setLoginId('');
+    setNote('');
+    setConfirmName('');
+    setAdminPassword('');
+    setAdminCode('');
+    setNeedCode(false);
+    setError('');
+    setResult(null);
+    setCopied(false);
+  }, [account]);
+
+  if (!account) return null;
+  const nameOk = confirmName.trim() === account.username;
+  const hold = rescueHoldText(watch, waitDays);
+  const canSubmit = !busy && !hold && loginId.trim() !== '' && note.trim() !== '' && nameOk && (!isLocalAdmin || adminPassword !== '');
+
+  const submit = async () => {
+    if (!canSubmit) return;
+    setBusy(true);
+    setError('');
+    try {
+      const r = await auroraLoginAdminApi.rescue(account.id, {
+        login_id: loginId.trim(),
+        note: note.trim(),
+        confirm_name: confirmName.trim(),
+        admin_password: adminPassword,
+        admin_code: adminCode,
+      });
+      setResult({ temp: r.temp_password, loginId: r.login_id, username: r.username, warning: r.warning });
+      onDone();
+    } catch (err) {
+      const data = (err as { response?: { data?: { mfa_required?: boolean } } }).response?.data;
+      if (data?.mfa_required) setNeedCode(true);
+      setError(loginErrorText(err));
+    } finally {
+      setAdminPassword('');
+      setAdminCode('');
+      setBusy(false);
+    }
+  };
+
+  return (
+    // 仮パスワードを出したあとは、外側を触っても Esc でも閉じない（写す前に消えると、もう出せない）。「閉じる」だけで閉じる
+    <Dialog open onClose={busy || result ? undefined : onClose} maxWidth="sm" fullWidth scroll="body">
+      <DialogTitle>ふつうのアカウントに切り替える（救済）</DialogTitle>
+      <DialogContent>
+        {result ? (
+          <Stack spacing={2}>
+            <Alert severity="success">
+              「{account.username}」を、この鯖のふつうのアカウントに切り替えました。表示名は「{result.username}」になりました。作品はそのままです。
+            </Alert>
+            <InfoRow label="ユーザー名" mono>
+              {result.loginId}
+            </InfoRow>
+            <InfoRow label="仮パスワード" mono>
+              <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+                <Box component="span" sx={{ fontSize: '1.1rem', letterSpacing: '0.05em' }}>
+                  {result.temp}
+                </Box>
+                <Button
+                  size="small"
+                  startIcon={<ContentCopyIcon fontSize="small" />}
+                  onClick={async () => setCopied(await copyText(result.temp))}
+                >
+                  {copied ? '写しました' : '写す'}
+                </Button>
+              </Stack>
+            </InfoRow>
+            {result.warning && <Alert severity="warning">{result.warning}</Alert>}
+            <Alert severity="warning">
+              この画面を閉じると、仮パスワードは二度と出せません。本人に直接、安全な方法で渡してください。
+              本人は、ふつうのログイン画面でこのユーザー名と仮パスワードで入り、新しいパスワードに変えます。
+              これからは「{homeName}」からはこのアカウントに入れません。
+            </Alert>
+          </Stack>
+        ) : (
+          <Stack spacing={2}>
+            <Box>
+              <Typography sx={{ wordBreak: 'break-word' }} fontWeight={700}>
+                「{account.username}」（{homeName} のアカウント）
+              </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ wordBreak: 'break-all' }}>
+                ホーム鯖での ID：<Box component="span" sx={{ fontFamily: 'monospace' }}>{account.home_user_id}</Box>
+              </Typography>
+            </Box>
+            {hold && <Alert severity="error">{hold}</Alert>}
+            <Typography variant="body2">
+              ホーム鯖が無くなって入れなくなった人を、この鯖のユーザー名とパスワードで入れるアカウントに切り替えます。
+              作品・チームはそのまま本人のものです。元には戻せません。
+            </Typography>
+            <Alert severity="warning" icon={<WarningAmberIcon />}>
+              <AlertTitle>本人だと確かめてから切り替えてください</AlertTitle>
+              <Box component="ul" sx={{ m: 0, pl: 2.5, '& li': { mb: 0.5 } }}>
+                <li>表示名・公開の作品・自己紹介など、だれでも見られるものは証拠にしない。</li>
+                <li>本人しか知らないこと（非公開・下書きの作品の題名、入っているチームの中のことなど）を、答えを言わずに聞く。</li>
+                <li>依頼が来た道だけで決めない。以前からやり取りのある連絡先でも確かめる。</li>
+                <li>急がせる・脅す・「ホーム鯖の管理者に頼まれた」は疑う。1 人から何人分も頼まれたら特に慎重に。</li>
+                <li>ホーム鯖の元の管理者に聞けるなら、上の ID の人がだれかを確かめてもらう。</li>
+                <li>この鯖の回線が最近切れていなかったか確かめる（同じ LAN の相手とだけつながっていたあいだは、鯖A に届かなくても、この鯖には見分けられません）。</li>
+                <li>迷ったら切り替えない。作品は消えないので、待っても本人は困りません。</li>
+              </Box>
+            </Alert>
+            <TextField
+              label="新しいユーザー名（ログイン ID。本人に決めてもらう）"
+              value={loginId}
+              onChange={(e) => setLoginId(e.target.value)}
+              size="small"
+              fullWidth
+              required
+              autoComplete="off"
+              helperText="半角の英小文字・数字・_ で 3〜20 文字。ほかの人と同じ名前は使えません。"
+              inputProps={{ maxLength: 20, autoCapitalize: 'none', spellCheck: false }}
+            />
+            <TextField
+              label="本人と確かめた方法（記録に残ります）"
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              size="small"
+              fullWidth
+              required
+              multiline
+              minRows={2}
+              helperText="例：非公開の作品の題名を答えてもらった・前から使っている連絡先でも確かめた。合言葉・パスワード・連絡先の秘密は書かないでください。"
+              inputProps={{ maxLength: 500 }}
+            />
+            <TextField
+              label="確かめのため、このアカウントの表示名をそのまま打ってください"
+              value={confirmName}
+              onChange={(e) => setConfirmName(e.target.value)}
+              size="small"
+              fullWidth
+              required
+              autoComplete="off"
+              placeholder={account.username}
+              error={confirmName !== '' && !nameOk}
+              inputProps={{ maxLength: 255, spellCheck: false }}
+            />
+            {isLocalAdmin ? (
+              <>
+                <TextField
+                  label="あなた（管理者）のパスワード"
+                  type="password"
+                  value={adminPassword}
+                  onChange={(e) => setAdminPassword(e.target.value)}
+                  size="small"
+                  fullWidth
+                  required
+                  autoComplete="current-password"
+                />
+                {needCode && (
+                  <TextField
+                    label="あなたの 6 桁のコード または 予備コード"
+                    value={adminCode}
+                    onChange={(e) => setAdminCode(e.target.value)}
+                    size="small"
+                    fullWidth
+                    required
+                    autoComplete="one-time-code"
+                  />
+                )}
+              </>
+            ) : (
+              <Typography variant="body2" color="text.secondary">
+                Google でログインしている管理者は、ログインし直してから 10 分以内だけ使えます。
+              </Typography>
+            )}
+            {error && <Alert severity="error">{error}</Alert>}
+          </Stack>
+        )}
+      </DialogContent>
+      <DialogActions>
+        {result ? (
+          <Button onClick={onClose} variant="contained">
+            閉じる
+          </Button>
+        ) : (
+          <>
+            <Button onClick={onClose} disabled={busy}>
+              やめる
+            </Button>
+            <Button onClick={submit} variant="contained" color="warning" disabled={!canSubmit}>
+              {busy ? <CircularProgress size={20} color="inherit" /> : '切り替えて仮パスワードを出す'}
+            </Button>
+          </>
+        )}
+      </DialogActions>
+    </Dialog>
+  );
 };
 
 type LoginConfirm =
@@ -1928,9 +2239,22 @@ const SubHeading = ({ children, action }: { children: ReactNode; action?: ReactN
   </Stack>
 );
 
-const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus; notify: Notify; nameOf: NameOf }) => {
+const LoginSharingSection = ({
+  status,
+  notify,
+  nameOf,
+  isLocalAdmin,
+}: {
+  status: AuroraStatus;
+  notify: Notify;
+  nameOf: NameOf;
+  isLocalAdmin: boolean;
+}) => {
   const [info, setInfo] = useState<AuroraLoginInfo | null>(null);
   const [accounts, setAccounts] = useState<AuroraLinkedAccount[]>([]);
+  const [homeWatch, setHomeWatch] = useState<AuroraHomeWatch[]>([]);
+  const [rescueWaitDays, setRescueWaitDays] = useState(7);
+  const [rescueTarget, setRescueTarget] = useState<AuroraLinkedAccount | null>(null);
   const [blocked, setBlocked] = useState<string[]>([]);
   const [keys, setKeys] = useState<AuroraPeerKey[]>([]);
   const [events, setEvents] = useState<AuroraLoginEvent[]>([]);
@@ -1951,6 +2275,8 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
       setInfo(i);
       setAccounts(a.accounts);
       setBlocked(a.blocked_homes);
+      setHomeWatch(a.homes ?? []);
+      setRescueWaitDays(a.rescue_wait_days ?? 7);
       setKeys(k.keys);
       setEvents(e.events);
       setError('');
@@ -1974,10 +2300,13 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
     status.peers.filter((p) => p.allow_login).forEach((p) => ids.add(p.node_id));
     return [...ids].map((id) => ({
       id,
-      count: accounts.filter((a) => a.home_node_id === id && a.status !== 'deleted_data').length,
+      count: accounts.filter((a) => a.home_node_id === id && a.status !== 'deleted_data' && a.home_state !== 'rescued').length,
       blocked: blocked.includes(id),
+      watch: homeWatch.find((w) => w.node_id === id),
     }));
-  }, [accounts, blocked, status.peers]);
+  }, [accounts, blocked, status.peers, homeWatch]);
+
+  const staleWatch = homeWatch.find((w) => w.watch_stale);
 
   const homeName = (id: string, fallback?: string) =>
     status.peers.some((p) => p.node_id === id) ? nameOf(id) : fallback || formatNodeId(id);
@@ -2082,6 +2411,11 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
 
       <Divider sx={{ my: 2 }} />
       <SubHeading>アカウント（{accounts.length}）</SubHeading>
+      {staleWatch && (
+        <Alert severity="warning" sx={{ mb: 1.5 }}>
+          {`この鯖は、いまホーム鯖を${watchStaleText(staleWatch)}。そのあいだは救済できず、見張れるようになった時刻から ${rescueWaitDays} 日を数え直します。Aurora-Link（edge・core）が動いているか確かめてください。`}
+        </Alert>
+      )}
       {homes.length > 0 && (
         <Stack spacing={0.5} sx={{ mb: 1.5 }}>
           {homes.map((h) => (
@@ -2093,6 +2427,10 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
                 {h.count} 人
               </Typography>
               {h.blocked && <Chip size="small" color="warning" label="ログインを止めている" />}
+              {h.watch?.removed_at && <Chip size="small" variant="outlined" label="つながりを消した（ログイン共有の相手に無い）" />}
+              {/* 救済できるか（サーバーの rescue_ready）と同じ条件で出す。つながりを消した直後などは、最後に届いてから 7 日たっていても出さない */}
+              {h.watch?.auto_quarantined && <Chip size="small" color="warning" label="自動で隔離中（救済までの日数は数えません）" />}
+              {h.watch?.rescue_ready && <Chip size="small" color="error" variant="outlined" label={`${rescueWaitDays} 日以上届いていない`} />}
               <Button
                 size="small"
                 color={h.blocked ? 'primary' : 'warning'}
@@ -2103,6 +2441,18 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
               >
                 {h.blocked ? '戻す' : 'まとめて止める'}
               </Button>
+              {h.watch && (
+                <Typography variant="caption" color="text.secondary" sx={{ flexBasis: '100%', pl: { xs: 0, sm: 1 } }}>
+                  {homeReachText(h.watch)}
+                  {h.watch.watch_stale
+                    ? `。${watchStaleText(h.watch)}ので、救済できません`
+                    : h.watch.auto_quarantined
+                      ? `。${autoQuarantineText(h.watch)}。救済できません`
+                      : h.watch.rescue_ready
+                        ? '。この鯖の人は、ふつうのアカウントに切り替えられます（救済）'
+                        : `。救済できるのは ${formatUnixTime(h.watch.rescue_ready_at)} 以降（届かない日が続けば）`}
+                </Typography>
+              )}
             </Stack>
           ))}
         </Stack>
@@ -2112,40 +2462,65 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
           まだほかの鯖のアカウントはありません。
         </Typography>
       ) : (
-        <TableContainer sx={{ maxHeight: 420 }}>
-          <Table size="small" stickyHeader>
+        // スマホ（xs）では、ジャンルの表と同じく、ホーム鯖・日付・状態の列を隠して表示名の下にまとめ、操作は縦に並べる。
+        // 入れ物の中のスクロールもやめる（縦と横の両方にスクロールしなくても「切り替える」が押せるように）
+        <TableContainer sx={{ maxHeight: { sm: 420 } }}>
+          <Table size="small" stickyHeader sx={{ minWidth: { sm: 900 } }}>
             <TableHead>
               <TableRow>
                 <TableCell>表示名</TableCell>
-                <TableCell>ホーム鯖</TableCell>
-                <TableCell>作った日</TableCell>
-                <TableCell>最後のログイン</TableCell>
-                <TableCell>状態</TableCell>
+                <TableCell sx={HIDE_XS}>ホーム鯖</TableCell>
+                <TableCell sx={HIDE_XS}>作った日</TableCell>
+                <TableCell sx={HIDE_XS}>最後のログイン</TableCell>
+                <TableCell sx={HIDE_XS}>状態</TableCell>
                 <TableCell align="right">操作</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
-              {accounts.map((a) => {
-                const st = ACCOUNT_STATUS[a.status] ?? { label: a.status, color: 'default' as const };
-                return (
-                  <TableRow key={a.id}>
-                    <TableCell sx={{ wordBreak: 'break-word', minWidth: 140 }}>{a.username || '—'}</TableCell>
-                    <TableCell sx={{ wordBreak: 'break-word', minWidth: 120 }}>{homeName(a.home_node_id, a.home_name)}</TableCell>
-                    <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(a.created_at)}</TableCell>
-                    <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(a.last_login_at)}</TableCell>
-                    <TableCell>
-                      <Chip size="small" variant="outlined" color={st.color} label={st.label} />
-                      {HOME_STATE[a.home_state] && (
-                        <Typography variant="caption" color="text.secondary" display="block">
-                          {HOME_STATE[a.home_state]}
-                        </Typography>
-                      )}
-                    </TableCell>
-                    <TableCell align="right">
-                      {a.status !== 'deleted_data' && (
-                        <Stack direction="row" spacing={1} justifyContent="flex-end">
+              {accounts.map((a) => (
+                <TableRow key={a.id}>
+                  <TableCell sx={{ wordBreak: 'break-word', minWidth: { sm: 140 } }}>
+                    {a.username || '—'}
+                    <Box sx={{ display: { xs: 'block', sm: 'none' }, mt: 0.5 }}>
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        {homeName(a.home_node_id, a.home_name)}・最後のログイン {formatUnixTime(a.last_login_at)}
+                      </Typography>
+                      <AccountStateInfo account={a} />
+                    </Box>
+                  </TableCell>
+                  <TableCell sx={{ ...HIDE_XS, wordBreak: 'break-word', minWidth: 120 }}>{homeName(a.home_node_id, a.home_name)}</TableCell>
+                  <TableCell sx={{ ...HIDE_XS, whiteSpace: 'nowrap' }}>{formatUnixTime(a.created_at)}</TableCell>
+                  <TableCell sx={{ ...HIDE_XS, whiteSpace: 'nowrap' }}>{formatUnixTime(a.last_login_at)}</TableCell>
+                  <TableCell sx={{ ...HIDE_XS, minWidth: a.rescue ? 300 : 120 }}>
+                    <AccountStateInfo account={a} />
+                  </TableCell>
+                  <TableCell align="right" sx={{ verticalAlign: { xs: 'top', sm: 'middle' } }}>
+                    {a.status !== 'deleted_data' && (
+                      <Stack
+                        direction={{ xs: 'column', sm: 'row' }}
+                        spacing={{ xs: 0.5, sm: 1 }}
+                        justifyContent="flex-end"
+                        alignItems={{ xs: 'flex-end', sm: 'center' }}
+                        flexWrap="wrap"
+                        useFlexGap
+                      >
+                        {/* 見張れていない・自動で隔離中も押せる（ダイアログで理由を見せる。切り替えはさせない） */}
+                        {(a.rescue_ok || a.rescue_problem === 'watch_stale' || a.rescue_problem === 'home_quarantined') && (
                           <Button
                             size="small"
+                            color={a.rescue_ok ? 'warning' : 'inherit'}
+                            // 救済できない行（見張れていない・自動で隔離中）は、押せないように見える色にする（押すと理由を見せる）
+                            sx={{ whiteSpace: 'nowrap', ...(a.rescue_ok ? {} : { color: 'text.disabled' }) }}
+                            title={a.rescue_ok ? 'ふつうのアカウントに切り替える' : 'いまは切り替えられません（押すと理由を出します）'}
+                            onClick={() => setRescueTarget(a)}
+                          >
+                            切り替える（救済）
+                          </Button>
+                        )}
+                        {a.home_state !== 'rescued' && (
+                          <Button
+                            size="small"
+                            sx={{ whiteSpace: 'nowrap' }}
                             onClick={() => {
                               setConfirmError('');
                               setConfirm({ kind: a.status === 'suspended' ? 'resume' : 'suspend', account: a });
@@ -2153,22 +2528,23 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
                           >
                             {a.status === 'suspended' ? '戻す' : '止める'}
                           </Button>
-                          <Button
-                            size="small"
-                            color="error"
-                            onClick={() => {
-                              setConfirmError('');
-                              setConfirm({ kind: 'delete', account: a });
-                            }}
-                          >
-                            消す
-                          </Button>
-                        </Stack>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
+                        )}
+                        <Button
+                          size="small"
+                          color="error"
+                          sx={{ whiteSpace: 'nowrap' }}
+                          onClick={() => {
+                            setConfirmError('');
+                            setConfirm({ kind: 'delete', account: a });
+                          }}
+                        >
+                          消す
+                        </Button>
+                      </Stack>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
             </TableBody>
           </Table>
         </TableContainer>
@@ -2250,6 +2626,23 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
             </TableBody>
           </Table>
         </TableContainer>
+      )}
+
+      {/* 閉じたら部品ごと外す（仮パスワードを画面のメモリに残さない） */}
+      {rescueTarget && (
+        <RescueDialog
+          key={rescueTarget.id}
+          account={rescueTarget}
+          homeName={homeName(rescueTarget.home_node_id, rescueTarget.home_name)}
+          isLocalAdmin={isLocalAdmin}
+          watch={homeWatch.find((w) => w.node_id === rescueTarget.home_node_id)}
+          waitDays={rescueWaitDays}
+          onClose={() => setRescueTarget(null)}
+          onDone={() => {
+            notify('success', '切り替えました。仮パスワードを本人に渡してください。');
+            load();
+          }}
+        />
       )}
 
       <ConfirmDialog
@@ -2539,6 +2932,7 @@ const AuroraAdminPage = () => {
             {loadError || '状態を読み込めませんでした。'}
           </Alert>
         )}
+        {!unavailable && <LoginWatchNotice />}
       </Container>
     );
   }
@@ -2598,7 +2992,7 @@ const AuroraAdminPage = () => {
         {status.public && (status.settings.public_mode || status.public.blocked.length > 0) && (
           <PublicSection status={status} reload={load} notify={notify} nameOf={nameOf} />
         )}
-        <LoginSharingSection status={status} notify={notify} nameOf={nameOf} />
+        <LoginSharingSection status={status} notify={notify} nameOf={nameOf} isLocalAdmin={user?.provider !== 'google'} />
         <EmergencySection status={status} onStatus={applyStatus} notify={notify} />
         <EventsSection events={events} error={eventsError} nameOf={nameOf} />
       </Stack>

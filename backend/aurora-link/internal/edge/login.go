@@ -22,6 +22,7 @@ import (
 	"aurora-link/internal/monitor"
 	"aurora-link/internal/protocol"
 	"aurora-link/internal/store"
+	"aurora-link/internal/tunnel"
 )
 
 const (
@@ -211,15 +212,53 @@ type loginPeer struct {
 	RemoteLogin   bool   `json:"remote_login"`
 }
 
+// heldLoginPeer は、ログイン共有をオンにしているが、いま隔離している相手（Docs/AuroraLoginMove.md 7.1）。
+// auth-service は、自動の隔離（by=auto）のあいだは救済を断り、救済までの日数を数えない。管理者の隔離（by=admin）は
+// 管理者が自分で決めたこととして、つながりを消したのと同じに数える。
+type heldLoginPeer struct {
+	NodeID string `json:"node_id"`
+	By     string `json:"by"`             // auto（通報・相手の孤立化・点数）か admin
+	Kind   string `json:"kind,omitempty"` // 隔離のきっかけ（store.Peer.QuarantineKind。report・isolating・monitor の種類）
+	Since  int64  `json:"since,omitempty"`
+}
+
+// netOKWindow は「この鯖は外とつながっている」と言える、相手との最後の握手からの時間（net_ok）。
+const netOKWindow = 5 * time.Minute
+
+// netOK は、どれかの相手（ログイン共有に限らない）と netOKWindow 以内に WireGuard の握手ができたか。
+// 鯖B の回線が切れていて edge だけが動いているあいだ、auth-service はこれで「見張れていない」と分かる
+// （Docs/AuroraLoginMove.md 7.1。第三者のサービスには問い合わせない）。
+func netOK(stats map[[32]byte]tunnel.PeerStats, now time.Time) bool {
+	for _, s := range stats {
+		if !s.LastHandshake.IsZero() && now.Sub(s.LastHandshake) <= netOKWindow && !s.LastHandshake.After(now.Add(time.Minute)) {
+			return true
+		}
+	}
+	return false
+}
+
 // handleLoginPeers は GET /internal/v1/login/peers：自分のノード ID と、こちらがログイン共有をオンにしている相手
 // （招待の相手・有効・未隔離）。全体が無効・孤立中なら空。
+// quarantined には、ログイン共有をオンにしている有効な招待の相手のうち、いま隔離しているもの（理由つき）を載せる。
+// isolated はこの鯖が孤立中か、net_ok はどれかの相手と最近握手できたか（どちらも、相手を見張れているかに使う）。
 func (n *Node) handleLoginPeers(w http.ResponseWriter) {
 	snap := n.st.Snapshot()
 	stats := n.statsByKey()
 	now := n.now()
+	isolated := n.isIsolated(snap)
+	mq := n.memQuarSet()
 	out := []loginPeer{}
+	held := []heldLoginPeer{}
 	for _, p := range snap.Peers {
 		if !n.loginShared(snap, p) {
+			_, memQ := mq[p.NodeID]
+			if snap.Settings.Enabled && !isolated && p.Enabled && !p.IsPublic() && p.AllowLogin && (p.Quarantined || memQ) {
+				h := heldLoginPeer{NodeID: p.NodeID, By: "auto", Kind: p.QuarantineKind, Since: p.QuarantinedAt}
+				if p.Quarantined && p.QuarantineKind == kindAdmin {
+					h.By = "admin"
+				}
+				held = append(held, h)
+			}
 			continue
 		}
 		out = append(out, loginPeer{
@@ -235,6 +274,9 @@ func (n *Node) handleLoginPeers(w http.ResponseWriter) {
 		"self_display": identity.FormatNodeID(n.id.NodeID),
 		"name":         snap.Settings.NodeName,
 		"peers":        out,
+		"quarantined":  held,
+		"isolated":     isolated,
+		"net_ok":       !isolated && netOK(stats, now),
 	})
 }
 
