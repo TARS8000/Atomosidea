@@ -299,13 +299,14 @@ nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログイン�
 | メソッドとパス | 内容 |
 |---|---|
 | GET `/api/auth/admin/aurora/info` | この鯖の設定（`enabled`・`home`・日数と上限）と、この鯖のログインの鍵の指紋（`kid`・`kid_display`） |
-| GET `/api/auth/admin/aurora/accounts?home=` | ひもづいたアカウントの一覧（表示名・ホーム鯖・作った日・最後のログイン・`status`・`home_state`。500 件まで）と、止めているホーム鯖（`blocked_homes`） |
+| GET `/api/auth/admin/aurora/accounts?home=` | ひもづいたアカウントの一覧（表示名・ホーム鯖・作った日・最後のログイン・`status`・`home_state`。500 件まで）と、止めているホーム鯖（`blocked_homes`）。引っ越した人（`home_state = 'moved'`）には引っ越し先 `moved_to` |
 | POST `/api/auth/admin/aurora/accounts/:id/suspend`・`/resume` | 止める（`users.status = 'suspended'`。セッションを全部消す）・戻す。ひもづいたアカウント（`provider = 'aurora'`）だけ |
 | DELETE `/api/auth/admin/aurora/accounts/:id` | 消す（本人の削除と同じ `deleteUserAccount`。作品も消える。行は `deleted_data` で残り、同じ人は入り直せない）。画面は `DELETE` と打たせる |
 | POST `/api/auth/admin/aurora/homes/:node/block`・`/unblock` | そのホーム鯖からのログインをまとめて止める（`auth_aurora_home_blocks`。そのホーム鯖のセッションを全部消す）・戻す |
 | GET `/api/auth/admin/aurora/keys` | 相手ごとの控えた鍵の指紋と、変わった鍵（`pending_kid`）があればその指紋 |
 | POST `/api/auth/admin/aurora/keys/:node/accept` | `{"kid"}`（画面で見た新しい指紋）→ 変わった鍵を認める。そのあいだにまた変わっていれば 409。画面はノード ID の先頭を打たせる |
 | GET `/api/auth/admin/aurora/audit?limit=` | 記録（6.8）。新しい順、既定 100・最大 200 件 |
+| GET `/api/auth/admin/aurora/moves`・POST `/api/auth/admin/aurora/moves/:id/cancel` | この鯖からの引っ越しの一覧と、予約の取り消し（[AuroraLoginMove.md](AuroraLoginMove.md) 4.5） |
 
 相手ごとの「ログイン共有」のオン・オフは edge の設定なので、今の core の管理 API（`PATCH /api/aurora/admin/peers/{node}` → edge の
 `PATCH /internal/v1/peers/{node}`）に `allow_login` を足す。自動の相手に `true` を送ると 400 `login sharing requires an invited peer`。
@@ -559,6 +560,7 @@ Tailscale・NAT の内側のように、みんなが同じ IP に見える鯖で
 |---|---|
 | B | `request_started`・`request_failed`（届かない・断られた）・`request_denied`・`assertion_rejected`（理由：署名・iss・aud・rid・期限・jti）・`assertion_admin`・`key_pinned`・`key_changed`・`key_accepted`・`account_created`・`login`・`login_refused`（止めた・消したアカウント）・`session_revoked`（理由）・`account_suspended`・`account_resumed`・`account_deleted`・`home_blocked`・`home_unblocked`・`new_account_limit`・`home_ended_sessions`（ホーム鯖からの知らせ、またはこちらで相手を外した。消した件数。5.1） |
 | A | `request_received`・`request_limited`・`code_failed`（1 回ごと。本人の ID だけ）・`code_lockout_site`・`approved`（許可の ID）・`denied`・`grant_revoked`（理由）。許可の確かめ（`grants/{gid}`）は書かない（多いので） |
+| 引っ越し（[AuroraLoginMove.md](AuroraLoginMove.md) 4.5） | 鯖A：`move_requested`・`move_cancelled`（だれが）・`move_done`。鯖C：`move_started`・`move_scheduled`・`move_received`・`move_failed`。鯖B：`relinked`（前と後のホーム鯖）・`move_rejected`（理由） |
 
 - コード・証明・Cookie の値は書かない。IP は書かない（今の auth-service と同じく IP は回数の上限のハッシュにだけ使う）。
 - edge の出来事（[AuroraLink.md](AuroraLink.md) 4.5）には、相手からのログインの依頼を `login: <メソッド> <種類>` の 0 点の info で残す

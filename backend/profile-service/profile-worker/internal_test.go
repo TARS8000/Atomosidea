@@ -109,3 +109,34 @@ func TestInternalUsernameWrites(t *testing.T) {
 		t.Fatalf("row: %q %q %v", name, bio, err)
 	}
 }
+
+// 引っ越しの付け替え（Docs/AuroraLoginMove.md 4.8）：linked のときだけ「名前@鯖」（半角の @ がちょうど 1 つ）を認める。
+func TestInternalUsernameLinked(t *testing.T) {
+	for name, want := range map[string]bool{
+		"taro@鯖C":  true,
+		"taro@C@D": false,
+		"@C":       false,
+		"taro@":    false,
+		"taro@ ":   false,
+		"taro＠C":   false,
+		"taro":     false,
+		"たろう@鯖 C":  true,
+	} {
+		if got := internalUsernameOK(name, true); got != want {
+			t.Errorf("linked %q: %v want %v", name, got, want)
+		}
+	}
+	for name, want := range map[string]bool{"taro": true, "taro@C": false, "taro＠C": false} {
+		if got := internalUsernameOK(name, false); got != want {
+			t.Errorf("plain %q: %v want %v", name, got, want)
+		}
+	}
+	old := internalApiKey
+	internalApiKey = "test-internal-key"
+	defer func() { internalApiKey = old }()
+	r := internalRouter()
+	// linked でない「@」は断る（DB に触る前）
+	if w := putUsername(r, "test-internal-key", uuid.NewString(), map[string]any{"username": "taro@C@D", "linked": true}); w.Code != http.StatusBadRequest {
+		t.Errorf("two @: %d", w.Code)
+	}
+}

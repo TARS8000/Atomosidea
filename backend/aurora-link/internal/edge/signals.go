@@ -48,6 +48,8 @@ func (n *Node) handleSignal(peer store.Peer, sig protocol.Signal) {
 	r.remotePublic = sig.Type == protocol.SignalHeartbeat && sig.Public
 	// ログイン共有（Docs/AuroraLogin.md。表示だけ）
 	r.remoteLogin = sig.Type == protocol.SignalHeartbeat && sig.Login
+	// 引っ越しの形を知っているか（Docs/AuroraLoginMove.md 6.6。版の印なので、孤立の知らせでも置き換える）
+	r.remoteLoginMove = sig.LoginMove
 	n.mu.Unlock()
 
 	switch sig.Type {

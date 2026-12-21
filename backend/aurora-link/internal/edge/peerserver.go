@@ -413,6 +413,8 @@ func (n *Node) serveHello(w http.ResponseWriter, peer store.Peer, snap store.Sta
 		Public:   snap.Settings.PublicMode,
 		Music:    n.musicShared(snap, peer),
 		Login:    n.loginShared(snap, peer),
+		// この版は引っ越しの形を知っている（Docs/AuroraLoginMove.md 6.6。版の印なので、だれにでも同じ）
+		LoginMove: true,
 	})
 }
 

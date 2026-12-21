@@ -95,3 +95,89 @@ func TestCleanLoginResponse(t *testing.T) {
 		}
 	}
 }
+
+// 引っ越し（Docs/AuroraLoginMove.md 6.6）の形。
+func TestLoginMoveShapes(t *testing.T) {
+	mid := "0f0e0d0c-0b0a-4908-8706-050403020100"
+	if r, ok := ParseLoginPath("login/moves/" + mid); !ok || r.Kind != LoginMove || r.Rest() != "login/moves/"+mid || !r.Allows("GET") || r.Allows("DELETE") {
+		t.Fatalf("moves path: %+v %v", r, ok)
+	}
+	for _, p := range []string{"login/moves", "login/moves/", "login/moves/x"} {
+		if _, ok := ParseLoginPath(p); ok {
+			t.Fatalf("%s should fail", p)
+		}
+	}
+	now := time.Unix(1_800_000_000, 0)
+	base := fmt.Sprintf(`{"v":1,"rid":%q,"code_hash":%q,"exp":%d`, mid, strings.Repeat("0a", 32), now.Unix()+600)
+	for body, ok := range map[string]bool{
+		base + `,"purpose":"move","to_sub":"` + mid + `"}`: true,
+		base + `,"purpose":"login"}`:                       true,
+		base + `,"purpose":"move"}`:                        false, // to_sub が要る
+		base + `,"purpose":"move","to_sub":"x"}`:           false,
+		base + `,"to_sub":"` + mid + `"}`:                  false, // move でないのに to_sub
+		base + `,"purpose":"steal"}`:                       false,
+	} {
+		req, err := DecodeLoginRequest([]byte(body), now)
+		if (err == nil) != ok {
+			t.Fatalf("%s: %v", body, err)
+		}
+		if ok && !req.HasMoveFields() {
+			t.Fatalf("%s: HasMoveFields", body)
+		}
+	}
+	req, _ := ParseLoginPath("login/requests/" + mid)
+	grant, _ := ParseLoginPath("login/grants/" + mid)
+	moves, _ := ParseLoginPath("login/moves/" + mid)
+	node := strings.Repeat("a", 32)
+	cert := "auroramove1.abc.def"
+	for _, c := range []struct {
+		r    LoginRoute
+		body string
+		ok   bool
+	}{
+		{req, `{"state":"scheduled","mid":"` + mid + `","at":1,"peers":[{"node_id":"` + node + `","name":"B"}]}`, true},
+		{req, `{"state":"scheduled","mid":"` + mid + `"}`, false},      // at が無い
+		{req, `{"state":"pending","mid":"` + mid + `","at":1}`, false}, // 予約でないのに mid
+		{req, `{"state":"scheduled","mid":"x","at":1}`, false},         // mid の形
+		{req, `{"state":"approved","assertion":"a","moves":["` + cert + `"]}`, true},
+		{req, `{"state":"pending","moves":["` + cert + `"]}`, false}, // 許可でないのに鎖
+		{req, `{"state":"approved","assertion":"a","moves":["auroralogin1.a.b"]}`, false},
+		{req, `{"state":"approved","assertion":"a","moves":["` + cert + `","` + cert + `","` + cert + `","` + cert + `","` + cert + `"]}`, false},
+		{req, `{"state":"approved","assertion":"a","moves":["auroramove1.` + strings.Repeat("a", MaxMoveCertLen) + `.b"]}`, false},
+		{req, `{"state":"approved","assertion":"a","moves":["auroramove1.a<b.c"]}`, false},
+		{grant, `{"active":false,"reason":"moved","moved_to":"` + node + `"}`, true},
+		{grant, `{"active":false,"reason":"moved"}`, false},
+		{grant, `{"active":false,"reason":"revoked","moved_to":"` + node + `"}`, false},
+		{grant, `{"active":true,"moving":{"to_name":"C","at":5}}`, true},
+		{grant, `{"active":false,"reason":"revoked","moving":{"to_name":"C","at":5}}`, false},
+		{moves, `{"state":"waiting","at":5}`, true},
+		{moves, `{"state":"done","chain":["` + cert + `"]}`, true},
+		{moves, `{"state":"done"}`, false},
+		{moves, `{"state":"cancelled"}`, true},
+		{moves, `{"state":"cancelled","chain":["` + cert + `"]}`, false},
+		{moves, `{"state":"waiting","at":5,"x":1}`, false},
+	} {
+		if _, err := CleanLoginResponse(c.r, "GET", 200, []byte(c.body)); (err == nil) != c.ok {
+			t.Fatalf("%s: %v", c.body, err)
+		}
+	}
+	// 古い版の相手へは新しい項目を落とす
+	for _, c := range []struct {
+		r          LoginRoute
+		body, want string
+	}{
+		{req, `{"state":"approved","assertion":"a","moves":["` + cert + `"]}`, `{"state":"approved","assertion":"a"}`},
+		{grant, `{"active":false,"reason":"moved","moved_to":"` + node + `"}`, `{"active":false,"reason":"revoked"}`},
+		{grant, `{"active":true,"moving":{"to_name":"C","at":5}}`, `{"active":true}`},
+		{grant, `{"active":true}`, `{"active":true}`},
+	} {
+		clean, err := CleanLoginResponse(c.r, "GET", 200, []byte(c.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := DowngradeLoginResponse(c.r, "GET", 200, clean)
+		if err != nil || string(got) != c.want {
+			t.Fatalf("downgrade %s: %s %v", c.body, got, err)
+		}
+	}
+}

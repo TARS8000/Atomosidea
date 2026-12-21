@@ -359,6 +359,7 @@ func main() {
 	}
 	go cleanupAurora(context.Background())
 	go watchAuroraHomes(context.Background())
+	go runAuroraMoves(context.Background())
 	startAuroraPeerServer()
 	if !mfaAvailable() {
 		log.Println("WARNING: MFA_ENCRYPTION_KEY is not set (or shorter than 32 chars); two-factor authentication is disabled.")
@@ -492,6 +493,15 @@ func main() {
 		authRoutes.POST("/aurora/approve", authMiddleware(), approveHandler)
 		authRoutes.GET("/aurora/grants", authMiddleware(), listGrantsHandler)
 		authRoutes.DELETE("/aurora/grants/:id", authMiddleware(), revokeGrantHandler)
+		// 引っ越し（Docs/AuroraLoginMove.md 4 章）
+		authRoutes.GET("/aurora/move", authMiddleware(), moveStatusHandler)
+		authRoutes.POST("/aurora/move/start", authMiddleware(), moveStartHandler)
+		authRoutes.POST("/aurora/move/poll", authMiddleware(), movePollHandler)
+		authRoutes.POST("/aurora/move/in/cancel", authMiddleware(), cancelMoveInHandler)
+		authRoutes.POST("/aurora/move/out/cancel", authMiddleware(), cancelMoveOutHandler)
+		authRoutes.POST("/aurora/relinked/seen", authMiddleware(), relinkedSeenHandler)
+		authRoutes.GET("/admin/aurora/moves", authMiddleware(), adminMovesHandler)
+		authRoutes.POST("/admin/aurora/moves/:id/cancel", authMiddleware(), adminCancelMoveHandler)
 		authRoutes.GET("/admin/aurora/info", authMiddleware(), adminAuroraInfoHandler)
 		authRoutes.GET("/admin/aurora/accounts", authMiddleware(), adminAuroraAccountsHandler)
 		authRoutes.POST("/admin/aurora/accounts/:id/suspend", authMiddleware(), adminAuroraSuspendHandler)
@@ -1143,6 +1153,8 @@ func getMeHandler(c *gin.Context) {
 		"home":     home,
 		// この人がほかの鯖へのログインを許可できるか（共通ログイン。管理者・ほかの鯖のアカウントは使えない）
 		"aurora_can_approve": aurora.homeCapable() && !isAdmin && provider != "aurora",
+		// 引っ越しの知らせ（Docs/AuroraLoginMove.md 4.5・4.8。予約中・ホーム鯖の予約・付け替えた）
+		"aurora_move": moveNotices(c.Request.Context(), userID.(uuid.UUID), provider),
 	})
 }
 

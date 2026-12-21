@@ -1,0 +1,104 @@
+import { useEffect, useState } from 'react';
+import { Link as RouterLink, useLocation } from 'react-router-dom';
+import axios from 'axios';
+import { Alert, AlertTitle, Button, Container, Link } from '@mui/material';
+import { useAuth } from '../context/AuthContext';
+import { AuroraMoveNotices, auroraLoginApi, moveTimeText } from '../api/auroraLogin';
+
+/**
+ * 引っ越しの帯（Docs/AuroraLoginMove.md 4.5・4.8）。どの画面でも上に出る。
+ *  - moving_out：この鯖からの引っ越しを予約中（鯖A。心当たりがなければ取り消す）
+ *  - home_moving：ほかの鯖のアカウントで、ホーム鯖で引っ越しが予約されている（鯖B）
+ *  - relinked：引っ越しで付け替えたことを 1 回だけ知らせる（鯖B。閉じたら出さない）
+ */
+
+// 読み込みは数秒に 1 回まで（画面を移るたびに API を呼ばない）
+const TTL_MS = 10_000;
+let cache: { at: number; user: string; v: AuroraMoveNotices | null } | null = null;
+
+/** 取り消し・予約のあとに呼ぶ（次の画面ですぐ読み直す）。 */
+export const invalidateMoveNotices = () => {
+  cache = null;
+};
+
+const loadNotices = async (user: string): Promise<AuroraMoveNotices | null> => {
+  if (cache && cache.user === user && Date.now() - cache.at < TTL_MS) return cache.v;
+  const v = await axios
+    .get<{ aurora_move?: AuroraMoveNotices }>('/api/auth/me')
+    .then((r) => r.data.aurora_move ?? null)
+    .catch(() => null);
+  cache = { at: Date.now(), user, v };
+  return v;
+};
+
+export const AuroraMoveBanner = () => {
+  const { user } = useAuth();
+  const { pathname } = useLocation();
+  const [n, setN] = useState<AuroraMoveNotices | null>(null);
+  const userID = user?.userID ?? '';
+
+  useEffect(() => {
+    if (!userID) {
+      setN(null);
+      return;
+    }
+    let alive = true;
+    loadNotices(userID).then((v) => alive && setN(v));
+    return () => {
+      alive = false;
+    };
+  }, [userID, pathname]);
+
+  if (!n) return null;
+  const dismissRelinked = () => {
+    setN({ ...n, relinked: undefined });
+    invalidateMoveNotices();
+    auroraLoginApi.relinkedSeen().catch(() => undefined);
+  };
+  const onSettings = pathname === '/settings/security';
+  return (
+    <>
+      {n.moving_out && (
+        <Container sx={{ mb: 2 }}>
+          <Alert severity="error">
+            <AlertTitle sx={{ mb: 0.5 }}>引っ越しを予約しました</AlertTitle>
+            「{n.moving_out.to_name || 'ほかの鯖'}」への引っ越しが {moveTimeText(n.moving_out.effective_at)} に決まります。
+            {n.moving_out.acked === false && '（引っ越し先がまだ予約を受け取っていません。受け取らないまま決まる時刻になると、取り消されます。）'}
+            心当たりがなければ取り消して、パスワードを変えてください。
+            {!onSettings && (
+              <>
+                {' '}
+                <Link component={RouterLink} to="/settings/security">
+                  取り消す
+                </Link>
+              </>
+            )}
+          </Alert>
+        </Container>
+      )}
+      {n.home_moving && (
+        <Container sx={{ mb: 2 }}>
+          <Alert severity="warning">
+            ホーム鯖で、「{n.home_moving.to_name || 'ほかの鯖'}」への引っ越しが予約されています（{moveTimeText(n.home_moving.at)} に決まります）。
+            心当たりがなければ、ホーム鯖で取り消してください。
+          </Alert>
+        </Container>
+      )}
+      {n.relinked && (
+        <Container sx={{ mb: 2 }}>
+          <Alert
+            severity="info"
+            action={
+              <Button color="inherit" size="small" onClick={dismissRelinked}>
+                閉じる
+              </Button>
+            }
+          >
+            ホーム鯖が「{n.relinked.from_name || '前の鯖'}」から「{n.relinked.to_name || '新しい鯖'}」に替わりました（引っ越し）。
+            作品・チームはそのままです。
+          </Alert>
+        </Container>
+      )}
+    </>
+  );
+};

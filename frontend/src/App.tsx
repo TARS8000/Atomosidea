@@ -34,6 +34,7 @@ import AuroraAdminPage from './views/AuroraAdminPage';
 import AuroraLoginApprovePage from './views/AuroraLoginApprovePage';
 import AuroraAppDocumentGuard from './components/AuroraAppDocumentGuard';
 import { BackupBanner } from './components/BackupNotice';
+import { AuroraMoveBanner } from './components/AuroraMoveNotice';
 import { Box, Container, CssBaseline, ThemeProvider } from '@mui/material';
 import theme from './theme';
 
@@ -67,6 +68,8 @@ function AppShell({ children, bare = false }: { children?: ReactNode; bare?: boo
       >
         {/* 管理者だけ：バックアップが無い・古いときの帯（Docs/AuroraLoginMove.md 3.6） */}
         <BackupBanner />
+        {/* 引っ越しの予約・付け替えの知らせ（Docs/AuroraLoginMove.md 4.5・4.8） */}
+        <AuroraMoveBanner />
         {children ?? <Outlet />}
       </Container>
     </>

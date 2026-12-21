@@ -360,6 +360,8 @@ type Hello struct {
 	Music bool `json:"music,omitempty"`
 	// Login はこの鯖が呼び出し元とのログイン共有をオンにしているか（Docs/AuroraLogin.md。表示だけに使い、守りには使わない）
 	Login bool `json:"login,omitempty"`
+	// LoginMove はこの鯖が引っ越し（Docs/AuroraLoginMove.md 6.6）の形を知っているか。false の相手には引っ越しの項目・口を送らない
+	LoginMove bool `json:"login_move,omitempty"`
 }
 
 // Video は外に見せてよい動画の項目だけ（投稿者 ID・チーム・ファイル名・処理の詳細は出さない）。
@@ -395,6 +397,8 @@ type Signal struct {
 	Music bool `json:"music,omitempty"`
 	// Login は送り手がこの受け手とのログイン共有をオンにしているか（心拍。Docs/AuroraLogin.md。表示だけ）
 	Login bool `json:"login,omitempty"`
+	// LoginMove は送り手が引っ越しの形を知っているか（心拍。Docs/AuroraLoginMove.md 6.6）
+	LoginMove bool `json:"login_move,omitempty"`
 }
 
 // PublicPeers は GET /aurora/v1/public/peers の応答（4.14.5）。Self は答えた鯖の公開カード、
@@ -567,23 +571,24 @@ func DecodeVideoList(body []byte) (VideoList, error) {
 // DecodeSignal は signals の本文を読む（reports は 1 つずつ読み、MaxReports を超えたらその場で誤り）。
 func DecodeSignal(body []byte) (Signal, error) {
 	var raw struct {
-		Type    string          `json:"type"`
-		NodeID  string          `json:"node_id"`
-		Status  string          `json:"status"`
-		Reason  string          `json:"reason"`
-		Version string          `json:"version"`
-		Time    int64           `json:"time"`
-		Reports json.RawMessage `json:"reports"`
-		Apps    bool            `json:"apps"`
-		Teams   bool            `json:"teams"`
-		Public  bool            `json:"public"`
-		Music   bool            `json:"music"`
-		Login   bool            `json:"login"`
+		Type      string          `json:"type"`
+		NodeID    string          `json:"node_id"`
+		Status    string          `json:"status"`
+		Reason    string          `json:"reason"`
+		Version   string          `json:"version"`
+		Time      int64           `json:"time"`
+		Reports   json.RawMessage `json:"reports"`
+		Apps      bool            `json:"apps"`
+		Teams     bool            `json:"teams"`
+		Public    bool            `json:"public"`
+		Music     bool            `json:"music"`
+		Login     bool            `json:"login"`
+		LoginMove bool            `json:"login_move"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return Signal{}, errors.New("protocol: bad json")
 	}
-	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public, Music: raw.Music, Login: raw.Login}
+	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public, Music: raw.Music, Login: raw.Login, LoginMove: raw.LoginMove}
 	if r := bytes.TrimSpace(raw.Reports); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(r))
 		reps, err := decodeObjects[Report](dec, MaxReports, "reports")

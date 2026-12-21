@@ -96,6 +96,9 @@ func ensureAuthSchema(ctx context.Context) error {
 	if _, err := dbAuth.Exec(ctx, auroraSchemaSQL); err != nil {
 		return err
 	}
+	if _, err := dbAuth.Exec(ctx, moveSchemaSQL); err != nil {
+		return err
+	}
 	_, err := dbAuth.Exec(ctx, backupSchemaSQL)
 	return err
 }
@@ -655,6 +658,11 @@ func deleteAuthExtras(ctx context.Context, userID uuid.UUID) error {
 		"DELETE FROM auth_aurora_sessions WHERE user_id = $1",
 		// 鯖A として出した許可は取り消した印を残す（鯖B が聞いたとき「gone」と答えるため、行は消さない）
 		"UPDATE auth_aurora_grants SET revoked_at = COALESCE(revoked_at, now()), revoked_reason = COALESCE(revoked_reason, 'deleted') WHERE user_id = $1",
+		// 予約中の引っ越しは取り消す。決まった引っ越しの行は残す（鯖C が受け取りそこねていたら、あとで受け取れるように。Docs/AuroraLoginMove.md 4.6）
+		"UPDATE auth_aurora_moves SET state = 'cancelled', cancelled_at = now(), cancelled_by = 'deleted' WHERE user_id = $1 AND state = 'waiting'",
+		// 鯖C として出していた、まだ予約されていない引っ越しの要求は消す
+		"DELETE FROM auth_aurora_moves_in WHERE user_id = $1 AND state NOT IN ('waiting', 'done')",
+		"DELETE FROM auth_aurora_account_moves WHERE user_id = $1",
 	} {
 		if _, err := dbAuth.Exec(ctx, q, userID); err != nil {
 			return err

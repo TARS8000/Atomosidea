@@ -3,12 +3,14 @@ import { Link as RouterLink, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { Alert, Box, Button, CircularProgress, Container, Divider, Link, Paper, Stack, TextField, Typography } from '@mui/material';
 import { useAuth } from '../context/AuthContext';
-import { AuroraApproveLookup, auroraLoginApi, loginErrorText } from '../api/auroraLogin';
+import { AuroraApproveLookup, auroraLoginApi, loginErrorText, moveTimeText } from '../api/auroraLogin';
+import { invalidateMoveNotices } from '../components/AuroraMoveNotice';
 
 /**
  * ほかの鯖へのログインを許可する（共通ログインのホーム鯖の側。Docs/AuroraLogin.md 8.2）。
  * ほかの鯖のログイン画面に出ている確認コードを入れ、どの鯖かを確かめてから許可・拒否する。
  * ログインから時間がたっていれば、パスワード（と二段階認証のコード）を入れ直してもらう。
+ * 引っ越しの要求（purpose: move。Docs/AuroraLoginMove.md 4.5）なら赤い注意に替え、必ず確かめ直し、「引っ越す」と打たせる。
  */
 
 /** 入力中のコードを「XXXX-XXXX」に整える（打ちやすさのため。サーバーも全角・小文字・区切りを問わない）。 */
@@ -37,7 +39,8 @@ const AuroraLoginApprovePage = () => {
   const [needMfa, setNeedMfa] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ state: 'approved' | 'denied'; name: string } | null>(null);
+  const [confirmWord, setConfirmWord] = useState('');
+  const [result, setResult] = useState<{ state: 'approved' | 'denied' | 'scheduled'; name: string; at?: number } | null>(null);
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) navigate('/login', { replace: true });
@@ -52,6 +55,8 @@ const AuroraLoginApprovePage = () => {
   }, [found]);
 
   if (!isAuthenticated || !user) return null;
+  const isMove = found?.purpose === 'move';
+  const word = found?.confirm_word || '引っ越す';
 
   const lookup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -77,8 +82,14 @@ const AuroraLoginApprovePage = () => {
         decision,
         password: decision === 'allow' && found.reauth_required ? password : undefined,
         mfa_code: decision === 'allow' && found.reauth_required && needMfa ? mfaCode : undefined,
+        confirm: decision === 'allow' && isMove ? confirmWord : undefined,
       });
-      setResult({ state: r.state === 'approved' ? 'approved' : 'denied', name: found.name });
+      if (r.state === 'scheduled') invalidateMoveNotices();
+      setResult({
+        state: r.state === 'approved' ? 'approved' : r.state === 'scheduled' ? 'scheduled' : 'denied',
+        name: found.name,
+        at: r.effective_at,
+      });
     } catch (err) {
       setError(loginErrorText(err, decision === 'allow' ? '許可できませんでした。' : '拒否できませんでした。'));
       // 要求がもう無い・決まったなら、コードの入力に戻す
@@ -91,6 +102,7 @@ const AuroraLoginApprovePage = () => {
   };
 
   const reset = () => {
+    setConfirmWord('');
     setFound(null);
     setResult(null);
     setCode('');
@@ -114,16 +126,21 @@ const AuroraLoginApprovePage = () => {
   } else if (result) {
     body = (
       <Stack spacing={2}>
-        {result.state === 'approved' ? (
+        {result.state === 'scheduled' ? (
+          <Alert severity="warning">
+            「{result.name || 'ほかの鯖'}」への引っ越しを予約しました。{result.at ? `${moveTimeText(result.at)} に決まります。` : ''}
+            それまでは、<Link component={RouterLink} to="/settings/security">セキュリティ設定</Link> の「引っ越し」で取り消せます。
+          </Alert>
+        ) : result.state === 'approved' ? (
           <Alert severity="success">
             許可しました。「{result.name || 'ほかの鯖'}」の画面に戻ってください。数秒でログインできます。
           </Alert>
         ) : (
           <Alert severity="info">拒否しました。「{result.name || 'ほかの鯖'}」にはログインしません。</Alert>
         )}
-        <Typography variant="body2" color="text.secondary">
+        {result.state !== 'scheduled' && <Typography variant="body2" color="text.secondary">
           許可した鯖は <Link component={RouterLink} to="/settings/security">セキュリティ設定</Link> の「ほかの鯖へのログイン」で見られ、いつでも取り消せます。
-        </Typography>
+        </Typography>}
         <Box>
           <Button onClick={reset}>別のコードを入れる</Button>
         </Box>
@@ -158,8 +175,8 @@ const AuroraLoginApprovePage = () => {
     body = (
       <Stack spacing={2}>
         <Box>
-          <Typography variant="body2" color="text.secondary">
-            ログインしようとしている鯖
+          <Typography variant="body2" color={isMove ? 'error' : 'text.secondary'} fontWeight={isMove ? 700 : undefined}>
+            {isMove ? '引っ越し先の鯖（このアカウントの引っ越しの要求です）' : 'ログインしようとしている鯖'}
           </Typography>
           <Typography variant="h5" component="p" sx={{ wordBreak: 'break-word', mt: 0.5 }}>
             {found.name || '(名前なし)'}
@@ -168,14 +185,53 @@ const AuroraLoginApprovePage = () => {
             {found.node_id_display}
           </Typography>
           <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-            {agoText(found.requested_at)}始まったログインです
-            {found.already_granted && '（この鯖には前にも許可しています）'}
+            {agoText(found.requested_at)}始まった{isMove ? '引っ越しの要求' : 'ログイン'}です
+            {!isMove && found.already_granted && '（この鯖には前にも許可しています）'}
           </Typography>
         </Box>
-        <Alert severity="warning">
-          あなたが今、自分でこの鯖にログインしようとしているときだけ許可してください。人に頼まれたコードなら、拒否してください。
-          許可すると、その鯖にあなたの表示名で入れます（管理者の権限は渡りません）。
-        </Alert>
+        {isMove ? (
+          <Alert severity="error">
+            <Typography variant="subtitle2" component="p" fontWeight={700} gutterBottom>
+              このアカウントを「{found.name || 'ほかの鯖'}」へ引っ越します
+            </Typography>
+            <Box component="ul" sx={{ m: 0, pl: 2.5, '& li': { mb: 0.5 } }}>
+              <li>あなたが自分で「{found.name || 'ほかの鯖'}」にアカウントを作り、そこで引っ越しを始めたときだけ進めてください。人に頼まれたコードなら拒否してください。</li>
+              <li>
+                {Math.round((found.delay_hours ?? 72) / 24)} 日後に決まります。決まると、ほかの鯖のこのアカウント（作品・チームはそのまま）には
+                「{found.name || 'ほかの鯖'}」のアカウントで入るようになり、この鯖のアカウントでは入れなくなります。決まったあとは取り消せません。
+              </li>
+              <li>「{found.name || 'ほかの鯖'}」の管理者を信じられるときだけ進めてください（その鯖の管理者は、引っ越したアカウントを使えるようになります）。</li>
+              <li>この鯖のアカウントと作品は、この鯖に残ります（引っ越しでは運ばれません）。</li>
+            </Box>
+          </Alert>
+        ) : (
+          <Alert severity="warning">
+            あなたが今、自分でこの鯖にログインしようとしているときだけ許可してください。人に頼まれたコードなら、拒否してください。
+            許可すると、その鯖にあなたの表示名で入れます（管理者の権限は渡りません）。
+          </Alert>
+        )}
+        {isMove && found.grants && found.grants.length > 0 && (
+          <Box>
+            <Typography variant="body2" fontWeight={700}>
+              今ログインを許可している鯖（決まると、これらの鯖のログインは切れます）
+            </Typography>
+            <Box component="ul" sx={{ m: 0, mt: 0.5, pl: 2.5 }}>
+              {found.grants.map((g) => (
+                <li key={g.node_id_display}>
+                  <Typography variant="body2" sx={{ wordBreak: 'break-word' }}>
+                    {g.name || '(名前なし)'}
+                    <Box component="span" sx={{ fontFamily: 'monospace', fontSize: '0.75rem', ml: 1, wordBreak: 'break-all' }}>
+                      {g.node_id_display.slice(0, 9)}…
+                    </Box>
+                  </Typography>
+                </li>
+              ))}
+            </Box>
+            <Typography variant="body2" color="text.secondary">
+              引っ越し先がこれらの鯖とつながっているかは、引っ越し先の画面で確かめてください。つながっていない鯖には、つながるまで入れません。
+            </Typography>
+          </Box>
+        )}
         {found.reauth_required && (
           <Box>
             <Typography variant="body2" sx={{ mb: 0.5 }}>
@@ -208,6 +264,18 @@ const AuroraLoginApprovePage = () => {
             )}
           </Box>
         )}
+        {isMove && (
+          <TextField
+            fullWidth
+            label={`「${word}」と打つ`}
+            helperText={`確かめのため、「${word}」と打ってください`}
+            autoComplete="off"
+            value={confirmWord}
+            onChange={(e) => setConfirmWord(e.target.value)}
+            placeholder={word}
+            inputProps={{ maxLength: 32, spellCheck: false }}
+          />
+        )}
         {error && <Alert severity="error">{error}</Alert>}
         <Stack direction="row" spacing={1} justifyContent="space-between">
           <Button color="inherit" onClick={() => decide('deny')} disabled={busy}>
@@ -215,10 +283,15 @@ const AuroraLoginApprovePage = () => {
           </Button>
           <Button
             variant="contained"
+            color={isMove ? 'error' : 'primary'}
             onClick={() => decide('allow')}
-            disabled={busy || (found.reauth_required && user.provider === 'local' && (!password || (needMfa && !mfaCode)))}
+            disabled={
+              busy ||
+              (found.reauth_required && user.provider === 'local' && (!password || (needMfa && !mfaCode))) ||
+              (isMove && confirmWord.trim() !== word)
+            }
           >
-            {busy ? <CircularProgress size={22} color="inherit" /> : '許可する'}
+            {busy ? <CircularProgress size={22} color="inherit" /> : isMove ? '引っ越す' : '許可する'}
           </Button>
         </Stack>
       </Stack>
@@ -228,7 +301,7 @@ const AuroraLoginApprovePage = () => {
   return (
     <Container maxWidth="sm" sx={{ py: { xs: 2, sm: 4 } }}>
       <Typography variant="h4" component="h1" gutterBottom>
-        ほかの鯖へのログインを許可
+        {isMove ? '引っ越しの確かめ' : 'ほかの鯖へのログインを許可'}
       </Typography>
       <Paper sx={{ p: { xs: 2, sm: 3 } }}>
         {body}
