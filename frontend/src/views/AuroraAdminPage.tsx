@@ -3186,8 +3186,8 @@ const SiteSettingsSection = ({ notify }: { notify: Notify }) => {
     <Section title="この鯖の設定">
       <SubHeading>入れなくなったときの連絡先</SubHeading>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-        ログインの画面に「入れなくなったとき：…」として出します（空なら出しません）。ほかの鯖のアカウントで入れなくなった人が、救済を頼むときに使います。
-        メールアドレス・SNS など、このサイトの外で連絡がつく方法を書いてください。
+        {'ログインの画面に「入れなくなったとき：…」として出します（空なら出しません）。ほかの鯖のアカウントで入れなくなった人が、救済を頼むときに使います。' +
+          'メールアドレス・SNS など、このサイトの外で連絡がつく方法を書いてください。'}
       </Typography>
       <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} alignItems={{ sm: 'flex-start' }}>
         <TextField
@@ -3227,17 +3227,16 @@ const SiteSettingsSection = ({ notify }: { notify: Notify }) => {
           }
         >
           <AlertTitle sx={{ mb: 0.5 }}>この鯖は {closingDateText(st.closing.at)} に閉じる予定です</AlertTitle>
-          管理者でない全員に、どの画面にも帯を出しています。つながっている鯖にも、この鯖の人のログインの確かめのときに知らせています
-          （その鯖が閉鎖の予告に対応していれば）。
-          {st.moves_closed && <> 閉じる日が近いので、新しい引っ越しの予約は受けていません（予約してから決まるまで {st.delay_hours} 時間かかるため）。</>}
+          {'管理者でない全員に、どの画面にも帯を出しています。つながっている鯖にも、この鯖の人のログインの確かめのときに知らせています（その鯖が閉鎖の予告に対応していれば）。'}
+          {st.moves_closed && `閉じる日が近いので、新しい引っ越しの予約は受けていません（予約してから決まるまで ${st.delay_hours} 時間かかるため）。`}
           {st.closing.message && (
             <Box sx={{ mt: 0.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>一言：{st.closing.message}</Box>
           )}
         </Alert>
       ) : (
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-          この鯖をやめるときは、閉じる日を入れてください。管理者でない全員に帯を出し、つながっている鯖の人にも知らせます。閉じる日の {st.delay_hours}{' '}
-          時間前からは、新しい引っ越しの予約を受けません。7 日より近い日は入れられません（30 日以上先を勧めます）。
+          {`この鯖をやめるときは、閉じる日を入れてください。管理者でない全員に帯を出し、つながっている鯖の人にも知らせます。閉じる日の ${st.delay_hours} 時間前からは、` +
+            '新しい引っ越しの予約を受けません。7 日より近い日は入れられません（30 日以上先を勧めます）。'}
         </Typography>
       )}
 
@@ -3248,8 +3247,8 @@ const SiteSettingsSection = ({ notify }: { notify: Notify }) => {
           </InfoRow>
           {s.moves_unfetched > 0 ? (
             <Alert severity="error" sx={{ mt: 1 }}>
-              まだ受け取っていない引っ越しが {s.moves_unfetched} 件あります。引っ越し先の鯖が証明を受け取るまで、この鯖を止めないでください
-              （下の「この鯖からの引っ越し」で、受け取ったかが分かります）。
+              {`まだ受け取っていない引っ越しが ${s.moves_unfetched} 件あります。引っ越し先の鯖が証明を受け取るまで、この鯖を止めないでください` +
+                '（「ほかの鯖のアカウント」の「この鯖からの引っ越し」で、受け取ったかが分かります）。'}
             </Alert>
           ) : (
             s.moves_done > 0 && (
@@ -3275,8 +3274,8 @@ const SiteSettingsSection = ({ notify }: { notify: Notify }) => {
         />
         {notRecommended && (
           <Alert severity="warning">
-            30 日より近い日です。引っ越しには {st.delay_hours} 時間の待ちがあり、本人が気づくまでと、引っ越し先の鯖とつなぐまでの時間も要るので、30 日以上先（
-            {st.recommend_date.replace(/-0?/g, '/')} 以降）を勧めます。
+            {`30 日より近い日です。引っ越しには ${st.delay_hours} 時間の待ちがあり、本人が気づくまでと、引っ越し先の鯖とつなぐまでの時間も要るので、` +
+              `30 日以上先（${st.recommend_date.replace(/-0?/g, '/')} 以降）を勧めます。`}
           </Alert>
         )}
         <TextField
@@ -3319,9 +3318,9 @@ const SiteSettingsSection = ({ notify }: { notify: Notify }) => {
           閉じる日：<strong>{date.replace(/-0?/g, '/')}</strong>
         </Typography>
         <Typography variant="body2">
-          管理者でない全員に、どの画面にも「この鯖は {date.replace(/-0?/g, '/')} に閉じます」の帯を出し、つながっている鯖にも、この鯖の人のログインの確かめのときに知らせます。
-          閉じる日の {st.delay_hours} 時間前からは、新しい引っ越しの予約を受けません。閉じる日を過ぎてこの鯖に届かなくなると、ほかの鯖の管理者は、閉じる日からこの鯖の人を救済できます。
-          あとで取り下げられます。
+          {`管理者でない全員に、どの画面にも「この鯖は ${date.replace(/-0?/g, '/')} に閉じます」の帯を出し、つながっている鯖にも、この鯖の人のログインの確かめのときに知らせます。` +
+            `閉じる日の ${st.delay_hours} 時間前からは、新しい引っ越しの予約を受けません。閉じる日を過ぎてこの鯖に届かなくなると、ほかの鯖の管理者は、閉じる日からこの鯖の人を救済できます。` +
+            'あとで取り下げられます。'}
         </Typography>
       </ConfirmDialog>
       <ConfirmDialog
@@ -3334,7 +3333,7 @@ const SiteSettingsSection = ({ notify }: { notify: Notify }) => {
         onClose={() => setConfirm(null)}
       >
         <Typography variant="body2">
-          帯を消し、つながっている鯖にも（次のログインの確かめのときに）取り下げたことが伝わります。新しい引っ越しの予約も、また受けるようになります。
+          {'帯を消し、つながっている鯖にも（次のログインの確かめのときに）取り下げたことが伝わります。新しい引っ越しの予約も、また受けるようになります。'}
         </Typography>
       </ConfirmDialog>
     </Section>

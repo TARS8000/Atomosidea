@@ -309,6 +309,9 @@ nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログイン�
 | GET `/api/auth/admin/aurora/moves`・POST `/api/auth/admin/aurora/moves/:id/cancel` | この鯖からの引っ越しの一覧と、予約の取り消し（[AuroraLoginMove.md](AuroraLoginMove.md) 4.5） |
 | POST `/api/auth/admin/aurora/accounts/:id/undo-relink` | `{admin_password, admin_code}` → いちばん新しい付け替えを戻す（[AuroraLoginMove.md](AuroraLoginMove.md) 6.5・4.11）。その `mid` はもう使わない。選ぶ画面での付け替えなら、そのとき止めたアカウントも戻す。戻すものが無ければ 404、そのあとに付け替えがある・元の印がほかのアカウントにある・救済したなどは 409 |
 | POST `/api/auth/admin/aurora/accounts/:id/rechoose` | `{admin_password, admin_code}` → 本人が選んだ結果（4.9 の 4）を取り消して、選ぶ前に戻す（`mid` は使えるまま）。次にホーム鯖から入ると、また選ぶ画面 |
+| GET・PUT・DELETE `/api/auth/admin/aurora/closing` | 閉鎖の予告（[AuroraLoginMove.md](AuroraLoginMove.md) 6.4・6.7）。GET は予告・数（`moves_done`・`moves_waiting`・`moves_unfetched`・`granted_not_moved`）・入れられるいちばん近い日。PUT は `{date: "YYYY-MM-DD", message, confirm: "閉じる"}`（7 日より近い日は 400）。DELETE は取り下げ |
+| PUT `/api/auth/admin/site/contact` | `{contact}`（500 字まで）→ 入れなくなったときの連絡先（ログインの画面に出す。空なら出さない） |
+| GET `/api/auth/site-notice` | ログイン不要。`{closing?: {at, message}, contact}`（閉鎖の予告の帯と、ログインの画面の連絡先） |
 
 相手ごとの「ログイン共有」のオン・オフは edge の設定なので、今の core の管理 API（`PATCH /api/aurora/admin/peers/{node}` → edge の
 `PATCH /internal/v1/peers/{node}`）に `allow_login` を足す。自動の相手に `true` を送ると 400 `login sharing requires an invited peer`。
@@ -562,7 +565,7 @@ Tailscale・NAT の内側のように、みんなが同じ IP に見える鯖で
 |---|---|
 | B | `request_started`・`request_failed`（届かない・断られた）・`request_denied`・`assertion_rejected`（理由：署名・iss・aud・rid・期限・jti）・`assertion_admin`・`key_pinned`・`key_changed`・`key_accepted`・`account_created`・`login`・`login_refused`（止めた・消したアカウント）・`session_revoked`（理由）・`account_suspended`・`account_resumed`・`account_deleted`・`home_blocked`・`home_unblocked`・`new_account_limit`・`home_ended_sessions`（ホーム鯖からの知らせ、またはこちらで相手を外した。消した件数。5.1） |
 | A | `request_received`・`request_limited`・`code_failed`（1 回ごと。本人の ID だけ）・`code_lockout_site`・`approved`（許可の ID）・`denied`・`grant_revoked`（理由）。許可の確かめ（`grants/{gid}`）は書かない（多いので） |
-| 引っ越し（[AuroraLoginMove.md](AuroraLoginMove.md) 4.5） | 鯖A：`move_requested`・`move_cancelled`（だれが）・`move_done`。鯖C：`move_started`・`move_scheduled`・`move_received`・`move_failed`。鯖B：`relinked`（前と後のホーム鯖）・`move_rejected`（理由）・`choice_offered`・`account_chosen`・`superseded`・`relink_undone`・`choice_reset`（4.11） |
+| 引っ越し（[AuroraLoginMove.md](AuroraLoginMove.md) 4.5） | 鯖A：`move_requested`・`move_cancelled`（だれが）・`move_done`。鯖C：`move_started`・`move_scheduled`・`move_received`・`move_failed`。鯖B：`relinked`（前と後のホーム鯖）・`move_rejected`（理由）・`choice_offered`・`account_chosen`・`superseded`・`relink_undone`・`choice_reset`（4.11）。閉鎖の予告（6.7）：`site_closing_set`・`site_closing_withdrawn`・`site_contact_set` |
 
 - コード・証明・Cookie の値は書かない。IP は書かない（今の auth-service と同じく IP は回数の上限のハッシュにだけ使う）。
 - edge の出来事（[AuroraLink.md](AuroraLink.md) 4.5）には、相手からのログインの依頼を `login: <メソッド> <種類>` の 0 点の info で残す

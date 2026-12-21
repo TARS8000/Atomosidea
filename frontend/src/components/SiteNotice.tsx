@@ -60,7 +60,7 @@ export const SiteClosingBanner = ({ bare = false }: { bare?: boolean }) => {
         </Typography>
       )}
       <Typography variant="body2">
-        ほかの鯖も使っているなら、引っ越し先の鯖で「ほかの鯖から引っ越してくる」から引っ越してください。閉じたあとは、この鯖のアカウントでほかの鯖に入れなくなります。{' '}
+        {'ほかの鯖も使っているなら、引っ越し先の鯖で「ほかの鯖から引っ越してくる」から引っ越してください。閉じたあとは、この鯖のアカウントでほかの鯖に入れなくなります。'}
         {isAuthenticated ? (
           <Link component={RouterLink} to="/settings/security">
             引っ越しの説明と、あなたが許可している鯖
