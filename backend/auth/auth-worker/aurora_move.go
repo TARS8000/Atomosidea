@@ -1041,7 +1041,15 @@ func pollMoveRequest(ctx context.Context, in *moveInRow) string {
 		}
 		return "pending"
 	}
-	if st == http.StatusNotFound || st == http.StatusGone || st == http.StatusForbidden {
+	if st == http.StatusNotFound || st == http.StatusGone {
+		// 期限＋1 分より前の 404 は待つ：始めたばかりで、鯖A にまだ要求が届いていないことがある（見回りと始めるときの往復が重なる。
+		// 2 回目の見直し S-1）。鯖A が期限より前に要求を消すのは、鯖C 自身の「やめる」だけ（そのときは鯖C が行を消す）
+		if time.Now().Before(in.RequestExp.Add(time.Minute)) {
+			return "pending"
+		}
+		return expired()
+	}
+	if st == http.StatusForbidden {
 		return expired()
 	}
 	if st != http.StatusOK {

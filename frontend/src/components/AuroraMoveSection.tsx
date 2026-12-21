@@ -104,6 +104,10 @@ const MoveWait = ({ start, onEnd }: { start: AuroraMoveStart; onEnd: (msg?: stri
           } else if (r.state === 'denied') {
             done.current = true;
             onEnd(`「${start.from_name}」で拒否されました。`);
+          } else if (r.state !== 'pending' && r.state !== 'requested') {
+            // expired などの終わった状態：待つのをやめて、状態を読み直す（2 回目の見直し S-1）
+            done.current = true;
+            onEnd('引っ越しの要求が終わりました。状態を確かめてください。');
           }
         } catch (err) {
           const st = axios.isAxiosError(err) ? err.response?.status : undefined;

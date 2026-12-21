@@ -599,6 +599,24 @@ func TestMoveInStartRaces(t *testing.T) {
 		t.Fatalf("mid: %s", m)
 	}
 
+	// 2 回目の見直し S-1：期限より前の 404（始めたばかりで、鯖A にまだ要求が届いていない）は expired にしない
+	early := newLocalUser(t, ctx, "はやと")
+	ridE := uuid.New()
+	_, _ = dbAuth.Exec(ctx, `INSERT INTO auth_aurora_moves_in (user_id, rid, request_exp, from_node_id, state) VALUES ($1, $2, now() + interval '10 minutes', $3, 'requested')`, early, ridE, a.node)
+	in, _ = loadMoveIn(ctx, early)
+	if st := pollMoveRequest(ctx, in); st != "pending" {
+		t.Fatalf("poll before the request reached the old home (404): %s", st)
+	}
+	if s := scalar[string](t, ctx, "SELECT state FROM auth_aurora_moves_in WHERE user_id = $1", early); s != "requested" {
+		t.Fatalf("row after an early 404: %s", s)
+	}
+	// そのあと鯖A に要求が届いて許可されれば、予約として受け取る
+	midE := uuid.New()
+	core.set("GET "+a.node+"/requests/"+ridE.String(), 200, `{"state":"scheduled","mid":"`+midE.String()+`","at":`+formatInt(at)+`,"peers":[]}`)
+	if st := pollMoveRequest(ctx, in); st != "waiting" {
+		t.Fatalf("poll after the early 404: %s", st)
+	}
+
 	// 期限を過ぎて鯖A が 404：expired
 	z := newLocalUser(t, ctx, "じろう")
 	rid2 := uuid.New()

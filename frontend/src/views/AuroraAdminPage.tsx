@@ -2171,7 +2171,8 @@ const RescueDialog = ({
                 ホーム鯖での ID：<Box component="span" sx={{ fontFamily: 'monospace' }}>{account.home_user_id}</Box>
               </Typography>
             </Box>
-            {hold && <Alert severity="error">{hold}</Alert>}
+            {/* まだ救済できない（待つべき状態）：どの理由も橙でそろえる */}
+            {hold && <Alert severity="warning">{hold}</Alert>}
             {account.moved_to && (
               <Alert severity="info">
                 {movedToText(account.moved_to)}

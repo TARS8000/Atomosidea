@@ -267,7 +267,8 @@ const AuroraLoginApprovePage = () => {
         {isMove && (
           <TextField
             fullWidth
-            label={`確かめのため「${word}」と打ってください`}
+            label={`「${word}」と打つ`}
+            helperText={`確かめのため、「${word}」と打ってください`}
             autoComplete="off"
             value={confirmWord}
             onChange={(e) => setConfirmWord(e.target.value)}
@@ -300,7 +301,7 @@ const AuroraLoginApprovePage = () => {
   return (
     <Container maxWidth="sm" sx={{ py: { xs: 2, sm: 4 } }}>
       <Typography variant="h4" component="h1" gutterBottom>
-        ほかの鯖へのログインを許可
+        {isMove ? '引っ越しの確かめ' : 'ほかの鯖へのログインを許可'}
       </Typography>
       <Paper sx={{ p: { xs: 2, sm: 3 } }}>
         {body}
