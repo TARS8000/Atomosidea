@@ -68,7 +68,7 @@ func checkMoveChain(ctx context.Context, home string, a auroraAssertion, moves [
 		return nil
 	}
 	// 鯖B の管理者が付け替えを戻した引っ越し（mid）を含む鎖は、もう付け替えに使わない（6.5）
-	if undone, err := chainHasUndoneMove(ctx, res.Links); err != nil {
+	if undone, err := chainHasUndoneMove(ctx, dbAuth, res.Links); err != nil {
 		return reject("cannot read undone relinks")
 	} else if undone {
 		return reject("the chain contains a move that the admin undid")
@@ -82,7 +82,7 @@ func checkMoveChain(ctx context.Context, home string, a auroraAssertion, moves [
 }
 
 // chainHasUndoneMove は鎖の mid のどれかを、鯖B の管理者が「付け替えを戻す」で戻したか（6.5）。
-func chainHasUndoneMove(ctx context.Context, links []moveLink) (bool, error) {
+func chainHasUndoneMove(ctx context.Context, q singleRowQuerier, links []moveLink) (bool, error) {
 	mids := make([]uuid.UUID, 0, len(links))
 	for _, l := range links {
 		if m, err := uuid.Parse(l.Mid); err == nil {
@@ -93,7 +93,7 @@ func chainHasUndoneMove(ctx context.Context, links []moveLink) (bool, error) {
 		return false, nil
 	}
 	var undone bool
-	err := dbAuth.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM auth_aurora_relinks WHERE mid = ANY($1) AND undone_at IS NOT NULL)", mids).Scan(&undone)
+	err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM auth_aurora_relinks WHERE mid = ANY($1) AND undone_at IS NOT NULL)", mids).Scan(&undone)
 	return undone, err
 }
 

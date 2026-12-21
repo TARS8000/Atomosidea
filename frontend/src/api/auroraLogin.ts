@@ -158,7 +158,15 @@ export interface AuroraLinkedAccount {
   /** 救済した記録 */
   rescue?: { at: number; login_id: string; note: string; old_username: string; by: string };
   /** いちばん新しい付け替え（引っ越し）。「付け替えを戻す」に使う（Docs/AuroraLoginMove.md 6.5） */
-  relink?: { id: number; from_name: string; from_node_id_display: string; old_username: string; at: number };
+  relink?: {
+    id: number;
+    from_name: string;
+    from_node_id_display: string;
+    old_username: string;
+    at: number;
+    by_choice?: boolean;
+    choice_prev_username?: string;
+  };
   /** 本人がもう一方のアカウントを選んだため止めた（4.9 の 4） */
   superseded?: { at: number; kept_id: string; kept_username: string; kept_created_at?: number };
   /** 選んだ結果に入っている（「選び直させる」が使える） */

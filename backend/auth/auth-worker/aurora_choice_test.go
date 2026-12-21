@@ -230,8 +230,9 @@ func TestChooseCurrentAccount(t *testing.T) {
 	if w.Code != 200 || strings.Contains(w.Body.String(), "token") {
 		t.Fatalf("choose Y: %d %s", w.Code, w.Body)
 	}
-	if s := e.state(x.userID); s != e.a.node+" "+x.homeUser.String()+" superseded suspended "+supersededMark(x.userID) {
-		t.Fatalf("X after choosing Y: %s", s)
+	// 選ばなかった X もホームを印にして空ける（見直し M-1）
+	if mk := supersededMark(x.userID); e.state(x.userID) != mk+" "+x.userID.String()+" superseded suspended "+mk {
+		t.Fatalf("X after choosing Y: %s", e.state(x.userID))
 	}
 	if n := scalar[int](t, e.ctx, "SELECT count(*) FROM auth_sessions WHERE id = $1", xSid); n != 0 {
 		t.Fatal("X session survived")
@@ -400,5 +401,215 @@ func TestChooseRecheck(t *testing.T) {
 	// 選び直させるものが無いアカウント
 	if w := callH(adminAuroraRechooseHandler, e.adminID, map[string]string{"admin_password": "admin-password"}, gin.Param{Key: "id", Value: g.userID.String()}); w.Code != 404 {
 		t.Fatalf("rechoose without a choice: %d", w.Code)
+	}
+}
+
+// addServer は鯖B が鍵を控えた 4 台目の鯖を足す。
+func (e *choiceEnv) addServer(c byte) testServer {
+	e.t.Helper()
+	s := newTestServer(e.t, c)
+	s.node = randomNodeID(e.t)
+	if _, err := dbAuth.Exec(e.ctx, `INSERT INTO auth_aurora_peer_keys (node_id, kid, pub) VALUES ($1, $2, $3)`, s.node, s.kid(), []byte(s.pub)); err != nil {
+		e.t.Fatal(err)
+	}
+	resetPeersCache()
+	return s
+}
+
+// deleteAccount は管理者がアカウントを消したあと（deleteUserAccount の aurora の枝）と同じ形にする。
+func (e *choiceEnv) deleteAccount(u uuid.UUID) {
+	e.t.Helper()
+	if _, err := dbAuth.Exec(e.ctx, "UPDATE users SET status = 'deleted_data', username = NULL WHERE id = $1", u); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// TestChooseThenMoveAgain（見直し M-1）：Y を選んだ人・元の 2 つから X1 を選んだ人が、次に引っ越しても入れる（選んだほうが付け替わる）。
+// 選ばなかったアカウントは鎖に残らず、元のホームの古い証明は 403 のまま。
+func TestChooseThenMoveAgain(t *testing.T) {
+	e := newChoiceEnv(t)
+	// 1. Y を選んだあと、鯖C → 鯖D
+	x := newAuroraAccount(t, e.ctx, e.a.node, "はなこ@鯖A")
+	y := newAuroraAccount(t, e.ctx, e.c.node, "はなこ@鯖C")
+	ac := certFor(t, e.a, x.homeUser.String(), e.c, y.homeUser.String(), e.eff)
+	if _, err := e.login(e.c, "鯖C", y.homeUser.String(), []string{ac}); err != nil {
+		t.Fatal(err)
+	}
+	sid := e.session(y.userID, e.c.node)
+	if w := callAs(choicePostHandler, y.userID, sid, map[string]string{"keep": y.userID.String()}); w.Code != 200 {
+		t.Fatalf("choose Y: %d %s", w.Code, w.Body)
+	}
+	// 鯖C から入り直しても、付け替えるものが無いので move_rejected を残さない（見直し L-5）
+	n0 := scalar[int](t, e.ctx, "SELECT count(*) FROM auth_aurora_audit WHERE kind = 'move_rejected'")
+	if u, err := e.login(e.c, "鯖C", y.homeUser.String(), []string{ac}); err != nil || u.ID != y.userID {
+		t.Fatalf("login from C after choosing Y: %+v %v", u, err)
+	}
+	if n := scalar[int](t, e.ctx, "SELECT count(*) FROM auth_aurora_audit WHERE kind = 'move_rejected'"); n != n0 {
+		t.Fatalf("move_rejected recorded for a superseded account: %d", n-n0)
+	}
+	dsub := uuid.NewString()
+	cd := certFor(t, e.c, y.homeUser.String(), e.d, dsub, e.eff)
+	u, err := e.login(e.d, "鯖D", dsub, []string{ac, cd})
+	if err != nil || u.ID != y.userID {
+		t.Fatalf("move again after choosing Y: %+v %v", u, err)
+	}
+	if s := e.state(y.userID); !strings.HasPrefix(s, e.d.node+" "+dsub+" ok active") {
+		t.Fatalf("Y after moving to D: %s", s)
+	}
+	if _, err := e.login(e.a, "鯖A", x.homeUser.String(), nil); !choiceRefused(err, 403, "もう 1 つのアカウントを使うと選んだ") {
+		t.Fatalf("old home of the superseded account: %v", err)
+	}
+
+	// 2. 元の 2 つ（A → C → D）から X1 を選んだあと、鯖D → 鯖E
+	srvE := e.addServer('e')
+	x1 := newAuroraAccount(t, e.ctx, e.a.node, "たけし@鯖A")
+	x2 := newAuroraAccount(t, e.ctx, e.c.node, "たけし@鯖C")
+	zsub := uuid.NewString()
+	c1 := certFor(t, e.a, x1.homeUser.String(), e.c, x2.homeUser.String(), e.eff)
+	c2 := certFor(t, e.c, x2.homeUser.String(), e.d, zsub, e.eff)
+	z, err := e.login(e.d, "鯖D", zsub, []string{c1, c2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zsid := e.session(z.ID, e.d.node)
+	if w := callAs(choicePostHandler, z.ID, zsid, map[string]string{"keep": x1.userID.String()}); w.Code != 200 {
+		t.Fatalf("choose X1: %d %s", w.Code, w.Body)
+	}
+	esub := uuid.NewString()
+	c3 := certFor(t, e.d, zsub, srvE, esub, e.eff)
+	u, err = e.login(srvE, "鯖E", esub, []string{c1, c2, c3})
+	if err != nil || u.ID != x1.userID {
+		t.Fatalf("move again after choosing X1: %+v %v", u, err)
+	}
+	if s := e.state(x1.userID); !strings.HasPrefix(s, srvE.node+" "+esub+" ok active") {
+		t.Fatalf("X1 after moving to E: %s", s)
+	}
+	if _, err := e.login(e.c, "鯖C", x2.homeUser.String(), nil); !choiceRefused(err, 403, "もう 1 つのアカウントを使うと選んだ") {
+		t.Fatalf("old home of X2: %v", err)
+	}
+
+	// 3. Y を選んだあと、元の鯖A へ戻る（A → C → A。鯖A の sub が X と同じ）
+	p := newAuroraAccount(t, e.ctx, e.a.node, "ゆうこ@鯖A")
+	q := newAuroraAccount(t, e.ctx, e.c.node, "ゆうこ@鯖C")
+	pq := certFor(t, e.a, p.homeUser.String(), e.c, q.homeUser.String(), e.eff)
+	if _, err := e.login(e.c, "鯖C", q.homeUser.String(), []string{pq}); err != nil {
+		t.Fatal(err)
+	}
+	qsid := e.session(q.userID, e.c.node)
+	if w := callAs(choicePostHandler, q.userID, qsid, map[string]string{"keep": q.userID.String()}); w.Code != 200 {
+		t.Fatalf("choose Q: %d %s", w.Code, w.Body)
+	}
+	qp := certFor(t, e.c, q.homeUser.String(), e.a, p.homeUser.String(), e.eff+1)
+	u, err = e.login(e.a, "鯖A", p.homeUser.String(), []string{pq, qp})
+	if err != nil || u.ID != q.userID {
+		t.Fatalf("move back to A after choosing Q: %+v %v", u, err)
+	}
+	if s := e.state(q.userID); !strings.HasPrefix(s, e.a.node+" "+p.homeUser.String()+" ok active") {
+		t.Fatalf("Q after moving back: %s", s)
+	}
+}
+
+// TestRevertDeletedAccount（見直し M-2）：止めた・付け替えたアカウントを消したあとは、［選び直させる］［付け替えを戻す］で戻さない（409）。
+func TestRevertDeletedAccount(t *testing.T) {
+	e := newChoiceEnv(t)
+	pw := map[string]string{"admin_password": "admin-password"}
+	// Y を選び、止めた X を消す → 選び直させるは 409。X は消したまま
+	x := newAuroraAccount(t, e.ctx, e.a.node, "あきら@鯖A")
+	y := newAuroraAccount(t, e.ctx, e.c.node, "あきら@鯖C")
+	chain := []string{certFor(t, e.a, x.homeUser.String(), e.c, y.homeUser.String(), e.eff)}
+	if _, err := e.login(e.c, "鯖C", y.homeUser.String(), chain); err != nil {
+		t.Fatal(err)
+	}
+	if w := callAs(choicePostHandler, y.userID, e.session(y.userID, e.c.node), map[string]string{"keep": y.userID.String()}); w.Code != 200 {
+		t.Fatalf("choose Y: %d %s", w.Code, w.Body)
+	}
+	e.deleteAccount(x.userID)
+	if w := callH(adminAuroraRechooseHandler, e.adminID, pw, gin.Param{Key: "id", Value: y.userID.String()}); w.Code != 409 {
+		t.Fatalf("rechoose with a deleted account: %d %s", w.Code, w.Body)
+	}
+	if s := e.state(x.userID); !strings.Contains(s, " superseded deleted_data ") {
+		t.Fatalf("deleted X came back: %s", s)
+	}
+	if _, err := e.login(e.a, "鯖A", x.homeUser.String(), nil); err == nil {
+		t.Fatal("logged in to a deleted account")
+	}
+
+	// X を選び、止めた Y を消す → 付け替えを戻すは 409。X は鯖C のまま
+	x2 := newAuroraAccount(t, e.ctx, e.a.node, "いさむ@鯖A")
+	y2 := newAuroraAccount(t, e.ctx, e.c.node, "いさむ@鯖C")
+	chain2 := []string{certFor(t, e.a, x2.homeUser.String(), e.c, y2.homeUser.String(), e.eff)}
+	if _, err := e.login(e.c, "鯖C", y2.homeUser.String(), chain2); err != nil {
+		t.Fatal(err)
+	}
+	if w := callAs(choicePostHandler, y2.userID, e.session(y2.userID, e.c.node), map[string]string{"keep": x2.userID.String()}); w.Code != 200 {
+		t.Fatalf("choose X: %d %s", w.Code, w.Body)
+	}
+	e.deleteAccount(y2.userID)
+	if w := callH(adminAuroraUndoRelinkHandler, e.adminID, pw, gin.Param{Key: "id", Value: x2.userID.String()}); w.Code != 409 {
+		t.Fatalf("undo with a deleted superseded account: %d %s", w.Code, w.Body)
+	}
+	if s := e.state(y2.userID); !strings.Contains(s, " superseded deleted_data ") {
+		t.Fatalf("deleted Y came back: %s", s)
+	}
+	if s := e.state(x2.userID); !strings.HasPrefix(s, e.c.node+" "+y2.homeUser.String()+" ok active") {
+		t.Fatalf("X moved by a refused undo: %s", s)
+	}
+
+	// 付け替えたアカウントそのものを消したあとの［付け替えを戻す］も 409
+	g := newAuroraAccount(t, e.ctx, e.a.node, "まこと@鯖A")
+	gsub := uuid.NewString()
+	if u, err := e.login(e.d, "鯖D", gsub, []string{certFor(t, e.a, g.homeUser.String(), e.d, gsub, e.eff)}); err != nil || u.ID != g.userID {
+		t.Fatalf("relink: %+v %v", u, err)
+	}
+	e.deleteAccount(g.userID)
+	if w := callH(adminAuroraUndoRelinkHandler, e.adminID, pw, gin.Param{Key: "id", Value: g.userID.String()}); w.Code != 409 {
+		t.Fatalf("undo a deleted account: %d %s", w.Code, w.Body)
+	}
+	if s := e.state(g.userID); !strings.HasPrefix(s, e.d.node+" "+gsub+" ") {
+		t.Fatalf("deleted account was moved back: %s", s)
+	}
+}
+
+// TestChoiceBlockedAndConcurrent（見直し S-2・L-2）：鎖の鯖を止めているあいだは帯を出さない。同時に 2 回選んでも 1 回だけ。
+func TestChoiceBlockedAndConcurrent(t *testing.T) {
+	e := newChoiceEnv(t)
+	x := newAuroraAccount(t, e.ctx, e.a.node, "けんじ@鯖A")
+	y := newAuroraAccount(t, e.ctx, e.c.node, "けんじ@鯖C")
+	chain := []string{certFor(t, e.a, x.homeUser.String(), e.c, y.homeUser.String(), e.eff)}
+	if _, err := e.login(e.c, "鯖C", y.homeUser.String(), chain); err != nil {
+		t.Fatal(err)
+	}
+	if choiceNotice(e.ctx, y.userID, uuid.Nil) == nil {
+		t.Fatal("no notice")
+	}
+	if _, err := dbAuth.Exec(e.ctx, "INSERT INTO auth_aurora_home_blocks (node_id) VALUES ($1)", e.a.node); err != nil {
+		t.Fatal(err)
+	}
+	if choiceNotice(e.ctx, y.userID, uuid.Nil) != nil {
+		t.Fatal("notice shown while a server of the chain is blocked")
+	}
+	if _, err := dbAuth.Exec(e.ctx, "DELETE FROM auth_aurora_home_blocks WHERE node_id = $1", e.a.node); err != nil {
+		t.Fatal(err)
+	}
+	if choiceNotice(e.ctx, y.userID, uuid.Nil) == nil {
+		t.Fatal("notice not back after unblocking")
+	}
+	// 同時に 2 回：1 回は 200、もう 1 回は 404（FOR UPDATE で待ち、行が消えている）
+	sid := e.session(y.userID, e.c.node)
+	codes := make(chan int, 2)
+	for _, keep := range []uuid.UUID{y.userID, x.userID} {
+		go func(k uuid.UUID) {
+			codes <- callAs(choicePostHandler, y.userID, sid, map[string]string{"keep": k.String()}).Code
+		}(keep)
+	}
+	a, b := <-codes, <-codes
+	if !(a == 200 && b == 404 || a == 404 && b == 200) {
+		t.Fatalf("concurrent choices: %d %d", a, b)
+	}
+	if n := scalar[int](t, e.ctx, "SELECT count(*) FROM auth_aurora_choice_results WHERE user_id = $1", y.userID); n != 1 {
+		t.Fatalf("results: %d", n)
+	}
+	if n := scalar[int](t, e.ctx, "SELECT count(*) FROM auth_aurora_supersedes WHERE result_id IN (SELECT id FROM auth_aurora_choice_results WHERE user_id = $1)", y.userID); n != 1 {
+		t.Fatalf("supersedes: %d", n)
 	}
 }

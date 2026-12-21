@@ -614,6 +614,18 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return sessionUser{}, err
 	}
+	// 選ぶ画面で選ばなかったアカウントの、元のホームの証明（行のホームは印にして空けてある）：新しく作らず 403（見直し M-1）。
+	// 付け替え（relinkFromChain）のあとで見るので、A → C → A のように戻ってきた人は、選んだほうに付け替わる
+	var supID uuid.UUID
+	err = dbAuth.QueryRow(ctx, `SELECT user_id FROM auth_aurora_supersedes WHERE home_node_id = $1 AND home_user_id = $2 AND undone_at IS NULL
+		ORDER BY id DESC LIMIT 1`, v.Home, homeUser).Scan(&supID)
+	if err == nil {
+		auroraAudit(ctx, "login_refused", v.Home, &supID, "account superseded")
+		return sessionUser{}, &assertionRefusal{http.StatusForbidden, supersededMsg}
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return sessionUser{}, err
+	}
 	if chain != nil && chain.Pending {
 		// 鍵の違いで引っ越し証明を確かめられず、引っ越し元のアカウントがこの鯖にある：作らずに待たせる（見直し S-3）
 		auroraAudit(ctx, "login_refused", v.Home, nil, "move certificate waits for the admin to confirm a key")

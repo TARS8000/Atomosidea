@@ -2127,10 +2127,17 @@ const RevertDialog = ({
             「{account.username}」を、引っ越しの前のホーム鯖（{account.relink?.from_name || '(名前なし)'}）のアカウントに戻します。
             表示名も前のもの（{account.relink?.old_username || '—'}）に戻し、このアカウントのセッションは全部切れます。
           </Typography>
-          <Typography variant="body2" sx={{ mb: 1 }}>
-            本人が「乗っ取られて付け替えられた」と言ってきたとき用です。この引っ越しの証明は、もう使いません（引っ越し先から入ると、別の新しいアカウントになります）。
-            本人が選ぶ画面で選んだ付け替えなら、そのとき止めたアカウントも元に戻します。
-          </Typography>
+          {account.relink?.by_choice ? (
+            <Typography variant="body2" sx={{ mb: 1 }}>
+              {'この付け替えは、本人が選ぶ画面で選んだものです。そのとき止めた、選ぶ前に使っていたアカウント（' +
+                (account.relink.choice_prev_username || '—') +
+                '）も元に戻します。引っ越し先から入ると、そのアカウントになります。この引っ越しの証明は、もう使いません。'}
+            </Typography>
+          ) : (
+            <Typography variant="body2" sx={{ mb: 1 }}>
+              {'本人が「乗っ取られて付け替えられた」と言ってきたとき用です。この引っ越しの証明は、もう使いません（引っ越し先から入ると、別の新しいアカウントになります）。'}
+            </Typography>
+          )}
           <Alert severity="info" sx={{ mb: 1 }}>
             前のホーム鯖がもう無ければ、戻しても本人は入れません。そのときは救済（ふつうのアカウントに切り替える）を使ってください。
           </Alert>
@@ -2495,7 +2502,7 @@ const LoginSharingSection = ({
     status.peers.filter((p) => p.allow_login).forEach((p) => ids.add(p.node_id));
     return [...ids].map((id) => ({
       id,
-      count: accounts.filter((a) => a.home_node_id === id && a.status !== 'deleted_data' && a.home_state !== 'rescued').length,
+      count: accounts.filter((a) => a.home_node_id === id && a.status !== 'deleted_data' && a.home_state !== 'rescued' && a.home_state !== 'superseded').length,
       blocked: blocked.includes(id),
       watch: homeWatch.find((w) => w.node_id === id),
     }));
@@ -2682,6 +2689,12 @@ const LoginSharingSection = ({
                 <TableRow key={a.id}>
                   <TableCell sx={{ wordBreak: 'break-word', minWidth: { sm: 140 } }}>
                     {a.username || '—'}
+                    {/* 選ばなかったアカウントは、選んだほうと同じ表示名・同じホームになることがあるので見分ける（見直し L-4） */}
+                    {a.home_state === 'superseded' && (
+                      <Typography component="span" variant="body2" color="text.secondary">
+                        （止めた）
+                      </Typography>
+                    )}
                     <Box sx={{ display: { xs: 'block', sm: 'none' }, mt: 0.5 }}>
                       <Typography variant="caption" color="text.secondary" display="block">
                         {homeName(a.home_node_id, a.home_name)}・最後のログイン {formatUnixTime(a.last_login_at)}

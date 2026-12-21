@@ -70,7 +70,7 @@ const AccountCard = ({
 );
 
 const AuroraChoosePage = () => {
-  const { user, login } = useAuth();
+  const { user, login, logout } = useAuth();
   const navigate = useNavigate();
   const [data, setData] = useState<{ current: AuroraChoiceAccount; others: AuroraChoiceAccount[] } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -78,6 +78,8 @@ const AuroraChoosePage = () => {
   const [selected, setSelected] = useState('');
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
+  // 入り直すトークンを作れなかった（古いセッションはもう消えている）：ログイン画面へしか進ませない（見直し L-3）
+  const [relogin, setRelogin] = useState(false);
   const [done, setDone] = useState('');
 
   useEffect(() => {
@@ -123,6 +125,7 @@ const AuroraChoosePage = () => {
       if (r.token) {
         login(r.token);
       }
+      setRelogin(!!r.relogin && !r.token);
       setDone(
         r.relogin
           ? `「${chosen.username}」を使うようにしました。もう一度、ホーム鯖からログインしてください。`
@@ -152,9 +155,15 @@ const AuroraChoosePage = () => {
         <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
           選ばなかったアカウントは止めました。作品は消えていませんが、そのアカウントにはもう入れません。選び直したいときは、この鯖の管理者に連絡してください。
         </Typography>
-        <Button variant="contained" onClick={() => navigate('/mypage', { replace: true })}>
-          マイページへ
-        </Button>
+        {relogin ? (
+          <Button variant="contained" onClick={() => void logout()}>
+            ログイン画面へ
+          </Button>
+        ) : (
+          <Button variant="contained" onClick={() => navigate('/mypage', { replace: true })}>
+            マイページへ
+          </Button>
+        )}
       </>
     );
   } else if (!data) {

@@ -309,8 +309,7 @@ sequenceDiagram
 | `auth_aurora_sessions.home_node_id` | セッションのホーム | そのまま（**どのホームから入ったか**。取り消し・隔離はこれで分ける。5.4） |
 
 - 入れるとき：`auth_aurora_accounts` の全部の行を、`auth_aurora_account_homes` に 1 行ずつ写す（`display = TRUE`。`INSERT … SELECT … ON CONFLICT DO NOTHING`。起動のたびに流しても同じ）。
-  ただし第四段で止めたアカウントのうち、ホームを印（`home_node_id` が `superseded:<id>`）にした行は写さない（入口ではないため。元のホームは `auth_aurora_supersedes` にある。AuroraLoginMove.md 4.11）。
-  `superseded` の行で元のホームのままのもの（本人がもう一方を選んだ X）は、`state` を `cut` にして写すか写さないかを H1 で決める（どちらでも入口にはならない）。
+  ただし第四段で止めたアカウント（`superseded`）の行は、ホームを印（`home_node_id` が `superseded:<id>`）にしてあるので写さない（入口ではないため。元のホームは `auth_aurora_supersedes` にある。AuroraLoginMove.md 4.11）。
 - ログインの証明が来たら、`(iss, sub)` を **`auth_aurora_account_homes` で**引き、4.2 の表で決める。
 - 今の `home_state`（アカウントに 1 つ）のうち、ホームの答えで変わるもの（`gone`・`revoked`・`moved`）は、ホームの行の `home_note` に移す（状態は `ok` のまま。4.2.1）。`rescued`・`superseded` はアカウントのもの。
 - 新しく作るアカウントの数の上限（`AURORA_LOGIN_MAX_ACCOUNTS`）は、アカウントで数える（ホームの行では数えない）。
@@ -712,7 +711,7 @@ M-0b の③（止めた鯖が元の行より後ろの途中の鯖だけ・元の
   選んだほうに、選ばなかったほうのホームを足す（引っ越しでは「付け替え」だったのが、ここでは「足す」になる）。選ばなかったほうは `superseded`（作品は残る）。
 - そのため、**増やす仕組みは M4 のあとに作る**（12 章）。
 - M4 で作ったもの（AuroraLoginMove.md 4.11）：選ぶ画面は `applyRelink`（付け替え）を呼ぶ。増やすでは、ここを「選んだほうにホームの行を足す」に替える。
-  止めるのは `supersedeAccount`（Y はホームを印にして空ける）、戻すのは `restoreSuperseded`・`revertRelink`、管理者の [付け替えを戻す]・[選び直させる] は 5.5 のホームの行ごとの形に替える。
+  止めるのは `supersedeAccount`（選ばなかったほうはどれもホームを印にして空ける）、戻すのは `restoreSuperseded`・`revertRelink`、管理者の [付け替えを戻す]・[選び直させる] は 5.5 のホームの行ごとの形に替える。
 
 ### 7.7 古い版の鯖と混ざるとき
 
