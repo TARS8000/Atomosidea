@@ -1,6 +1,7 @@
 # 共通ログイン：ホーム鯖が無くなったとき（バックアップ・引っ越し・管理者による救済）
 
-> **設計書だけです（2026-12-20）。コードはまだありません。**
+> **2026-12-20 時点：3 章（バックアップ。9 章の M1）だけ作った。ほかはまだ設計だけ。** 作って分かったこと・設計から変えたことは 3.8。
+> オーナーは 8 章の 16 項目を推奨案のまま認め、「バックアップから作る」と決めた（2026-12-20）。
 > [AuroraLogin.md](AuroraLogin.md)（共通ログイン。ホーム鯖で承認する方式）に足す設計です。読む前提として、同じ文書の 3〜5 章（流れ・データ・ログインのあと）を読んでください。
 > オーナーの決定（2026-12-20）：次の 3 つを設計する。**回復キーはあとで**（12 章）。
 > 1. 鍵とデータのバックアップを必須にする（3 章）
@@ -105,13 +106,14 @@
 
 **`backup.sh`（Linux・Mac）・`backup.bat`（Windows）**：リポジトリの一番上に置く（`setup.sh` と同じ場所）。
 
-1. `docker compose cp aurora-edge:/data/identity.json`・`state.json`・`release-code.txt`（あれば）を一時ディレクトリへ（Landlock の edge の中では何も動かさない。`docker cp` はコンテナの外から読む）。
-2. `docker exec atmosidea-auth-db pg_dump -Fc -U "$POSTGRES_USER" auth_db`（`--all` ならほかの DB と `backend/storage_data` も）。
+1. `aurora_edge_data` の `identity.json`・`state.json`・`release-code.txt`（あれば）を一時置き場へ（Landlock の edge の中では何も動かさない。
+   作ったもの：edge のコンテナは使わず、同じボリュームを載せた補助のコンテナから読む。3.8）。
+2. `pg_dump -Fc auth_db`（`--all` なら app_db・profile_db・team_db と `backend/storage_data` も。作ったもの：補助のコンテナから `backend-db-network` 越しに。3.8）。
 3. `.env` を写す。
 4. **目録** `manifest.json` を作る：時刻、リポジトリのコミット、ノード ID、ログインの鍵の指紋（`kid`）、auth_db の `users` と `auth_aurora_*` の行数。**秘密値は入れない**（指紋とノード ID は秘密ではない）。
 5. 全部を 1 つの tar にして暗号化する。ホストに道具を入れなくてよいように、`setup.bat` と同じく小さなコンテナ（`alpine` の `openssl enc -aes-256-cbc -pbkdf2` か `age`）で行う。
    合言葉は `BACKUP_PASSPHRASE_FILE`（オーナーが作る 0600 のファイル）から読む。`.env` には入れない（`.env` と一緒に盗まれないように）。
-6. 置き場所（`BACKUP_DIR`）に `atomosidea-<日時>.tar.enc` で置き、古いものを 3.2 の数まで消す。
+6. 置き場所（`BACKUP_DIR`）に `atomosidea-<鯖の印>-<日時>-<範囲>.tar.enc` で置き、古いもの（自分の印のものだけ）を 3.2 の数まで消す。
 7. 成功したら、**auth_db の `site_backups` に 1 行書く**（3.6 の知らせのため）：`docker exec atmosidea-auth-db psql` で `INSERT`。
 
 **`restore.sh`・`restore.bat`**：3.4 の手順をまとめて行う。`--check <ファイル>` は戻さずに中身だけ確かめる（3.5）。
@@ -120,7 +122,7 @@
 
 | テーブル | 列 | 内容 |
 |---|---|---|
-| `site_backups` | `id BIGSERIAL`、`at`、`node_id`、`login_kid`、`scope`（`keys`・`all`）、`bytes`、`commit` | バックアップを取った記録。`backup.sh` が書き、auth-service は読むだけ。auth-worker が表を作る（`backup.sh` は表が無ければ書かずに注意だけ出す） |
+| `site_backups` | `id BIGSERIAL`、`at`、`kind`（`backup`・`check`）、`node_id`、`login_kid`、`scope`（`keys`・`all`）、`bytes`、`git_commit`、`file` | バックアップを取った・戻せるか確かめた記録。`backup.sh`・`restore.sh --check` が書き、auth-service は読むだけ。auth-worker が表を作る（`backup.sh` は表が無ければ書かずに注意だけ出す）。作ったもの：`commit` は SQL の言葉なので `git_commit`、`--check` の記録のため `kind`、管理画面に出すため `file` を足した |
 
 ### 3.4 戻し方
 
@@ -189,6 +191,81 @@
 
 鯖B の側（ログインを受ける側）はバックアップが無くても止めない。鯖B の `identity.json` を無くしても、鯖B の auth_db があれば
 ひもづけは `home_node_id`（鯖A のノード ID）で残るので、相手につなぎ直せば入れる。知らせ（3.6）だけ出す。
+
+### 3.8 作ったもの（M1）と、作って分かったこと
+
+**ファイル**
+
+| どこ | 何 |
+|---|---|
+| `backup.sh`・`backup.bat`・`restore.sh`・`restore.bat` | 入口（引数と設定を読み、compose を呼ぶだけ） |
+| `backup/tool.sh` | 本体。`postgres:16` のコンテナの中で `pg_dump`・`pg_restore`・`openssl`・`tar` だけを使う |
+| `backup/compose.yml` | 本体の compose に重ねる補助のサービス `backup`（`profiles: ["backup"]` なので `up` では起きない）。`aurora_edge_data`・`backend-db-network`・`.env`・合言葉・置き場所を載せる |
+| `backup/standalone.yml` | `restore` の 1 段目（開いて確かめ、`.env` を置く）。`.env` が無いと本体の compose を読めないので、`setup/compose.yml` と同じく別のファイル。ネットワークなし |
+| `backup/lib.sh`・`backup/lib.bat` | 入口が使う共通の部分：compose のファイルを docker compose と同じ順で決める、この環境の DB のコンテナの IP、プロジェクト名がほかのディレクトリで使われていないか |
+| `backup/test/test-tool.sh` | 本体の試験（11 章） |
+| `backup/test/test-entry.sh` | 入口の試験。リポジトリを一時ディレクトリに 2 つ写し、名前を替えた別々のプロジェクトで、`backup.sh` で取って `restore.sh` で戻す |
+| `backend/auth/auth-worker/backup.go` | `site_backups`、`GET /api/auth/admin/backup`、許可の前の確かめ |
+| `frontend/src/components/BackupNotice.tsx` | 管理画面の知らせ・どの画面でも出る帯・ログイン共有を ON にする確かめの 1 行 |
+
+**設計から変えたこと**
+
+| 設計 | 作ったもの | 理由 |
+|---|---|---|
+| `docker compose cp aurora-edge:/data/...`・`docker exec atmosidea-auth-db pg_dump` | 補助のコンテナ（`backup/compose.yml`）が `aurora_edge_data` を載せて読み、`pg_dump` で書き出す。つなぐのは、入口が `docker compose ps` で調べた**この環境の DB のコンテナの IP**だけ（`auth-db` の名前を引いた IP が全部その中にあるときだけ） | コンテナ名・ボリューム名・ネットワーク名は環境で違う（試しの P1 は `container_name` を変え、`aurora_edge_data` は外のボリューム）。compose に重ねれば正しいものを指す。edge が止まっていても読める。ただし compose のファイルを取り違えると、名前の決まった `backend-db-network` 越しに同じ機械の別の環境の DB に届くので、IP で確かめる（見直しで直した。下） |
+| 平文の置き場所 | 鍵だけのバックアップと、戻す・確かめるときは tmpfs（`/stage-mem`、メモリ）。`--all` を取るときだけ無名ボリューム（`run --rm` で消える。ディスクの上） | 鍵と `.env` の平文を、消してもディスクに残りうる場所に置かない。作品まで入る `--all` はメモリに入りきらないことがある |
+| 暗号は `openssl enc` か `age` | `openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256`。改ざんと壊れは、目録の各ファイルの SHA-256 で見つける | `age` は `postgres:16` に無い（ホストに道具を入れない）。CBC は改ざんを見つけないので、目録で補う |
+| 合言葉のファイル | 1 行目だけを使い、CR と改行を落とす。12 文字以上。`backup.sh` は 600 か 400 でなければ止める。置き場所の中なら止める | Windows で作ったファイル（CRLF）でも同じ合言葉になるように |
+| 目録の行数は auth_db から数える | **書き出し（ダンプ）の中から数える** | 取っている最中にアカウントが増えると、戻したあとの確かめが合わなくなるため |
+| — | **戻したとき、元にしたバックアップの行を `site_backups` に書く**（取った日時で） | 記録は書き出しのあとに書くので、戻した DB にはそのバックアップの行が無い。無いままだと 3.7 で、戻した直後から許可が止まる |
+| `restore.sh` が 3.4 の 1〜5 を行う | 既定は 4 まで（起動しない）。`--start` で `docker compose up -d --build` と、動いている edge のノード ID の確かめまで | 戻したあと、古い機械が止まっているか・`AURORA_PUBLIC_ENDPOINTS` を直すかを人が確かめてから起こすため（3.4 の「2 台同時に動かさない」） |
+| — | `.env` がある・`users` に行がある・別のノード ID の `identity.json` がある・（`--all` なら）app_db・profile_db・team_db か `backend/storage_data` が空でない機械では、`--force` 無しで止める。`--force` のとき前の `.env` は `.env.before-restore-*`（`.gitignore` の `.env.*` に入る）。別のノード ID の鍵を上書きするときは、`--force` でも、上書きされるノード ID の先頭 8 文字を打つ（`--confirm-node`）。DB にも鍵にも触る前に止めたら、置いた `.env` を前のものに戻す | 動いている鯖に間違えて流さないように。鍵は上書きすると戻せないので、`--force` だけでは足りない |
+| — | `restore.sh` は、戻した `.env` のプロジェクト名（か環境変数）のコンテナが別のディレクトリにあれば止める。コンテナが無くてボリュームだけあるときは `--force` 無しで止める | 同じ機械で元の鯖のプロジェクト名のまま `up` すると、元の鯖のコンテナと DB を取り替える |
+| 同じディスクは不可 | 注意を出すだけ（止めない） | `df` では NAS のマウントか外付けのディスクかを確かに見分けられない |
+| 残す数 | 範囲（`keys`・`all`）ごとに、日・ISO 週・月ごとにいちばん新しいものを新しい順に残す。名前は `atomosidea-<鯖の印>-<日時>-<範囲>.tar.enc`（鯖の印はノード ID の先頭 8 文字。鍵が無い鯖は `db` と DB の識別子の SHA-256 の先頭 6 文字）で、消すのは自分の印のものだけ。日付の読めない名前と前の形の名前（印なし）は消さない（README に、手で消すことを書いた）。記録を先に書いてから消す | ほかのファイルと、同じ置き場所を使うほかの鯖のバックアップを消さないように |
+| 「戻せるか確かめた日」 | `restore.sh --check` は、バックアップのノード ID とログインの鍵の指紋が、この鯖の今のものと同じときだけ記録する | ほかの鯖のものや、鍵を替える前のものを確かめても、この鯖が戻せることにはならない |
+| 帯は管理者が開くどの画面でも | ホーム鯖になれる鯖（`AURORA_LOGIN_ENABLED=true` と署名の鍵がある）でだけ、どの画面でも出す。ほかの鯖は `/admin/aurora` の「ほかの鯖のアカウント」の上にだけ出す | 共通ログインを使わない鯖で、毎画面に赤い帯を出すのは強すぎる |
+| 戻す練習が 90 日無い | 1 回も確かめていないときも黄 | 最初のバックアップのあと、1 回は `--check` を流してもらうため |
+| 3.7 の確かめの場所 | `approve/lookup`・`approve` の中で、コードを引く前に確かめる | バックアップが無いせいでコードの間違いとして数えないように |
+| `GET /api/auth/admin/backup` は `{last_at, last_node_id_ok, last_kid_ok, last_check_at, warn}` | それに `current_ok`（3.7 の条件）・`blocks_approve`・`notices`（`none`・`key_changed`・`old`・`no_check`）・`node_id`・`kid`・日数などを足した（[Auth.md](Auth.md)） | 画面が文を組み立てるため |
+
+**分かったこと**
+
+- `docker-compose.yml` のネットワークは `name:` で名前を固定している。同じ機械で 2 つ目のプロジェクトを起こすと、1 つ目のネットワークに入ってしまい、
+  `auth-db` などの名前が 1 つ目のコンテナにも届く。空の環境に戻す試しでは、P1 の override と同じく、ネットワークの名前と範囲を変える override が要った
+  （最初は変えずに起こして、atmtest の DB にパスワード違いのログインが 2 回届いた。変更は無し）。本番は 1 台に 1 つなので困らない。
+- `aurora-edge status --json` は `/data` を読むだけで、トンネルを起こさない。戻したボリュームのノード ID を、edge のコードそのもので確かめられる（`--network none` で）。
+- `postgres` のイメージは `VOLUME` を持つので、`docker rm -f` だけだと無名ボリュームが残る（試験は `rm -fv`）。
+- :3002 と P1 に入れて確かめた（2026-12-20）：取る前は両方向とも `approve/lookup`・`approve` が 403 `backup_required`、`backup.sh` で取ったあとは両方向のログインが通る、
+  知らせは「無い（赤）」→「確かめていない（黄）」→ `restore.sh --check` で消える。P1 の `aurora_edge_data` は外のボリュームだが、正しいノード ID で取れた。
+- `frontend/src/theme.ts` の `error.main` が `'#red'`（色として無効）だったので、サイト中の `severity="error"` の知らせが色なしだった（前からのこと）。オーナーの決定で、この PR で MUI の既定の赤（`#d32f2f`）に直した。
+- 毎日動かすための cron・タスクスケジューラは、スクリプトが自分では入れない（README に例だけ書く。入れるのはオーナー）。
+
+**見直し（PR #34、2026-12-21）で直したこと**（どれもコードで起きることを確かめてから直した）
+
+1. 同じ置き場所を 2 つの鯖で使うと、`prune` が相手のバックアップも数えて消した → 名前に鯖の印を入れ、自分の印のものだけ数える。
+2. 入口が `COMPOSE_FILE` を環境変数で渡していたので、`.env` の `COMPOSE_FILE` と `docker-compose.override.yml` が読まれず、ネットワークの名前を替えた環境でも本体の
+   `backend-db-network` につながりえた（上の atmtest のことと同じ形）→ docker compose と同じ順でファイルを決め、つなぐ DB をこの環境のコンテナの IP で確かめる。
+3. 戻した `.env` のプロジェクト名が、同じ機械の元の鯖のものだと、`up` が元の鯖の DB を取り替えた → 別のディレクトリで使われていれば止める。
+4. `--force` だけで別の鯖の鍵を上書きできた → 上書きされるノード ID の先頭 8 文字を打たせる。
+5. 鍵だけのバックアップでも、平文を無名ボリューム（ディスク）に置いていた → tmpfs に置く。
+6. `restore.sh --check` が、ほかの鯖のバックアップでも「確かめた」と記録した → 今の鍵と同じときだけ。
+7. `--all` で戻すとき、作品の DB が空かを見ていなかった → 見る（`backend/storage_data` の確かめも、DB を戻す前に移した）。
+8. 名前の日付が読めないと `prune` が途中で止まり、記録も書かれなかった → 読めない名前は飛ばし、記録を先に書く。
+9. `restore.bat` に、コミットの違いの注意と、`--start` のあとのノード ID の確かめが無かった → 足した（Windows では動かしていない）。
+10. 管理者の帯が、画面を移るたびに API を読んでいた → 10 秒に 1 回まで。
+
+**再見直し（2026-12-21）で直したこと**
+
+1. 「同じプロジェクト名が別のディレクトリで使われている」の確かめが、監視サービス（`monitoring-service/scripts/start.bat` が `--env-file ../../.env` で起こす `mon-*`。
+   同じプロジェクト名で、working_dir は `monitoring-service`）を見つけて、毎日の backup を止めていた → DB のサービスのコンテナとボリュームだけを見る。
+2. `.env` の `COMPOSE_FILE` を、`export` 付きや `=` の前後の空白があると読めず、override を落としていた（docker compose は読む）。override を選ぶ順も docker compose と違った →
+   動いている auth-db のコンテナのラベル（`com.docker.compose.project.config_files`）から並びを取る。動いていなければ、docker compose と同じ読み方・順で決める。
+   ボリュームだけ替える override（P1 の形）を落とすと、空の edge のボリュームを読んで、鍵の無いバックアップが「できました」になりえた →
+   `COMPOSE_PROFILES` に `aurora` があるのに鍵が無ければ、置かずに止める。鍵の無いときは「できました」と言わない。
+3. `--all` を戻す前の「作品の DB は空か」が、psql の失敗を「空」と数えていた → 失敗なら止める。
+4. `restore.bat` の `timeout /t 3` は、コンソールの無い実行（タスク スケジューラなど）ですぐ終わる → `ping` で待ち、10 回までやり直す。`restore.sh` も 10 回までやり直す。
+5. 鯖の印が変わったら古いものは手で消すことを、README に書いた。
 
 ---
 
@@ -664,7 +741,7 @@ INSERT INTO auth_aurora_rescues (...) VALUES (...);
 | 段階 | やること | 量（ざっくり） | 日数 |
 |---|---|---|---|
 | M0 | オーナーが 8 章を選ぶ。この文書を直す | — | — |
-| M1 **バックアップ** | `backup.sh`・`restore.sh`・`.bat`、`site_backups`、`GET /api/auth/admin/backup`、管理画面の知らせ、許可の前の確かめ（3.7）、README・[Auth.md](Auth.md) の手順。deskmini の別のディレクトリで、空の機械に戻す試し（Aurora-Link は起こさない） | スクリプト 400 行、Go 150 行、画面 150 行 | 2〜3 日 |
+| M1 **バックアップ**（**作った**。3.8） | `backup.sh`・`restore.sh`・`.bat`、`site_backups`、`GET /api/auth/admin/backup`、管理画面の知らせ、許可の前の確かめ（3.7）、README・[Auth.md](Auth.md) の手順。deskmini の別のディレクトリで、空の機械に戻す試し（Aurora-Link は起こさない） | スクリプト 400 行、Go 150 行、画面 150 行（作ったもの：スクリプト 1250 行（.bat 280 行・試験 220 行を含む）、Go 420 行（試験 210 行を含む）、画面 190 行） | 2〜3 日 |
 | M2 **救済** | `auth_aurora_home_status`（届いた時刻を書く）、救済の API と表、`findOrCreateAuroraAccount` の直し（7.5）、profile-service の表示名の内部 API、管理画面（条件・ダイアログ・手引き）、試験（条件・ALTER しない UPDATE・鯖A が戻ったときの 403・管理者にならない） | Go 400 行（profile-service 60 行を含む）、画面 250 行、試験 300 行 | 2〜3 日 |
 | M3 **引っ越し（本体）** | protocol・edge（`login_move`、`purpose`・`to_sub`、`scheduled`、`moves`、`login/moves/{mid}`、上限）、鯖A（予約・3 日の見回り・署名・取り消し・`moved`）、鯖C（始める・受け取る・鎖を添える）、鯖B（確かめ・付け替え・表示名）、画面（鯖C の始める画面、鯖A の承認画面の引っ越し版と帯、鯖B の帯）、試験（署名・鎖・文脈・古い edge と混ざったとき） | Go 1500 行（edge 300・auth 1200）、画面 600 行、試験 800 行 | 6〜8 日 |
 | M4 同じ人のアカウントが 2 つ | 選ぶ画面と `superseded`、付け替えを戻す（6.5） | Go 300 行、画面 250 行 | 2 日 |
@@ -703,7 +780,7 @@ M3 からは、引っ越しに対応しない古い鯖と混ざっても点数�
 | 付け替え | 表の 4 つの場面（4.8）、`is_admin` が変わらない、作品の持ち主（`users.id`）が変わらない、古いセッションが消える、同じ `mid` は 1 回 |
 | 救済 | 条件（7 日・管理者・止めている）、`users` の UPDATE のあとローカルのログインで入れる、パスワードの変更を求める、鯖A の証明で 403、新しいアカウントができない、`is_admin` が `FALSE` |
 | 古い版と混ざる | `login_move` を名乗らない相手に新しい項目を送らない、古い edge が新しい応答で点数を付けない |
-| バックアップ | `restore.sh --check` が壊れたファイル・違う合言葉・目録と違う鍵で止まる、`site_backups` が無いと許可が 403 |
+| バックアップ（**入れた**） | `restore.sh --check` が壊れたファイル・違う合言葉・目録と違う鍵で止まる、`site_backups` が無いと許可が 403。作ったもの：`backup/test/test-tool.sh`（取る・確かめる・空の DB とボリュームに戻す・途中で切れたファイル・目録と合わない中身・`--force` 無しで上書きしない・`--all`・残す数・記録）と、`backup_test.go`（知らせの組み立て、許可の 403・別の鍵の行では通らない・古いだけなら通る・管理者だけ） |
 
 ---
 
@@ -714,6 +791,12 @@ M3 からは、引っ越しに対応しない古い鯖と混ざっても点数�
 - 鯖A の作品を鯖C へ運ぶこと（書き出しと取り込み。別の機能）。
 - 鯖B のアカウントどうしを 1 つにまとめること（作品・チームの持ち主の付け替え。4.9 の 4 では選ぶだけ）。
 - 鯖A が閉じたあと、引っ越し証明を鯖C 以外にも残しておくこと（鯖C も消えたら付け替えられない。そのときは救済）。
+- バックアップの改ざんの見つけ方（3.8）。今は目録の SHA-256 で中身を確かめるが、`backend/storage_data`（`--all` の作品）は目録に入っていない。
+  暗号の CBC は改ざんを見つけないので、合言葉を知らない人が書き換えても、開くまで分からない（壊れたものとして止まるとは限らない）。
+  作品も目録に入れるか、改ざんを見つける暗号（AES-GCM か、暗号化したものに HMAC を足す）に替える。前の形のバックアップも開けるようにする。
+- 入口の「別のディレクトリ」の比べ方（3.8）。`backup/lib.sh` は今のディレクトリを `pwd` と `pwd -P` で比べるので、シンボリックリンクの別の名前で入ると
+  （ラベルはリンクの名前、cron は別のリンクなど）一致せず止まる。`backup/lib.bat` はドライブの直下（`C:\`）だと末尾の `\` でずれる。どちらも止まる側にずれるだけ
+  （別の環境の DB にはつながない）。直すなら、両方を実の場所に直してから比べる。
 
 参考にしたもの：Mastodon の「移動」はフォロワーを新しいアカウントに付け替えるだけで、古い鯖が動いていることが前提（予告なしに消えた鯖のアカウントは戻せない）。
 この設計の引っ越しも同じく鯖A が要るので、突然消えたときはバックアップと救済で補う。

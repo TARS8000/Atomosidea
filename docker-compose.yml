@@ -673,6 +673,11 @@ services:
       AURORA_LOGIN_GRANT_CACHE_SECONDS: ${AURORA_LOGIN_GRANT_CACHE_SECONDS:-60}
       AURORA_LOGIN_MAX_NEW_PER_DAY: ${AURORA_LOGIN_MAX_NEW_PER_DAY:-20}
       AURORA_LOGIN_MAX_ACCOUNTS: ${AURORA_LOGIN_MAX_ACCOUNTS:-1000}
+      # バックアップの知らせ（Docs/AuroraLoginMove.md 3.6）：最後のバックアップからこの日数で黄・赤、
+      # 戻せるかの確かめ（restore.sh --check）がこの日数無ければ黄
+      BACKUP_WARN_DAYS: ${BACKUP_WARN_DAYS:-2}
+      BACKUP_ALERT_DAYS: ${BACKUP_ALERT_DAYS:-7}
+      BACKUP_CHECK_DAYS: ${BACKUP_CHECK_DAYS:-90}
     networks:
       - atmosidea-network
       - backend-db-network

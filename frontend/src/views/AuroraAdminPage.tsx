@@ -70,6 +70,8 @@ import {
   shortNodeId,
 } from '../api/aurora';
 import { copyText } from '../utils/clipboard';
+import { BackupState, backupApi } from '../api/backup';
+import { BackupAlerts, BackupStatusLine, backupSummary } from '../components/BackupNotice';
 import {
   AuroraLinkedAccount,
   AuroraLoginEvent,
@@ -1285,6 +1287,7 @@ const PeersSection = ({
                 {confirm.on && confirm.peer.quarantined && (
                   <Alert severity="info">この相手は隔離中です。ON にしても、隔離を解くまではやり取りしません。</Alert>
                 )}
+                {confirm.on && confirm.key === 'allow_login' && <BackupStatusLine />}
               </>
             )}
           </Stack>
@@ -1932,6 +1935,7 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
   const [keys, setKeys] = useState<AuroraPeerKey[]>([]);
   const [events, setEvents] = useState<AuroraLoginEvent[]>([]);
   const [error, setError] = useState('');
+  const [backup, setBackup] = useState<BackupState | null>(null);
   const [confirm, setConfirm] = useState<LoginConfirm | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmError, setConfirmError] = useState('');
@@ -1952,6 +1956,12 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
       setError('');
     } catch (err) {
       setError(loginErrorText(err, '共通ログインの状態を読み込めませんでした。'));
+    }
+    // バックアップの記録（読めなくても、ほかは出す）
+    try {
+      setBackup(await backupApi.state());
+    } catch {
+      setBackup(null);
     }
   }, []);
   useEffect(() => {
@@ -2042,6 +2052,11 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
       }
     >
       {error && <Alert severity="warning" sx={{ mb: 2 }}>{error}</Alert>}
+      {backup && backup.notices.length > 0 && (
+        <Box sx={{ mb: 2 }}>
+          <BackupAlerts state={backup} />
+        </Box>
+      )}
       {info && (
         <Box sx={{ mb: 2 }}>
           <InfoRow label="共通ログイン">
@@ -2050,6 +2065,12 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
           <InfoRow label="この鯖のログインの鍵" mono={!!info.kid_display}>
             {info.kid_display || '設定されていません（AURORA_LOGIN_SIGNING_KEY が無いので、この鯖の人はほかの鯖へのログインを許可できません）'}
           </InfoRow>
+          {backup && (
+            <>
+              <InfoRow label="最後のバックアップ">{backupSummary(backup).last}</InfoRow>
+              <InfoRow label="戻せるか確かめた日">{backupSummary(backup).check}</InfoRow>
+            </>
+          )}
           {info.enabled && (
             <InfoRow label="上限">
               このログインは最長 {info.session_max_days} 日・ホーム鯖に届かなくても {info.offline_grace_days} 日まで続く・新しいアカウントはホーム鯖ごとに 1 日{' '}
