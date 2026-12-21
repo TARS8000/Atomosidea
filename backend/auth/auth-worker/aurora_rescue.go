@@ -1,0 +1,409 @@
+package main
+
+// 管理者による救済（Docs/AuroraLoginMove.md 7 章）：ホーム鯖が突然消えて戻らないとき、この鯖の管理者が、
+// ほかの鯖のアカウントを、この鯖のふつうのアカウント（ユーザー名とパスワード）に切り替える。
+// users は ALTER できない（アプリのロールは SELECT・INSERT・UPDATE・DELETE だけ）ので、行の値を UPDATE する（7.3）。
+//
+// 救済できるのは、ホーム鯖に 7 日以上届いていないときだけ（7.1。飛ばす道は作らない）。
+// 「届いた」は利用者の動きと関係なく記録する：edge の一覧でオンライン（トンネルと心拍）の相手を 1 分ごとに見て、
+// auth_aurora_home_status.last_ok_at を進める（watchAuroraHomes）。許可の確かめ・ログインが通ったときも書く。
+// 7 日は、最後に届いた時刻・つながりの一覧から消えた時刻・まとめて止めた時刻・記録を始めた時刻のうち、いちばん遅いものから数える。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/crypto/bcrypt"
+)
+
+// rescueMinWait は救済までに待つ最短の時間（Docs/AuroraLoginMove.md 8 章の 11）。
+// 届かなくてもログインが続く日数（AURORA_LOGIN_OFFLINE_GRACE_DAYS）がこれより長ければ、そちらに合わせる
+// （まだ鯖A のログインで入れるあいだに、別の人に切り替えないように）。設定で短くはできない。
+const rescueMinWait = 7 * 24 * time.Hour
+
+func rescueWait() time.Duration {
+	if aurora.grace > rescueMinWait {
+		return aurora.grace
+	}
+	return rescueMinWait
+}
+
+// markHomeReached はホーム鯖に届いたことを書く（1 分に 1 回まで。まとめて止めている鯖は書かない）。
+func markHomeReached(ctx context.Context, node string) {
+	if dbAuth == nil || !nodeIDRe.MatchString(node) {
+		return
+	}
+	if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_home_status AS h (node_id, last_ok_at)
+		SELECT $1, now() WHERE NOT EXISTS (SELECT 1 FROM auth_aurora_home_blocks WHERE node_id = $1)
+		ON CONFLICT (node_id) DO UPDATE SET last_ok_at = now()
+		WHERE h.last_ok_at IS NULL OR h.last_ok_at < now() - interval '1 minute'`, node); err != nil {
+		log.Printf("WARN: aurora home status %s: %v", node, err)
+	}
+}
+
+// observeAuroraHomes は edge の一覧を 1 回見て、オンラインの相手に「届いた」を書き、
+// 一覧に無いホーム鯖（この鯖でつながりを消した・ログイン共有をやめた）に消えた時刻を書く。
+func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
+	listed := make([]string, 0, len(lp.Peers))
+	for _, p := range lp.Peers {
+		listed = append(listed, p.NodeID)
+		if p.Online {
+			markHomeReached(ctx, p.NodeID)
+		}
+	}
+	if _, err := dbAuth.Exec(ctx, `UPDATE auth_aurora_home_status SET removed_at = NULL
+		WHERE removed_at IS NOT NULL AND node_id = ANY($1)`, listed); err != nil {
+		return err
+	}
+	_, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_home_status AS h (node_id, removed_at)
+		SELECT DISTINCT home_node_id, now() FROM auth_aurora_accounts WHERE NOT (home_node_id = ANY($1))
+		ON CONFLICT (node_id) DO UPDATE SET removed_at = now() WHERE h.removed_at IS NULL`, listed)
+	return err
+}
+
+// watchAuroraHomes は 1 分ごとに observeAuroraHomes を呼ぶ。共通ログインがオフでも、core との鍵があれば見る
+// （オフのあいだに鯖A が動いていたのに「届いていない」と数えないように）。
+func watchAuroraHomes(ctx context.Context) {
+	if len(aurora.authKey) < 32 || len(aurora.authKey) > 512 {
+		return
+	}
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		c, cancel := context.WithTimeout(ctx, 30*time.Second)
+		if lp, err := auroraLoginPeers(c); err == nil {
+			if err := observeAuroraHomes(c, lp); err != nil {
+				log.Printf("WARN: aurora watch homes: %v", err)
+			}
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// homeWatch はホーム鯖ひとつの、救済の条件に使う時刻。
+type homeWatch struct {
+	LastOK    *time.Time
+	Removed   *time.Time
+	Blocked   *time.Time
+	Started   time.Time
+	ClockFrom time.Time // 7 日を数え始める時刻（上のうち、いちばん遅いもの）
+}
+
+func (h homeWatch) readyAt() time.Time { return h.ClockFrom.Add(rescueWait()) }
+func (h homeWatch) ready(now time.Time) bool {
+	return !h.ClockFrom.IsZero() && !now.Before(h.readyAt())
+}
+
+// rescueClockFrom は 7 日を数え始める時刻（いちばん遅いもの。記録を始めた時刻より前にはしない）。
+func rescueClockFrom(started time.Time, times ...*time.Time) time.Time {
+	from := started
+	for _, t := range times {
+		if t != nil && t.After(from) {
+			from = *t
+		}
+	}
+	return from
+}
+
+type singleRowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func loadHomeWatch(ctx context.Context, q singleRowQuerier, node string) (homeWatch, error) {
+	var h homeWatch
+	err := q.QueryRow(ctx, `SELECT w.started_at, s.last_ok_at, s.removed_at, b.blocked_at FROM auth_aurora_watch w
+		LEFT JOIN auth_aurora_home_status s ON s.node_id = $1
+		LEFT JOIN auth_aurora_home_blocks b ON b.node_id = $1 WHERE w.id = 1`, node).Scan(&h.Started, &h.LastOK, &h.Removed, &h.Blocked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// 記録を始めた時刻が無い（表を作れていない）：今から数える（すぐ救済できる扱いにしない）
+		h.Started = time.Now()
+		err = nil
+	}
+	if err != nil {
+		return h, err
+	}
+	h.ClockFrom = rescueClockFrom(h.Started, h.LastOK, h.Removed, h.Blocked)
+	return h, nil
+}
+
+// rescueAccountProblem はアカウントの側の条件（7.1）。救済できなければ理由（記号）を返す。
+func rescueAccountProblem(provider string, isAdmin bool, status, homeState string) string {
+	switch {
+	case homeState == "rescued" || homeState == "superseded":
+		return "rescued"
+	case provider != "aurora":
+		return "not_aurora"
+	case isAdmin:
+		return "admin"
+	case status != "active":
+		return "not_active"
+	case homeState == "moved":
+		return "moved"
+	}
+	return ""
+}
+
+// rescueProblemText は理由の記号を管理者に見せる文にする。
+func rescueProblemText(code string, h homeWatch) string {
+	switch code {
+	case "rescued":
+		return "このアカウントは、もうふつうのアカウントに切り替えてあります。"
+	case "not_aurora":
+		return "ほかの鯖のアカウントではありません。"
+	case "admin":
+		return "管理者のアカウントは切り替えられません。"
+	case "not_active":
+		return "止めている・消したアカウントは切り替えられません（止めているなら、先に戻してください）。"
+	case "moved":
+		return "このアカウントは引っ越しの付け替えを待っています。本人は引っ越し先の鯖から入れます。"
+	case "home_recent":
+		return fmt.Sprintf("ホーム鯖に届かなくなってから %d 日たっていません。%s 以降に切り替えられます（ホーム鯖が動いているあいだは、本人が引っ越しを使えます）。",
+			int(rescueWait()/(24*time.Hour)), h.readyAt().In(jst).Format("2006-01-02 15:04"))
+	}
+	return "切り替えられません。"
+}
+
+var jst = time.FixedZone("JST", 9*60*60)
+
+// rescuedDisplayName は救済したアカウントの表示名（7.3・8 章の 12）：「@」から後ろを落とす。
+// 残った「@」「＠」は「_」に。表示名の決まり（usernameProblem）に合わなければユーザー名にする。
+func rescuedDisplayName(old, loginID string) string {
+	name, _, _ := strings.Cut(old, "@")
+	name, _, _ = strings.Cut(name, "＠")
+	name = strings.TrimSpace(strings.NewReplacer("@", "_", "＠", "_").Replace(name))
+	if usernameProblem(name) != "" {
+		return loginID
+	}
+	return name
+}
+
+// syncProfileName は profile-service の表示名を替える（内部 API。救済と、あとで付け替えでも使う）。
+func syncProfileName(ctx context.Context, userID uuid.UUID, name string) error {
+	payload, _ := json.Marshal(map[string]string{"username": name})
+	return callInternal(ctx, http.MethodPut, fmt.Sprintf("%s/internal/users/%s/username", profileServiceURL, userID), payload)
+}
+
+var errRescueConflict = errors.New("rescue: account changed")
+
+// rescueRefusal は救済を断る理由（API の 400・403）。
+type rescueRefusal struct {
+	status int
+	msg    string
+}
+
+func (e *rescueRefusal) Error() string { return e.msg }
+
+// rescueResult は切り替えたあとの値。
+type rescueResult struct {
+	homeNode    string
+	oldUsername string
+	newUsername string
+}
+
+// rescueAccount は 1 つのトランザクションで切り替える（7.3）。users の列は変えず、行の値を UPDATE する。
+func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash, note string, now time.Time) (rescueResult, error) {
+	var r rescueResult
+	tx, err := dbAuth.Begin(ctx)
+	if err != nil {
+		return r, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	var (
+		provider, status, homeState, providerID string
+		username                                *string
+		isAdmin                                 bool
+		homeUser                                uuid.UUID
+	)
+	err = tx.QueryRow(ctx, `SELECT u.provider, COALESCE(u.is_admin, FALSE), u.status, u.username, COALESCE(u.provider_id, ''), a.home_node_id, a.home_user_id, a.home_state
+		FROM auth_aurora_accounts a JOIN users u ON u.id = a.user_id WHERE a.user_id = $1 FOR UPDATE OF u, a`, userID).
+		Scan(&provider, &isAdmin, &status, &username, &providerID, &r.homeNode, &homeUser, &homeState)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return r, &rescueRefusal{http.StatusNotFound, "見つかりません。"}
+	}
+	if err != nil {
+		return r, err
+	}
+	h, err := loadHomeWatch(ctx, tx, r.homeNode)
+	if err != nil {
+		return r, err
+	}
+	if code := rescueAccountProblem(provider, isAdmin, status, homeState); code != "" {
+		return r, &rescueRefusal{http.StatusForbidden, rescueProblemText(code, h)}
+	}
+	if !h.ready(now) {
+		return r, &rescueRefusal{http.StatusForbidden, rescueProblemText("home_recent", h)}
+	}
+	if username != nil {
+		r.oldUsername = *username
+	}
+	r.newUsername = rescuedDisplayName(r.oldUsername, loginID)
+
+	var taken bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE provider = 'local' AND email = $1)
+		OR EXISTS (SELECT 1 FROM auth_retired_login_ids WHERE login_id = $1)`, loginID).Scan(&taken); err != nil {
+		return r, err
+	}
+	if taken {
+		return r, &rescueRefusal{http.StatusBadRequest, "このユーザー名はもう使われています。別の名前にしてください。"}
+	}
+	// is_admin は触らない（条件で FALSE を確かめる）。id・status・created_at もそのまま（作品・チームは id を指す）
+	tag, err := tx.Exec(ctx, `UPDATE users SET provider = 'local', email = $2, provider_id = NULL, password_hash = $3, username = $4
+		WHERE id = $1 AND provider = 'aurora' AND is_admin = FALSE AND status = 'active'`, userID, loginID, hash, r.newUsername)
+	if err != nil {
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && pe.Code == "23505" {
+			return r, &rescueRefusal{http.StatusBadRequest, "このユーザー名はもう使われています。別の名前にしてください。"}
+		}
+		return r, err
+	}
+	if tag.RowsAffected() != 1 {
+		return r, errRescueConflict
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO auth_password_state (user_id, must_change, changed_at) VALUES ($1, TRUE, now())
+		ON CONFLICT (user_id) DO UPDATE SET must_change = TRUE, changed_at = now()`, userID); err != nil {
+		return r, err
+	}
+	// ひもづきの行は消さない：UNIQUE(home_node_id, home_user_id) が残るので、鯖A が戻っても同じ人の新しいアカウントは作られない
+	if _, err := tx.Exec(ctx, "UPDATE auth_aurora_accounts SET home_state = 'rescued' WHERE user_id = $1", userID); err != nil {
+		return r, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO auth_aurora_rescues (user_id, home_node_id, home_user_id, old_provider_id, old_username, login_id, admin_id, note)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, userID, r.homeNode, homeUser, providerID, r.oldUsername, loginID, adminID, note); err != nil {
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && pe.Code == "23505" {
+			return r, errRescueConflict
+		}
+		return r, err
+	}
+	return r, tx.Commit(ctx)
+}
+
+// adminAuroraRescueHandler: POST /api/auth/admin/aurora/accounts/:id/rescue
+// {login_id, note, confirm_name, admin_password, admin_code} → 200 {temp_password, login_id, username}
+func adminAuroraRescueHandler(c *gin.Context) {
+	if !requireAdmin(c) {
+		return
+	}
+	var req struct {
+		LoginID       string `json:"login_id"`
+		Note          string `json:"note"`
+		ConfirmName   string `json:"confirm_name"`
+		AdminPassword string `json:"admin_password"`
+		AdminCode     string `json:"admin_code"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "入力の形式が正しくありません。"})
+		return
+	}
+	id, _, _, ok := auroraAccountOf(c)
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	loginID := normalizeLoginID(req.LoginID)
+	if msg := loginIDProblem(loginID, false); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return
+	}
+	note := strings.TrimSpace(cleanDisplayText(req.Note, 500))
+	if note == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "本人と確かめた方法をメモに書いてください（秘密は書かないでください）。"})
+		return
+	}
+	// 先に条件を見る（満たさなければ、管理者のパスワードを打たせる前に断る）
+	var (
+		provider, status, homeState, home string
+		username                          *string
+		isAdmin                           bool
+	)
+	if err := dbAuth.QueryRow(ctx, `SELECT u.provider, COALESCE(u.is_admin, FALSE), u.status, u.username, a.home_node_id, a.home_state
+		FROM auth_aurora_accounts a JOIN users u ON u.id = a.user_id WHERE a.user_id = $1`, id).
+		Scan(&provider, &isAdmin, &status, &username, &home, &homeState); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "見つかりません。"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return
+	}
+	h, err := loadHomeWatch(ctx, dbAuth, home)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return
+	}
+	if code := rescueAccountProblem(provider, isAdmin, status, homeState); code != "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": rescueProblemText(code, h)})
+		return
+	}
+	if !h.ready(time.Now()) {
+		c.JSON(http.StatusForbidden, gin.H{"error": rescueProblemText("home_recent", h)})
+		return
+	}
+	if username == nil || strings.TrimSpace(req.ConfirmName) != *username {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "確かめのため、このアカウントの表示名をそのまま打ってください。"})
+		return
+	}
+	adminID := c.MustGet("userUUID").(uuid.UUID)
+	if !reauthenticate(c, adminID, req.AdminPassword, req.AdminCode) {
+		return
+	}
+	temp, err := newTempPassword()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return
+	}
+	hashed, err := bcrypt.GenerateFromPassword([]byte(temp), bcrypt.DefaultCost)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return
+	}
+	r, err := rescueAccount(ctx, id, adminID, loginID, string(hashed), note, time.Now())
+	if err != nil {
+		var rr *rescueRefusal
+		switch {
+		case errors.As(err, &rr):
+			c.JSON(rr.status, gin.H{"error": rr.msg})
+		case errors.Is(err, errRescueConflict):
+			c.JSON(http.StatusConflict, gin.H{"error": "ほかの管理者が同時にこのアカウントを替えました。画面を読み込み直してください。"})
+		default:
+			log.Printf("ERROR: aurora rescue %s: %v", id, err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		}
+		return
+	}
+	// トランザクションの外：ログインを全部切る・プロフィールの表示名・記録
+	if _, err := revokeSessions(ctx, "user_id = $1", id); err != nil {
+		log.Printf("WARN: aurora rescue revoke sessions: %v", err)
+	}
+	_, _ = dbAuth.Exec(ctx, "DELETE FROM auth_aurora_sessions WHERE user_id = $1", id)
+	profileSynced := true
+	if err := syncProfileName(ctx, id, r.newUsername); err != nil {
+		profileSynced = false
+		log.Printf("ERROR: aurora rescue: profile name of %s: %v", id, err)
+	} else {
+		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_rescues SET profile_synced = TRUE WHERE user_id = $1", id)
+	}
+	clearLoginFailures(ctx, loginID)
+	auroraAudit(ctx, "account_rescued", r.homeNode, &id, "login_id "+loginID+" by "+adminID.String())
+	log.Printf("WARN: admin %s rescued aurora account %s (home %s) as local login id %s and issued a temporary password", adminID, id, r.homeNode, loginID)
+	resp := gin.H{"temp_password": temp, "login_id": loginID, "username": r.newUsername}
+	if !profileSynced {
+		resp["warning"] = "プロフィールの表示名を替えられませんでした。本人がプロフィールの画面で直せます。"
+	}
+	c.JSON(http.StatusOK, resp)
+}

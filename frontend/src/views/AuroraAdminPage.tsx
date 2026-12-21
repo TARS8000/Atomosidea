@@ -73,6 +73,7 @@ import { copyText } from '../utils/clipboard';
 import { BackupState, backupApi } from '../api/backup';
 import { BackupAlerts, BackupStatusLine, backupSummary } from '../components/BackupNotice';
 import {
+  AuroraHomeWatch,
   AuroraLinkedAccount,
   AuroraLoginEvent,
   AuroraLoginInfo,
@@ -1912,6 +1913,235 @@ const ACCOUNT_STATUS: Record<string, { label: string; color: 'default' | 'succes
 const HOME_STATE: Record<string, string> = {
   revoked: 'ホーム鯖で許可が取り消された',
   gone: 'ホーム鯖にアカウントが無い',
+  rescued: 'この鯖のふつうのアカウントに切り替えた（救済）',
+};
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** ホーム鯖に最後に届いた時刻の 1 行（救済の条件。Docs/AuroraLoginMove.md 7.1）。 */
+const homeReachText = (w: AuroraHomeWatch): string => {
+  if (w.last_ok_at) {
+    const days = Math.floor((Date.now() - w.last_ok_at * 1000) / DAY_MS);
+    return `最後に届いた：${days >= 1 ? `${formatUnixTime(w.last_ok_at)}（${days} 日前）` : formatAgo(w.last_ok_at)}`;
+  }
+  return `${formatUnixTime(w.watch_started_at)} から記録しているが、まだ届いていない`;
+};
+
+/**
+ * 救済（ほかの鯖のアカウントを、この鯖のふつうのアカウントに切り替える）のダイアログ。Docs/AuroraLoginMove.md 7.2〜7.4。
+ * 本人確認の手引きを出し、新しいユーザー名・確かめたことのメモ・表示名の打ち込み・管理者のパスワードを入れさせる。
+ * 仮パスワードは 1 回だけ出す。
+ */
+const RescueDialog = ({
+  account,
+  homeName,
+  isLocalAdmin,
+  onClose,
+  onDone,
+}: {
+  account: AuroraLinkedAccount | null;
+  homeName: string;
+  isLocalAdmin: boolean;
+  onClose: () => void;
+  onDone: () => void;
+}) => {
+  const [loginId, setLoginId] = useState('');
+  const [note, setNote] = useState('');
+  const [confirmName, setConfirmName] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminCode, setAdminCode] = useState('');
+  const [needCode, setNeedCode] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [result, setResult] = useState<{ temp: string; loginId: string; username: string; warning?: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!account) return;
+    setLoginId('');
+    setNote('');
+    setConfirmName('');
+    setAdminPassword('');
+    setAdminCode('');
+    setNeedCode(false);
+    setError('');
+    setResult(null);
+    setCopied(false);
+  }, [account]);
+
+  if (!account) return null;
+  const nameOk = confirmName.trim() === account.username;
+  const canSubmit = !busy && loginId.trim() !== '' && note.trim() !== '' && nameOk && (!isLocalAdmin || adminPassword !== '');
+
+  const submit = async () => {
+    if (!canSubmit) return;
+    setBusy(true);
+    setError('');
+    try {
+      const r = await auroraLoginAdminApi.rescue(account.id, {
+        login_id: loginId.trim(),
+        note: note.trim(),
+        confirm_name: confirmName.trim(),
+        admin_password: adminPassword,
+        admin_code: adminCode,
+      });
+      setResult({ temp: r.temp_password, loginId: r.login_id, username: r.username, warning: r.warning });
+      onDone();
+    } catch (err) {
+      const data = (err as { response?: { data?: { mfa_required?: boolean } } }).response?.data;
+      if (data?.mfa_required) setNeedCode(true);
+      setError(loginErrorText(err));
+    } finally {
+      setAdminPassword('');
+      setAdminCode('');
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open onClose={busy ? undefined : onClose} maxWidth="sm" fullWidth scroll="body">
+      <DialogTitle>ふつうのアカウントに切り替える（救済）</DialogTitle>
+      <DialogContent>
+        {result ? (
+          <Stack spacing={2}>
+            <Alert severity="success">
+              「{account.username}」を、この鯖のふつうのアカウントに切り替えました。表示名は「{result.username}」になりました。作品はそのままです。
+            </Alert>
+            <InfoRow label="ユーザー名" mono>
+              {result.loginId}
+            </InfoRow>
+            <InfoRow label="仮パスワード" mono>
+              <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+                <Box component="span" sx={{ fontSize: '1.1rem', letterSpacing: '0.05em' }}>
+                  {result.temp}
+                </Box>
+                <Button
+                  size="small"
+                  startIcon={<ContentCopyIcon fontSize="small" />}
+                  onClick={async () => setCopied(await copyText(result.temp))}
+                >
+                  {copied ? '写しました' : '写す'}
+                </Button>
+              </Stack>
+            </InfoRow>
+            {result.warning && <Alert severity="warning">{result.warning}</Alert>}
+            <Alert severity="warning">
+              この画面を閉じると、仮パスワードは二度と出せません。本人に直接、安全な方法で渡してください。
+              本人は、ふつうのログイン画面でこのユーザー名と仮パスワードで入り、新しいパスワードに変えます。
+              これからは「{homeName}」からはこのアカウントに入れません。
+            </Alert>
+          </Stack>
+        ) : (
+          <Stack spacing={2}>
+            <Box>
+              <Typography sx={{ wordBreak: 'break-word' }} fontWeight={700}>
+                「{account.username}」（{homeName} のアカウント）
+              </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ wordBreak: 'break-all' }}>
+                ホーム鯖での ID：<Box component="span" sx={{ fontFamily: 'monospace' }}>{account.home_user_id}</Box>
+              </Typography>
+            </Box>
+            <Typography variant="body2">
+              ホーム鯖が無くなって入れなくなった人を、この鯖のユーザー名とパスワードで入れるアカウントに切り替えます。
+              作品・チームはそのまま本人のものです。元には戻せません。
+            </Typography>
+            <Alert severity="warning" icon={<WarningAmberIcon />}>
+              <AlertTitle>本人だと確かめてから切り替えてください</AlertTitle>
+              <Box component="ul" sx={{ m: 0, pl: 2.5, '& li': { mb: 0.5 } }}>
+                <li>表示名・公開の作品・自己紹介など、だれでも見られるものは証拠にしない。</li>
+                <li>本人しか知らないこと（非公開・下書きの作品の題名、入っているチームの中のことなど）を、答えを言わずに聞く。</li>
+                <li>依頼が来た道だけで決めない。以前からやり取りのある連絡先でも確かめる。</li>
+                <li>急がせる・脅す・「ホーム鯖の管理者に頼まれた」は疑う。1 人から何人分も頼まれたら特に慎重に。</li>
+                <li>ホーム鯖の元の管理者に聞けるなら、上の ID の人がだれかを確かめてもらう。</li>
+                <li>迷ったら切り替えない。作品は消えないので、待っても本人は困りません。</li>
+              </Box>
+            </Alert>
+            <TextField
+              label="新しいユーザー名（ログイン ID。本人に決めてもらう）"
+              value={loginId}
+              onChange={(e) => setLoginId(e.target.value)}
+              size="small"
+              fullWidth
+              required
+              autoComplete="off"
+              helperText="半角の英小文字・数字・_ で 3〜20 文字。ほかの人と同じ名前は使えません。"
+              inputProps={{ maxLength: 20, autoCapitalize: 'none', spellCheck: false }}
+            />
+            <TextField
+              label="本人と確かめた方法（記録に残ります）"
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              size="small"
+              fullWidth
+              required
+              multiline
+              minRows={2}
+              helperText="例：非公開の作品の題名を答えてもらった・前から使っている連絡先でも確かめた。合言葉・パスワード・連絡先の秘密は書かないでください。"
+              inputProps={{ maxLength: 500 }}
+            />
+            <TextField
+              label="確かめのため、このアカウントの表示名をそのまま打ってください"
+              value={confirmName}
+              onChange={(e) => setConfirmName(e.target.value)}
+              size="small"
+              fullWidth
+              required
+              autoComplete="off"
+              placeholder={account.username}
+              error={confirmName !== '' && !nameOk}
+              inputProps={{ maxLength: 255, spellCheck: false }}
+            />
+            {isLocalAdmin ? (
+              <>
+                <TextField
+                  label="あなた（管理者）のパスワード"
+                  type="password"
+                  value={adminPassword}
+                  onChange={(e) => setAdminPassword(e.target.value)}
+                  size="small"
+                  fullWidth
+                  required
+                  autoComplete="current-password"
+                />
+                {needCode && (
+                  <TextField
+                    label="あなたの 6 桁のコード または 予備コード"
+                    value={adminCode}
+                    onChange={(e) => setAdminCode(e.target.value)}
+                    size="small"
+                    fullWidth
+                    required
+                    autoComplete="one-time-code"
+                  />
+                )}
+              </>
+            ) : (
+              <Typography variant="body2" color="text.secondary">
+                Google でログインしている管理者は、ログインし直してから 10 分以内だけ使えます。
+              </Typography>
+            )}
+            {error && <Alert severity="error">{error}</Alert>}
+          </Stack>
+        )}
+      </DialogContent>
+      <DialogActions>
+        {result ? (
+          <Button onClick={onClose} variant="contained">
+            閉じる
+          </Button>
+        ) : (
+          <>
+            <Button onClick={onClose} disabled={busy}>
+              やめる
+            </Button>
+            <Button onClick={submit} variant="contained" color="warning" disabled={!canSubmit}>
+              {busy ? <CircularProgress size={20} color="inherit" /> : '切り替えて仮パスワードを出す'}
+            </Button>
+          </>
+        )}
+      </DialogActions>
+    </Dialog>
+  );
 };
 
 type LoginConfirm =
@@ -1928,9 +2158,22 @@ const SubHeading = ({ children, action }: { children: ReactNode; action?: ReactN
   </Stack>
 );
 
-const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus; notify: Notify; nameOf: NameOf }) => {
+const LoginSharingSection = ({
+  status,
+  notify,
+  nameOf,
+  isLocalAdmin,
+}: {
+  status: AuroraStatus;
+  notify: Notify;
+  nameOf: NameOf;
+  isLocalAdmin: boolean;
+}) => {
   const [info, setInfo] = useState<AuroraLoginInfo | null>(null);
   const [accounts, setAccounts] = useState<AuroraLinkedAccount[]>([]);
+  const [homeWatch, setHomeWatch] = useState<AuroraHomeWatch[]>([]);
+  const [rescueWaitDays, setRescueWaitDays] = useState(7);
+  const [rescueTarget, setRescueTarget] = useState<AuroraLinkedAccount | null>(null);
   const [blocked, setBlocked] = useState<string[]>([]);
   const [keys, setKeys] = useState<AuroraPeerKey[]>([]);
   const [events, setEvents] = useState<AuroraLoginEvent[]>([]);
@@ -1951,6 +2194,8 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
       setInfo(i);
       setAccounts(a.accounts);
       setBlocked(a.blocked_homes);
+      setHomeWatch(a.homes ?? []);
+      setRescueWaitDays(a.rescue_wait_days ?? 7);
       setKeys(k.keys);
       setEvents(e.events);
       setError('');
@@ -1974,10 +2219,11 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
     status.peers.filter((p) => p.allow_login).forEach((p) => ids.add(p.node_id));
     return [...ids].map((id) => ({
       id,
-      count: accounts.filter((a) => a.home_node_id === id && a.status !== 'deleted_data').length,
+      count: accounts.filter((a) => a.home_node_id === id && a.status !== 'deleted_data' && a.home_state !== 'rescued').length,
       blocked: blocked.includes(id),
+      watch: homeWatch.find((w) => w.node_id === id),
     }));
-  }, [accounts, blocked, status.peers]);
+  }, [accounts, blocked, status.peers, homeWatch]);
 
   const homeName = (id: string, fallback?: string) =>
     status.peers.some((p) => p.node_id === id) ? nameOf(id) : fallback || formatNodeId(id);
@@ -2093,6 +2339,10 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
                 {h.count} 人
               </Typography>
               {h.blocked && <Chip size="small" color="warning" label="ログインを止めている" />}
+              {h.watch?.removed_at && <Chip size="small" variant="outlined" label="つながりを消した（ログイン共有の相手に無い）" />}
+              {h.watch && Date.now() - (h.watch.last_ok_at ?? h.watch.watch_started_at) * 1000 >= rescueWaitDays * DAY_MS && (
+                <Chip size="small" color="error" variant="outlined" label={`${rescueWaitDays} 日以上届いていない`} />
+              )}
               <Button
                 size="small"
                 color={h.blocked ? 'primary' : 'warning'}
@@ -2103,6 +2353,14 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
               >
                 {h.blocked ? '戻す' : 'まとめて止める'}
               </Button>
+              {h.watch && (
+                <Typography variant="caption" color="text.secondary" sx={{ flexBasis: '100%', pl: { xs: 0, sm: 1 } }}>
+                  {homeReachText(h.watch)}
+                  {h.watch.rescue_ready
+                    ? '。この鯖の人は、ふつうのアカウントに切り替えられます（救済）'
+                    : `。救済できるのは ${formatUnixTime(h.watch.rescue_ready_at)} 以降（届かない日が続けば）`}
+                </Typography>
+              )}
             </Stack>
           ))}
         </Stack>
@@ -2140,19 +2398,34 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
                           {HOME_STATE[a.home_state]}
                         </Typography>
                       )}
+                      {a.rescue && (
+                        <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
+                          {formatUnixTime(a.rescue.at)}・{a.rescue.by || '(消した管理者)'}・ユーザー名 {a.rescue.login_id}
+                          ・元の表示名 {a.rescue.old_username}
+                          <br />
+                          メモ：{a.rescue.note}
+                        </Typography>
+                      )}
                     </TableCell>
                     <TableCell align="right">
                       {a.status !== 'deleted_data' && (
-                        <Stack direction="row" spacing={1} justifyContent="flex-end">
-                          <Button
-                            size="small"
-                            onClick={() => {
-                              setConfirmError('');
-                              setConfirm({ kind: a.status === 'suspended' ? 'resume' : 'suspend', account: a });
-                            }}
-                          >
-                            {a.status === 'suspended' ? '戻す' : '止める'}
-                          </Button>
+                        <Stack direction="row" spacing={1} justifyContent="flex-end" flexWrap="wrap" useFlexGap>
+                          {a.rescue_ok && (
+                            <Button size="small" color="warning" onClick={() => setRescueTarget(a)}>
+                              ふつうのアカウントに切り替える
+                            </Button>
+                          )}
+                          {a.home_state !== 'rescued' && (
+                            <Button
+                              size="small"
+                              onClick={() => {
+                                setConfirmError('');
+                                setConfirm({ kind: a.status === 'suspended' ? 'resume' : 'suspend', account: a });
+                              }}
+                            >
+                              {a.status === 'suspended' ? '戻す' : '止める'}
+                            </Button>
+                          )}
                           <Button
                             size="small"
                             color="error"
@@ -2251,6 +2524,17 @@ const LoginSharingSection = ({ status, notify, nameOf }: { status: AuroraStatus;
           </Table>
         </TableContainer>
       )}
+
+      <RescueDialog
+        account={rescueTarget}
+        homeName={rescueTarget ? homeName(rescueTarget.home_node_id, rescueTarget.home_name) : ''}
+        isLocalAdmin={isLocalAdmin}
+        onClose={() => setRescueTarget(null)}
+        onDone={() => {
+          notify('success', '切り替えました。仮パスワードを本人に渡してください。');
+          load();
+        }}
+      />
 
       <ConfirmDialog
         open={!!confirm}
@@ -2598,7 +2882,7 @@ const AuroraAdminPage = () => {
         {status.public && (status.settings.public_mode || status.public.blocked.length > 0) && (
           <PublicSection status={status} reload={load} notify={notify} nameOf={nameOf} />
         )}
-        <LoginSharingSection status={status} notify={notify} nameOf={nameOf} />
+        <LoginSharingSection status={status} notify={notify} nameOf={nameOf} isLocalAdmin={user?.provider !== 'google'} />
         <EmergencySection status={status} onStatus={applyStatus} notify={notify} />
         <EventsSection events={events} error={eventsError} nameOf={nameOf} />
       </Stack>

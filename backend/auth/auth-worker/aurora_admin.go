@@ -50,27 +50,90 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 		return
 	}
 	rows, err := dbAuth.Query(ctx, `SELECT a.user_id, COALESCE(u.username, ''), a.home_node_id, a.home_name, a.created_at, a.last_login_at,
-		a.home_state, COALESCE(u.status, 'deleted_data')
+		a.home_state, COALESCE(u.status, 'deleted_data'), COALESCE(u.provider, ''), COALESCE(u.is_admin, FALSE), a.home_user_id,
+		r.rescued_at, COALESCE(r.login_id, ''), COALESCE(r.note, ''), COALESCE(r.old_username, ''), COALESCE(ru.username, '')
 		FROM auth_aurora_accounts a LEFT JOIN users u ON u.id = a.user_id
+		LEFT JOIN auth_aurora_rescues r ON r.user_id = a.user_id LEFT JOIN users ru ON ru.id = r.admin_id
 		WHERE ($1 = '' OR a.home_node_id = $1) ORDER BY a.last_login_at DESC LIMIT 500`, home)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "読み込めませんでした。"})
 		return
 	}
 	defer rows.Close()
-	out := []gin.H{}
+	type acct struct {
+		h        gin.H
+		node     string
+		provider string
+		isAdmin  bool
+		status   string
+		state    string
+	}
+	accts := []acct{}
 	for rows.Next() {
 		var (
-			id                    uuid.UUID
-			name, node, homeName  string
-			created, last         time.Time
-			homeState, userStatus string
+			id, homeUser                      uuid.UUID
+			name, node, homeName              string
+			created, last                     time.Time
+			homeState, userStatus, provider   string
+			isAdmin                           bool
+			rescuedAt                         *time.Time
+			loginID, note, oldName, rescuedBy string
 		)
-		if err := rows.Scan(&id, &name, &node, &homeName, &created, &last, &homeState, &userStatus); err != nil {
+		if err := rows.Scan(&id, &name, &node, &homeName, &created, &last, &homeState, &userStatus, &provider, &isAdmin, &homeUser,
+			&rescuedAt, &loginID, &note, &oldName, &rescuedBy); err != nil {
 			break
 		}
-		out = append(out, gin.H{"id": id.String(), "username": name, "home_node_id": node, "home_node_id_display": formatNodeID(node),
-			"home_name": homeName, "created_at": created.Unix(), "last_login_at": last.Unix(), "home_state": homeState, "status": userStatus})
+		h := gin.H{"id": id.String(), "username": name, "home_node_id": node, "home_node_id_display": formatNodeID(node),
+			"home_name": homeName, "created_at": created.Unix(), "last_login_at": last.Unix(), "home_state": homeState, "status": userStatus,
+			"home_user_id": homeUser.String()}
+		if rescuedAt != nil {
+			h["rescue"] = gin.H{"at": rescuedAt.Unix(), "login_id": loginID, "note": note, "old_username": oldName, "by": rescuedBy}
+		}
+		accts = append(accts, acct{h: h, node: node, provider: provider, isAdmin: isAdmin, status: userStatus, state: homeState})
+	}
+	rows.Close()
+
+	// ホーム鯖ごとの「最後に届いた時刻」と、救済できるようになる時刻（Docs/AuroraLoginMove.md 7.1）
+	now := time.Now()
+	watch := map[string]homeWatch{}
+	homesOut := []gin.H{}
+	nodes := []string{}
+	for _, a := range accts {
+		if _, ok := watch[a.node]; !ok {
+			watch[a.node] = homeWatch{}
+			nodes = append(nodes, a.node)
+		}
+	}
+	for _, n := range nodes {
+		w, err := loadHomeWatch(ctx, dbAuth, n)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "読み込めませんでした。"})
+			return
+		}
+		watch[n] = w
+		e := gin.H{"node_id": n, "watch_started_at": w.Started.Unix(), "rescue_ready": w.ready(now), "rescue_ready_at": w.readyAt().Unix()}
+		if w.LastOK != nil {
+			e["last_ok_at"] = w.LastOK.Unix()
+		}
+		if w.Removed != nil {
+			e["removed_at"] = w.Removed.Unix()
+		}
+		if w.Blocked != nil {
+			e["blocked_at"] = w.Blocked.Unix()
+		}
+		homesOut = append(homesOut, e)
+	}
+	out := make([]gin.H, 0, len(accts))
+	for _, a := range accts {
+		code := rescueAccountProblem(a.provider, a.isAdmin, a.status, a.state)
+		if code == "" && !watch[a.node].ready(now) {
+			code = "home_recent"
+		}
+		a.h["rescue_ok"] = code == ""
+		if code != "" {
+			a.h["rescue_problem"] = code
+		}
+		out = append(out, a.h)
 	}
 	var blocked []string
 	if brows, err := dbAuth.Query(ctx, "SELECT node_id FROM auth_aurora_home_blocks ORDER BY blocked_at"); err == nil {
@@ -85,27 +148,38 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 	if blocked == nil {
 		blocked = []string{}
 	}
-	c.JSON(http.StatusOK, gin.H{"accounts": out, "blocked_homes": blocked})
+	c.JSON(http.StatusOK, gin.H{"accounts": out, "blocked_homes": blocked, "homes": homesOut,
+		"rescue_wait_days": int(rescueWait() / (24 * time.Hour))})
 }
 
 // auroraAccountOf は id がひもづいたアカウントか確かめる（ほかのアカウントをこの API で止めさせない）。
-func auroraAccountOf(c *gin.Context) (uuid.UUID, string, bool) {
+// 戻り値は user_id・ホーム鯖・home_state。
+func auroraAccountOf(c *gin.Context) (uuid.UUID, string, string, bool) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "見つかりません。"})
-		return uuid.Nil, "", false
+		return uuid.Nil, "", "", false
 	}
-	var home string
-	err = dbAuth.QueryRow(c.Request.Context(), "SELECT home_node_id FROM auth_aurora_accounts WHERE user_id = $1", id).Scan(&home)
+	var home, state string
+	err = dbAuth.QueryRow(c.Request.Context(), "SELECT home_node_id, home_state FROM auth_aurora_accounts WHERE user_id = $1", id).Scan(&home, &state)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "見つかりません。"})
-		return uuid.Nil, "", false
+		return uuid.Nil, "", "", false
 	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
-		return uuid.Nil, "", false
+		return uuid.Nil, "", "", false
 	}
-	return id, home, true
+	return id, home, state, true
+}
+
+// refuseRescued は救済したアカウント（もうこの鯖のふつうのアカウント）を、ほかの鯖のアカウントの「止める・戻す」で触らせない。
+func refuseRescued(c *gin.Context, state string) bool {
+	if state != "rescued" {
+		return false
+	}
+	c.JSON(http.StatusConflict, gin.H{"error": "このアカウントは、この鯖のふつうのアカウントに切り替えてあります。"})
+	return true
 }
 
 // adminAuroraSuspendHandler: POST /api/auth/admin/aurora/accounts/:id/suspend
@@ -113,8 +187,8 @@ func adminAuroraSuspendHandler(c *gin.Context) {
 	if !requireAdmin(c) {
 		return
 	}
-	id, home, ok := auroraAccountOf(c)
-	if !ok {
+	id, home, state, ok := auroraAccountOf(c)
+	if !ok || refuseRescued(c, state) {
 		return
 	}
 	ctx := c.Request.Context()
@@ -138,8 +212,8 @@ func adminAuroraResumeHandler(c *gin.Context) {
 	if !requireAdmin(c) {
 		return
 	}
-	id, home, ok := auroraAccountOf(c)
-	if !ok {
+	id, home, state, ok := auroraAccountOf(c)
+	if !ok || refuseRescued(c, state) {
 		return
 	}
 	ctx := c.Request.Context()
@@ -160,14 +234,17 @@ func adminAuroraDeleteHandler(c *gin.Context) {
 	if !requireAdmin(c) {
 		return
 	}
-	id, home, ok := auroraAccountOf(c)
+	id, home, _, ok := auroraAccountOf(c)
 	if !ok {
 		return
 	}
+	// 救済したアカウントは provider が local（行を消し、ユーザー名を控える）。今の provider で消す
+	provider := "aurora"
+	_ = dbAuth.QueryRow(c.Request.Context(), "SELECT provider FROM users WHERE id = $1", id).Scan(&provider)
 	// 管理者の画面が閉じても後始末を途中で止めない（本人の削除と同じ）
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	cleanupErrors, status, msg := deleteUserAccount(ctx, id, "aurora")
+	cleanupErrors, status, msg := deleteUserAccount(ctx, id, provider)
 	if status != 0 {
 		c.JSON(status, gin.H{"error": msg, "cleanupErrors": cleanupErrors})
 		return

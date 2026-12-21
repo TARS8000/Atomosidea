@@ -55,6 +55,32 @@ export interface AuroraLinkedAccount {
   last_login_at: number;
   home_state: string;
   status: string;
+  /** ホーム鯖でのその人の UUID（鯖A の元の管理者に、だれかを確かめてもらうとき） */
+  home_user_id: string;
+  /** 今「ふつうのアカウントに切り替える」（救済）ができるか */
+  rescue_ok: boolean;
+  /** できない理由（rescued・not_aurora・admin・not_active・moved・home_recent） */
+  rescue_problem?: string;
+  /** 救済した記録 */
+  rescue?: { at: number; login_id: string; note: string; old_username: string; by: string };
+}
+
+/** ホーム鯖ごとの「最後に届いた時刻」（救済の条件。Docs/AuroraLoginMove.md 7.1） */
+export interface AuroraHomeWatch {
+  node_id: string;
+  last_ok_at?: number;
+  removed_at?: number;
+  blocked_at?: number;
+  watch_started_at: number;
+  rescue_ready: boolean;
+  rescue_ready_at: number;
+}
+
+export interface AuroraRescueResult {
+  temp_password: string;
+  login_id: string;
+  username: string;
+  warning?: string;
 }
 
 export interface AuroraPeerKey {
@@ -122,8 +148,17 @@ export const auroraLoginApi = {
 
 export const auroraLoginAdminApi = {
   info: async (): Promise<AuroraLoginInfo> => (await axios.get('/api/auth/admin/aurora/info')).data,
-  accounts: async (): Promise<{ accounts: AuroraLinkedAccount[]; blocked_homes: string[] }> =>
-    (await axios.get('/api/auth/admin/aurora/accounts')).data,
+  accounts: async (): Promise<{
+    accounts: AuroraLinkedAccount[];
+    blocked_homes: string[];
+    homes?: AuroraHomeWatch[];
+    rescue_wait_days?: number;
+  }> => (await axios.get('/api/auth/admin/aurora/accounts')).data,
+  rescue: async (
+    id: string,
+    body: { login_id: string; note: string; confirm_name: string; admin_password: string; admin_code: string },
+  ): Promise<AuroraRescueResult> =>
+    (await axios.post(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}/rescue`, body)).data,
   suspend: async (id: string) => axios.post(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}/suspend`),
   resume: async (id: string) => axios.post(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}/resume`),
   remove: async (id: string) => axios.delete(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}`),
@@ -160,6 +195,7 @@ export const LOGIN_EVENT_LABELS: Record<string, string> = {
   account_suspended: 'アカウントを止めた',
   account_resumed: 'アカウントを戻した',
   account_deleted: 'アカウントを消した',
+  account_rescued: 'ふつうのアカウントに切り替えた（救済）',
   home_blocked: 'その鯖からのログインを止めた',
   home_unblocked: 'その鯖からのログインを戻した',
   new_account_limit: '新しいアカウントの上限',

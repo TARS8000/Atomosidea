@@ -185,6 +185,33 @@ CREATE TABLE IF NOT EXISTS auth_aurora_home_blocks (
     node_id    TEXT PRIMARY KEY,
     blocked_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- ホーム鯖ごとの「最後に届いた時刻」（救済の条件。Docs/AuroraLoginMove.md 5 章・7.1）
+CREATE TABLE IF NOT EXISTS auth_aurora_home_status (
+    node_id     TEXT PRIMARY KEY,
+    last_ok_at  TIMESTAMPTZ,
+    removed_at  TIMESTAMPTZ,
+    closing_at  TIMESTAMPTZ,
+    moved_count INT NOT NULL DEFAULT 0
+);
+-- 届いた時刻を記録し始めた時刻（1 行だけ）。記録の無いホーム鯖は、ここから 7 日を数える
+CREATE TABLE IF NOT EXISTS auth_aurora_watch (
+    id         SMALLINT PRIMARY KEY CHECK (id = 1),
+    started_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO auth_aurora_watch (id) VALUES (1) ON CONFLICT DO NOTHING;
+-- 救済（ふつうのアカウントへの切り替え）の記録。消さない（Docs/AuroraLoginMove.md 7 章）
+CREATE TABLE IF NOT EXISTS auth_aurora_rescues (
+    user_id         UUID PRIMARY KEY,
+    home_node_id    TEXT NOT NULL,
+    home_user_id    UUID NOT NULL,
+    old_provider_id TEXT NOT NULL,
+    old_username    TEXT NOT NULL DEFAULT '',
+    login_id        TEXT NOT NULL,
+    rescued_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    admin_id        UUID NOT NULL,
+    note            TEXT NOT NULL DEFAULT '',
+    profile_synced  BOOLEAN NOT NULL DEFAULT FALSE
+);
 `
 
 // auroraAudit は記録を 1 件書く（コード・証明・Cookie は書かない。失敗してもログだけ）。

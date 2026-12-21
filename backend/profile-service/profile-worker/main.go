@@ -229,6 +229,7 @@ func main() {
 	{
 		internal.POST("/create", createInternalProfileHandler)
 		internal.DELETE("/users/:userId", deleteInternalUserHandler)
+		internal.PUT("/users/:userId/username", setInternalUsernameHandler)
 	}
 
 	// 公開 API。他人のプロフィール取得（GET /:userId）以外は JWT 認証が必要
@@ -309,6 +310,33 @@ func createInternalProfileHandler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, gin.H{"message": "Profile initialized successfully"})
+}
+
+// setInternalUsernameHandler は auth-service から呼ばれ、表示名を書き換える（Docs/AuroraLoginMove.md 7.3：
+// ほかの鯖のアカウントを、この鯖のふつうのアカウントに切り替えたとき「名前@鯖」から「@」以降を落とす）。
+// 名前の決まりは auth-service が確かめる。行が無ければ作る。冪等で、成功時は 204。
+func setInternalUsernameHandler(c *gin.Context) {
+	userID, err := uuid.Parse(c.Param("userId"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid user ID format (UUID required)"})
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Username) == "" || len(req.Username) > 255 ||
+		strings.ContainsAny(req.Username, "@＠") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid username"})
+		return
+	}
+	if _, err := db.Exec(c.Request.Context(), `
+		INSERT INTO users (id, username, status, updated_at) VALUES ($1, $2, 'active', NOW())
+		ON CONFLICT (id) DO UPDATE SET username = EXCLUDED.username, updated_at = NOW()`, userID, req.Username); err != nil {
+		log.Printf("Error in internal username update: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update username"})
+		return
+	}
+	c.Status(http.StatusNoContent)
 }
 
 // deleteInternalUserHandler はアカウント削除時に auth-service から呼ばれ、
