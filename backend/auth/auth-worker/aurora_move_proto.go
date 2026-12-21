@@ -135,6 +135,13 @@ type moveChainResult struct {
 	// Pending：鍵の違いで確かめられなかったが、鎖の中の引っ越し元のアカウントがこの鯖にある（鯖B の管理者が鍵を確かめるまで、
 	// 新しいアカウントを作らずに待たせる。見直し S-3）
 	Pending bool
+	// hops：鎖の証明の (iss, sub, to)（署名を確かめる前の値。古い順）。付け替えのトランザクションで、止めた鯖が無いかをもう一度見る
+	hops []moveHop
+	// Blocked：鯖B にある元の行のホームから後ろの証明に、鯖B がまとめて止めた鯖がある（付け替えず 403、新しいアカウントも作らない。
+	// 4.8。オーナーの決定 2026-12-21）。
+	Blocked    bool
+	blockedMsg string
+	blockErr   error
 }
 
 // errMoveKeyChanged は証明の鍵が控えと違う（key_changed と同じ扱い。鯖B の管理者が認めてから）。
@@ -241,6 +248,43 @@ func verifyMoveChain(certs []string, home, homeSub, homeKid string, keys map[str
 		}
 	}
 	return res, nil
+}
+
+// moveHop は鎖の証明 1 つの (iss, sub, to)（署名を確かめる前の値）。
+type moveHop struct{ iss, sub, to string }
+
+// parseMoveHops は鎖の証明を読む（署名は確かめない。読めない証明は飛ばす）。
+func parseMoveHops(certs []string) []moveHop {
+	var out []moveHop
+	for _, tok := range certs {
+		if c, _, _, err := parseMoveCert(tok); err == nil {
+			out = append(out, moveHop{c.Iss, c.Sub, c.To})
+		}
+	}
+	return out
+}
+
+// moveNodesFrom は、(node, sub) を元にする証明から後ろの証明の iss・to（付け替えに効く鯖）。
+// 同じ (node, sub) が 2 回出る（A → P → A → D）ときは、後ろの出方から（verifyMoveChain の Sources と同じ。付け替えに効くのは
+// 後ろの出方の証明で、それより前の鯖は手を出せない）。元の行より前の鯖は入れない（4.8）。見つからなければ全部（見落とさないほうに倒す）。
+func moveNodesFrom(hops []moveHop, node, sub string) []string {
+	start := 0
+	for i, h := range hops {
+		if h.iss == node && h.sub == sub {
+			start = i
+		}
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, h := range hops[start:] {
+		for _, n := range []string{h.iss, h.to} {
+			if !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+	}
+	return out
 }
 
 // hasSource は (node, sub) が付け替えの元（控えた鍵で確かめた証明）にあるか。
