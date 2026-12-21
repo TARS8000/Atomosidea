@@ -155,7 +155,7 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 			if v := targets.movedToView(to); v != nil {
 				a.h["moved_to"] = v
 			}
-			state = targets.rescueState(state, to)
+			state = watch[a.node].movedRescueState(state, func() string { return targets.rescueState(state, to) })
 		}
 		code := rescueAccountProblem(a.provider, a.isAdmin, a.status, state)
 		if code == "" {

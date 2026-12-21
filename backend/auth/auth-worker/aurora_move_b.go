@@ -88,13 +88,18 @@ func blockedMoveRescueMsg() string {
 
 // blockedMoveRefusal は元の行 1 つのときの断りの文を選ぶ。
 //   - 元の行がもともと入れない（救済した・選ばなかった・止めた・消した・管理者。refusal）なら、その今の断りの文（見直し S-2）。
-//   - 止めた鯖に元の行のホームが入っていて、その行が救済の条件にそのまま当たる（rescueAccountProblem が空。moved でない）なら「救済を頼める」。
-//   - それ以外（鎖の途中の鯖だけを止めた・moved）は救済が開かないので、連絡だけ。
+//   - 止めた鯖に元の行のホームが入っていて、その行が救済の条件にそのまま当たる（rescueAccountProblem が空。止めたホームの moved は数えない）なら「救済を頼める」。
+//   - それ以外（鎖の途中の鯖だけを止めた）は救済が開かないので、連絡だけ。
 func blockedMoveRefusal(blocked []string, src relinkCandidate) string {
 	if st, msg, _ := src.refusal(); st != 0 {
 		return msg
 	}
-	if slices.Contains(blocked, src.HomeNode) && rescueAccountProblem(src.Provider.String, src.IsAdmin.Bool, src.Status.String, src.HomeState) == "" {
+	// 元のホームを止めているので、moved は数えない（救済の movedRescueState と同じ。オーナーの決定 2026-12-21）
+	state := src.HomeState
+	if state == "moved" {
+		state = "ok"
+	}
+	if slices.Contains(blocked, src.HomeNode) && rescueAccountProblem(src.Provider.String, src.IsAdmin.Bool, src.Status.String, state) == "" {
 		return blockedMoveRescueMsg()
 	}
 	return blockedMoveMsg

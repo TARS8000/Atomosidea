@@ -287,6 +287,19 @@ func loadHomeWatch(ctx context.Context, q singleRowQuerier, node string) (homeWa
 	return h, nil
 }
 
+// movedRescueState は、引っ越した人（home_state moved）を救済の条件で見るときの home_state。
+// 元のホームをまとめて止めているなら、止めたホームが出した moved は数えず、ふつうのアカウントと同じ "ok"（止めた日から 7 日。
+// オーナーの決定 2026-12-21。止めた鯖の言う「引っ越した」で救済の道を閉じさせない）。そうでなければ byTarget（引っ越し先が置かれているかで決める）。
+func (h homeWatch) movedRescueState(homeState string, byTarget func() string) string {
+	if homeState != "moved" {
+		return homeState
+	}
+	if h.Blocked != nil {
+		return "ok"
+	}
+	return byTarget()
+}
+
 // rescueAccountProblem はアカウントの側の条件（7.1）。救済できなければ理由（記号）を返す。
 func rescueAccountProblem(provider string, isAdmin bool, status, homeState string) string {
 	switch {
@@ -429,9 +442,7 @@ func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash
 	if err != nil {
 		return r, err
 	}
-	if homeState == "moved" {
-		homeState = targets.rescueState(homeState, movedToOf(ctx, tx, userID))
-	}
+	homeState = h.movedRescueState(homeState, func() string { return targets.rescueState(homeState, movedToOf(ctx, tx, userID)) })
 	if code := rescueAccountProblem(provider, isAdmin, status, homeState); code != "" {
 		return r, &rescueRefusal{http.StatusForbidden, rescueProblemText(code, h)}
 	}
@@ -562,9 +573,7 @@ func adminAuroraRescueHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 		return
 	}
-	if homeState == "moved" {
-		homeState = loadMoveTargets(ctx).rescueState(homeState, movedToOf(ctx, dbAuth, id))
-	}
+	homeState = h.movedRescueState(homeState, func() string { return loadMoveTargets(ctx).rescueState(homeState, movedToOf(ctx, dbAuth, id)) })
 	if code := rescueAccountProblem(provider, isAdmin, status, homeState); code != "" {
 		c.JSON(http.StatusForbidden, gin.H{"error": rescueProblemText(code, h)})
 		return
