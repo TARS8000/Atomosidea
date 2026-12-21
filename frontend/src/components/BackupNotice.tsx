@@ -37,6 +37,27 @@ export const backupSummary = (state: BackupState) => ({
   check: fmtDate(state.last_check_at),
 });
 
+// 帯の読み込みは数秒に 1 回まで（画面を次々に移っても、そのたびに API を呼ばない）。
+// 管理画面（/admin/aurora）は自分で読み直すので、ここが少し古くても、バックアップを取ったら長くても数秒で消える
+const BANNER_TTL_MS = 10_000;
+let bannerCache: { at: number; state: BackupState | null } | null = null;
+let bannerLoading: Promise<BackupState | null> | null = null;
+
+const loadBannerState = (): Promise<BackupState | null> => {
+  if (bannerCache && Date.now() - bannerCache.at < BANNER_TTL_MS) return Promise.resolve(bannerCache.state);
+  if (!bannerLoading) {
+    bannerLoading = backupApi
+      .state()
+      .catch(() => null)
+      .then((s) => {
+        bannerCache = { at: Date.now(), state: s };
+        bannerLoading = null;
+        return s;
+      });
+  }
+  return bannerLoading;
+};
+
 export const BackupBanner = () => {
   const { user } = useAuth();
   const { pathname } = useLocation();
@@ -49,14 +70,13 @@ export const BackupBanner = () => {
       return;
     }
     let alive = true;
-    backupApi
-      .state()
-      .then((s) => alive && setState(s))
-      .catch(() => alive && setState(null));
+    loadBannerState().then((s) => {
+      if (alive) setState(s);
+    });
     return () => {
       alive = false;
     };
-    // 画面を移るたびに読み直す（バックアップを取ったら、次の画面で消える）
+    // 画面を移ったら読み直す（ただし数秒に 1 回まで。バックアップを取ったら、そのあとの画面で消える）
   }, [isAdmin, pathname]);
 
   if (!state || !state.home || state.warn === '') return null;

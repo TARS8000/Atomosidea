@@ -5,6 +5,8 @@
 #   違う合言葉・壊れたファイル・目録と違う鍵（identity.json・.env）で止まる
 #   アカウントのある DB・別の鍵のある機械には --force 無しで戻さない
 #   --all（作品の DB と保存場所）・残す数（7 日・4 週・3 か月）・site_backups の記録
+#   ほかの鯖の印のファイルは消さない・この環境ではない DB にはつながない・--force でも別の鍵はノード ID を打たないと上書きしない
+#   今の鍵と違うバックアップは「確かめた」と記録しない・鍵だけのバックアップは平文をメモリ（tmpfs）にだけ置く
 # を確かめる。終わったら、作ったコンテナ・ネットワーク・ボリューム・一時ディレクトリを全部消す。
 set -eu
 tool_dir=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,8 +17,8 @@ chmod 700 "$work"
 fails=0
 
 cleanup() {
-  docker rm -fv "$P-db" "$P-db2" >/dev/null 2>&1 || true
-  docker volume rm "$P-edge" "$P-edge2" >/dev/null 2>&1 || true
+  docker rm -fv "$P-db" "$P-db2" "$P-other" >/dev/null 2>&1 || true
+  docker volume rm "$P-edge" "$P-edge2" "$P-edge3" >/dev/null 2>&1 || true
   docker network rm "$P-net" "$P-net2" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
@@ -44,14 +46,22 @@ start_db() { # 名前 ネットワーク
   for d in app_db profile_db team_db; do docker exec "$1" psql -q -U postgres -c "CREATE DATABASE $d" >/dev/null; done
 }
 
+# その DB のコンテナの IP（backup.sh・restore.sh の find_db_ips と同じ形で渡す）
+dbips() {
+  ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}},{{end}}' "$1")
+  echo "auth-db=$ip app-db=$ip profile-db=$ip team-db=$ip"
+}
+
 sql() { docker exec -i "$1" psql -q -At -U postgres -d "${3:-auth_db}" -v ON_ERROR_STOP=1 -c "$2"; }
 
 # tool.sh をコンテナで動かす（backup/compose.yml と同じ守り）。$NET・$ENVF・$OUT・$EDGE・$STORAGE・$WORKDIR を使う
 tool() {
-  docker run --rm --network "$NET" --read-only --tmpfs /tmp:size=16m,mode=1777 --cap-drop ALL --cap-add CHOWN \
+  docker run --rm --network "$NET" --read-only --tmpfs /tmp:size=16m,mode=1777 --tmpfs "${STAGEMEM:-/stage-mem}:size=1g,mode=700" \
+    --cap-drop ALL --cap-add CHOWN \
     --cap-add DAC_OVERRIDE --cap-add FOWNER --security-opt no-new-privileges:true \
     -e PGUSER=postgres -e PGPASSWORD=testpw -e BACKUP_COMMIT=test1234 -e BACKUP_SCOPE="${SCOPE:-keys}" \
     -e BACKUP_KEEP="${KEEP:-7,4,3}" -e BACKUP_FILE_NAME="${FILE:-}" -e BACKUP_FORCE="${FORCE:-0}" \
+    -e BACKUP_DB_IPS="$DBIPS" -e BACKUP_CONFIRM_NODE="${CONFIRM:-}" \
     -v "$tool_dir:/tool:ro" -v "$ENVF:/env/.env:ro" -v "$work/pass:/run/backup-pass:ro" -v "$OUT:/out" \
     -v "$STORAGE:/storage" -v "$EDGE:/edge" -v "$WORKDIR:/work" -v /stage \
     "$IMG" bash /tool/tool.sh "$@"
@@ -92,17 +102,42 @@ printf 'correct horse battery staple\r\n' >"$work/pass"
 chmod 600 "$work/pass" "$work/a/env"
 
 NET=$P-net ENVF=$work/a/env OUT=$work/a/out EDGE=$P-edge STORAGE=$work/a/storage WORKDIR=$work/a/work
+DBIPS=$(dbips "$P-db")
 want_node=$(helper -v "$work/keys:/k:ro" -v "$tool_dir:/tool:ro" "$IMG" bash /tool/tool.sh node-id /k/identity.json)
 want_kid=$(helper -v "$work/a:/k:ro" -v "$tool_dir:/tool:ro" "$IMG" bash /tool/tool.sh kid /k/env)
 [ ${#want_node} -eq 32 ] && [ ${#want_kid} -eq 16 ] || { echo "could not compute keys"; exit 1; }
 
 # ---- 取る
 if out=$(tool backup 2>&1); then ok "取れる"; else ng "取れる：$out"; fi
-f=$(ls "$work/a/out" | grep -E '^atomosidea-[0-9]{8}-[0-9]{6}-keys\.tar\.enc$' | head -n 1)
-[ -n "$f" ] && ok "名前の形" || ng "名前の形（$(ls "$work/a/out")）"
+label=$(printf %s "$want_node" | cut -c1-8)
+f=$(ls "$work/a/out" | grep -E "^atomosidea-$label-[0-9]{8}-[0-9]{6}-keys\.tar\.enc$" | head -n 1)
+[ -n "$f" ] && ok "名前の形（ノード ID の先頭 8 文字が入る）" || ng "名前の形（$(ls "$work/a/out")）"
+echo "$out" | grep -q "つなぐ DB：auth-db = " && ok "つないだ DB を表示する" || ng "つないだ DB を表示する：$out"
+
+# ---- この環境ではない DB にはつながない
+DBIPS="auth-db=10.255.255.1," expect_fail "名前がこの環境の DB に届かなければ止まる" "この環境ではない DB" tool backup
+DBIPS="" expect_fail "この環境の DB が動いていなければ止まる" "この環境（compose のプロジェクト）で動いていません" tool backup
+# 同じネットワークに、同じ名前（auth-db）の別の DB がある（COMPOSE_FILE を落として別の環境のネットワークにつながったとき）
+docker run -d --name "$P-other" --network "$P-net" --network-alias auth-db "$IMG" sleep 600 >/dev/null
+expect_fail "同じ名前の別の DB が見えたら止まる" "この環境ではない DB" tool backup
+docker rm -fv "$P-other" >/dev/null
+[ "$(ls "$work/a/out" | grep -c 'tar\.enc$')" = 1 ] && ok "止まったときは何も置かない" || ng "止まったときは何も置かない（$(ls "$work/a/out")）"
+rc=0
+DBIPS="" tool backup >/dev/null 2>&1 || rc=$?
+[ "$rc" = 3 ] && ok "何も変える前に止めたら 3 で終わる" || ng "何も変える前に止めたら 3 で終わる（$rc）"
+
+# ---- 鍵だけのバックアップは、平文をメモリ（tmpfs）にだけ置く
+STAGEMEM=/not-used expect_fail "tmpfs が無ければ鍵だけのバックアップを取らない" "tmpfs ではありません" tool backup
+
+# ---- Aurora-Link の鍵が無い鯖は、DB の識別子から印を作る
+docker volume create "$P-edge3" >/dev/null
+mkdir -p "$work/e/out"
+EDGE=$P-edge3 OUT=$work/e/out tool backup >/dev/null 2>&1 || true
+ls "$work/e/out" | grep -qE '^atomosidea-db[0-9a-f]{6}-[0-9]{8}-[0-9]{6}-keys\.tar\.enc$' &&
+  ok "鍵の無い鯖の名前（db と DB の識別子）" || ng "鍵の無い鯖の名前（$(ls "$work/e/out")）"
 [ "$(stat -c %a "$work/a/out/$f")" = 600 ] && ok "600 で置く" || ng "600 で置く"
 head -c 8 "$work/a/out/$f" | grep -q Salted__ && ok "暗号化されている" || ng "暗号化されている"
-row=$(sql "$P-db" "SELECT kind, node_id, login_kid, scope, git_commit, bytes > 0 FROM site_backups")
+row=$(sql "$P-db" "SELECT kind, node_id, login_kid, scope, git_commit, bytes > 0 FROM site_backups ORDER BY id LIMIT 1")
 [ "$row" = "backup|$want_node|$want_kid|keys|test1234|t" ] && ok "site_backups に書く" || ng "site_backups に書く（$row）"
 echo "$out" | grep -q "$key" && ng "鍵を表示した" || ok "鍵を表示しない"
 
@@ -154,7 +189,7 @@ start_db "$P-db2" "$P-net2"
 docker volume create "$P-edge2" >/dev/null
 mkdir -p "$work/b/out" "$work/b/storage" "$work/b/work"
 cp "$work/a/out/$f" "$work/b/out/"
-NET=$P-net2 OUT=$work/b/out EDGE=$P-edge2 STORAGE=$work/b/storage WORKDIR=$work/b/work FILE=$f
+NET=$P-net2 OUT=$work/b/out EDGE=$P-edge2 STORAGE=$work/b/storage WORKDIR=$work/b/work FILE=$f DBIPS=$(dbips "$P-db2")
 if out=$(ENVF=/dev/null tool extract-env 2>&1) && [ -f "$work/b/work/.env" ]; then ok ".env を置ける"; else ng ".env を置ける：$out"; fi
 [ "$(stat -c %a "$work/b/work/.env")" = 600 ] && ok ".env は 600" || ng ".env は 600"
 cmp -s "$work/b/work/.env" "$work/a/env" && ok ".env が同じ" || ng ".env が同じ"
@@ -170,19 +205,41 @@ perm=$(helper -v "$P-edge2:/d:ro" "$IMG" stat -c '%u:%g %a' /d /d/identity.json 
 [ "$(sql "$P-db2" "SELECT count(*) FROM users")/$(sql "$P-db2" "SELECT count(*) FROM auth_aurora_grants")" = 3/2 ] && ok "DB の行が戻る" || ng "DB の行が戻る"
 [ "$(sql "$P-db2" "SELECT count(*) FROM site_backups WHERE kind = 'backup'")" = 1 ] && ok "戻したバックアップの記録を書く" || ng "戻したバックアップの記録を書く"
 expect_fail "アカウントのある DB には --force 無しで戻さない" "もうアカウントがあります" tool restore
+rc=0
+tool restore >/dev/null 2>&1 || rc=$?
+[ "$rc" = 3 ] && ok "戻さなかったら 3 で終わる（restore.sh が前の .env を戻す）" || ng "戻さなかったら 3 で終わる（$rc）"
 FORCE=1 tool restore >/dev/null 2>&1 && ok "--force なら戻せる" || ng "--force なら戻せる"
 
 # 別の鍵がある機械（users は空）
 sql "$P-db2" "TRUNCATE users"
 helper -v "$P-edge2:/d" "$IMG" sh -c "sed -i 's|\"ed25519_seed\": \"[^\"]*\"|\"ed25519_seed\": \"$(head -c 32 /dev/urandom | base64)\"|' /d/identity.json"
 expect_fail "別の鍵のある機械には --force 無しで戻さない" "別の鯖の鍵" tool restore
+other_node=$(helper -v "$P-edge2:/d:ro" -v "$tool_dir:/tool:ro" "$IMG" bash /tool/tool.sh node-id /d/identity.json)
+FORCE=1 expect_fail "--force でも、ノード ID を打たなければ別の鍵を上書きしない" "先頭 8 文字が合いません" tool restore
+FORCE=1 CONFIRM=$label expect_fail "--force でも、打ったのがバックアップの方のノード ID なら上書きしない" "先頭 8 文字が合いません" tool restore
+[ "$(helper -v "$P-edge2:/d:ro" -v "$tool_dir:/tool:ro" "$IMG" bash /tool/tool.sh node-id /d/identity.json)" = "$other_node" ] &&
+  ok "止めたときは鍵を変えない" || ng "止めたときは鍵を変えない"
+# 今の鍵と違うバックアップは「確かめた」と記録しない（ここの鍵は別の鯖のもの）
+before=$(sql "$P-db2" "SELECT count(*) FROM site_backups WHERE kind = 'check'")
+rc=0
+tool record-check >/dev/null 2>&1 || rc=$?
+[ "$rc" = 4 ] && [ "$(sql "$P-db2" "SELECT count(*) FROM site_backups WHERE kind = 'check'")" = "$before" ] &&
+  ok "今の鍵と違うバックアップは「確かめた」と記録しない" || ng "今の鍵と違うバックアップは「確かめた」と記録しない（$rc）"
+if FORCE=1 CONFIRM=$(printf %s "$other_node" | cut -c1-8) tool restore >/dev/null 2>&1 &&
+  [ "$(helper -v "$P-edge2:/d:ro" -v "$tool_dir:/tool:ro" "$IMG" bash /tool/tool.sh node-id /d/identity.json)" = "$want_node" ]; then
+  ok "--force と上書きされるノード ID の先頭 8 文字で上書きできる"
+else
+  ng "--force と上書きされるノード ID の先頭 8 文字で上書きできる"
+fi
+sql "$P-db2" "TRUNCATE users"
+helper -v "$P-edge2:/d" "$IMG" sh -c "sed -i 's|\"ed25519_seed\": \"[^\"]*\"|\"ed25519_seed\": \"$(head -c 32 /dev/urandom | base64)\"|' /d/identity.json"
 
 # この機械の .env がバックアップと違う
 printf 'POSTGRES_USER=postgres\nAURORA_LOGIN_SIGNING_KEY=%s\n' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" >"$work/b/other.env"
 ENVF=$work/b/other.env expect_fail ".env が違えば戻さない" "バックアップの .env と違います" tool restore
 
 # ---- 確かめたことの記録（restore.sh --check のあと）
-NET=$P-net ENVF=$work/a/env OUT=$work/a/out EDGE=$P-edge STORAGE=$work/a/storage WORKDIR=$work/a/work FILE=$f
+NET=$P-net ENVF=$work/a/env OUT=$work/a/out EDGE=$P-edge STORAGE=$work/a/storage WORKDIR=$work/a/work FILE=$f DBIPS=$(dbips "$P-db")
 tool record-check >/dev/null 2>&1 && [ "$(sql "$P-db" "SELECT count(*) FROM site_backups WHERE kind = 'check' AND node_id = '$want_node' AND login_kid = '$want_kid'")" = 1 ] &&
   ok "確かめたことを記録する" || ng "確かめたことを記録する"
 
@@ -193,7 +250,10 @@ mkdir -p "$work/c/storage" "$work/c/out" "$work/c/work"
 cp "$work/a/out/$fa" "$work/c/out/"
 sql "$P-db2" "DROP TABLE IF EXISTS users, auth_aurora_grants, site_backups"
 helper -v "$P-edge2:/d" "$IMG" sh -c 'rm -f /d/*'
-NET=$P-net2 OUT=$work/c/out EDGE=$P-edge2 STORAGE=$work/c/storage WORKDIR=$work/c/work FILE=$fa ENVF=$work/a/env
+NET=$P-net2 OUT=$work/c/out EDGE=$P-edge2 STORAGE=$work/c/storage WORKDIR=$work/c/work FILE=$fa ENVF=$work/a/env DBIPS=$(dbips "$P-db2")
+sql "$P-db2" "CREATE TABLE notes (id INT); INSERT INTO notes VALUES (1)" team_db
+expect_fail "--all は、作品の DB にデータがあれば --force 無しで戻さない" "team_db には、もうデータがあります" tool restore
+sql "$P-db2" "DROP TABLE notes" team_db
 if out=$(tool restore 2>&1); then ok "--all を戻せる"; else ng "--all を戻せる：$out"; fi
 [ "$(cat "$work/c/storage/videos/v1.mp4" 2>/dev/null)" = movie ] && ok "作品の保存場所が戻る" || ng "作品の保存場所が戻る"
 [ "$(sql "$P-db2" "SELECT count(*) FROM videos" app_db)" = 1 ] && ok "作品の DB が戻る" || ng "作品の DB が戻る"
@@ -201,16 +261,22 @@ if out=$(tool restore 2>&1); then ok "--all を戻せる"; else ng "--all を戻
 # ---- 残す数（毎日・毎週・毎月の数）
 mkdir -p "$work/d/out"
 for i in $(seq 0 99); do
-  : >"$work/d/out/atomosidea-$(date -u -d "2026-12-20 - $i day" +%Y%m%d)-030000-keys.tar.enc"
+  d=$(date -u -d "2026-12-20 - $i day" +%Y%m%d)
+  : >"$work/d/out/atomosidea-aaaaaaaa-$d-030000-keys.tar.enc"
+  : >"$work/d/out/atomosidea-bbbbbbbb-$d-031000-keys.tar.enc" # 同じ置き場所を使う別の鯖
 done
-: >"$work/d/out/atomosidea-20200101-030000-all.tar.enc"
+: >"$work/d/out/atomosidea-aaaaaaaa-20200101-030000-all.tar.enc"
+: >"$work/d/out/atomosidea-20200101-030000-keys.tar.enc"          # 前の形の名前（印が無い）
+: >"$work/d/out/atomosidea-aaaaaaaa-20201399-030000-keys.tar.enc" # 日付が読めない
 : >"$work/d/out/my-notes.txt"
-OUT=$work/d/out tool prune keys >/dev/null 2>&1
-kept=$(ls "$work/d/out" | sed -n 's/^atomosidea-\([0-9]*\)-030000-keys.tar.enc$/\1/p' | sort -r | tr '\n' ' ')
+if OUT=$work/d/out tool prune keys aaaaaaaa >/dev/null 2>&1; then ok "読めない日付があっても止まらない"; else ng "読めない日付があっても止まらない"; fi
+kept=$(ls "$work/d/out" | sed -n 's/^atomosidea-aaaaaaaa-\(2026[0-9]*\)-030000-keys.tar.enc$/\1/p' | sort -r | tr '\n' ' ')
 want="20261220 20261219 20261218 20261217 20261216 20261215 20261214 20261213 20261206 20261130 20261129 20261031 "
 [ "$kept" = "$want" ] && ok "7 日・4 週・3 か月ぶん残す" || ng "7 日・4 週・3 か月ぶん残す（$kept）"
-[ -f "$work/d/out/my-notes.txt" ] && [ -f "$work/d/out/atomosidea-20200101-030000-all.tar.enc" ] &&
-  ok "ほかのファイルと別の範囲は消さない" || ng "ほかのファイルと別の範囲は消さない"
+[ "$(ls "$work/d/out" | grep -c '^atomosidea-bbbbbbbb-')" = 100 ] && ok "別の鯖の印のものは消さない" || ng "別の鯖の印のものは消さない"
+[ -f "$work/d/out/my-notes.txt" ] && [ -f "$work/d/out/atomosidea-aaaaaaaa-20200101-030000-all.tar.enc" ] &&
+  [ -f "$work/d/out/atomosidea-20200101-030000-keys.tar.enc" ] && [ -f "$work/d/out/atomosidea-aaaaaaaa-20201399-030000-keys.tar.enc" ] &&
+  ok "ほかのファイル・別の範囲・前の形の名前・読めない日付は消さない" || ng "ほかのファイル・別の範囲・前の形の名前・読めない日付は消さない"
 
 echo
 if [ "$fails" -eq 0 ]; then

@@ -20,11 +20,8 @@ die() {
   exit 1
 }
 
-# .env から、秘密でない設定だけを読む
-env_setting() {
-  [ -f .env ] || return 0
-  sed -n "s/^$1=//p" .env | tail -n 1 | tr -d '\r' | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
-}
+# env_setting・use_backup_compose・find_db_ips
+. ./backup/lib.sh
 
 scope=keys
 dir=${BACKUP_DIR:-}
@@ -67,8 +64,8 @@ if [ -n "$here_fs" ] && [ "$here_fs" = "$dir_fs" ]; then
   echo "backup: 注意：置き場所がこの鯖と同じディスク（$here_fs）です。機械ごと壊れると一緒に無くなります。別のディスクか別の機械に写してください。" >&2
 fi
 
-# docker-compose.yml に backup/compose.yml を重ねる（COMPOSE_FILE を使っている環境ではその後ろに足す）
-COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}${COMPOSE_PATH_SEPARATOR:-:}backup/compose.yml"
+# この環境の compose のファイル（COMPOSE_FILE・override）の後ろに backup/compose.yml を足す
+use_backup_compose
 BACKUP_REPO_DIR=$(pwd)
 BACKUP_HOST_UID=${SUDO_UID:-$(id -u)}
 BACKUP_HOST_GID=${SUDO_GID:-$(id -g)}
@@ -78,11 +75,17 @@ BACKUP_KEEP=$keep
 BACKUP_OUT_DIR=$dir
 BACKUP_OUT_MODE=rw
 BACKUP_PASSPHRASE_FILE=$pass
-export COMPOSE_FILE BACKUP_REPO_DIR BACKUP_HOST_UID BACKUP_HOST_GID BACKUP_COMMIT BACKUP_SCOPE BACKUP_KEEP \
+export BACKUP_REPO_DIR BACKUP_HOST_UID BACKUP_HOST_GID BACKUP_COMMIT BACKUP_SCOPE BACKUP_KEEP \
   BACKUP_OUT_DIR BACKUP_OUT_MODE BACKUP_PASSPHRASE_FILE
 
 docker compose ps --status running --services 2>/dev/null | grep -qx auth-db ||
   die "auth-db が動いていません（docker compose up -d で起こしてから）。"
+# この環境の DB のコンテナの IP（tool.sh は、これと合う DB にだけつなぐ）
+project=$(project_name)
+elsewhere=$(project_elsewhere "$project")
+[ -z "$elsewhere" ] || die "compose のプロジェクト「$project」のコンテナは、別の場所（$(echo "$elsewhere" | head -n 1)）のものです。その環境の DB を、ここの .env と一緒に取ってしまうので止めました。"
+find_db_ips
+echo "backup: この環境：プロジェクト $project、ファイル $COMPOSE_FILE" >&2
 
 # shellcheck disable=SC2046 # 1 語か空
 exec docker compose run --rm --no-deps --quiet-pull $([ -t 0 ] || echo -T) backup backup

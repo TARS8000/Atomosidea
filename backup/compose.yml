@@ -1,7 +1,9 @@
 # backup.sh・restore.sh（と .bat）が docker-compose.yml に重ねて使う（Docs/AuroraLoginMove.md 3.3）。
 #   docker compose -f docker-compose.yml -f backup/compose.yml run --rm backup <backup|restore|record-check>
-# 本体と同じプロジェクトのボリューム（aurora_edge_data）とネットワーク（backend-db-network）を使うので、
-# compose のプロジェクト名やコンテナ名を変えた環境でも、そのまま動く。profiles があるので up では起きない。
+# 本体と同じプロジェクトのボリューム（aurora_edge_data）とネットワーク（backend-db-network）を使う。
+# backup.sh・restore.sh は、COMPOSE_FILE（環境変数か .env）と docker-compose.override.yml を docker compose と
+# 同じ順で読み、その後ろにこのファイルを足す。つなぐ DB は、この環境の DB のコンテナの IP（BACKUP_DB_IPS）と
+# 合うかを tool.sh が確かめる（同じ機械の別の環境の DB につながないように）。profiles があるので up では起きない。
 # 中身は backup/tool.sh（postgres:16 の中で、pg_dump・openssl・tar だけを使う）。
 services:
   backup:
@@ -23,6 +25,8 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:size=16m,mode=1777
+      # 平文の置き場所（メモリ。鍵と .env だけのバックアップと、戻すとき）
+      - /stage-mem:size=1g,mode=700
     environment:
       PGUSER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
       PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
@@ -31,6 +35,8 @@ services:
       BACKUP_COMMIT: ${BACKUP_COMMIT:-unknown}
       BACKUP_FILE_NAME: ${BACKUP_FILE_NAME:-}
       BACKUP_FORCE: ${BACKUP_FORCE:-0}
+      BACKUP_CONFIRM_NODE: ${BACKUP_CONFIRM_NODE:-}
+      BACKUP_DB_IPS: ${BACKUP_DB_IPS:-}
       HOST_UID: ${BACKUP_HOST_UID:-0}
       HOST_GID: ${BACKUP_HOST_GID:-0}
     volumes:
@@ -42,7 +48,7 @@ services:
       - ${BACKUP_OUT_DIR:?}:/out:${BACKUP_OUT_MODE:-rw}
       - ${BACKUP_REPO_DIR:?}/backend/storage_data:/storage
       - aurora_edge_data:/edge
-      # 平文の一時置き場（無名ボリューム。run --rm で消える）
+      # 平文の一時置き場（--all を取るとき。無名ボリューム。run --rm で消える）
       - /stage
     networks:
       - backend-db-network

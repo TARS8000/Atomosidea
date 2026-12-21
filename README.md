@@ -209,7 +209,7 @@ openssl rand -base64 24 > ~/atomosidea-backup-pass && chmod 600 ~/atomosidea-bac
 echo 'BACKUP_DIR=/mnt/usb/atomosidea-backup' >> .env
 echo "BACKUP_PASSPHRASE_FILE=$HOME/atomosidea-backup-pass" >> .env
 ./backup.sh                          # 取る（Windows は backup.bat）
-./restore.sh --check /mnt/usb/atomosidea-backup/atomosidea-<日時>-keys.tar.enc   # 開けるか確かめる
+./restore.sh --check /mnt/usb/atomosidea-backup/atomosidea-<鯖の印>-<日時>-keys.tar.enc   # 開けるか確かめる
 ```
 
 ---
@@ -692,8 +692,13 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 | 既定 | Aurora-Link の鍵と設定（`aurora_edge_data` の `identity.json`・`state.json`・`release-code.txt`）、`.env` 丸ごと、auth_db（`pg_dump`） |
 | `--all` | 上に加えて、app_db・profile_db・team_db と `backend/storage_data/`（MinIO の作品） |
 
-1 つの `atomosidea-<日時>-<keys|all>.tar.enc`（AES-256、合言葉から PBKDF2 で鍵を作る、600）にまとめ、中に目録（`manifest.json`：時刻・コミット・ノード ID・ログインの鍵の指紋・行数・各ファイルの SHA-256。秘密値は入れない）を入れます。
+1 つの `atomosidea-<鯖の印>-<日時>-<keys|all>.tar.enc`（AES-256、合言葉から PBKDF2 で鍵を作る、600）にまとめ、中に目録（`manifest.json`：時刻・コミット・ノード ID・ログインの鍵の指紋・行数・各ファイルの SHA-256。秘密値は入れない）を入れます。
+鯖の印はノード ID の先頭 8 文字です（Aurora-Link の鍵が無い鯖は `db` と DB の識別子から作る 6 文字）。
 取るたびに auth_db の `site_backups` に記録し、管理画面の知らせに使います。Redis は入れません。
+取るときも戻すときも、平文はコンテナの中のメモリ（tmpfs）にだけ置きます。`--all` を取るときだけは大きいので、`run --rm` で消えるボリューム（ディスク）に置きます。
+
+**古いものを消す**：残す数（`BACKUP_KEEP`）を超えたものは、取ったあとに消します。消すのは**この鯖の印**で、同じ範囲（`keys` か `all`）の名前のものだけです。置き場所を 2 つの鯖で分け合っても、相手のものは消しません。
+前の形の名前（印の無い `atomosidea-<日時>-<範囲>.tar.enc`）と、日付の読めない名前は消しません。新しい形のバックアップが取れて `./restore.sh --check` で確かめられたら、要らなくなった前の形のものは手で消してください（戻すことと確かめることは、前の形のままでもできます）。
 
 **設定**（引数・環境変数・`.env` のどれでも。どれも秘密ではありません）
 
@@ -722,11 +727,20 @@ schtasks /Create /SC DAILY /ST 03:15 /TN "Atomosidea backup" /TR "C:\path\to\Ato
 1. **古い機械を止める**（同じ鍵の鯖を 2 台同時に動かすと、相手はどちらが本物か分からなくなります）。
 2. 新しい機械に Docker を入れ、リポジトリを、バックアップを取ったときと同じコミットで取る（`./restore.sh --check` の `commit=`）。**`setup.sh` は流さない**（鍵が全部作り直されます）。
 3. `./restore.sh --pass <合言葉のファイル> <ファイル>`：開いて確かめ → `.env` を置く → DB だけ起こして戻す → Aurora-Link の鍵を戻す → DB のロールのパスワードを `.env` に合わせる → ノード ID・ログインの鍵の指紋・行数が目録と同じかを確かめる。
-   `.env`・アカウント・別の鍵がもうある機械では止まります（上書きするなら `--force`。前の `.env` は `.env.before-restore-*` に残ります）。
+   `.env`・アカウント・別の鍵がもうある機械では止まります（上書きするなら `--force`。前の `.env` は `.env.before-restore-*` に残ります）。`--all` なら、作品の DB（app_db・profile_db・team_db）と `backend/storage_data` が空でなくても止まります。
+   **別の鯖の鍵**を上書きするときは、`--force` でも、上書きされるノード ID の先頭 8 文字を打つか、`--confirm-node <8 文字>` で渡します（Windows は `--confirm-node`）。
+   DB にも鍵にも触る前に止めたときは、置いた `.env` を前のものに戻します（無かったなら消します）。
 4. 公開の接続先が変わったなら `.env` の `AURORA_PUBLIC_ENDPOINTS` を直し、`docker compose up -d --build`（`--start` を付ければ 3 のあとにここまで行います）。
 5. 管理画面（`/admin/aurora`）で、ノード ID とログインの鍵の指紋がバックアップと同じか、相手が数分でつながるかを見ます。
 
-`COMPOSE_FILE`・`COMPOSE_PROJECT_NAME` を使っている環境では、そのままの値で動きます（`backup/compose.yml` を後ろに重ねます）。スクリプトの試験は `sudo sh backup/test/test-tool.sh`。
+**同じ機械にほかの環境があるとき**（`COMPOSE_FILE`・`COMPOSE_PROJECT_NAME`・`docker-compose.override.yml` でネットワークや名前を替えている）
+
+- `backup.sh`・`restore.sh` は、compose のファイルを docker compose と同じ順で決めます：環境変数の `COMPOSE_FILE` → `.env` の `COMPOSE_FILE` → `docker-compose.yml`（と、あれば `docker-compose.override.yml`）。その後ろに `backup/compose.yml` を重ねます。
+- つなぐ DB は、この環境（compose のプロジェクト）の DB のコンテナだけです。`auth-db` の名前が別の環境の DB に届くとき（override が読まれず、本体の `backend-db-network` につながったときなど）は、つなぐ前に止まります。つないだ DB の IP を表示します。
+- `restore.sh` は、戻した `.env` の `COMPOSE_PROJECT_NAME`（か、環境変数）のプロジェクトが、この機械の**別のディレクトリ**で使われていれば止まります（元の鯖の DB を上書きしないように）。同じ機械で試すときは `COMPOSE_PROJECT_NAME=別の名前 ./restore.sh ...` で流し、ネットワークの名前も override で替えてください。
+- `restore.sh --check` が「戻せるか確かめた日」を記録するのは、バックアップのノード ID とログインの鍵の指紋が、この鯖の今のものと同じときだけです。
+
+スクリプトの試験は `sudo sh backup/test/test-tool.sh`（中身）と `sudo sh backup/test/test-entry.sh`（入口。リポジトリを一時ディレクトリに写し、名前を替えた別のプロジェクトで取って戻す）。
 ---
 
 ## セキュリティ

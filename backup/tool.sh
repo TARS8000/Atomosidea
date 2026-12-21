@@ -8,7 +8,10 @@
 #   tool.sh restore        確かめてから、DB と edge の鍵を戻し、戻ったことを確かめる（restore の 2 段目）
 #   tool.sh record-check   /out/$BACKUP_FILE_NAME を確かめたことを site_backups に書く（restore --check のあと）
 #
-# 秘密値（鍵・.env の中身・合言葉）は表示しない。平文は /stage（run --rm で消える無名ボリューム）と /tmp（tmpfs）にだけ置く。
+# 秘密値（鍵・.env の中身・合言葉）は表示しない。平文は /tmp と /stage-mem（どちらも tmpfs）にだけ置く。
+# 作品まで入る --all は大きいので、取るときは /stage（run --rm で消える無名ボリューム。ディスクの上）に置く。
+#
+# 終わりの番号：0 できた／1 失敗／3 何も変える前に止めた（restore.sh は前の .env を戻す）／4 記録しなかった（record-check）
 set -euo pipefail
 umask 077
 
@@ -16,20 +19,31 @@ die() {
   echo "backup: エラー: $*" >&2
   exit 1
 }
+# 何も変える前に止める
+refuse() {
+  echo "backup: エラー: $*" >&2
+  exit 3
+}
 note() { echo "backup: $*" >&2; }
 
 PASS_SRC=/run/backup-pass
 PASS=/tmp/pass
-STAGE=/stage/payload
+STAGE_MEM=/stage-mem/payload
+STAGE_DISK=/stage/payload
+STAGE=$STAGE_MEM
+# これより大きいファイルを開くときは、メモリではなく /stage に置く
+MEM_MAX=$((512 * 1024 * 1024))
 # 暗号化（openssl enc。AES-256-CBC、合言葉から PBKDF2 で鍵を作る）。改ざんは目録の SHA-256 で見つける
 ENC=(-aes-256-cbc -pbkdf2 -iter 600000 -md sha256)
-NAME_RE='^atomosidea-[0-9]{8}-[0-9]{6}-(keys|all)\.tar\.enc$'
+# atomosidea-<鯖の印 8 文字>-<日時>-<範囲>.tar.enc。鯖の印はノード ID の先頭 8 文字（Aurora-Link の鍵が無ければ
+# "db" と DB の識別子の SHA-256 の先頭 6 文字）。同じ置き場所を 2 つの鯖で使っても、消すのは自分の印のものだけ
+NAME_RE='^atomosidea-([a-z0-9]{8})-([0-9]{8})-[0-9]{6}-(keys|all)\.tar\.enc$'
 EDGE_FILES=(identity.json state.json release-code.txt)
 # --all で増える DB（ホスト名:DB 名）
 EXTRA_DBS=(app-db:app_db profile-db:profile_db team-db:team_db)
 COUNT_TABLES=(users auth_aurora_grants auth_aurora_accounts)
 
-cleanup() { rm -rf /tmp/pass "$STAGE" 2>/dev/null || true; }
+cleanup() { rm -rf /tmp/pass "$STAGE_MEM" "$STAGE_DISK" 2>/dev/null || true; }
 trap cleanup EXIT
 
 # 合言葉：1 行目だけ。改行と CR を落とす（Windows で作ったファイルでも同じ合言葉になるように）
@@ -86,7 +100,55 @@ rows_in_dump() {
 json_get() { sed -n "s/^  \"$2\": \"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}$/\1/p" "$1" | head -n 1; }
 json_count() { sed -n "s/^    \"$2\": \([0-9]*\),\{0,1\}$/\1/p" "$1" | head -n 1; }
 
-psql_auth() { psql -h auth-db -d auth_db -v ON_ERROR_STOP=1 -X -q -At "$@"; }
+# ---------------------------------------------------------------- つなぐ DB がこの環境のものか
+#
+# backup/compose.yml は docker-compose.yml の backend-db-network（名前が決まっている）につなぐ。COMPOSE_FILE や
+# override を落とすと、同じ機械の別の環境（別のプロジェクト）の auth-db に名前が届いてしまう。
+# backup.sh・restore.sh が「この環境の DB のコンテナの IP」を docker compose ps で調べて BACKUP_DB_IPS で渡すので、
+# 名前を引いた IP がすべてその中にあるときだけ、その IP につなぐ。
+declare -A DBH=()
+resolve_db() {
+  local svc=$1 want="" item ips="" ip first=""
+  for item in ${BACKUP_DB_IPS:-}; do
+    [ "${item%%=*}" = "$svc" ] && want="$want,${item#*=}"
+  done
+  [ -n "${want//,/}" ] || refuse "$svc がこの環境（compose のプロジェクト）で動いていません（docker compose up -d $svc で起こしてから）。"
+  for _ in $(seq 1 30); do
+    ips=$(getent ahostsv4 "$svc" 2>/dev/null | awk '{print $1}' | sort -u)
+    [ -n "$ips" ] && break
+    sleep 1
+  done
+  [ -n "$ips" ] || refuse "$svc の名前が引けません（ネットワークにつながっていません）。"
+  for ip in $ips; do
+    case ",$want," in
+      *",$ip,"*) first=${first:-$ip} ;;
+      *) refuse "$svc の名前が、この環境ではない DB（$ip）にも届いています。別の環境の DB につながるおそれがあるので止めました（COMPOSE_FILE・docker-compose.override.yml・ネットワークの名前を確かめてください）。" ;;
+    esac
+  done
+  DBH[$svc]=$first
+  note "つなぐ DB：$svc = $first（この環境のコンテナ）"
+}
+dbh() { printf %s "${DBH[$1]:?$1 を先に確かめていません}"; }
+
+psql_auth() { psql -h "$(dbh auth-db)" -d auth_db -v ON_ERROR_STOP=1 -X -q -At "$@"; }
+
+# DB の public の表のうち、行があるものの数
+nonempty_tables() {
+  psql -h "$1" -d "$2" -v ON_ERROR_STOP=1 -X -q -At <<'SQL' | grep -c . || true
+SELECT format('SELECT 1 FROM %I.%I LIMIT 1', schemaname, tablename) FROM pg_tables WHERE schemaname = 'public' \gexec
+SQL
+}
+
+# 平文の置き場所を決めて作る（mem はメモリ。tmpfs でなければ止める）
+use_stage() {
+  if [ "$1" = mem ]; then
+    [ "$(stat -f -c %T /stage-mem 2>/dev/null)" = tmpfs ] || die "/stage-mem が tmpfs ではありません（backup/compose.yml が古い）。"
+    STAGE=$STAGE_MEM
+  else
+    STAGE=$STAGE_DISK
+  fi
+  rm -rf "$STAGE" && mkdir -p "$STAGE"
+}
 
 # auth_db の表の行数（表が無ければ 0）
 count_table() {
@@ -99,7 +161,7 @@ count_table() {
 
 wait_db() {
   for _ in $(seq 1 60); do
-    pg_isready -q -h "$1" -d "$2" && return 0
+    pg_isready -q -h "$(dbh "$1")" -d "$2" && return 0
     sleep 1
   done
   die "$1 に届きません（docker compose up -d $1 で起こしてください）。"
@@ -113,8 +175,16 @@ do_backup() {
   [ -d /out ] && [ -w /out ] || die "置き場所（BACKUP_DIR）に書けません。"
   [ -f /env/.env ] || die ".env がありません。"
   load_pass
+  resolve_db auth-db
   wait_db auth-db auth_db
-  rm -rf "$STAGE" && mkdir -p "$STAGE/edge" "$STAGE/db"
+  if [ "$scope" = all ]; then
+    local hd
+    for hd in "${EXTRA_DBS[@]}"; do resolve_db "${hd%%:*}"; done
+    use_stage disk
+  else
+    use_stage mem # 鍵と .env だけなので、ディスクに平文を置かない
+  fi
+  mkdir -p "$STAGE/edge" "$STAGE/db"
 
   # 1. 鯖の鍵（edge の /data）。無ければ Aurora-Link を使っていない鯖
   local f
@@ -129,11 +199,11 @@ do_backup() {
   fi
 
   # 2. DB（auth_db。all ならほかの DB も）
-  pg_dump -h auth-db -Fc -d auth_db -f "$STAGE/db/auth_db.dump" || die "auth_db を書き出せませんでした。"
+  pg_dump -h "$(dbh auth-db)" -Fc -d auth_db -f "$STAGE/db/auth_db.dump" || die "auth_db を書き出せませんでした。"
   if [ "$scope" = all ]; then
     local hd
     for hd in "${EXTRA_DBS[@]}"; do
-      pg_dump -h "${hd%%:*}" -Fc -d "${hd#*:}" -f "$STAGE/db/${hd#*:}.dump" || die "${hd#*:} を書き出せませんでした。"
+      pg_dump -h "$(dbh "${hd%%:*}")" -Fc -d "${hd#*:}" -f "$STAGE/db/${hd#*:}.dump" || die "${hd#*:} を書き出せませんでした。"
     done
   fi
 
@@ -172,7 +242,9 @@ do_backup() {
   } >"$STAGE/manifest.json"
 
   # 5. 1 つの tar にして暗号化（作品の保存場所はコピーせず、そのまま tar に流す）
-  local name="atomosidea-$stamp-$scope.tar.enc"
+  local label
+  label=$(site_label "$node_id")
+  local name="atomosidea-$label-$stamp-$scope.tar.enc"
   local part="/out/.$name.part"
   local storage_args=()
   if [ "$scope" = all ] && [ -d /storage ]; then storage_args=(-C / storage); fi
@@ -186,14 +258,23 @@ do_backup() {
   local bytes
   bytes=$(stat -c %s "/out/$name")
 
-  # 6. 古いものを消す（毎日・毎週・毎月の数だけ残す）
-  prune "$scope"
-
-  # 7. 記録（管理画面の知らせと、許可の前の確かめに使う。Docs/AuroraLoginMove.md 3.6・3.7）
+  # 6. 記録（管理画面の知らせと、許可の前の確かめに使う。Docs/AuroraLoginMove.md 3.6・3.7）。消すより先に書く
   record backup "$node_id" "$kid" "$scope" "$bytes" "${BACKUP_COMMIT:-unknown}" "$name"
+
+  # 7. 古いものを消す（この鯖の印のものだけ。毎日・毎週・毎月の数だけ残す）
+  prune "$scope" "$label"
 
   echo "backup: できました：$name（$bytes バイト、範囲 $scope）"
   echo "backup:   ノード ID：${node_id:-なし}　ログインの鍵の指紋：${kid:-なし}"
+}
+
+# ファイル名に入れる鯖の印（8 文字）
+site_label() {
+  if [ -n "$1" ]; then
+    printf %s "${1:0:8}"
+  else
+    printf 'db%s' "$(psql_auth -c "SELECT system_identifier FROM pg_control_system()" | sha256sum | cut -c1-6)"
+  fi
 }
 
 # site_backups に 1 行書く。表が無ければ（auth-service が古い・まだ起きていない）注意だけ
@@ -210,9 +291,10 @@ VALUES (:'at'::timestamptz, :'kind', :'node', :'kid', :'scope', :'bytes'::bigint
 SQL
 }
 
-# 残す：日ごと・ISO 週ごと・月ごとに一番新しいものを、新しい順に BACKUP_KEEP（日,週,月）個まで
+# 残す：日ごと・ISO 週ごと・月ごとに一番新しいものを、新しい順に BACKUP_KEEP（日,週,月）個まで。
+# 見るのは、この鯖の印（$2）と範囲（$1）の名前のものだけ。日付の読めない名前や、前の形の名前（印の無いもの）は消さない
 prune() {
-  local scope=$1 kd kw km
+  local scope=$1 label=$2 kd kw km
   IFS=, read -r kd kw km <<<"${BACKUP_KEEP:-7,4,3}"
   [[ ${kd:-} =~ ^[0-9]+$ && ${kw:-} =~ ^[0-9]+$ && ${km:-} =~ ^[0-9]+$ ]] || die "BACKUP_KEEP は「日,週,月」の 3 つの数です（例 7,4,3）。"
   [ "$kd" -ge 1 ] || die "BACKUP_KEEP の日の数は 1 以上にしてください。"
@@ -220,10 +302,10 @@ prune() {
   local nd=0 nw=0 nm=0 f day week month keep
   while IFS= read -r f; do
     [[ $f =~ $NAME_RE ]] || continue
-    [ "${BASH_REMATCH[1]}" = "$scope" ] || continue
-    day=${f:11:8}
+    [ "${BASH_REMATCH[1]}" = "$label" ] && [ "${BASH_REMATCH[3]}" = "$scope" ] || continue
+    day=${BASH_REMATCH[2]}
     month=${day:0:6}
-    week=$(date -u -d "${day:0:4}-${day:4:2}-${day:6:2}" +%G%V)
+    week=$(date -u -d "${day:0:4}-${day:4:2}-${day:6:2}" +%G%V 2>/dev/null) || continue
     keep=0
     if [ -z "${sd[$day]:-}" ] && [ "$nd" -lt "$kd" ]; then sd[$day]=1 nd=$((nd + 1)) keep=1; fi
     if [ -z "${sw[$week]:-}" ] && [ "$nw" -lt "$kw" ]; then sw[$week]=1 nw=$((nw + 1)) keep=1; fi
@@ -243,7 +325,12 @@ open_and_check() {
   [ -n "$name" ] && [ "${name#*/}" = "$name" ] || die "バックアップのファイル名がありません。"
   [ -f "/out/$name" ] || die "ファイルが見つかりません：$name"
   load_pass
-  rm -rf "$STAGE" && mkdir -p "$STAGE"
+  # 平文はメモリに開く（--all の大きなものだけ /stage）
+  if [ "$(stat -f -c %T /stage-mem 2>/dev/null)" = tmpfs ] && [ "$(stat -c %s "/out/$name")" -le "$MEM_MAX" ]; then
+    use_stage mem
+  else
+    use_stage disk
+  fi
   if ! openssl enc -d "${ENC[@]}" -pass "file:$PASS" -in "/out/$name" 2>/dev/null | tar -xf - -C "$STAGE" 2>/dev/null; then
     die "開けませんでした（合言葉が違うか、ファイルが壊れています）。"
   fi
@@ -325,7 +412,7 @@ do_extract_env() {
 restore_db() {
   local host=$1 db=$2 dump=$3
   wait_db "$host" "$db"
-  pg_restore -h "$host" -d "$db" --clean --if-exists --single-transaction --exit-on-error "$dump" ||
+  pg_restore -h "$(dbh "$host")" -d "$db" --clean --if-exists --single-transaction --exit-on-error "$dump" ||
     die "$db を戻せませんでした。"
   note "$db を戻しました。"
 }
@@ -337,27 +424,50 @@ do_restore() {
   scope=$(json_get "$m" scope)
 
   # この機械の .env が、バックアップの .env と同じか（extract-env で置いたもの）
-  [ -f /env/.env ] || die ".env がありません（restore.sh が先に置きます）。"
+  [ -f /env/.env ] || refuse ".env がありません（restore.sh が先に置きます）。"
   if [ "$(sha_of /env/.env)" != "$(sha_of "$STAGE/env")" ] && [ "${BACKUP_FORCE:-0}" != 1 ]; then
-    die "この機械の .env がバックアップの .env と違います（restore.sh は .env も戻します。手で直したなら --force）。"
+    refuse "この機械の .env がバックアップの .env と違います（restore.sh は .env も戻します。手で直したなら --force）。"
   fi
 
-  # 1. 空でない DB に上書きしない（間違えて動いている鯖に流さないように）
+  # 1. 上書きしてよいかを、何も変える前に確かめる（間違えて動いている鯖に流さないように）
+  resolve_db auth-db
   wait_db auth-db auth_db
+  local hd
+  if [ "$scope" = all ]; then
+    for hd in "${EXTRA_DBS[@]}"; do
+      if [ -f "$STAGE/db/${hd#*:}.dump" ]; then
+        resolve_db "${hd%%:*}"
+        wait_db "${hd%%:*}" "${hd#*:}"
+      fi
+    done
+  fi
   if [ "${BACKUP_FORCE:-0}" != 1 ]; then
-    local users
+    local users n
     users=$(count_table users)
-    [ "$users" = 0 ] || die "この機械の auth_db には、もうアカウントがあります（$users 人）。上書きするなら --force。"
-    if [ -f /edge/identity.json ]; then
-      [ "$(node_id_of /edge/identity.json)" = "$(json_get "$m" node_id)" ] ||
-        die "この機械には、別の鯖の鍵（identity.json）があります。上書きするなら --force。"
+    [ "$users" = 0 ] || refuse "この機械の auth_db には、もうアカウントがあります（$users 人）。上書きするなら --force。"
+    if [ "$scope" = all ]; then
+      for hd in "${EXTRA_DBS[@]}"; do
+        [ -n "${DBH[${hd%%:*}]:-}" ] || continue
+        n=$(nonempty_tables "$(dbh "${hd%%:*}")" "${hd#*:}")
+        [ "$n" = 0 ] || refuse "この機械の ${hd#*:} には、もうデータがあります（$n 個の表）。上書きするなら --force。"
+      done
+      if [ -d "$STAGE/storage" ] && [ -n "$(ls -A /storage 2>/dev/null)" ]; then
+        refuse "backend/storage_data が空ではありません。上書きするなら --force。"
+      fi
     fi
+  fi
+  # 別の鯖の鍵があるなら、--force でも、上書きされるノード ID の先頭 8 文字を打ってもらう
+  local cur mnode
+  mnode=$(json_get "$m" node_id)
+  cur=$(node_id_of /edge/identity.json)
+  if [ -n "$cur" ] && [ "$cur" != "$mnode" ]; then
+    [ "${BACKUP_FORCE:-0}" = 1 ] || refuse "この機械には、別の鯖の鍵（identity.json）があります。上書きするなら --force。"
+    if [ -f "$STAGE/edge/identity.json" ]; then confirm_node "$cur" "$mnode"; fi
   fi
 
   # 2. DB
   restore_db auth-db auth_db "$STAGE/db/auth_db.dump"
   if [ "$scope" = all ]; then
-    local hd
     for hd in "${EXTRA_DBS[@]}"; do
       [ -f "$STAGE/db/${hd#*:}.dump" ] && restore_db "${hd%%:*}" "${hd#*:}" "$STAGE/db/${hd#*:}.dump"
     done
@@ -382,9 +492,6 @@ do_restore() {
   # 4. 作品の保存場所（all のとき）
   if [ "$scope" = all ] && [ -d "$STAGE/storage" ]; then
     [ -d /storage ] || die "作品の保存場所（backend/storage_data）が見えません。"
-    if [ -n "$(ls -A /storage 2>/dev/null)" ] && [ "${BACKUP_FORCE:-0}" != 1 ]; then
-      die "backend/storage_data が空ではありません。上書きするなら --force。"
-    fi
     cp -a "$STAGE/storage/." /storage/
     note "作品の保存場所を戻しました。"
   fi
@@ -397,6 +504,19 @@ do_restore() {
   record backup "$(json_get "$m" node_id)" "$(json_get "$m" login_kid)" "$scope" \
     "$(stat -c %s "/out/$BACKUP_FILE_NAME")" "$(json_get "$m" commit)" "$BACKUP_FILE_NAME" "$(json_get "$m" created_at)"
   echo "backup: 戻しました。ノード ID：$(json_get "$m" node_id)　ログインの鍵の指紋：$(json_get "$m" login_kid)"
+}
+
+# 上書きされる鯖のノード ID（$1）の先頭 8 文字を、BACKUP_CONFIRM_NODE（restore.sh --confirm-node）か、打って入れてもらう
+confirm_node() {
+  local cur=$1 to=$2 got=${BACKUP_CONFIRM_NODE:-}
+  note "この機械には、別の鯖の鍵があります（ノード ID $cur）。"
+  note "これを、バックアップの鍵（ノード ID ${to:-なし}）で上書きします。上書きした鍵は戻せません。"
+  if [ -z "$got" ] && [ -t 0 ]; then
+    printf 'backup: よければ、上書きされるノード ID の先頭 8 文字を打ってください：' >&2
+    read -r got || true
+  fi
+  [ "$got" = "${cur:0:8}" ] ||
+    refuse "上書きされるノード ID の先頭 8 文字が合いません。上書きするなら、それを --confirm-node で渡してください。"
 }
 
 verify_restored() {
@@ -417,6 +537,14 @@ do_record_check() {
   open_and_check
   print_summary
   local m="$STAGE/manifest.json"
+  # この鯖の今の鍵（ノード ID とログインの鍵）と同じバックアップのときだけ書く。ほかの鯖のものや、鍵を替える前の
+  # ものを確かめても、この鯖が戻せることにはならない
+  if [ "$(node_id_of /edge/identity.json)" != "$(json_get "$m" node_id)" ] ||
+    [ "$(kid_of_env /env/.env)" != "$(json_get "$m" login_kid)" ]; then
+    note "このバックアップの鍵は、この鯖の今の鍵と違います（ほかの鯖のものか、鍵を替える前のもの）。確かめた記録は書きませんでした。"
+    exit 4
+  fi
+  resolve_db auth-db
   wait_db auth-db auth_db
   record check "$(json_get "$m" node_id)" "$(json_get "$m" login_kid)" "$(json_get "$m" scope)" \
     "$(stat -c %s "/out/$BACKUP_FILE_NAME")" "$(json_get "$m" commit)" "$BACKUP_FILE_NAME"
@@ -429,7 +557,7 @@ case "${1:-}" in
   extract-env) do_extract_env ;;
   restore) do_restore ;;
   record-check) do_record_check ;;
-  prune) prune "${2:?}" ;;                 # 試験用（backup/test/test-tool.sh）
+  prune) prune "${2:?}" "${3:?}" ;;        # 試験用（backup/test/test-tool.sh）
   node-id) node_id_of "${2:?}" && echo ;; # 試験用
   kid) kid_of_env "${2:?}" ;;             # 試験用
   *) die "使い方：tool.sh backup|check|extract-env|restore|record-check" ;;

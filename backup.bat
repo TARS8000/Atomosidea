@@ -86,24 +86,30 @@ if /i "%B_DIR_DRIVE%"=="%~d0" (
     echo           Copy the backups to another disk or another machine.
 )
 
-docker compose ps --status running --services 2>nul | findstr /x "auth-db" >nul
-if errorlevel 1 (
-    echo [ERROR] auth-db is not running. Start the site first: docker compose up -d
-    exit /b 1
-)
-
 set "BACKUP_COMMIT=unknown"
 for /f %%i in ('git rev-parse HEAD 2^>nul') do set "BACKUP_COMMIT=%%i"
-if "%COMPOSE_FILE%"=="" (
-    set "COMPOSE_FILE=docker-compose.yml;backup\compose.yml"
-) else (
-    set "COMPOSE_FILE=%COMPOSE_FILE%;backup\compose.yml"
-)
+rem This site's compose files (COMPOSE_FILE in the environment or .env, docker-compose.override.yml) + backup\compose.yml
+call backup\lib.bat COMPOSE
 set "BACKUP_REPO_DIR=%CD%"
 set "BACKUP_SCOPE=%B_SCOPE%"
 set "BACKUP_KEEP=%B_KEEP%"
 set "BACKUP_OUT_DIR=%B_DIR%"
 set "BACKUP_OUT_MODE=rw"
 set "BACKUP_PASSPHRASE_FILE=%B_PASS%"
+
+docker compose ps --status running --services 2>nul | findstr /x "auth-db" >nul
+if errorlevel 1 (
+    echo [ERROR] auth-db is not running. Start the site first: docker compose up -d
+    exit /b 1
+)
+rem Stop if this compose project belongs to a site in another folder (we would back up its DB with this .env)
+call backup\lib.bat PROJECT
+if defined L_ELSEWHERE (
+    echo [ERROR] The compose project "!L_PROJECT!" belongs to another folder ^(!L_ELSEWHERE!^). Stopped.
+    exit /b 1
+)
+rem IPs of this site's DB containers: backup/tool.sh connects only to these
+call backup\lib.bat DB_IPS
+echo This site: project !L_PROJECT!, files !COMPOSE_FILE!
 docker compose run --rm --no-deps --quiet-pull -T backup backup
 exit /b %errorlevel%

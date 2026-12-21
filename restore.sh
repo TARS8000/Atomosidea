@@ -6,6 +6,8 @@
 #   ./restore.sh --start FILE   戻したあと docker compose up -d まで行う
 #   --pass FILE                 合言葉のファイル（無ければ環境変数か .env の BACKUP_PASSPHRASE_FILE）
 #   --force                     .env・アカウント・鍵がもうある機械に上書きする（前の .env は .env.before-restore-* に残す）
+#   --confirm-node XXXXXXXX     --force で別の鯖の鍵を上書きするとき、上書きされるノード ID の先頭 8 文字
+#                               （渡さなければ、その場で打ってもらう）
 #
 # 大事：同じ鍵の鯖を 2 台同時に動かさない。古い機械が動くかもしれないなら、先に止めるかネットワークから外す。
 # setup.sh は流さない（.env を作り直すと鍵が全部変わる）。リポジトリはバックアップと同じコミットで取る。
@@ -13,7 +15,7 @@ set -eu
 cd "$(dirname "$0")"
 
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -21,15 +23,14 @@ die() {
   exit 1
 }
 
-env_setting() {
-  [ -f .env ] || return 0
-  sed -n "s/^$1=//p" .env | tail -n 1 | tr -d '\r' | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
-}
+# env_setting・use_backup_compose・find_db_ips・project_name・project_elsewhere・project_volumes
+. ./backup/lib.sh
 
 check=0
 force=0
 start=0
 pass=${BACKUP_PASSPHRASE_FILE:-}
+confirm=""
 file=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,6 +38,7 @@ while [ $# -gt 0 ]; do
     --force) force=1 ;;
     --start) start=1 ;;
     --pass) [ $# -ge 2 ] || die "--pass の後に合言葉のファイルを書いてください。"; pass=$2; shift ;;
+    --confirm-node) [ $# -ge 2 ] || die "--confirm-node の後にノード ID の先頭 8 文字を書いてください。"; confirm=$2; shift ;;
     -h | --help) usage; exit 0 ;;
     -*) echo "restore: 知らない引数です: $1" >&2; usage >&2; exit 2 ;;
     *) [ -z "$file" ] || die "バックアップのファイルは 1 つだけ書いてください。"; file=$1 ;;
@@ -58,7 +60,9 @@ BACKUP_REPO_DIR=$(pwd)
 BACKUP_HOST_UID=${SUDO_UID:-$(id -u)}
 BACKUP_HOST_GID=${SUDO_GID:-$(id -g)}
 BACKUP_FORCE=$force
-export BACKUP_OUT_DIR BACKUP_FILE_NAME BACKUP_PASSPHRASE_FILE BACKUP_OUT_MODE BACKUP_REPO_DIR BACKUP_HOST_UID BACKUP_HOST_GID BACKUP_FORCE
+BACKUP_CONFIRM_NODE=$confirm
+export BACKUP_OUT_DIR BACKUP_FILE_NAME BACKUP_PASSPHRASE_FILE BACKUP_OUT_MODE BACKUP_REPO_DIR BACKUP_HOST_UID BACKUP_HOST_GID \
+  BACKUP_FORCE BACKUP_CONFIRM_NODE
 
 tty_flag=""
 [ -t 0 ] || tty_flag="-T"
@@ -70,22 +74,40 @@ standalone() {
     docker compose -f backup/standalone.yml run --rm --quiet-pull $tty_flag check "$1"
 }
 
-# 2 段目から：本体の compose に backup/compose.yml を重ねる
-COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}${COMPOSE_PATH_SEPARATOR:-:}backup/compose.yml"
-export COMPOSE_FILE
-
+# 2 段目から：この環境の compose のファイル（COMPOSE_FILE・override）に backup/compose.yml を重ねる。
+# .env を置いてから決める（戻した .env の COMPOSE_FILE・COMPOSE_PROJECT_NAME を使う）
 auth_db_running() { [ -f .env ] && docker compose ps --status running --services 2>/dev/null | grep -qx auth-db; }
 
 if [ "$check" -eq 1 ]; then
   standalone check
-  # この機械の鯖が動いていれば、確かめたことを記録する（管理画面の「戻せるか確かめた日」）
-  if auth_db_running; then
-    # shellcheck disable=SC2086
-    docker compose run --rm --no-deps $tty_flag backup record-check >/dev/null || echo "restore: 注意：記録は書けませんでした。" >&2
-    echo "restore: 確かめたことを記録しました。"
-  fi
+  # この機械の鯖が動いていれば、確かめたことを記録する（管理画面の「戻せるか確かめた日」）。
+  # 記録するのは、この鯖の今の鍵と同じバックアップのときだけ（tool.sh が確かめる）
+  [ -f .env ] || exit 0
+  use_backup_compose
+  auth_db_running || exit 0
+  find_db_ips
+  rc=0
+  # shellcheck disable=SC2086
+  docker compose run --rm --no-deps $tty_flag backup record-check >/dev/null || rc=$?
+  case $rc in
+    0) echo "restore: 確かめたことを記録しました。" ;;
+    4) echo "restore: このバックアップは、この鯖の今の鍵のものではないので、記録しませんでした。" ;;
+    *) echo "restore: 注意：記録は書けませんでした。" >&2 ;;
+  esac
   exit 0
 fi
+
+# 止めたとき、置いた .env を前のものに戻す（何も変える前に止めたときだけ呼ぶ）
+keep=""
+put_back_env() {
+  if [ -n "$keep" ]; then
+    mv -f "$keep" .env
+    echo "restore: .env を前のものに戻しました。" >&2
+  else
+    rm -f .env
+    echo "restore: 置いた .env を消しました。" >&2
+  fi
+}
 
 if [ -f .env ]; then
   [ "$force" -eq 1 ] || die "この機械にはもう .env があります。戻すと上書きします（新しい機械に戻すときは .env の無いリポジトリで。上書きするなら --force）。"
@@ -100,6 +122,22 @@ out=$(standalone extract-env 2>&1) || {
   exit 1
 }
 echo "$out"
+
+use_backup_compose
+# 戻した .env のプロジェクト名が、同じ機械の別の環境（元の鯖など）のものなら止める。
+# そのまま up すると、その環境のコンテナと DB を取り替えてしまう
+project=$(project_name)
+elsewhere=$(project_elsewhere "$project")
+if [ -n "$elsewhere" ]; then
+  put_back_env
+  die "compose のプロジェクト名「$project」は、この機械の別の場所（$(echo "$elsewhere" | head -n 1)）で使われています。そのまま戻すと、その環境の DB を上書きします。.env の COMPOSE_PROJECT_NAME を替えるか、COMPOSE_PROJECT_NAME=別の名前 を付けて流してください。"
+fi
+if [ "$force" -eq 0 ] && [ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$project" 2>/dev/null)" ] &&
+  [ -n "$(project_volumes "$project")" ]; then
+  put_back_env
+  die "compose のプロジェクト「$project」のボリュームがもうあります（別の環境のものかもしれません）。確かめてから、上書きするなら --force。"
+fi
+echo "restore: この環境：プロジェクト $project、ファイル $COMPOSE_FILE"
 scope=$(echo "$out" | sed -n 's/.* scope=\([a-z]*\) .*/\1/p' | head -n 1)
 commit=$(echo "$out" | sed -n 's/.* commit=\([0-9A-Za-z._-]*\) .*/\1/p' | head -n 1)
 here=$(git rev-parse HEAD 2>/dev/null || echo unknown)
@@ -115,9 +153,16 @@ echo "restore: DB を起こします：$dbs"
 # shellcheck disable=SC2086
 docker compose up -d --wait $dbs || die "DB を起こせませんでした。"
 
-# DB と鍵を戻し、戻ったことを確かめる
+# DB と鍵を戻し、戻ったことを確かめる（つなぐのは、この環境の DB のコンテナだけ）
+find_db_ips
+rc=0
 # shellcheck disable=SC2086
-docker compose run --rm --no-deps --quiet-pull $tty_flag backup restore || die "戻せませんでした（上のメッセージを見てください）。"
+docker compose run --rm --no-deps --quiet-pull $tty_flag backup restore || rc=$?
+if [ "$rc" -eq 3 ]; then
+  put_back_env
+  die "戻すのをやめました（上のメッセージを見てください。DB と鍵は変えていません）。"
+fi
+[ "$rc" -eq 0 ] || die "戻せませんでした（上のメッセージを見てください）。"
 
 # アプリのロールのパスワードを .env に合わせる（README の「秘密値を替える」と同じ）
 # shellcheck disable=SC2086

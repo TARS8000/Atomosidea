@@ -20,6 +20,7 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:size=16m,mode=1777
+      - /stage-mem:size=1g,mode=700
     environment:
       BACKUP_FILE_NAME: ${BACKUP_FILE_NAME:?}
       BACKUP_FORCE: ${BACKUP_FORCE:-0}
