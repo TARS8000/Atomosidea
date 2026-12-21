@@ -233,7 +233,7 @@
 - `postgres` のイメージは `VOLUME` を持つので、`docker rm -f` だけだと無名ボリュームが残る（試験は `rm -fv`）。
 - :3002 と P1 に入れて確かめた（2026-12-20）：取る前は両方向とも `approve/lookup`・`approve` が 403 `backup_required`、`backup.sh` で取ったあとは両方向のログインが通る、
   知らせは「無い（赤）」→「確かめていない（黄）」→ `restore.sh --check` で消える。P1 の `aurora_edge_data` は外のボリュームだが、正しいノード ID で取れた。
-- `frontend/src/theme.ts` の `error.main` が `'#red'`（色として無効）なので、サイト中の `severity="error"` の知らせが色なしになる（前からのこと。この PR では直していない）。
+- `frontend/src/theme.ts` の `error.main` が `'#red'`（色として無効）だったので、サイト中の `severity="error"` の知らせが色なしだった（前からのこと）。オーナーの決定で、この PR で MUI の既定の赤（`#d32f2f`）に直した。
 - 毎日動かすための cron・タスクスケジューラは、スクリプトが自分では入れない（README に例だけ書く。入れるのはオーナー）。
 
 ---

@@ -10,8 +10,12 @@ const baseTheme = createTheme({
       main: '#19857b',
     },
     error: {
-      // 注意: '#red' は有効な 16 進カラーコードではない。
-      main: '#red',
+      // MUI の既定の赤（main は red[700]・light は red[400]・dark は red[800]）。warning・info・success は MUI の既定のまま。
+      // 前は main: '#red'（色として無効）で、サイト中の赤い知らせ（severity="error"）に色が付かなかった
+      main: '#d32f2f',
+      light: '#ef5350',
+      dark: '#c62828',
+      contrastText: '#fff',
     },
     background: {
       default: '#f4f6f8',
