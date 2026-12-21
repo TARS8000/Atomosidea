@@ -526,7 +526,7 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 	} else if blocked {
 		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "この鯖では、その鯖からのログインを止めています。"}
 	}
-	// 引っ越し証明の鎖の中に止めた鯖が 1 つでもあれば、付け替えず、新しいアカウントも作らない
+	// 鯖B にある元の行のホームから後ろの証明に止めた鯖があれば（checkMoveChain が Blocked にする）、付け替えず、新しいアカウントも作らない
 	// （元のホームでも途中の鯖でも、鎖が通らなくても。4.8。オーナーの決定 2026-12-21）。
 	// ただし今のホーム鯖のアカウントがもうある人（前に引っ越しを終えた人。鯖C は毎回古い鎖を添える）は、ふつうに入る
 	if chain != nil && (chain.Blocked || chain.blockErr != nil) {
