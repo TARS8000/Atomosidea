@@ -1278,4 +1278,102 @@ func TestRelinkBlockedHome(t *testing.T) {
 	}
 	stillAtA(pa)
 	unblock(a.node)
+
+	// 見直し M-1：元の行の (iss, sub) が鎖に 2 回出る（A → P → A → D）。止めた鯖は後ろの出方から見るので、
+	// 付け替えに効かない途中の鯖P を止めても付け替える。鯖A を止めれば 403（救済の文）
+	p := newTestServer(t, 'p')
+	p.node = randomNodeID(t)
+	loop := func(f rescueFixture) (auroraAssertion, *moveChainResult) {
+		psub, dsub := uuid.NewString(), uuid.NewString()
+		as := auroraAssertion{Iss: d.node, Sub: dsub, Gid: uuid.NewString(), Name: "もどる"}
+		ch := checkMoveChain(ctx, d.node, as, []string{certFor(t, a, f.homeUser.String(), p, psub, eff),
+			certFor(t, p, psub, a, f.homeUser.String(), eff), certFor(t, a, f.homeUser.String(), d, dsub, eff)})
+		return as, ch
+	}
+	vd := bReq{Home: d.node, HomeName: "鯖D"}
+	ret := newAuroraAccount(t, ctx, a.node, "もどる@鯖A")
+	block(a.node)
+	las, lch := loop(ret)
+	u, err = findOrCreateAuroraAccount(ctx, vd, las, lch)
+	refused403(tryRes{u, err})
+	stillAtA(ret)
+	unblock(a.node)
+	block(p.node)
+	las, lch = loop(ret)
+	if lch == nil || lch.Blocked {
+		t.Fatalf("A → P → A → D with P blocked: %+v", lch)
+	}
+	if u, err := findOrCreateAuroraAccount(ctx, vd, las, lch); err != nil || u.ID != ret.userID {
+		t.Fatalf("A → P → A → D with P blocked: %+v %v", u, err)
+	}
+	if h := scalar[string](t, ctx, "SELECT home_node_id FROM auth_aurora_accounts WHERE user_id = $1", ret.userID); h != d.node {
+		t.Fatalf("not relinked: %s", h)
+	}
+	unblock(p.node)
+
+	// 見直し S-1：元の行が 2 つ（(鯖A, a) と (鯖C, c)、鎖 A → C → D）で、鯖A だけを止めた：救済は開かないので連絡だけ
+	sa := newAuroraAccount(t, ctx, a.node, "ふたり@鯖A")
+	sc := newAuroraAccount(t, ctx, c.node, "ふたり@鯖C")
+	block(a.node)
+	ssub := uuid.NewString()
+	sas := auroraAssertion{Iss: d.node, Sub: ssub, Gid: uuid.NewString(), Name: "ふたり"}
+	sch := checkMoveChain(ctx, d.node, sas, []string{certFor(t, a, sa.homeUser.String(), c, sc.homeUser.String(), eff),
+		certFor(t, c, sc.homeUser.String(), d, ssub, eff)})
+	u, err = findOrCreateAuroraAccount(ctx, vd, sas, sch)
+	refusedContact(tryRes{u, err})
+	stillAtA(sa)
+
+	// 見直し S-2：元の行がもともと入れない（救済した・止めた）：止めた鯖の文より先に、今の断りの文
+	for _, tc := range []struct {
+		mk   func(f rescueFixture)
+		want string
+	}{
+		{func(f rescueFixture) {
+			f.exec("UPDATE users SET provider = 'local', email = $2, provider_id = NULL WHERE id = $1", f.userID, randomLoginID(t, "rs"))
+			f.exec("UPDATE auth_aurora_accounts SET home_state = 'rescued' WHERE user_id = $1", f.userID)
+		}, "ユーザー名とパスワード"},
+		{func(f rescueFixture) { f.exec("UPDATE users SET status = 'suspended' WHERE id = $1", f.userID) }, "止められています"},
+	} {
+		g := newAuroraAccount(t, ctx, a.node, "しずか@鯖A")
+		tc.mk(g)
+		r := try(g, uuid.NewString())
+		var refused *assertionRefusal
+		if !errors.As(r.err, &refused) || refused.status != 403 || !strings.Contains(refused.msg, tc.want) {
+			t.Fatalf("blocked chain, unusable old account: want %q: %v", tc.want, r.err)
+		}
+		stillAtA(g)
+	}
+	unblock(a.node)
+
+	// 止める画面（ハンドラー）を通す：付け替えの途中（共有のロック）なら、止めるのはそれが終わるのを待つ
+	admin := newLocalUser(t, ctx, "blockadmin")
+	if _, err := dbAuth.Exec(ctx, "UPDATE users SET is_admin = TRUE WHERE id = $1", admin); err != nil {
+		t.Fatal(err)
+	}
+	ltx, err := dbAuth.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ltx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared($1)", homeBlocksLock); err != nil {
+		t.Fatal(err)
+	}
+	hdone := make(chan int, 1)
+	go func() {
+		hdone <- callH(adminAuroraHomeBlockHandler(true), admin, nil, gin.Param{Key: "node", Value: a.node}).Code
+	}()
+	select {
+	case code := <-hdone:
+		t.Fatalf("block did not wait for a relink in progress: %d", code)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := ltx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if code := <-hdone; code != 204 || !scalar[bool](t, ctx, "SELECT EXISTS (SELECT 1 FROM auth_aurora_home_blocks WHERE node_id = $1)", a.node) {
+		t.Fatalf("block handler: %d", code)
+	}
+	if w := callH(adminAuroraHomeBlockHandler(false), admin, nil, gin.Param{Key: "node", Value: a.node}); w.Code != 204 ||
+		scalar[bool](t, ctx, "SELECT EXISTS (SELECT 1 FROM auth_aurora_home_blocks WHERE node_id = $1)", a.node) {
+		t.Fatalf("unblock handler: %d", w.Code)
+	}
 }

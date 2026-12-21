@@ -264,14 +264,14 @@ func parseMoveHops(certs []string) []moveHop {
 	return out
 }
 
-// moveNodesFrom は、(node, sub) を元にする証明（最初のもの）から後ろの証明の iss・to（付け替えに効く鯖）。
-// 元の行より前の鯖は入れない（4.8）。見つからなければ全部（止めた鯖を見落とさないほうに倒す）。
+// moveNodesFrom は、(node, sub) を元にする証明から後ろの証明の iss・to（付け替えに効く鯖）。
+// 同じ (node, sub) が 2 回出る（A → P → A → D）ときは、後ろの出方から（verifyMoveChain の Sources と同じ。付け替えに効くのは
+// 後ろの出方の証明で、それより前の鯖は手を出せない）。元の行より前の鯖は入れない（4.8）。見つからなければ全部（見落とさないほうに倒す）。
 func moveNodesFrom(hops []moveHop, node, sub string) []string {
 	start := 0
 	for i, h := range hops {
 		if h.iss == node && h.sub == sub {
 			start = i
-			break
 		}
 	}
 	seen := map[string]bool{}
