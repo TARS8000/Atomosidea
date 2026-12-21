@@ -522,7 +522,20 @@ func setPassword(ctx context.Context, userID uuid.UUID, hash string, mustChange 
 		userID, mustChange); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	// 予約中の引っ越しも同じトランザクションで取り消す（Docs/AuroraLoginMove.md 4.5。接続が切れても、予約と同時でも残さない。見直し S-2）
+	by := "password"
+	if mustChange {
+		by = "temp_password"
+	}
+	cancelled, err := cancelMovesIn(ctx, tx, "user_id = $1", by, userID)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	auditMoveCancels(ctx, cancelled, by)
+	return nil
 }
 
 // requireAdmin は DB 上で今も管理者かを確かめる（JWT の isAdmin だけに頼らない）。

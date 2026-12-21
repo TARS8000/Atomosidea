@@ -123,10 +123,15 @@ const MoveWait = ({ start, onEnd }: { start: AuroraMoveStart; onEnd: (msg?: stri
     };
   }, [start, onEnd]);
 
-  const cancel = () => {
+  const cancel = async () => {
     done.current = true;
-    auroraLoginApi.moveInCancel().catch(() => undefined);
-    onEnd();
+    try {
+      await auroraLoginApi.moveInCancel();
+      onEnd();
+    } catch (err) {
+      // 引っ越し元でもう許可されていた（409）・引っ越し元に届かない（502）：理由を出して、状態を読み直す
+      onEnd(loginErrorText(err, '取り下げられませんでした。'), false);
+    }
   };
 
   return (
@@ -179,6 +184,8 @@ export const AuroraMoveSection = () => {
   const [from, setFrom] = useState('');
   const [start, setStart] = useState<AuroraMoveStart | null>(null);
   const [busy, setBusy] = useState(false);
+  // 「コードを出す」を速く 2 回押しても 1 回だけ（busy は再描画まで変わらない。見直し M-2）
+  const starting = useRef(false);
 
   const load = useCallback(async () => {
     try {
@@ -205,7 +212,8 @@ export const AuroraMoveSection = () => {
   if (!st.enabled) return null;
 
   const begin = async () => {
-    if (!from || busy) return;
+    if (!from || busy || starting.current) return;
+    starting.current = true;
     setBusy(true);
     setError('');
     setMessage(null);
@@ -214,7 +222,23 @@ export const AuroraMoveSection = () => {
     } catch (err) {
       setError(loginErrorText(err, '始められませんでした。'));
     } finally {
+      starting.current = false;
       setBusy(false);
+    }
+  };
+
+  // 読み込み直したあとの、許可を待っている要求を取り下げる（コードはサーバーに残していないので出せない。見直し L-4）
+  const cancelIn = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await auroraLoginApi.moveInCancel();
+      setMessage({ ok: true, text: '引っ越しの要求を取り下げました。' });
+    } catch (err) {
+      setError(loginErrorText(err, '取り下げられませんでした。'));
+    } finally {
+      setBusy(false);
+      load();
     }
   };
 
@@ -247,6 +271,7 @@ export const AuroraMoveSection = () => {
         <Alert severity="error" sx={{ mb: 2 }}>
           <AlertTitle>「{out.to_name || 'ほかの鯖'}」への引っ越しを予約しています</AlertTitle>
           {out.effective_at && <>{moveTimeText(out.effective_at)} に決まります。</>}
+          {out.acked === false && <>引っ越し先がまだ予約を受け取っていません（受け取らないまま決まる時刻になると、取り消されます）。</>}
           決まると、ほかの鯖にはこの鯖のアカウントでは入れなくなり、「{out.to_name || 'ほかの鯖'}」のアカウントで入るようになります。
           心当たりがなければ取り消して、パスワードを変えてください。
           <Box sx={{ fontFamily: 'monospace', fontSize: '0.75rem', wordBreak: 'break-all', mt: 0.5 }}>{out.to_node_id_display}</Box>
@@ -272,6 +297,11 @@ export const AuroraMoveSection = () => {
             {inn.state === 'done' && inn.done_at && <>（{moveTimeText(inn.done_at)}）。ほかの鯖には、この鯖をホーム鯖に選んで入ってください</>}
             {inn.state === 'failed' && <>。引っ越し元に長く届かなかったため、あきらめました</>}
           </Alert>
+          {inn.state === 'requested' && !start && (
+            <Button size="small" onClick={cancelIn} disabled={busy} sx={{ mt: 1 }}>
+              要求をやめる
+            </Button>
+          )}
           {(inn.state === 'waiting' || inn.state === 'done') && <PeerList peers={inn.peers} />}
         </Box>
       )}

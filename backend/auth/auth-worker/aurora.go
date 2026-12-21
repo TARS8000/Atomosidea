@@ -1170,13 +1170,14 @@ func revokeGrantHandler(c *gin.Context) {
 // revokeAuroraGrants はこの人の許可を全部取り消す（パスワードの変更・仮パスワード・二段階認証を有効にしたとき。
 // 今「ほかの端末をログアウトさせる」場面で、ほかの鯖のログインも次の確かめで切れる）。
 func revokeAuroraGrants(ctx context.Context, userID uuid.UUID, reason string) {
+	// パスワードなどを保存したあとに呼ばれるので、リクエストが切れても最後まで動かす。許可を終えられなくても、
+	// 予約の取り消しはする（見直し S-2）
+	ctx = context.WithoutCancel(ctx)
 	tag, err := dbAuth.Exec(ctx, `UPDATE auth_aurora_grants SET revoked_at = now(), revoked_reason = $2
 		WHERE user_id = $1 AND revoked_at IS NULL`, userID, reason)
 	if err != nil {
 		log.Printf("WARN: revoke aurora grants: %v", err)
-		return
-	}
-	if tag.RowsAffected() > 0 {
+	} else if tag.RowsAffected() > 0 {
 		auroraAudit(ctx, "grant_revoked", "", &userID, reason)
 	}
 	// 予約中の引っ越しも取り消す（Docs/AuroraLoginMove.md 4.5。アカウントを盗まれたときのため）

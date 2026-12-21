@@ -526,7 +526,7 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 	} else if blocked {
 		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "この鯖では、その鯖からのログインを止めています。"}
 	}
-	if chain != nil {
+	if chain != nil && !chain.Pending {
 		if u, handled, err := relinkFromChain(ctx, v, a, *chain); handled || err != nil {
 			return u, err
 		}
@@ -573,6 +573,27 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return sessionUser{}, err
+	}
+
+	// 付け替えて別の鯖へ移ったアカウントの、引っ越し元の古い sub の証明（鯖A を控えから戻した・鯖A の管理者が悪い）：
+	// 付け替えたあとは鯖A の言うことは効かない（6.1）。新しいアカウントも作らない（8 章の 13 と同じ考え。見直し S-1、まとめ役の確認 2026-12-21）
+	var movedName string
+	err = dbAuth.QueryRow(ctx, `SELECT COALESCE(a.home_name, '') FROM auth_aurora_relinks r JOIN auth_aurora_accounts a ON a.user_id = r.user_id
+		WHERE r.from_node_id = $1 AND r.from_user_id = $2 AND r.undone_at IS NULL ORDER BY r.at DESC LIMIT 1`, v.Home, homeUser).Scan(&movedName)
+	if err == nil {
+		if movedName == "" {
+			movedName = "ほかの鯖"
+		}
+		auroraAudit(ctx, "login_refused", v.Home, nil, "account moved away (relinked)")
+		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは「" + movedName + "」へ引っ越しました。引っ越し先の鯖から入ってください。"}
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return sessionUser{}, err
+	}
+	if chain != nil && chain.Pending {
+		// 鍵の違いで引っ越し証明を確かめられず、引っ越し元のアカウントがこの鯖にある：作らずに待たせる（見直し S-3）
+		auroraAudit(ctx, "login_refused", v.Home, nil, "move certificate waits for the admin to confirm a key")
+		return sessionUser{}, &assertionRefusal{http.StatusConflict, "この鯖の管理者が、引っ越し元の鯖のログインの鍵を確かめるまでお待ちください。"}
 	}
 
 	// 新しく作る：数の上限

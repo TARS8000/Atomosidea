@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -228,6 +229,13 @@ func TestMoveSchedule(t *testing.T) {
 	if st, _ := callPeer(peerMoveStatus, b.node, "mid", mid.String()); st != 404 {
 		t.Fatalf("moves from another peer: %d", st)
 	}
+	// 鯖C が moves/{mid} を聞いた＝予約を受け取った（M-2）。帯にも出す
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM auth_aurora_moves WHERE id = $1 AND acked_at IS NOT NULL", mid); n != 1 {
+		t.Fatal("not acked after the new home asked")
+	}
+	if v := moveNotices(ctx, x, "local"); v["moving_out"] == nil || v["moving_out"].(gin.H)["acked"] != true {
+		t.Fatalf("notice while waiting: %v", v)
+	}
 	if st, m := callPeer(peerGrantStatus, b.node, "gid", gid.String()); st != 200 || m["active"] != true || m["moving"] == nil {
 		t.Fatalf("grant while waiting: %d %v", st, m)
 	}
@@ -265,10 +273,34 @@ func TestMoveSchedule(t *testing.T) {
 		}
 		return id
 	}
+	// パスワードの変更：同じトランザクションで取り消す（S-2。同じハッシュを入れ直して、あとの確かめ直しを変えない）
 	m2 := addWaiting()
-	cancelMoves(ctx, "user_id = $1", cancelReasonOf("password changed"), x)
+	hash := scalar[string](t, ctx, "SELECT password_hash FROM users WHERE id = $1", x)
+	if err := setPassword(ctx, x, hash, false, ""); err != nil {
+		t.Fatal(err)
+	}
 	if by := scalar[string](t, ctx, "SELECT cancelled_by FROM auth_aurora_moves WHERE id = $1", m2); by != "password" {
 		t.Fatalf("password change: %s", by)
+	}
+	// 2 段階認証などで許可を全部取り消す場面：リクエストが切れていても取り消す（S-2）
+	m2b := addWaiting()
+	gone, stop := context.WithCancel(ctx)
+	stop()
+	revokeAuroraGrants(gone, x, "mfa enabled")
+	if by := scalar[string](t, ctx, "SELECT cancelled_by FROM auth_aurora_moves WHERE id = $1", m2b); by != "mfa" {
+		t.Fatalf("mfa with a cancelled request: %s", by)
+	}
+	if _, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_grants SET revoked_at = NULL, revoked_reason = NULL WHERE id = $1", gid); err != nil {
+		t.Fatal(err) // あとの確かめのため、許可を戻す
+	}
+	// 確かめ直しのあとにパスワードが変わっていたら予約しない（S-2：予約とパスワードの変更が同時に起きたとき）
+	if _, err := dbAuth.Exec(ctx, `UPDATE auth_aurora_moves SET cancelled_at = now() - interval '2 days' WHERE user_id = $1`, x); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := passwordChangedAt(ctx, dbAuth, x)
+	old := before.Add(-time.Hour)
+	if _, _, err := scheduleMove(ctx, x, approveTarget{req: aReq{Peer: c.node, ToSub: y}}, c.kid(), c.pub, nil, &old); !errors.Is(err, errPasswordChanged) {
+		t.Fatalf("schedule after a password change: %v", err)
 	}
 	m3 := addWaiting()
 	if w := callH(adminCancelMoveHandler, x, nil, gin.Param{Key: "id", Value: m3.String()}); w.Code != 403 {
@@ -280,9 +312,26 @@ func TestMoveSchedule(t *testing.T) {
 	if by := scalar[string](t, ctx, "SELECT cancelled_by FROM auth_aurora_moves WHERE id = $1", m3); by != "admin" {
 		t.Fatalf("admin cancel: %s", by)
 	}
-	// 3 日後：証明に署名し、許可を moved で終える
+	// 3 日後、鯖C が予約を受け取っていない（mid を知らない）：決めずに取り消す（M-2。system の取り消しは 24 時間の待ちに数えない）
+	m4x := addWaiting()
+	if _, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_moves SET effective_at = now() - interval '1 minute' WHERE id = $1", m4x); err != nil {
+		t.Fatal(err)
+	}
+	if v := moveNotices(ctx, x, "local"); v["moving_out"] == nil || v["moving_out"].(gin.H)["acked"] != false {
+		t.Fatalf("notice while not acked: %v", v)
+	}
+	if err := finalizeMove(ctx, m4x, a.node, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if s := scalar[string](t, ctx, "SELECT state || '/' || cancelled_by FROM auth_aurora_moves WHERE id = $1", m4x); s != "cancelled/system" {
+		t.Fatalf("not acked move: %s", s)
+	}
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM auth_aurora_grants WHERE user_id = $1 AND revoked_at IS NULL", x); n != 1 {
+		t.Fatalf("grants after a not acked move: %d", n)
+	}
+	// 3 日後（鯖C が受け取っている）：証明に署名し、許可を moved で終える
 	m4 := addWaiting()
-	if _, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_moves SET effective_at = now() - interval '1 minute' WHERE id = $1", m4); err != nil {
+	if _, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_moves SET effective_at = now() - interval '1 minute', acked_at = now() WHERE id = $1", m4); err != nil {
 		t.Fatal(err)
 	}
 	if err := finalizeMove(ctx, m4, a.node, time.Now()); err != nil {
@@ -330,6 +379,29 @@ func TestMoveSchedule(t *testing.T) {
 	}
 	if s := scalar[string](t, ctx, "SELECT state || '/' || cancelled_by FROM auth_aurora_moves WHERE id = $1", m5); s != "cancelled/system" {
 		t.Fatalf("suspended user's move: %s", s)
+	}
+	// 決めるのと取り消すのが同時：どちらか一方だけ（決まったら取り消しは 0 件、取り消したら証明は無い）
+	for i := 0; i < 5; i++ {
+		r := newLocalUser(t, ctx, "同時")
+		m6 := uuid.New()
+		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_moves (id, user_id, to_node_id, to_user_id, to_kid, to_pub, effective_at, acked_at)
+			VALUES ($1, $2, $3, $4, $5, $6, now() - interval '1 minute', now())`, m6, r, c.node, uuid.New(), c.kid(), []byte(c.pub)); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var ferr error
+		var cancelled int
+		wg.Add(2)
+		go func() { defer wg.Done(); ferr = finalizeMove(ctx, m6, a.node, time.Now()) }()
+		go func() { defer wg.Done(); cancelled = cancelMoves(ctx, "id = $1", "self", m6) }()
+		wg.Wait()
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		st := scalar[string](t, ctx, "SELECT state || '/' || (cert IS NOT NULL)::text FROM auth_aurora_moves WHERE id = $1", m6)
+		if !(st == "done/true" && cancelled == 0) && !(st == "cancelled/false" && cancelled == 1) {
+			t.Fatalf("finalize and cancel at once: %s, cancelled %d", st, cancelled)
+		}
 	}
 }
 
@@ -444,6 +516,134 @@ func TestMoveIn(t *testing.T) {
 	w = callH(moveStatusHandler, q, nil)
 	if !strings.Contains(w.Body.String(), `"state":"cancelled"`) || !strings.Contains(w.Body.String(), `"can_start":true`) {
 		t.Fatalf("cancelled before the effective time: %s", w.Body)
+	}
+}
+
+// TestMoveInStartRaces（鯖C。見直し M-2）：同じ人が同時に 2 回始めても鯖A への要求は 1 つ、期限を過ぎても鯖A に聞いてから
+// expired にする（期限の直前の許可を取りこぼさない）、鯖A に届かない「やめる」は行を残す、もう許可されていたら予約として受け取る。
+func TestMoveInStartRaces(t *testing.T) {
+	ctx := testDB(t)
+	gin.SetMode(gin.TestMode)
+	a, c := newTestServer(t, 'a'), newTestServer(t, 'c')
+	a.node, c.node = randomNodeID(t), randomNodeID(t)
+	core := newFakeCore(c.node, loginPeer{NodeID: a.node, Name: "鯖A", Online: true, RemoteLogin: true, RemoteLoginMove: true})
+	core.set("GET "+a.node+"/key", 200, `{"kid":"`+a.kid()+`","pub":"`+a.b64()+`"}`)
+	core.set("POST "+a.node+"/requests", 201, `{}`)
+	srv := httptest.NewServer(core)
+	defer srv.Close()
+	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, signKey: c.priv,
+		codeTTL: 10 * time.Minute, asrtTTL: 2 * time.Minute, startIP: 100, startHome: 100, pendingHome: 50}
+	resetPeersCache()
+	if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_peer_keys (node_id, kid, pub) VALUES ($1, $2, $3)`, a.node, a.kid(), []byte(a.pub)); err != nil {
+		t.Fatal(err)
+	}
+	y := newLocalUser(t, ctx, "たろう")
+
+	// 同時に 2 回：1 つだけ通り、鯖A への要求も 1 つ
+	var wg sync.WaitGroup
+	codes := make([]int, 4)
+	for i := range codes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			codes[i] = callH(moveStartHandler, y, map[string]string{"from": a.node}).Code
+		}(i)
+	}
+	wg.Wait()
+	ok := 0
+	for _, code := range codes {
+		if code == 200 {
+			ok++
+		} else if code != 409 {
+			t.Fatalf("start: %v", codes)
+		}
+	}
+	core.mu.Lock()
+	sent := core.hits["POST "+a.node+"/requests"]
+	core.mu.Unlock()
+	if ok != 1 || sent != 1 {
+		t.Fatalf("concurrent starts: %v, requests sent %d", codes, sent)
+	}
+	rid := scalar[uuid.UUID](t, ctx, "SELECT rid FROM auth_aurora_moves_in WHERE user_id = $1 AND state = 'requested'", y)
+	reqKey := "GET " + a.node + "/requests/" + rid.String()
+
+	// 鯖A に届かない「やめる」：行を残す（鯖A の要求が残っているかもしれない）
+	core.set(reqKey, 200, `{"state":"pending"}`)
+	core.set("DELETE "+a.node+"/requests/"+rid.String(), 503, `{"error":"busy"}`)
+	if w := callH(cancelMoveInHandler, y, nil); w.Code != 502 {
+		t.Fatalf("cancel while the home is unreachable: %d %s", w.Code, w.Body)
+	}
+	if s := scalar[string](t, ctx, "SELECT state FROM auth_aurora_moves_in WHERE user_id = $1", y); s != "requested" {
+		t.Fatalf("row after a failed cancel: %s", s)
+	}
+
+	// 期限を過ぎたあとに、鯖A が「期限の直前に許可した」と答える：expired にせず、予約として受け取り、すぐ moves/{mid} を聞く
+	if _, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_moves_in SET request_exp = now() - interval '5 minutes' WHERE user_id = $1", y); err != nil {
+		t.Fatal(err)
+	}
+	mid := uuid.New()
+	at := time.Now().Add(72 * time.Hour).Unix()
+	core.set(reqKey, 200, `{"state":"scheduled","mid":"`+mid.String()+`","at":`+formatInt(at)+`,"peers":[]}`)
+	core.set("GET "+a.node+"/moves/"+mid.String(), 200, `{"state":"waiting","at":`+formatInt(at)+`}`)
+	in, _ := loadMoveIn(ctx, y)
+	if st := pollMoveRequest(ctx, in); st != "waiting" {
+		t.Fatalf("poll after the deadline: %s", st)
+	}
+	core.mu.Lock()
+	asked := core.hits["GET "+a.node+"/moves/"+mid.String()]
+	core.mu.Unlock()
+	if asked != 1 {
+		t.Fatalf("did not tell the old home that the move was received: %d", asked)
+	}
+	if m := scalar[uuid.UUID](t, ctx, "SELECT mid FROM auth_aurora_moves_in WHERE user_id = $1 AND state = 'waiting'", y); m != mid {
+		t.Fatalf("mid: %s", m)
+	}
+
+	// 期限を過ぎて鯖A が 404：expired
+	z := newLocalUser(t, ctx, "じろう")
+	rid2 := uuid.New()
+	_, _ = dbAuth.Exec(ctx, `INSERT INTO auth_aurora_moves_in (user_id, rid, request_exp, from_node_id, state) VALUES ($1, $2, now() - interval '5 minutes', $3, 'requested')`, z, rid2, a.node)
+	in, _ = loadMoveIn(ctx, z)
+	if st := pollMoveRequest(ctx, in); st != "expired" {
+		t.Fatalf("poll after the deadline (404): %s", st)
+	}
+	// 期限を過ぎて鯖A に届かない：1 時間までは待つ
+	q := newLocalUser(t, ctx, "さくら")
+	rid3 := uuid.New()
+	_, _ = dbAuth.Exec(ctx, `INSERT INTO auth_aurora_moves_in (user_id, rid, request_exp, from_node_id, state) VALUES ($1, $2, now() - interval '5 minutes', $3, 'requested')`, q, rid3, a.node)
+	core.set("GET "+a.node+"/requests/"+rid3.String(), 503, `{"error":"busy"}`)
+	in, _ = loadMoveIn(ctx, q)
+	if st := pollMoveRequest(ctx, in); st != "pending" {
+		t.Fatalf("poll while the home is unreachable: %s", st)
+	}
+	_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_moves_in SET request_exp = now() - interval '2 hours' WHERE user_id = $1", q)
+	in, _ = loadMoveIn(ctx, q)
+	if st := pollMoveRequest(ctx, in); st != "expired" {
+		t.Fatalf("poll an hour after the deadline: %s", st)
+	}
+
+	// 「やめる」を押したとき、鯖A でもう許可されていた：予約として受け取り、409（取り消しは鯖A で）
+	r := newLocalUser(t, ctx, "はなこ")
+	rid4, mid4 := uuid.New(), uuid.New()
+	_, _ = dbAuth.Exec(ctx, `INSERT INTO auth_aurora_moves_in (user_id, rid, request_exp, from_node_id, state) VALUES ($1, $2, now() + interval '5 minutes', $3, 'requested')`, r, rid4, a.node)
+	core.set("GET "+a.node+"/requests/"+rid4.String(), 200, `{"state":"scheduled","mid":"`+mid4.String()+`","at":`+formatInt(at)+`,"peers":[]}`)
+	if w := callH(cancelMoveInHandler, r, nil); w.Code != 409 {
+		t.Fatalf("cancel after the old home approved: %d %s", w.Code, w.Body)
+	}
+	if s := scalar[string](t, ctx, "SELECT state FROM auth_aurora_moves_in WHERE user_id = $1", r); s != "waiting" {
+		t.Fatalf("row after cancel of an approved request: %s", s)
+	}
+	// 鯖A に届く「やめる」：行を消す
+	u := newLocalUser(t, ctx, "ゆき")
+	rid5 := uuid.New()
+	_, _ = dbAuth.Exec(ctx, `INSERT INTO auth_aurora_moves_in (user_id, rid, request_exp, from_node_id, state) VALUES ($1, $2, now() + interval '5 minutes', $3, 'requested')`, u, rid5, a.node)
+	core.set("GET "+a.node+"/requests/"+rid5.String(), 200, `{"state":"pending"}`)
+	core.set("DELETE "+a.node+"/requests/"+rid5.String(), 204, ``)
+	if w := callH(cancelMoveInHandler, u, nil); w.Code != 204 {
+		t.Fatalf("cancel: %d %s", w.Code, w.Body)
+	}
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM auth_aurora_moves_in WHERE user_id = $1", u); n != 0 {
+		t.Fatalf("row after cancel: %d", n)
 	}
 }
 
@@ -607,6 +807,97 @@ func TestRelink(t *testing.T) {
 		ToKid: other.kid(), ToPub: other.b64(), ToSub: uuid.NewString(), Iat: eff, Eff: eff})
 	if checkMoveChain(ctx, c.node, auroraAssertion{Sub: uuid.NewString()}, []string{badCert}) != nil {
 		t.Fatal("bad chain accepted")
+	}
+
+	// 見直し S-1：付け替えたあと、鯖A の古い sub の証明（鯖A を控えから戻した・鯖A の管理者が悪い）：403、新しいアカウントも作らない
+	n0 := scalar[int](t, ctx, "SELECT count(*) FROM users")
+	_, err = findOrCreateAuroraAccount(ctx, bReq{Home: a.node, HomeName: "鯖A"}, auroraAssertion{Iss: a.node, Sub: f.homeUser.String(), Gid: uuid.NewString(), Name: "たろう"}, nil)
+	var refused *assertionRefusal
+	if !errors.As(err, &refused) || refused.status != 403 || !strings.Contains(refused.msg, "引っ越しました") {
+		t.Fatalf("old sub after relink: %v", err)
+	}
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM users"); n != n0 {
+		t.Fatal("created a new account for the old sub")
+	}
+
+	// 見直し M-1：鯖B とつながっている悪い鯖M が「鯖A の鍵」をでっち上げた鎖で、鯖A の人のアカウントを自分の鯖に付け替えようとする
+	m := newTestServer(t, 'm')
+	m.node = randomNodeID(t)
+	if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_peer_keys (node_id, kid, pub) VALUES ($1, $2, $3)`, m.node, m.kid(), []byte(m.pub)); err != nil {
+		t.Fatal(err)
+	}
+	victim := newAuroraAccount(t, ctx, a.node, "ひがい@鯖A")
+	fakeA := testServer{node: a.node}
+	fakeA.pub, fakeA.priv, _ = ed25519.GenerateKey(nil)
+	mx, my := uuid.NewString(), uuid.NewString()
+	evil := []string{certFor(t, m, mx, fakeA, victim.homeUser.String(), eff), certFor(t, fakeA, victim.homeUser.String(), m, my, eff)}
+	eas := auroraAssertion{Iss: m.node, Sub: my, Gid: uuid.NewString(), Name: "あく"}
+	echain := checkMoveChain(ctx, m.node, eas, evil)
+	eu, err := findOrCreateAuroraAccount(ctx, bReq{Home: m.node, HomeName: "鯖M"}, eas, echain)
+	if err == nil && eu.ID == victim.userID {
+		t.Fatal("the victim's account was taken over")
+	}
+	if h := scalar[string](t, ctx, "SELECT home_node_id || ':' || home_user_id FROM auth_aurora_accounts WHERE user_id = $1", victim.userID); h != a.node+":"+victim.homeUser.String() {
+		t.Fatalf("the victim's account was relinked: %s", h)
+	}
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM auth_aurora_relinks WHERE user_id = $1", victim.userID); n != 0 {
+		t.Fatal("relink recorded for the victim")
+	}
+
+	// 見直し S-3：鯖A が鍵を替えて、鯖B の管理者がまだ認めていない。引っ越し元のアカウントがこの鯖にある：作らずに 409 で待たせる
+	a2 := testServer{node: a.node}
+	a2.pub, a2.priv, _ = ed25519.GenerateKey(nil)
+	f4 := newAuroraAccount(t, ctx, a.node, "ろくろう@鯖A")
+	y4 := uuid.NewString()
+	as4 := auroraAssertion{Iss: c.node, Sub: y4, Gid: uuid.NewString(), Name: "ろくろう"}
+	ch4 := checkMoveChain(ctx, c.node, as4, []string{certFor(t, a2, f4.homeUser.String(), c, y4, eff)})
+	if ch4 == nil || !ch4.Pending {
+		t.Fatalf("key changed with a local account: %+v", ch4)
+	}
+	n0 = scalar[int](t, ctx, "SELECT count(*) FROM users")
+	_, err = findOrCreateAuroraAccount(ctx, v, as4, ch4)
+	if !errors.As(err, &refused) || refused.status != 409 {
+		t.Fatalf("key changed: %v", err)
+	}
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM users"); n != n0 {
+		t.Fatal("created a new account while the key was not confirmed")
+	}
+	// 引っ越し元のアカウントがこの鯖に無いなら、ふつうのログイン（新しく作る）
+	if ch := checkMoveChain(ctx, c.node, as4, []string{certFor(t, a2, uuid.NewString(), c, y4, eff)}); ch != nil {
+		t.Fatalf("key changed without a local account: %+v", ch)
+	}
+
+	// 同時に 2 本の付け替え：1 回だけ付け替わり、どちらも同じアカウントで入る
+	f5 := newAuroraAccount(t, ctx, a.node, "ななこ@鯖A")
+	y5 := uuid.NewString()
+	as5 := auroraAssertion{Iss: c.node, Sub: y5, Gid: uuid.NewString(), Name: "ななこ"}
+	ch5 := checkMoveChain(ctx, c.node, as5, []string{certFor(t, a, f5.homeUser.String(), c, y5, eff)})
+	if ch5 == nil {
+		t.Fatal("chain rejected")
+	}
+	n0 = scalar[int](t, ctx, "SELECT count(*) FROM users")
+	var wg sync.WaitGroup
+	ids := make([]uuid.UUID, 2)
+	errs := make([]error, 2)
+	for i := range ids {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			u, err := findOrCreateAuroraAccount(ctx, v, as5, ch5)
+			ids[i], errs[i] = u.ID, err
+		}(i)
+	}
+	wg.Wait()
+	for i := range ids {
+		if errs[i] != nil || ids[i] != f5.userID {
+			t.Fatalf("concurrent relink %d: %v %v", i, ids[i], errs[i])
+		}
+	}
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM auth_aurora_relinks WHERE user_id = $1", f5.userID); n != 1 {
+		t.Fatalf("relinks: %d", n)
+	}
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM users"); n != n0 {
+		t.Fatal("concurrent relink created an account")
 	}
 }
 

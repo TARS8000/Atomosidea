@@ -51,6 +51,8 @@ export interface AuroraMoveOut {
   effective_at?: number;
   requested_at?: number;
   done_at?: number;
+  /** 引っ越し先が予約を受け取った（受け取らないまま決まる日になると取り消す） */
+  acked?: boolean;
 }
 
 export interface AuroraMovePeer {
@@ -92,7 +94,7 @@ export interface AuroraMoveStart {
 
 /** /api/auth/me の aurora_move（帯に出す知らせ） */
 export interface AuroraMoveNotices {
-  moving_out?: { to_name: string; effective_at: number };
+  moving_out?: { to_name: string; effective_at: number; acked?: boolean };
   home_moving?: { to_name: string; at: number };
   relinked?: { id: number; from_name: string; to_name: string };
 }
@@ -111,6 +113,7 @@ export interface AuroraAdminMove {
   cancelled_by: string;
   done_at: number | null;
   fetched_at: number | null;
+  acked_at: number | null;
 }
 
 export interface AuroraGrant {

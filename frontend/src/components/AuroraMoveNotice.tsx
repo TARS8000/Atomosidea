@@ -63,6 +63,7 @@ export const AuroraMoveBanner = () => {
           <Alert severity="error">
             <AlertTitle sx={{ mb: 0.5 }}>引っ越しを予約しました</AlertTitle>
             「{n.moving_out.to_name || 'ほかの鯖'}」への引っ越しが {moveTimeText(n.moving_out.effective_at)} に決まります。
+            {n.moving_out.acked === false && '（引っ越し先がまだ予約を受け取っていません。受け取らないまま決まる時刻になると、取り消されます。）'}
             心当たりがなければ取り消して、パスワードを変えてください。
             {!onSettings && (
               <>

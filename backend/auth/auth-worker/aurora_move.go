@@ -60,8 +60,12 @@ CREATE TABLE IF NOT EXISTS auth_aurora_moves (
     cert           TEXT,
     prev_chain     TEXT[] NOT NULL DEFAULT '{}',
     peers_snapshot JSONB NOT NULL DEFAULT '[]'::jsonb,
-    fetched_at     TIMESTAMPTZ
+    fetched_at     TIMESTAMPTZ,
+    acked_at       TIMESTAMPTZ
 );
+-- acked_at：鯖C が予約（mid）を受け取ったことを、鯖C からの moves/{mid} の問い合わせで知った時刻。無いまま決まる時刻になったら決めない（見直し M-2）。
+-- この表は M3 で足したもので、M3 の前の版で作った鯖のために列だけ足す（ほかの表は ALTER しない）
+ALTER TABLE auth_aurora_moves ADD COLUMN IF NOT EXISTS acked_at TIMESTAMPTZ;
 CREATE UNIQUE INDEX IF NOT EXISTS auth_aurora_moves_waiting_idx ON auth_aurora_moves (user_id) WHERE state = 'waiting';
 CREATE INDEX IF NOT EXISTS auth_aurora_moves_user_idx ON auth_aurora_moves (user_id);
 -- 鯖C：受けた引っ越しと証明の鎖。1 人 1 回だけ（8 章の 15）。requested は鯖A の許可を待っているあいだ
@@ -134,6 +138,7 @@ type moveOutRow struct {
 	ToName      string
 	EffectiveAt time.Time
 	RequestedAt time.Time
+	Acked       bool // 鯖C が予約を受け取った（M-2）
 }
 
 // loadMoveOut は引っ越し済みか・予約中か・取り消したばかりかを読む。
@@ -156,8 +161,8 @@ func loadMoveOut(ctx context.Context, q singleRowQuerier, userID uuid.UUID) (mov
 		}
 	}
 	var w moveOutRow
-	err = q.QueryRow(ctx, `SELECT id, to_node_id, to_name, effective_at, requested_at FROM auth_aurora_moves
-		WHERE user_id = $1 AND state = 'waiting'`, userID).Scan(&w.ID, &w.ToNode, &w.ToName, &w.EffectiveAt, &w.RequestedAt)
+	err = q.QueryRow(ctx, `SELECT id, to_node_id, to_name, effective_at, requested_at, acked_at IS NOT NULL FROM auth_aurora_moves
+		WHERE user_id = $1 AND state = 'waiting'`, userID).Scan(&w.ID, &w.ToNode, &w.ToName, &w.EffectiveAt, &w.RequestedAt, &w.Acked)
 	if err == nil {
 		s.Waiting = &w
 	} else if !errors.Is(err, pgx.ErrNoRows) {
@@ -215,12 +220,24 @@ func userGrantPeers(ctx context.Context, userID uuid.UUID, lp loginPeers) []move
 
 // scheduleMove は引っ越しを予約し、要求を「予約した」にする（鯖C の poll に mid と決まる時刻を返す）。
 // 予約の行は、要求を書けたときだけ残す（取り消し・2 回目の決定と競り合ったら、トランザクションを戻す）。
-func scheduleMove(ctx context.Context, userID uuid.UUID, t approveTarget, toKid string, toPub ed25519.PublicKey, peers []movePeerEntry) (uuid.UUID, time.Time, error) {
+func scheduleMove(ctx context.Context, userID uuid.UUID, t approveTarget, toKid string, toPub ed25519.PublicKey, peers []movePeerEntry, pwBefore *time.Time) (uuid.UUID, time.Time, error) {
 	tx, err := dbAuth.Begin(ctx)
 	if err != nil {
 		return uuid.Nil, time.Time{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// 確かめ直しのあとにパスワードが変わっていたら予約しない。users の行を取るので、パスワードの変更（setPassword は
+	// 同じ行を書き、同じトランザクションで予約を取り消す）と同時に起きても、予約が残らない（見直し S-2）
+	if _, err := tx.Exec(ctx, "SELECT 1 FROM users WHERE id = $1 FOR UPDATE", userID); err != nil {
+		return uuid.Nil, time.Time{}, err
+	}
+	pwNow, err := passwordChangedAt(ctx, tx, userID)
+	if err != nil {
+		return uuid.Nil, time.Time{}, err
+	}
+	if !sameTimePtr(pwBefore, pwNow) {
+		return uuid.Nil, time.Time{}, errPasswordChanged
+	}
 	toSub, err := uuid.Parse(t.req.ToSub)
 	if err != nil {
 		return uuid.Nil, time.Time{}, err
@@ -251,6 +268,23 @@ func scheduleMove(ctx context.Context, userID uuid.UUID, t approveTarget, toKid 
 
 var errMoveAlreadyWaiting = errors.New("move: already waiting")
 
+// passwordChangedAt はパスワードを最後に変えた時刻（無ければ nil）。
+func passwordChangedAt(ctx context.Context, q singleRowQuerier, userID uuid.UUID) (*time.Time, error) {
+	var at *time.Time
+	err := q.QueryRow(ctx, "SELECT changed_at FROM auth_password_state WHERE user_id = $1", userID).Scan(&at)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return at, err
+}
+
+func sameTimePtr(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Equal(*b)
+}
+
 // approveMove は鯖A の承認画面で「引っ越す」を押したとき（approveHandler から。要求は引っ越しで、本人は許可できる人）。
 func approveMove(c *gin.Context, userID uuid.UUID, t approveTarget, password, mfaCode, confirm string) {
 	ctx := c.Request.Context()
@@ -265,6 +299,11 @@ func approveMove(c *gin.Context, userID uuid.UUID, t approveTarget, password, mf
 	}
 	if msg := moveOutProblem(st); msg != "" {
 		c.JSON(http.StatusForbidden, gin.H{"error": msg})
+		return
+	}
+	pwBefore, err := passwordChangedAt(ctx, dbAuth, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 		return
 	}
 	// 引っ越しは、ログインからの時間に関わらず、必ず確かめ直す（4.5）
@@ -282,10 +321,13 @@ func approveMove(c *gin.Context, userID uuid.UUID, t approveTarget, password, mf
 		c.JSON(http.StatusBadGateway, gin.H{"error": "引っ越し先の鯖に届きません。しばらくしてからお試しください。"})
 		return
 	}
-	mid, eff, err := scheduleMove(ctx, userID, t, kid, pub, userGrantPeers(ctx, userID, t.self))
+	mid, eff, err := scheduleMove(ctx, userID, t, kid, pub, userGrantPeers(ctx, userID, t.self), pwBefore)
 	switch {
 	case errors.Is(err, errMoveAlreadyWaiting):
 		c.JSON(http.StatusConflict, gin.H{"error": "もう引っ越しを予約しています。"})
+		return
+	case errors.Is(err, errPasswordChanged):
+		c.JSON(http.StatusConflict, gin.H{"error": "パスワードが変わったため、引っ越しを予約しませんでした。"})
 		return
 	case errors.Is(err, errAReqDecided):
 		saveAReqFailed(c, err)
@@ -295,38 +337,62 @@ func approveMove(c *gin.Context, userID uuid.UUID, t approveTarget, password, mf
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 		return
 	}
+	ctx = context.WithoutCancel(ctx) // 予約はもう COMMIT した。記録とコードの削除は接続が切れても残す（見直し L-2）
 	redisClient.Del(ctx, aCodeKey(t.req.CodeHash))
 	auroraAudit(ctx, "move_requested", t.req.Peer, &userID, "move "+mid.String()+" effective "+eff.UTC().Format(time.RFC3339))
 	log.Printf("INFO: aurora move %s scheduled for user %s to %s (effective %s)", mid, userID, t.req.Peer, eff.UTC().Format(time.RFC3339))
 	c.JSON(http.StatusOK, gin.H{"state": "scheduled", "name": t.peer.Name, "effective_at": eff.Unix()})
 }
 
-// cancelMoves は予約中の引っ越しを取り消す（where は "user_id = $1" のような固定の条件。by は self・admin・password など）。
-// 取り消した数を返す。
-func cancelMoves(ctx context.Context, where string, by string, args ...any) int {
-	rows, err := dbAuth.Query(ctx, fmt.Sprintf(`UPDATE auth_aurora_moves SET state = 'cancelled', cancelled_at = now(), cancelled_by = $%d
+// cancelledMove は取り消した予約 1 つ（記録のため）。
+type cancelledMove struct {
+	id, user uuid.UUID
+	to       string
+}
+
+type moveQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// cancelMovesIn は q（DB かトランザクション）で予約中の引っ越しを取り消す。記録は auditMoveCancels で（COMMIT のあとに）。
+func cancelMovesIn(ctx context.Context, q moveQuerier, where string, by string, args ...any) ([]cancelledMove, error) {
+	rows, err := q.Query(ctx, fmt.Sprintf(`UPDATE auth_aurora_moves SET state = 'cancelled', cancelled_at = now(), cancelled_by = $%d
 		WHERE state = 'waiting' AND `+where+` RETURNING id, user_id, to_node_id`, len(args)+1), append(args, by)...)
 	if err != nil {
-		log.Printf("WARN: cancel aurora moves (%s): %v", by, err)
-		return 0
+		return nil, err
 	}
-	type row struct {
-		id, user uuid.UUID
-		to       string
-	}
-	var done []row
+	defer rows.Close()
+	var done []cancelledMove
 	for rows.Next() {
-		var r row
-		if rows.Scan(&r.id, &r.user, &r.to) == nil {
-			done = append(done, r)
+		var r cancelledMove
+		if err := rows.Scan(&r.id, &r.user, &r.to); err != nil {
+			return nil, err
 		}
+		done = append(done, r)
 	}
-	rows.Close()
+	return done, rows.Err()
+}
+
+// auditMoveCancels は取り消しを記録する（接続が切れても残す。見直し L-2）。
+func auditMoveCancels(ctx context.Context, done []cancelledMove, by string) {
+	ctx = context.WithoutCancel(ctx)
 	for _, r := range done {
 		u := r.user
 		auroraAudit(ctx, "move_cancelled", r.to, &u, "move "+r.id.String()+" by "+by)
 		log.Printf("INFO: aurora move %s of user %s cancelled by %s", r.id, r.user, by)
 	}
+}
+
+// cancelMoves は予約中の引っ越しを取り消す（where は "user_id = $1" のような固定の条件。by は self・admin・password など）。
+// 取り消した数を返す。リクエストが切れても最後まで動かす（見直し S-2）。
+func cancelMoves(ctx context.Context, where string, by string, args ...any) int {
+	ctx = context.WithoutCancel(ctx)
+	done, err := cancelMovesIn(ctx, dbAuth, where, by, args...)
+	if err != nil {
+		log.Printf("WARN: cancel aurora moves (%s): %v", by, err)
+		return 0
+	}
+	auditMoveCancels(ctx, done, by)
 	return len(done)
 }
 
@@ -393,15 +459,16 @@ func finalizeMove(ctx context.Context, id uuid.UUID, self string, now time.Time)
 		toNode, toKid  string
 		toPub          []byte
 		eff, requested time.Time
+		acked          *time.Time
 		provider       *string
 		isAdmin        *bool
 		status         *string
 	)
-	err = tx.QueryRow(ctx, `SELECT m.user_id, m.to_node_id, m.to_user_id, m.to_kid, m.to_pub, m.effective_at, m.requested_at,
+	err = tx.QueryRow(ctx, `SELECT m.user_id, m.to_node_id, m.to_user_id, m.to_kid, m.to_pub, m.effective_at, m.requested_at, m.acked_at,
 		  u.provider, u.is_admin, u.status
 		FROM auth_aurora_moves m LEFT JOIN users u ON u.id = m.user_id
 		WHERE m.id = $1 AND m.state = 'waiting' FOR UPDATE OF m`, id).
-		Scan(&userID, &toNode, &toSub, &toKid, &toPub, &eff, &requested, &provider, &isAdmin, &status)
+		Scan(&userID, &toNode, &toSub, &toKid, &toPub, &eff, &requested, &acked, &provider, &isAdmin, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // 取り消された・ほかで決めた
 	}
@@ -411,15 +478,23 @@ func finalizeMove(ctx context.Context, id uuid.UUID, self string, now time.Time)
 	if eff.After(now) {
 		return nil
 	}
-	if provider == nil || *provider == "aurora" || isAdmin == nil || homeEligible(*isAdmin, *status) != "" {
+	why := ""
+	switch {
+	case provider == nil || *provider == "aurora" || isAdmin == nil || homeEligible(*isAdmin, *status) != "":
 		// 待つあいだにアカウントが消えた・止まった・管理者になった：決めない
+		why = "account not eligible"
+	case acked == nil:
+		// 鯖C が予約を受け取っていない（mid を知らない）：決めると、本人はどの鯖B にも戻れなくなる（見直し M-2）
+		why = "the new home never confirmed the move"
+	}
+	if why != "" {
 		if _, err := tx.Exec(ctx, `UPDATE auth_aurora_moves SET state = 'cancelled', cancelled_at = now(), cancelled_by = 'system' WHERE id = $1`, id); err != nil {
 			return err
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return err
 		}
-		auroraAudit(ctx, "move_cancelled", toNode, &userID, "move "+id.String()+" by system (account not eligible)")
+		auroraAudit(context.WithoutCancel(ctx), "move_cancelled", toNode, &userID, "move "+id.String()+" by system ("+why+")")
 		return nil
 	}
 	// この人がこの鯖へ引っ越してきていたなら、受け取った鎖の後ろに足す（4.9 の 3）
@@ -490,6 +565,8 @@ func peerMoveStatus(w http.ResponseWriter, r *http.Request, peer string) {
 	case state == "cancelled":
 		peerJSON(w, http.StatusOK, gin.H{"state": "cancelled"})
 	default:
+		// 鯖C が mid を知っている＝予約を受け取った（M-2。これが無いまま決まる時刻になったら決めない）
+		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_moves SET acked_at = now() WHERE id = $1 AND state = 'waiting' AND acked_at IS NULL", mid)
 		peerJSON(w, http.StatusOK, gin.H{"state": "waiting", "at": eff.Unix()})
 	}
 }
@@ -518,7 +595,7 @@ func moveOutView(s moveOutState) gin.H {
 	switch {
 	case s.Waiting != nil:
 		return gin.H{"state": "waiting", "id": s.Waiting.ID.String(), "to_name": s.Waiting.ToName, "to_node_id_display": formatNodeID(s.Waiting.ToNode),
-			"effective_at": s.Waiting.EffectiveAt.Unix(), "requested_at": s.Waiting.RequestedAt.Unix()}
+			"effective_at": s.Waiting.EffectiveAt.Unix(), "requested_at": s.Waiting.RequestedAt.Unix(), "acked": s.Waiting.Acked}
 	case s.MovedTo != "":
 		return gin.H{"state": "done", "to_name": s.MovedTo, "to_node_id_display": formatNodeID(s.MovedToNode), "done_at": s.MovedAt.Unix()}
 	}
@@ -542,7 +619,7 @@ func adminMovesHandler(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	rows, err := dbAuth.Query(ctx, `SELECT m.id, m.user_id, COALESCE(u.username, ''), m.to_node_id, m.to_name, m.requested_at, m.effective_at,
-		  m.state, m.cancelled_at, COALESCE(m.cancelled_by, ''), m.done_at, m.fetched_at
+		  m.state, m.cancelled_at, COALESCE(m.cancelled_by, ''), m.done_at, m.fetched_at, m.acked_at
 		FROM auth_aurora_moves m LEFT JOIN users u ON u.id = m.user_id
 		ORDER BY (m.state = 'waiting') DESC, m.requested_at DESC LIMIT 200`)
 	if err != nil {
@@ -558,13 +635,14 @@ func adminMovesHandler(c *gin.Context) {
 			by                       string
 			requested, eff           time.Time
 			cancelled, done, fetched *time.Time
+			acked                    *time.Time
 		)
-		if err := rows.Scan(&id, &user, &name, &to, &toName, &requested, &eff, &state, &cancelled, &by, &done, &fetched); err != nil {
+		if err := rows.Scan(&id, &user, &name, &to, &toName, &requested, &eff, &state, &cancelled, &by, &done, &fetched, &acked); err != nil {
 			break
 		}
 		out = append(out, gin.H{"id": id.String(), "user_id": user.String(), "username": name, "to_node_id_display": formatNodeID(to),
 			"to_name": toName, "requested_at": requested.Unix(), "effective_at": eff.Unix(), "state": state,
-			"cancelled_at": unixOrNil(cancelled), "cancelled_by": by, "done_at": unixOrNil(done), "fetched_at": unixOrNil(fetched)})
+			"cancelled_at": unixOrNil(cancelled), "cancelled_by": by, "done_at": unixOrNil(done), "fetched_at": unixOrNil(fetched), "acked_at": unixOrNil(acked)})
 	}
 	c.JSON(http.StatusOK, gin.H{"moves": out, "delay_hours": int(moveDelay / time.Hour)})
 }
@@ -850,9 +928,32 @@ func moveStartHandler(c *gin.Context) {
 	}
 	rid := uuid.New()
 	exp := now.Add(aurora.codeTTL).Truncate(time.Second)
+	// 鯖A に要求を出す前に、行を requested で取る（同じ人が同時に 2 回始めても 1 つだけ通す。見直し M-2）。
+	// 前の終わった行（拒否・期限切れ・取り消された・受け取れなかった）は、新しい要求で置き換える
+	tag, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_moves_in (user_id, rid, request_exp, from_node_id, from_name, state)
+		VALUES ($1, $2, $3, $4, $5, 'requested')
+		ON CONFLICT (user_id) DO UPDATE SET mid = NULL, rid = EXCLUDED.rid, request_exp = EXCLUDED.request_exp, from_node_id = EXCLUDED.from_node_id,
+		  from_name = EXCLUDED.from_name, from_user_id = NULL, requested_at = now(), effective_at = NULL, state = 'requested', chain = '{}',
+		  peers_snapshot = '[]'::jsonb, last_try_at = NULL, done_at = NULL
+		WHERE auth_aurora_moves_in.state NOT IN ('waiting', 'done')
+		  AND NOT (auth_aurora_moves_in.state = 'requested' AND auth_aurora_moves_in.request_exp + interval '1 minute' > now())`,
+		userID, rid, exp, req.From, cleanDisplayText(from.Name, 64))
+	if err != nil {
+		log.Printf("ERROR: aurora move start: %v", err)
+		busy()
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "このアカウントには、もう引っ越しを受けているか、要求を出しています。"})
+		return
+	}
+	release := func() {
+		_, _ = dbAuth.Exec(context.WithoutCancel(ctx), "UPDATE auth_aurora_moves_in SET state = 'expired' WHERE user_id = $1 AND rid = $2 AND state = 'requested'", userID, rid)
+	}
 	var code string
 	for attempt := 0; ; attempt++ {
 		if code, err = newLoginCode(); err != nil {
+			release()
 			busy()
 			return
 		}
@@ -860,6 +961,7 @@ func moveStartHandler(c *gin.Context) {
 			"v": 1, "rid": rid.String(), "code_hash": loginCodeHash(code), "exp": exp.Unix(), "purpose": "move", "to_sub": userID.String(),
 		})
 		if err != nil {
+			// 届いたかどうか分からない：行は requested のまま残し、見回りで鯖A に聞く（期限が来れば切れる）
 			c.JSON(http.StatusBadGateway, gin.H{"error": "その鯖に届きません。しばらくしてからお試しください。"})
 			return
 		}
@@ -869,6 +971,7 @@ func moveStartHandler(c *gin.Context) {
 		if st == http.StatusConflict && attempt < 2 {
 			continue
 		}
+		release()
 		auroraAudit(ctx, "request_failed", req.From, &userID, fmt.Sprintf("move: status %d %s", st, coreErrorCode(data)))
 		switch st {
 		case http.StatusTooManyRequests:
@@ -878,19 +981,6 @@ func moveStartHandler(c *gin.Context) {
 		default:
 			c.JSON(http.StatusBadGateway, gin.H{"error": "その鯖に届きません。しばらくしてからお試しください。"})
 		}
-		return
-	}
-	// 前の終わった行（拒否・期限切れ・取り消された・受け取れなかった）は、新しい要求で置き換える
-	_, err = dbAuth.Exec(ctx, `INSERT INTO auth_aurora_moves_in (user_id, rid, request_exp, from_node_id, from_name, state)
-		VALUES ($1, $2, $3, $4, $5, 'requested')
-		ON CONFLICT (user_id) DO UPDATE SET mid = NULL, rid = EXCLUDED.rid, request_exp = EXCLUDED.request_exp, from_node_id = EXCLUDED.from_node_id,
-		  from_name = EXCLUDED.from_name, from_user_id = NULL, requested_at = now(), effective_at = NULL, state = 'requested', chain = '{}',
-		  peers_snapshot = '[]'::jsonb, last_try_at = NULL, done_at = NULL
-		WHERE auth_aurora_moves_in.state NOT IN ('waiting', 'done')`, userID, rid, exp, req.From, cleanDisplayText(from.Name, 64))
-	if err != nil {
-		log.Printf("ERROR: aurora move start: %v", err)
-		_, _, _ = auroraCore(ctx, http.MethodDelete, req.From+"/requests/"+rid.String(), nil)
-		busy()
 		return
 	}
 	auroraAudit(ctx, "move_started", req.From, &userID, "")
@@ -940,11 +1030,15 @@ func pollMoveRequest(ctx context.Context, in *moveInRow) string {
 		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_moves_in SET state = 'expired' WHERE user_id = $1 AND state = 'requested' AND rid = $2", in.UserID, *in.RID)
 		return "expired"
 	}
-	if time.Now().After(in.RequestExp.Add(time.Minute)) {
-		return expired()
-	}
+	// 期限を過ぎても、鯖A に聞いてから expired にする（期限の直前に許可された予約を取りこぼさない。見直し M-2）。
+	// 鯖A は要求を期限＋1 分まで残すので、ふつうはそのあと 404 が来る。鯖A に 1 時間届かなければあきらめる
+	// （そのとき予約ができていても、鯖C が受け取らないかぎり鯖A は決めない）
+	late := time.Now().After(in.RequestExp.Add(time.Hour))
 	st, data, err := auroraCore(ctx, http.MethodGet, in.FromNode+"/requests/"+in.RID.String(), nil)
 	if err != nil || st == http.StatusServiceUnavailable || st == http.StatusBadGateway {
+		if late {
+			return expired()
+		}
 		return "pending"
 	}
 	if st == http.StatusNotFound || st == http.StatusGone || st == http.StatusForbidden {
@@ -990,6 +1084,11 @@ func pollMoveRequest(ctx context.Context, in *moveInRow) string {
 	}
 	if tag.RowsAffected() == 1 {
 		auroraAudit(ctx, "move_scheduled", in.FromNode, &in.UserID, "move "+mid.String())
+		// すぐに一度 moves/{mid} を聞いて、受け取ったことを鯖A に知らせる（M-2。届かなければ 1 時間ごとの見回りで）
+		eff := time.Unix(resp.At, 0)
+		w := *in
+		w.Mid, w.EffectiveAt, w.State = &mid, &eff, "waiting"
+		fetchMoveIn(ctx, &w)
 	}
 	return "waiting"
 }
@@ -1011,12 +1110,21 @@ func cancelMoveInHandler(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 		return
 	}
-	_, _ = dbAuth.Exec(ctx, "DELETE FROM auth_aurora_moves_in WHERE user_id = $1 AND state = 'requested'", userID)
+	// 先に鯖A に聞く：もう許可されていたら予約として受け取る（取り下げると、鯖C が予約を知らないままになる。見直し M-2）
+	if pollMoveRequest(ctx, in) == "waiting" {
+		c.JSON(http.StatusConflict, gin.H{"error": "引っ越し元で、もう許可されていました（予約しました）。取り消すなら、引っ越し元の鯖で取り消してください。"})
+		return
+	}
 	if in.RID != nil {
-		if _, _, err := auroraCore(ctx, http.MethodDelete, in.FromNode+"/requests/"+in.RID.String(), nil); err != nil {
-			log.Printf("INFO: aurora move cancel: home unreachable (the request expires by itself)")
+		st, _, err := auroraCore(ctx, http.MethodDelete, in.FromNode+"/requests/"+in.RID.String(), nil)
+		if err != nil || (st >= 300 && st != http.StatusNotFound && st != http.StatusGone) {
+			// 鯖A の要求が残っているかもしれないので、行は残して見回りを続ける（期限が来れば切れる）
+			log.Printf("INFO: aurora move cancel: home unreachable (status %d)", st)
+			c.JSON(http.StatusBadGateway, gin.H{"error": "引っ越し元の鯖に届かないため、まだ取り下げられません。要求は期限が来れば切れます。"})
+			return
 		}
 	}
+	_, _ = dbAuth.Exec(ctx, "DELETE FROM auth_aurora_moves_in WHERE user_id = $1 AND state = 'requested' AND rid IS NOT DISTINCT FROM $2", userID, in.RID)
 	c.Status(http.StatusNoContent)
 }
 
@@ -1076,6 +1184,8 @@ func fetchMoveIn(ctx context.Context, in *moveInRow) {
 		last := res.Links[len(res.Links)-1]
 		if last.Mid != in.Mid.String() || last.FromNode != in.FromNode {
 			err = errors.New("move chain: the last certificate is not this move")
+		} else if !res.hasSource(last.FromNode, last.FromSub) {
+			err = errors.New("move chain: the last certificate is not signed with the pinned key of the old home")
 		}
 	}
 	if err != nil {
@@ -1208,7 +1318,7 @@ func moveNotices(ctx context.Context, userID uuid.UUID, provider string) gin.H {
 		return out
 	}
 	if st, err := loadMoveOut(ctx, dbAuth, userID); err == nil && st.Waiting != nil {
-		out["moving_out"] = gin.H{"to_name": st.Waiting.ToName, "effective_at": st.Waiting.EffectiveAt.Unix()}
+		out["moving_out"] = gin.H{"to_name": st.Waiting.ToName, "effective_at": st.Waiting.EffectiveAt.Unix(), "acked": st.Waiting.Acked}
 	}
 	return out
 }

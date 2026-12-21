@@ -132,6 +132,9 @@ type moveLink struct {
 type moveChainResult struct {
 	Links   []moveLink
 	Sources [][2]string
+	// Pending：鍵の違いで確かめられなかったが、鎖の中の引っ越し元のアカウントがこの鯖にある（鯖B の管理者が鍵を確かめるまで、
+	// 新しいアカウントを作らずに待たせる。見直し S-3）
+	Pending bool
 }
 
 // errMoveKeyChanged は証明の鍵が控えと違う（key_changed と同じ扱い。鯖B の管理者が認めてから）。
@@ -148,6 +151,11 @@ var errMoveToKid = errors.New("move chain: the key of the new home differs from 
 // 証明は「鯖B が控えた iss の鍵（指紋が同じ）」か「1 つ前の確かめた証明の to_pub（指紋が同じ）」で確かめる。
 // 先頭から続けて確かめられない証明は捨て（鯖B が知らない鯖からの引っ越し）、最後まで続けて確かめられた後ろの部分だけを使う。
 // 最後の証明を確かめられなければ誤り（理由を返す）。eff が今（＋60 秒）より後の証明も断る。
+//
+// 付け替えの元（Sources）にするのは、鯖B が控えた iss の鍵で確かめた証明の (iss, sub) だけ。to_pub で確かめた証明は、
+// 鎖をつなぐためだけに使う（見直し M-1：to_pub は 1 つ前の鯖が書いた鍵なので、悪い鯖が「鯖A の鍵」をでっち上げて、
+// 鯖A の人のアカウントを自分の鯖に付け替えられてしまう）。鯖B にアカウントがあるホーム鯖の鍵は必ず控えてあるので、
+// これで付け替えられるものは減らない（4.9 の 3 の、鯖B が途中の鯖とつながっていない鎖も今までどおり）。
 func verifyMoveChain(certs []string, home, homeSub, homeKid string, keys map[string]pinnedKey, now time.Time) (moveChainResult, error) {
 	var res moveChainResult
 	if len(certs) == 0 {
@@ -190,11 +198,13 @@ func verifyMoveChain(certs []string, home, homeSub, homeKid string, keys map[str
 	// 確かめ（前から。続けて確かめられた最後の区切りから後ろを使う）
 	start := -1
 	var keyErr error
+	pinned := make([]bool, len(ps)) // 控えた iss の鍵で確かめた（付け替えの元にしてよい）
 	for i, p := range ps {
 		ok := false
 		if k, found := keys[p.c.Iss]; found && len(k.Pub) == ed25519.PublicKeySize {
 			if k.Kid == p.c.Kid {
 				ok = ed25519.Verify(k.Pub, p.msg, p.sig)
+				pinned[i] = ok
 			} else if keyErr == nil {
 				keyErr = errMoveKeyChanged
 			}
@@ -219,15 +229,28 @@ func verifyMoveChain(certs []string, home, homeSub, homeKid string, keys map[str
 	for _, p := range ps[start:] {
 		res.Links = append(res.Links, moveLink{Mid: p.c.Mid, FromNode: p.c.Iss, FromSub: p.c.Sub, ToNode: p.c.To, ToSub: p.c.ToSub})
 	}
-	// 後ろ（新しい）ほうから見て、同じ組は 1 回だけ（A → C → A なら、最後の A の組は今のホーム鯖として除く）
+	// 後ろ（新しい）ほうから見て、同じ組は 1 回だけ（A → C → A なら、最後の A の組は今のホーム鯖として除く）。
+	// 控えた鍵で確かめた証明だけ（M-1）
 	for i := len(res.Links) - 1; i >= 0; i-- {
 		k := [2]string{res.Links[i].FromNode, res.Links[i].FromSub}
 		if !seen[k] {
 			seen[k] = true
-			res.Sources = append(res.Sources, k)
+			if pinned[start+i] {
+				res.Sources = append(res.Sources, k)
+			}
 		}
 	}
 	return res, nil
+}
+
+// hasSource は (node, sub) が付け替えの元（控えた鍵で確かめた証明）にあるか。
+func (r moveChainResult) hasSource(node, sub string) bool {
+	for _, s := range r.Sources {
+		if s == [2]string{node, sub} {
+			return true
+		}
+	}
+	return false
 }
 
 // lastMid は鎖の最後（今のホーム鯖への引っ越し）の mid。

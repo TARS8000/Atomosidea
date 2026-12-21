@@ -118,10 +118,36 @@ func TestVerifyMoveChain(t *testing.T) {
 	if err != nil || len(res.Sources) != 1 || res.Sources[0] != [2]string{a.node, x} {
 		t.Fatalf("one: %+v %v", res, err)
 	}
-	// 2 つ：鯖B が鯖C を控えていなくても、1 つ目の to_pub で 2 つ目を確かめる
+	// 2 つ：鯖B が鯖C を控えていなくても、1 つ目の to_pub で 2 つ目を確かめる（2 つ目はつなぐだけ。付け替えの元は (A, x)）
 	res, err = verifyMoveChain([]string{ac, cd}, d.node, z, d.kid(), map[string]pinnedKey{a.node: a.pinned(), d.node: d.pinned()}, now)
-	if err != nil || len(res.Sources) != 2 {
+	if err != nil || len(res.Links) != 2 || len(res.Sources) != 1 || res.Sources[0] != [2]string{a.node, x} {
 		t.Fatalf("two via to_pub: %+v %v", res, err)
+	}
+	// 鯖C も控えていれば、(C, y) も付け替えの元になる
+	res, err = verifyMoveChain([]string{ac, cd}, d.node, z, d.kid(), keysA, now)
+	if err != nil || len(res.Sources) != 2 {
+		t.Fatalf("two pinned: %+v %v", res, err)
+	}
+	// 見直し M-1：鯖B とつながっている悪い鯖M が、自分の証明の to_pub に「鯖A の鍵」をでっち上げ、その鍵で鯖A の証明を作っても、
+	// 鯖A の人 (A, victim) は付け替えの元にならない（鯖B は鯖A の鍵を控えている）
+	m := newTestServer(t, 'm')
+	victim, mx, my := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	fakeA := testServer{node: a.node}
+	fakeA.pub, fakeA.priv, _ = ed25519.GenerateKey(rand.Reader)
+	evil1 := certFor(t, m, mx, fakeA, victim, eff)
+	evil2 := certFor(t, fakeA, victim, m, my, eff)
+	keysM := map[string]pinnedKey{a.node: a.pinned(), m.node: m.pinned()}
+	res, err = verifyMoveChain([]string{evil1, evil2}, m.node, my, m.kid(), keysM, now)
+	if err == nil {
+		for _, src := range res.Sources {
+			if src[0] == a.node {
+				t.Fatalf("forged key of A accepted as a source: %+v", res)
+			}
+		}
+	}
+	// 鯖A の偽の証明 1 つだけ（前が無い）は断る
+	if _, err := verifyMoveChain([]string{evil2}, m.node, my, m.kid(), keysM, now); err == nil {
+		t.Fatal("forged certificate of A accepted")
 	}
 	// 控えていない鯖から始まる鎖：確かめられる後ろだけを使う（鯖B は鯖A を知らないが、鯖C を控えている）
 	res, err = verifyMoveChain([]string{ac, cd}, d.node, z, d.kid(), map[string]pinnedKey{c.node: c.pinned(), d.node: d.pinned()}, now)

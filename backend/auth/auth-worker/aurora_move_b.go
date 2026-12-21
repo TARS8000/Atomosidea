@@ -41,16 +41,41 @@ func checkMoveChain(ctx context.Context, home string, a auroraAssertion, moves [
 	}
 	res, err := verifyMoveChain(moves, home, a.Sub, homeKey.Kid, keys, time.Now())
 	if err != nil {
+		keyProblem := errors.Is(err, errMoveToKid) || errors.Is(err, errMoveKeyChanged)
+		reason := err.Error()
 		if errors.Is(err, errMoveToKid) {
 			// 管理画面の記録に「鯖C の鍵が、引っ越し証明に書かれた鍵と違います」と出す（4.4 の 4）
-			return reject("the key of the new home differs from the key written in the move certificate")
+			reason = "the key of the new home differs from the key written in the move certificate"
 		}
-		return reject(err.Error())
+		reject(reason)
+		if keyProblem && chainHasLocalAccount(ctx, moves) {
+			// 鍵を認めていないだけで、引っ越し元のアカウントがこの鯖にある：新しいアカウントを作ると 2 つに割れるので待たせる（S-3）
+			return &moveChainResult{Pending: true}
+		}
+		return nil
 	}
 	if len(res.Sources) == 0 {
 		return nil
 	}
 	return &res
+}
+
+// chainHasLocalAccount は鎖の中の引っ越し元 (iss, sub)（署名を確かめる前の値）にひもづいたアカウントがこの鯖にあるか。
+func chainHasLocalAccount(ctx context.Context, moves []string) bool {
+	var keys []string
+	for _, tok := range moves {
+		if c, _, _, err := parseMoveCert(tok); err == nil {
+			keys = append(keys, c.Iss+":"+c.Sub)
+		}
+	}
+	if len(keys) == 0 {
+		return false
+	}
+	var n int
+	if err := dbAuth.QueryRow(ctx, `SELECT count(*) FROM auth_aurora_accounts WHERE (home_node_id || ':' || home_user_id::text) = ANY($1)`, keys).Scan(&n); err != nil {
+		return true // 読めなければ、作らないほうに倒す
+	}
+	return n > 0
 }
 
 // relinkCandidate は付け替えの元になりうるアカウント（引っ越し元の (ノード ID, users.id) にひもづいたもの）。

@@ -1939,6 +1939,28 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 const HIDE_XS = { display: { xs: 'none', sm: 'table-cell' } } as const;
 
+/** この鯖からの引っ越しの状態（表の「状態」の列。スマホでは人の下）。 */
+const MoveStateInfo = ({ move: m }: { move: AuroraAdminMove }) => (
+  <>
+    <Chip size="small" variant="outlined" color={MOVE_STATE[m.state]?.color ?? 'default'} label={MOVE_STATE[m.state]?.label ?? m.state} />
+    {m.state === 'cancelled' && m.cancelled_by && (
+      <Typography variant="caption" color="text.secondary" display="block">
+        {CANCELLED_BY[m.cancelled_by] ?? m.cancelled_by}
+      </Typography>
+    )}
+    {m.state === 'waiting' && (
+      <Typography variant="caption" color={m.acked_at ? 'text.secondary' : 'warning.main'} display="block">
+        {m.acked_at ? '引っ越し先が予約を受け取った' : '引っ越し先がまだ予約を受け取っていない（受け取らないまま決まる日になると取り消す）'}
+      </Typography>
+    )}
+    {m.state === 'done' && (
+      <Typography variant="caption" color="text.secondary" display="block">
+        {m.fetched_at ? '引っ越し先が受け取った' : 'まだ受け取られていない'}
+      </Typography>
+    )}
+  </>
+);
+
 /** アカウントの状態の札と、ホーム鯖の状態・救済の記録（一覧の「状態」の列。スマホでは表示名の下）。 */
 const AccountStateInfo = ({ account: a }: { account: AuroraLinkedAccount }) => {
   const st = ACCOUNT_STATUS[a.status] ?? { label: a.status, color: 'default' as const };
@@ -2649,42 +2671,41 @@ const LoginSharingSection = ({
           まだありません。この鯖の人が、ほかの鯖へ引っ越すと出ます。
         </Typography>
       ) : (
-        <TableContainer sx={{ maxHeight: 360 }}>
-          <Table size="small" stickyHeader sx={{ minWidth: 720 }}>
+        // スマホ（xs）では、アカウントの表と同じく、引っ越し先・日付・状態の列を隠して人の下にまとめる（「取り消す」が右に外れないように。見直し L-5）
+        <TableContainer sx={{ maxHeight: { sm: 360 } }}>
+          <Table size="small" stickyHeader sx={{ minWidth: { sm: 720 } }}>
             <TableHead>
               <TableRow>
                 <TableCell>人</TableCell>
-                <TableCell>引っ越し先</TableCell>
-                <TableCell>予約した日</TableCell>
-                <TableCell>決まる・決まった日</TableCell>
-                <TableCell>状態</TableCell>
+                <TableCell sx={HIDE_XS}>引っ越し先</TableCell>
+                <TableCell sx={HIDE_XS}>予約した日</TableCell>
+                <TableCell sx={HIDE_XS}>決まる・決まった日</TableCell>
+                <TableCell sx={HIDE_XS}>状態</TableCell>
                 <TableCell align="right">操作</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
               {moves.map((m) => (
                 <TableRow key={m.id}>
-                  <TableCell sx={{ wordBreak: 'break-word' }}>{m.username || '(消したアカウント)'}</TableCell>
-                  <TableCell sx={{ wordBreak: 'break-word', minWidth: 140 }}>
+                  <TableCell sx={{ wordBreak: 'break-word' }}>
+                    {m.username || '(消したアカウント)'}
+                    <Box sx={{ display: { xs: 'block', sm: 'none' }, mt: 0.5 }}>
+                      <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
+                        → {m.to_name || '(名前なし)'}・{m.state === 'done' ? '決まった' : '決まる'}日 {formatUnixTime(m.done_at ?? m.effective_at)}
+                      </Typography>
+                      <MoveStateInfo move={m} />
+                    </Box>
+                  </TableCell>
+                  <TableCell sx={{ ...HIDE_XS, wordBreak: 'break-word', minWidth: 140 }}>
                     {m.to_name || '(名前なし)'}
                     <Typography variant="caption" color="text.secondary" display="block" sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
                       {m.to_node_id_display}
                     </Typography>
                   </TableCell>
-                  <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(m.requested_at)}</TableCell>
-                  <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(m.done_at ?? m.effective_at)}</TableCell>
-                  <TableCell>
-                    <Chip size="small" variant="outlined" color={MOVE_STATE[m.state]?.color ?? 'default'} label={MOVE_STATE[m.state]?.label ?? m.state} />
-                    {m.state === 'cancelled' && m.cancelled_by && (
-                      <Typography variant="caption" color="text.secondary" display="block">
-                        {CANCELLED_BY[m.cancelled_by] ?? m.cancelled_by}
-                      </Typography>
-                    )}
-                    {m.state === 'done' && (
-                      <Typography variant="caption" color="text.secondary" display="block">
-                        {m.fetched_at ? '引っ越し先が受け取った' : 'まだ受け取られていない'}
-                      </Typography>
-                    )}
+                  <TableCell sx={{ ...HIDE_XS, whiteSpace: 'nowrap' }}>{formatUnixTime(m.requested_at)}</TableCell>
+                  <TableCell sx={{ ...HIDE_XS, whiteSpace: 'nowrap' }}>{formatUnixTime(m.done_at ?? m.effective_at)}</TableCell>
+                  <TableCell sx={HIDE_XS}>
+                    <MoveStateInfo move={m} />
                   </TableCell>
                   <TableCell align="right">
                     {m.state === 'waiting' && (
