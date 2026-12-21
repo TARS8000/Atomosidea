@@ -207,6 +207,8 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 		Public: snap.Settings.PublicMode,
 		// この版は引っ越しの形を知っている（Docs/AuroraLoginMove.md 6.6。全員に同じ）
 		LoginMove: true,
+		// 閉鎖の予告（closing_at）も知っている（Docs/AuroraLoginMove.md 6.4）
+		LoginClose: true,
 	}
 	// アプリ・チーム・音楽を見せる相手には apps・teams・music を付けた心拍（相手ごとに違う。4.13.1・4.15.1・4.16.1）。
 	// ログイン共有（login。Docs/AuroraLogin.md）も相手ごと。bodies[apps][teams][music][login] の 16 通りを先に作る

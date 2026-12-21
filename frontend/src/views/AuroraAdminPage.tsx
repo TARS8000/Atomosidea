@@ -80,9 +80,12 @@ import {
   AuroraLoginInfo,
   AuroraPeerKey,
   LOGIN_EVENT_LABELS,
+  SiteClosingAdmin,
   auroraLoginAdminApi,
+  closingDateText,
   loginErrorText,
 } from '../api/auroraLogin';
+import { invalidateSiteNotice } from '../components/SiteNotice';
 
 // 自動で読み直す間隔
 const REFRESH_MS = 15000;
@@ -149,6 +152,8 @@ const PUBLIC_WORD = 'PUBLIC';
 // 自動の相手の上限（edge の MaxPublicPeers。状態に無いときの表示用）
 const DEFAULT_MAX_PUBLIC_PEERS = 32;
 
+// 閉じる予定を入れるときの打ち込み（サーバーの closingConfirmWord と同じ）
+const CLOSING_WORD = '閉じる';
 const LOCKED_TEXT = '間違いが続いたので、しばらく受け付けません。10 分ほど待ってからお試しください。';
 
 // --- 小さな部品 ---
@@ -2649,6 +2654,11 @@ const LoginSharingSection = ({
               >
                 {h.blocked ? '戻す' : 'まとめて止める'}
               </Button>
+              {h.watch?.closing_at && (
+                <Typography variant="caption" color="warning.dark" sx={{ flexBasis: '100%', pl: { xs: 0, sm: 1 }, fontWeight: 700 }}>
+                  {`${homeName(h.id)} は ${closingDateText(h.watch.closing_at)} に閉じる予定。ひもづいたアカウント ${h.count + (h.watch.closing_relinked ?? 0)} 人（付け替え済み ${h.watch.closing_relinked ?? 0} 人）`}
+                </Typography>
+              )}
               {h.watch && (
                 <Typography variant="caption" color="text.secondary" sx={{ flexBasis: '100%', pl: { xs: 0, sm: 1 } }}>
                   {homeReachText(h.watch)}
@@ -3090,6 +3100,247 @@ const EventsSection = ({ events, error, nameOf }: { events: AuroraEvent[]; error
  * この鯖の情報と招待コード、設定、相手の表（切り替え・隔離の解除・削除）、相手の追加、緊急の孤立化と解除、出来事の記録。
  * 15 秒ごとに状態と出来事を読み直す。権限の判定はサーバー（aurora-core が /api/auth/me で確かめる）が行う。
  */
+/**
+ * この鯖の設定（Docs/AuroraLoginMove.md 6.4・7.2 の 1）：
+ *  - 入れなくなったときの連絡先（ログインの画面に出す。空なら出さない）
+ *  - この鯖を閉じる予定（日付と一言。7 日より近い日は入れられない。30 日以上先を勧める。取り下げもできる）と、
+ *    引っ越しの数（決まった・予約中・許可があって引っ越していない人、引っ越し先がまだ受け取っていない証明）
+ */
+const SiteSettingsSection = ({ notify }: { notify: Notify }) => {
+  const [st, setSt] = useState<SiteClosingAdmin | null>(null);
+  const [error, setError] = useState('');
+  const [contact, setContact] = useState('');
+  const [savingContact, setSavingContact] = useState(false);
+  const [date, setDate] = useState('');
+  const [message, setMessage] = useState('');
+  const [confirm, setConfirm] = useState<'set' | 'withdraw' | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmError, setConfirmError] = useState('');
+
+  const apply = useCallback((v: SiteClosingAdmin) => {
+    setSt(v);
+    setContact(v.contact);
+    setMessage(v.closing?.message ?? '');
+    setDate(v.closing ? new Date(v.closing.at * 1000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' }) : v.recommend_date);
+  }, []);
+  const load = useCallback(async () => {
+    try {
+      apply(await auroraLoginAdminApi.closing());
+      setError('');
+    } catch (err) {
+      setError(loginErrorText(err, '読み込めませんでした。'));
+    }
+  }, [apply]);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const saveContact = async () => {
+    setSavingContact(true);
+    try {
+      const r = await auroraLoginAdminApi.setContact(contact);
+      setContact(r.contact);
+      setSt((s) => (s ? { ...s, contact: r.contact } : s));
+      invalidateSiteNotice();
+      notify('success', r.contact ? '連絡先を保存しました。ログインの画面に出ます。' : '連絡先を消しました。');
+    } catch (err) {
+      notify('error', loginErrorText(err, '保存できませんでした。'));
+    } finally {
+      setSavingContact(false);
+    }
+  };
+
+  const run = async () => {
+    if (!confirm) return;
+    setBusy(true);
+    setConfirmError('');
+    try {
+      if (confirm === 'set') {
+        apply(await auroraLoginAdminApi.setClosing({ date, message, confirm: CLOSING_WORD }));
+        notify('success', `閉じる予定を ${date.replace(/-0?/g, '/')} にしました。`);
+      } else {
+        apply(await auroraLoginAdminApi.withdrawClosing());
+        notify('success', '閉じる予定を取り下げました。');
+      }
+      invalidateSiteNotice();
+      setConfirm(null);
+    } catch (err) {
+      setConfirmError(loginErrorText(err, '保存できませんでした。'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!st) {
+    return (
+      <Section title="この鯖の設定">
+        {error ? <Alert severity="warning">{error}</Alert> : <CircularProgress size={20} />}
+      </Section>
+    );
+  }
+  const tooNear = !!date && date < st.min_date;
+  const notRecommended = !!date && !tooNear && date < st.recommend_date;
+  const s = st.stats;
+  const contactChanged = contact.trim() !== st.contact;
+  return (
+    <Section title="この鯖の設定">
+      <SubHeading>入れなくなったときの連絡先</SubHeading>
+      <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+        ログインの画面に「入れなくなったとき：…」として出します（空なら出しません）。ほかの鯖のアカウントで入れなくなった人が、救済を頼むときに使います。
+        メールアドレス・SNS など、このサイトの外で連絡がつく方法を書いてください。
+      </Typography>
+      <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} alignItems={{ sm: 'flex-start' }}>
+        <TextField
+          value={contact}
+          onChange={(e) => setContact(e.target.value)}
+          size="small"
+          fullWidth
+          multiline
+          minRows={2}
+          placeholder="例：管理者の X（@example）に DM してください"
+          inputProps={{ maxLength: 500, 'aria-label': '入れなくなったときの連絡先' }}
+          helperText={`${contact.length} / 500 字`}
+        />
+        <Button variant="contained" onClick={saveContact} disabled={savingContact || !contactChanged} sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
+          {savingContact ? <CircularProgress size={20} color="inherit" /> : '保存する'}
+        </Button>
+      </Stack>
+
+      <Divider sx={{ my: 2 }} />
+      <SubHeading>この鯖を閉じる予定</SubHeading>
+      {st.closing ? (
+        <Alert
+          severity="warning"
+          sx={{ mb: 2 }}
+          action={
+            <Button
+              color="inherit"
+              size="small"
+              sx={{ whiteSpace: 'nowrap' }}
+              onClick={() => {
+                setConfirmError('');
+                setConfirm('withdraw');
+              }}
+            >
+              取り下げる
+            </Button>
+          }
+        >
+          <AlertTitle sx={{ mb: 0.5 }}>この鯖は {closingDateText(st.closing.at)} に閉じる予定です</AlertTitle>
+          管理者でない全員に、どの画面にも帯を出しています。つながっている鯖にも、この鯖の人のログインの確かめのときに知らせています
+          （その鯖が閉鎖の予告に対応していれば）。
+          {st.moves_closed && <> 閉じる日が近いので、新しい引っ越しの予約は受けていません（予約してから決まるまで {st.delay_hours} 時間かかるため）。</>}
+          {st.closing.message && (
+            <Box sx={{ mt: 0.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>一言：{st.closing.message}</Box>
+          )}
+        </Alert>
+      ) : (
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+          この鯖をやめるときは、閉じる日を入れてください。管理者でない全員に帯を出し、つながっている鯖の人にも知らせます。閉じる日の {st.delay_hours}{' '}
+          時間前からは、新しい引っ越しの予約を受けません。7 日より近い日は入れられません（30 日以上先を勧めます）。
+        </Typography>
+      )}
+
+      {st.closing && (
+        <Box sx={{ mb: 2 }}>
+          <InfoRow label="引っ越し">
+            決まった人 {s.moves_done} 人・予約中 {s.moves_waiting} 人・許可があって引っ越していない人 {s.granted_not_moved} 人
+          </InfoRow>
+          {s.moves_unfetched > 0 ? (
+            <Alert severity="error" sx={{ mt: 1 }}>
+              まだ受け取っていない引っ越しが {s.moves_unfetched} 件あります。引っ越し先の鯖が証明を受け取るまで、この鯖を止めないでください
+              （下の「この鯖からの引っ越し」で、受け取ったかが分かります）。
+            </Alert>
+          ) : (
+            s.moves_done > 0 && (
+              <Typography variant="body2" color="success.main" sx={{ mt: 0.5 }}>
+                決まった引っ越しの証明は、全部引っ越し先に受け取られています。
+              </Typography>
+            )
+          )}
+        </Box>
+      )}
+
+      <Stack spacing={1.5} sx={{ maxWidth: 560 }}>
+        <TextField
+          type="date"
+          label="閉じる日"
+          size="small"
+          value={date}
+          onChange={(e) => setDate(e.target.value)}
+          InputLabelProps={{ shrink: true }}
+          inputProps={{ min: st.min_date }}
+          error={tooNear}
+          helperText={tooNear ? `${st.min_date.replace(/-0?/g, '/')} 以降にしてください（7 日より近い日は入れられません）。` : 'その日の 0 時（日本時間）に閉じる扱いにします。'}
+        />
+        {notRecommended && (
+          <Alert severity="warning">
+            30 日より近い日です。引っ越しには {st.delay_hours} 時間の待ちがあり、本人が気づくまでと、引っ越し先の鯖とつなぐまでの時間も要るので、30 日以上先（
+            {st.recommend_date.replace(/-0?/g, '/')} 以降）を勧めます。
+          </Alert>
+        )}
+        <TextField
+          label="一言（帯に出します。なくてもよい）"
+          size="small"
+          value={message}
+          onChange={(e) => setMessage(e.target.value)}
+          multiline
+          minRows={2}
+          inputProps={{ maxLength: 200 }}
+          helperText={`${message.length} / 200 字`}
+        />
+        <Box>
+          <Button
+            variant="contained"
+            color="warning"
+            disabled={!date || tooNear}
+            onClick={() => {
+              setConfirmError('');
+              setConfirm('set');
+            }}
+          >
+            {st.closing ? '閉じる予定を変える' : '閉じる予定を入れる'}
+          </Button>
+        </Box>
+      </Stack>
+
+      <ConfirmDialog
+        open={confirm === 'set'}
+        title={st.closing ? '閉じる予定を変える' : 'この鯖を閉じる予定を入れる'}
+        confirmLabel="入れる"
+        color="warning"
+        busy={busy}
+        error={confirmError}
+        typeWord={CLOSING_WORD}
+        onConfirm={run}
+        onClose={() => setConfirm(null)}
+      >
+        <Typography variant="body2" sx={{ mb: 1 }}>
+          閉じる日：<strong>{date.replace(/-0?/g, '/')}</strong>
+        </Typography>
+        <Typography variant="body2">
+          管理者でない全員に、どの画面にも「この鯖は {date.replace(/-0?/g, '/')} に閉じます」の帯を出し、つながっている鯖にも、この鯖の人のログインの確かめのときに知らせます。
+          閉じる日の {st.delay_hours} 時間前からは、新しい引っ越しの予約を受けません。閉じる日を過ぎてこの鯖に届かなくなると、ほかの鯖の管理者は、閉じる日からこの鯖の人を救済できます。
+          あとで取り下げられます。
+        </Typography>
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={confirm === 'withdraw'}
+        title="閉じる予定を取り下げる"
+        confirmLabel="取り下げる"
+        busy={busy}
+        error={confirmError}
+        onConfirm={run}
+        onClose={() => setConfirm(null)}
+      >
+        <Typography variant="body2">
+          帯を消し、つながっている鯖にも（次のログインの確かめのときに）取り下げたことが伝わります。新しい引っ越しの予約も、また受けるようになります。
+        </Typography>
+      </ConfirmDialog>
+    </Section>
+  );
+};
+
 const AuroraAdminPage = () => {
   const { isAuthenticated, user } = useAuth();
   const isAdmin = !!user?.isAdmin;
@@ -3252,6 +3503,10 @@ const AuroraAdminPage = () => {
           </Alert>
         )}
         {!unavailable && <LoginWatchNotice />}
+        {/* 閉じる予定・連絡先は Aurora-Link を使っていなくても設定できる */}
+        <Box sx={{ mt: 3 }}>
+          <SiteSettingsSection notify={notify} />
+        </Box>
       </Container>
     );
   }
@@ -3312,6 +3567,7 @@ const AuroraAdminPage = () => {
           <PublicSection status={status} reload={load} notify={notify} nameOf={nameOf} />
         )}
         <LoginSharingSection status={status} notify={notify} nameOf={nameOf} isLocalAdmin={user?.provider !== 'google'} />
+        <SiteSettingsSection notify={notify} />
         <EmergencySection status={status} onStatus={applyStatus} notify={notify} />
         <EventsSection events={events} error={eventsError} nameOf={nameOf} />
       </Stack>

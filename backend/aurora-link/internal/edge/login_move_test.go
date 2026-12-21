@@ -170,3 +170,53 @@ func TestLoginMoveRelayOnlyToNewPeers(t *testing.T) {
 		t.Fatalf("bad chain events: %v", ks)
 	}
 }
+
+// 閉鎖の予告（Docs/AuroraLoginMove.md 6.4）：closing_at は login_close を名乗った相手にだけ渡す。
+// login_move だけを名乗る相手（M3・M4 の版）・古い版には落とす（知らない項目を誤りにして、こちらの点数にするため）。
+func TestLoginCloseOnlyToNewPeers(t *testing.T) {
+	fn := newFakeNet()
+	a := newTestNode(t, fn, nodeOpt{name: "A"})
+	b := newTestNode(t, fn, nodeOpt{name: "B", threshold: 1e9})
+	link(a, b)
+	cert := certOf(t, a.id)
+	closing := `{"active":true,"moving":{"to_name":"C","at":1800000000},"closing_at":1900000000}`
+	b.core.set(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		fmt.Fprint(w, closing)
+	})
+	b.updatePeer(a.id.NodeID, func(p *store.Peer) { p.AllowLogin = true })
+	get := func() string {
+		t.Helper()
+		resp, data, err := peerRaw(t, fn, a.id.TunnelIP, cert, b, "GET /aurora/v1/login/grants/"+loginRID+" HTTP/1.1\r\nHost: x\r\n\r\n")
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("grant: %v %v", resp, err)
+		}
+		return string(data)
+	}
+	hb := func(move, close bool) {
+		b.n.handleSignal(b.peer(a.id.NodeID), protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: a.id.NodeID, Status: "ok", Version: "v",
+			Login: true, LoginMove: move, LoginClose: close})
+	}
+	hb(false, false)
+	if got := get(); got != `{"active":true}` {
+		t.Fatalf("old: %s", got)
+	}
+	hb(true, false)
+	if got := get(); got != `{"active":true,"moving":{"to_name":"C","at":1800000000}}` {
+		t.Fatalf("move only: %s", got)
+	}
+	hb(true, true)
+	if got := get(); !strings.Contains(got, `"closing_at":1900000000`) {
+		t.Fatalf("new: %s", got)
+	}
+	// 心拍で名乗らなくなったら（版を戻した）、また落とす
+	hb(true, false)
+	if got := get(); strings.Contains(got, "closing_at") {
+		t.Fatalf("downgraded: %s", got)
+	}
+	if ks := scored(b, a.id.NodeID); len(ks) != 0 {
+		t.Fatalf("scored: %v", ks)
+	}
+}

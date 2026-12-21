@@ -142,14 +142,15 @@ func (n *Node) serveLogin(w http.ResponseWriter, r *http.Request, peer store.Pee
 		return
 	}
 	n.mon.Log(id, monitor.KindInfo, "login: "+r.Method+" "+route.Kind.String())
-	n.loginToCore(w, r, id, route, body, n.remoteLoginMove(id))
+	n.loginToCore(w, r, id, route, body, n.remoteLoginMove(id), n.remoteLoginClose(id))
 }
 
 // loginToCore は相手の共通ログインの依頼を core の export（/export/v1/login/...）に取り次ぐ。
 // core・auth-service の不調は 503 unavailable（相手が点数にしない形）にする。
 // 相手が login_move（引っ越しの形を知っている）を名乗っていなければ、応答から引っ越しの項目を落としてから返す
 // （古い版は知らない項目・大きな応答を誤りにして、こちらの点数にするため。Docs/AuroraLoginMove.md 6.6）。
-func (n *Node) loginToCore(w http.ResponseWriter, r *http.Request, peerID string, route protocol.LoginRoute, body []byte, peerKnowsMove bool) {
+// login_close（閉鎖の予告の形を知っている）を名乗っていなければ、許可の確かめの応答から closing_at を落とす（6.4）。
+func (n *Node) loginToCore(w http.ResponseWriter, r *http.Request, peerID string, route protocol.LoginRoute, body []byte, peerKnowsMove, peerKnowsClose bool) {
 	ctx, cancel := context.WithTimeout(r.Context(), loginUpstreamTimeout)
 	defer cancel()
 	u := *n.coreURL
@@ -198,6 +199,12 @@ func (n *Node) loginToCore(w http.ResponseWriter, r *http.Request, peerID string
 		n.log.Warn("core login response rejected", "kind", route.Kind.String(), "err", err)
 		unavailable(w)
 		return
+	}
+	if !peerKnowsClose {
+		if clean, err = protocol.DropLoginClose(route, r.Method, resp.StatusCode, clean); err != nil {
+			unavailable(w)
+			return
+		}
 	}
 	if !peerKnowsMove {
 		if clean, err = protocol.DowngradeLoginResponse(route, r.Method, resp.StatusCode, clean); err != nil {

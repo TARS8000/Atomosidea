@@ -745,12 +745,16 @@ func peerGrantStatus(w http.ResponseWriter, r *http.Request, peer string) {
 	if time.Since(lastUsed) > 10*time.Minute {
 		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_grants SET last_used_at = now() WHERE id = $1", gid)
 	}
+	resp := gin.H{"active": true}
 	if moving != nil {
 		// 予約中の引っ越しの知らせ（4.5 の鯖B の帯）
-		peerJSON(w, http.StatusOK, gin.H{"active": true, "moving": moving})
-		return
+		resp["moving"] = moving
 	}
-	peerJSON(w, http.StatusOK, gin.H{"active": true})
+	if at := grantClosingAt(ctx); at > 0 {
+		// 閉鎖の予告（Docs/AuroraLoginMove.md 6.4 の 3。edge は、login_close を名乗らない相手には落として渡す）
+		resp["closing_at"] = at
+	}
+	peerJSON(w, http.StatusOK, resp)
 }
 
 // ---- 鯖A の利用者向け（ほかの鯖へのログインを許可する） ----
@@ -932,7 +936,17 @@ func approveLookupHandler(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 			return
 		}
-		if msg := moveOutProblem(st); msg != "" {
+		msg := moveOutProblem(st)
+		if msg == "" {
+			// 閉じる日までに決まらない予約は受けない（6.4 の 4）
+			cl, err := loadSiteClosing(c.Request.Context(), dbAuth)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+				return
+			}
+			msg = moveClosingProblem(cl, time.Now())
+		}
+		if msg != "" {
 			c.JSON(http.StatusForbidden, gin.H{"error": msg})
 			return
 		}

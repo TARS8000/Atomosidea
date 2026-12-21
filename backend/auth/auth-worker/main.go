@@ -470,6 +470,9 @@ func main() {
 			log.Println("WARNING: Google OAuth2 is disabled.")
 		}
 		authRoutes.GET("/me", authMiddleware(), getMeHandler)
+		// 閉鎖の予告と、入れなくなったときの連絡先（ログインしていなくても読める。aurora_closing.go）
+		authRoutes.GET("/site-notice", siteNoticeHandler)
+		authRoutes.PUT("/admin/site/contact", authMiddleware(), adminSiteContactHandler)
 		authRoutes.DELETE("/me", authMiddleware(), deleteAccountHandler)
 
 		// パスワード・二段階認証・ログイン中の端末（account.go / mfa.go / session.go）
@@ -508,6 +511,9 @@ func main() {
 		authRoutes.GET("/admin/aurora/moves", authMiddleware(), adminMovesHandler)
 		authRoutes.POST("/admin/aurora/moves/:id/cancel", authMiddleware(), adminCancelMoveHandler)
 		authRoutes.GET("/admin/aurora/info", authMiddleware(), adminAuroraInfoHandler)
+		authRoutes.GET("/admin/aurora/closing", authMiddleware(), adminClosingGetHandler)
+		authRoutes.PUT("/admin/aurora/closing", authMiddleware(), adminClosingSetHandler)
+		authRoutes.DELETE("/admin/aurora/closing", authMiddleware(), adminClosingDeleteHandler)
 		authRoutes.GET("/admin/aurora/accounts", authMiddleware(), adminAuroraAccountsHandler)
 		authRoutes.POST("/admin/aurora/accounts/:id/suspend", authMiddleware(), adminAuroraSuspendHandler)
 		authRoutes.POST("/admin/aurora/accounts/:id/resume", authMiddleware(), adminAuroraResumeHandler)

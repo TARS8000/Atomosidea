@@ -169,6 +169,9 @@ type peerRuntime struct {
 	// remoteLoginMove は相手が最後の心拍・hello で「引っ越しの形を知っている」と名乗ったか（Docs/AuroraLoginMove.md 6.6。メモリだけ）。
 	// false の相手には引っ越しの項目・口（purpose・to_sub・login/moves）を送らず、応答から新しい項目を落とす
 	remoteLoginMove bool
+	// remoteLoginClose は相手が最後の心拍・hello で「閉鎖の予告の形を知っている」と名乗ったか（Docs/AuroraLoginMove.md 6.4。メモリだけ）。
+	// false の相手には、許可の確かめの応答から closing_at を落とす
+	remoteLoginClose bool
 	// card は相手の公開カード（確かめたもの。紹介で相手に渡す。メモリだけ）と、その期限（Unix 秒）
 	card    string
 	cardExp int64
@@ -566,7 +569,7 @@ func (n *Node) setRemoteTeams(nodeID string, v bool) {
 func (n *Node) forgetRemoteShares(nodeID string) {
 	n.mu.Lock()
 	r := n.rtLocked(nodeID)
-	r.remoteApps, r.remoteTeams, r.remoteMusic, r.remoteLogin, r.remoteLoginMove = false, false, false, false, false
+	r.remoteApps, r.remoteTeams, r.remoteMusic, r.remoteLogin, r.remoteLoginMove, r.remoteLoginClose = false, false, false, false, false, false
 	n.mu.Unlock()
 }
 
@@ -593,6 +596,14 @@ func (n *Node) remoteLoginMove(nodeID string) bool {
 	defer n.mu.Unlock()
 	r := n.rt[nodeID]
 	return r != nil && r.remoteLoginMove
+}
+
+// remoteLoginClose は相手が最後の hello・心拍で login_close（閉鎖の予告の形を知っている）を名乗ったか。
+func (n *Node) remoteLoginClose(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteLoginClose
 }
 
 // remoteLogin は相手が最後に「この鯖とのログイン共有をオンにしている」と知らせてきたか。

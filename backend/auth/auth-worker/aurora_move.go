@@ -301,6 +301,16 @@ func approveMove(c *gin.Context, userID uuid.UUID, t approveTarget, password, mf
 		c.JSON(http.StatusForbidden, gin.H{"error": msg})
 		return
 	}
+	// 閉じる日までに決まらない予約は受けない（6.4 の 4）
+	cl, err := loadSiteClosing(ctx, dbAuth)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return
+	}
+	if msg := moveClosingProblem(cl, time.Now()); msg != "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": msg})
+		return
+	}
 	pwBefore, err := passwordChangedAt(ctx, dbAuth, userID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
@@ -783,6 +793,10 @@ func moveStatusHandler(c *gin.Context) {
 	}
 	if v := moveOutView(out); v != nil {
 		resp["out"] = v
+	}
+	// この鯖が閉じる予定なら、許可を出している鯖の数と引っ越しの状態（6.4 の 2）
+	if cl, err := loadSiteClosing(ctx, dbAuth); err == nil && cl != nil {
+		resp["closing"] = closingMoveSummary(ctx, userID, cl, out)
 	}
 	in, err := loadMoveIn(ctx, userID)
 	if err != nil {
@@ -1313,6 +1327,12 @@ func moveNotices(ctx context.Context, userID uuid.UUID, provider string) gin.H {
 		if err := dbAuth.QueryRow(ctx, "SELECT moving_to_name, moving_at FROM auth_aurora_account_moves WHERE user_id = $1", userID).Scan(&name, &at); err == nil &&
 			name != nil && at != nil && at.After(time.Now().Add(-time.Hour)) {
 			out["home_moving"] = gin.H{"to_name": *name, "at": at.Unix()}
+		}
+		// ホーム鯖が閉じる予定（6.4 の 3。引っ越しを予約しているなら、そちらの帯だけ）
+		if _, moving := out["home_moving"]; !moving {
+			if n := homeClosingNotice(ctx, userID); n != nil {
+				out["home_closing"] = n
+			}
 		}
 		var id int64
 		var from, to string
