@@ -59,7 +59,7 @@ export interface AuroraLinkedAccount {
   home_user_id: string;
   /** 今「ふつうのアカウントに切り替える」（救済）ができるか */
   rescue_ok: boolean;
-  /** できない理由（rescued・not_aurora・admin・not_active・moved・home_recent） */
+  /** できない理由（rescued・not_aurora・admin・not_active・moved・watch_stale・home_quarantined・home_recent） */
   rescue_problem?: string;
   /** 救済した記録 */
   rescue?: { at: number; login_id: string; note: string; old_username: string; by: string };
@@ -74,6 +74,19 @@ export interface AuroraHomeWatch {
   watch_started_at: number;
   rescue_ready: boolean;
   rescue_ready_at: number;
+  /** この鯖の見回り（edge の一覧を 1 分ごとに読む）が 5 分より長く成功していない。そのあいだは救済できない（鯖B 全体で同じ値） */
+  watch_stale: boolean;
+  /** 見回りが最後に成功した時刻 */
+  watch_last_seen_at?: number;
+  /** 止まっていた見回りが戻った時刻（ここから日数を数え直す） */
+  watch_resumed_at?: number;
+  /** edge が自動で隔離している（通報・相手の孤立化など。管理者の操作でない）。そのあいだは救済できず、日数も数えない */
+  auto_quarantined: boolean;
+  quarantined_at?: number;
+  /** 自動の隔離のきっかけ（文） */
+  quarantine_kind?: string;
+  /** 自動の隔離が解けた時刻（ここから数える） */
+  released_at?: number;
 }
 
 export interface AuroraRescueResult {

@@ -7,7 +7,9 @@ package main
 // 救済できるのは、ホーム鯖に 7 日以上届いていないときだけ（7.1。飛ばす道は作らない）。
 // 「届いた」は利用者の動きと関係なく記録する：edge の一覧でオンライン（トンネルと心拍）の相手を 1 分ごとに見て、
 // auth_aurora_home_status.last_ok_at を進める（watchAuroraHomes）。許可の確かめ・ログインが通ったときも書く。
-// 7 日は、最後に届いた時刻・つながりの一覧から消えた時刻・まとめて止めた時刻・記録を始めた時刻のうち、いちばん遅いものから数える。
+// 7 日は、最後に届いた時刻・つながりの一覧から消えた時刻・まとめて止めた時刻・記録を始めた時刻・自動の隔離が解けた時刻・
+// 止まっていた見回りが戻った時刻のうち、いちばん遅いものから数える。edge が自動で隔離しているあいだと、見回りが 5 分より長く
+// 成功していないあいだは断る（S-2・S-3。オーナー決定 2026-12-21）。
 
 import (
 	"context"
@@ -51,9 +53,25 @@ func markHomeReached(ctx context.Context, node string) {
 	}
 }
 
+// watchGap より長く見回りが成功しなかったら、救済を断り、戻った時刻から 7 日を数え直す（7.1。オーナー決定 2026-12-21）。
+const watchGap = 5 * time.Minute
+
+var (
+	errWatchIsolated = errors.New("the Aurora-Link edge of this server is isolated")
+	errWatchOldEdge  = errors.New("the Aurora-Link edge is too old to tell automatic quarantines (no \"quarantined\" in login peers)")
+)
+
 // observeAuroraHomes は edge の一覧を 1 回見て、オンラインの相手に「届いた」を書き、
-// 一覧に無いホーム鯖（この鯖でつながりを消した・ログイン共有をやめた）に消えた時刻を書く。
+// 一覧に無いホーム鯖（この鯖の管理者がつながりを消した・止めた・ログイン共有をやめた・手で隔離した）に消えた時刻を書く。
+// edge が自分で隔離した（自動の隔離）ホーム鯖は「消えた」にせず、隔離の始まりを書く。解けたら解けた時刻を書く。
+// 最後に、見回りが成功した時刻を書く（止まっていたあとなら、戻った時刻も）。この鯖の edge が孤立中・古い edge は失敗にする。
 func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
+	if lp.Isolated {
+		return errWatchIsolated
+	}
+	if lp.Quarantined == nil {
+		return errWatchOldEdge
+	}
 	listed := make([]string, 0, len(lp.Peers))
 	for _, p := range lp.Peers {
 		listed = append(listed, p.NodeID)
@@ -61,14 +79,45 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 			markHomeReached(ctx, p.NodeID)
 		}
 	}
-	if _, err := dbAuth.Exec(ctx, `UPDATE auth_aurora_home_status SET removed_at = NULL
-		WHERE removed_at IS NOT NULL AND node_id = ANY($1)`, listed); err != nil {
+	held, kinds := []string{}, []string{}
+	for _, h := range *lp.Quarantined {
+		if h.By == "auto" && nodeIDRe.MatchString(h.NodeID) {
+			held = append(held, h.NodeID)
+			kinds = append(kinds, h.Kind)
+		}
+	}
+	seen := append(append([]string{}, listed...), held...)
+	tx, err := dbAuth.Begin(ctx)
+	if err != nil {
 		return err
 	}
-	_, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_home_status AS h (node_id, removed_at)
-		SELECT DISTINCT home_node_id, now() FROM auth_aurora_accounts WHERE NOT (home_node_id = ANY($1))
-		ON CONFLICT (node_id) DO UPDATE SET removed_at = now() WHERE h.removed_at IS NULL`, listed)
-	return err
+	defer tx.Rollback(ctx) //nolint:errcheck
+	steps := []struct {
+		sql  string
+		args []any
+	}{
+		// 一覧にある・自動で隔離しているホーム鯖は「消えた」でない
+		{`UPDATE auth_aurora_home_status SET removed_at = NULL WHERE removed_at IS NOT NULL AND node_id = ANY($1)`, []any{seen}},
+		// 自動の隔離の始まり（続いているあいだは始まりを動かさない）
+		{`INSERT INTO auth_aurora_home_status AS h (node_id, quarantined_at, quarantine_kind)
+			SELECT n, now(), k FROM unnest($1::text[], $2::text[]) AS x(n, k)
+			ON CONFLICT (node_id) DO UPDATE SET quarantined_at = COALESCE(h.quarantined_at, now()), quarantine_kind = EXCLUDED.quarantine_kind`, []any{held, kinds}},
+		// 自動の隔離が解けた（または管理者がつながりを消した・止めた）：その時刻から数える
+		{`UPDATE auth_aurora_home_status SET quarantined_at = NULL, released_at = now()
+			WHERE quarantined_at IS NOT NULL AND NOT (node_id = ANY($1))`, []any{held}},
+		{`INSERT INTO auth_aurora_home_status AS h (node_id, removed_at)
+			SELECT DISTINCT home_node_id, now() FROM auth_aurora_accounts WHERE NOT (home_node_id = ANY($1))
+			ON CONFLICT (node_id) DO UPDATE SET removed_at = now() WHERE h.removed_at IS NULL`, []any{seen}},
+		// 見回りの成功。前の成功から watchGap より長くあいていたら（初めても）、戻った時刻を書く
+		{`UPDATE auth_aurora_watch SET resumed_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < now() - $1::interval
+			THEN now() ELSE resumed_at END, last_seen_at = now() WHERE id = 1`, []any{fmt.Sprintf("%d seconds", int(watchGap.Seconds()))}},
+	}
+	for _, st := range steps {
+		if _, err := tx.Exec(ctx, st.sql, st.args...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // watchAuroraHomes は 1 分ごとに observeAuroraHomes を呼ぶ。共通ログインがオフでも、core との鍵があれば見る
@@ -102,16 +151,42 @@ func watchAuroraHomes(ctx context.Context) {
 
 // homeWatch はホーム鯖ひとつの、救済の条件に使う時刻。
 type homeWatch struct {
-	LastOK    *time.Time
-	Removed   *time.Time
-	Blocked   *time.Time
-	Started   time.Time
-	ClockFrom time.Time // 7 日を数え始める時刻（上のうち、いちばん遅いもの）
+	LastOK         *time.Time
+	Removed        *time.Time
+	Blocked        *time.Time
+	Quarantined    *time.Time // edge が自動で隔離している（その始まり）
+	QuarantineKind string
+	Released       *time.Time // 自動の隔離が解けた時刻
+	LastSeen       *time.Time // 見回りが最後に成功した時刻（鯖B 全体で 1 つ）
+	Resumed        *time.Time // 止まっていた見回りが戻った時刻（鯖B 全体で 1 つ）
+	Started        time.Time
+	ClockFrom      time.Time // 7 日を数え始める時刻（上のうち、いちばん遅いもの）
 }
 
 func (h homeWatch) readyAt() time.Time { return h.ClockFrom.Add(rescueWait()) }
 func (h homeWatch) ready(now time.Time) bool {
 	return !h.ClockFrom.IsZero() && !now.Before(h.readyAt())
+}
+
+// watchStale は、見回りが watchGap より長く成功していない（または一度も成功していない）か。
+func (h homeWatch) watchStale(now time.Time) bool {
+	return h.LastSeen == nil || now.Sub(*h.LastSeen) > watchGap
+}
+
+// autoQuarantined は、edge がホーム鯖を自動で隔離しているあいだか。管理者がまとめて止めているときは、管理者の決めたことを先にする。
+func (h homeWatch) autoQuarantined() bool { return h.Quarantined != nil && h.Blocked == nil }
+
+// problem はホーム鯖の側の条件（7.1）。救済できなければ理由（記号）を返す。
+func (h homeWatch) problem(now time.Time) string {
+	switch {
+	case h.watchStale(now):
+		return "watch_stale"
+	case h.autoQuarantined():
+		return "home_quarantined"
+	case !h.ready(now):
+		return "home_recent"
+	}
+	return ""
 }
 
 // rescueClockFrom は 7 日を数え始める時刻（いちばん遅いもの。記録を始めた時刻より前にはしない）。
@@ -131,9 +206,15 @@ type singleRowQuerier interface {
 
 func loadHomeWatch(ctx context.Context, q singleRowQuerier, node string) (homeWatch, error) {
 	var h homeWatch
-	err := q.QueryRow(ctx, `SELECT w.started_at, s.last_ok_at, s.removed_at, b.blocked_at FROM auth_aurora_watch w
+	var kind *string
+	err := q.QueryRow(ctx, `SELECT w.started_at, w.last_seen_at, w.resumed_at, s.last_ok_at, s.removed_at, b.blocked_at,
+		s.quarantined_at, s.quarantine_kind, s.released_at FROM auth_aurora_watch w
 		LEFT JOIN auth_aurora_home_status s ON s.node_id = $1
-		LEFT JOIN auth_aurora_home_blocks b ON b.node_id = $1 WHERE w.id = 1`, node).Scan(&h.Started, &h.LastOK, &h.Removed, &h.Blocked)
+		LEFT JOIN auth_aurora_home_blocks b ON b.node_id = $1 WHERE w.id = 1`, node).
+		Scan(&h.Started, &h.LastSeen, &h.Resumed, &h.LastOK, &h.Removed, &h.Blocked, &h.Quarantined, &kind, &h.Released)
+	if kind != nil {
+		h.QuarantineKind = *kind
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		// 記録を始めた時刻が無い（表を作れていない）：今から数える（すぐ救済できる扱いにしない）
 		h.Started = time.Now()
@@ -142,7 +223,11 @@ func loadHomeWatch(ctx context.Context, q singleRowQuerier, node string) (homeWa
 	if err != nil {
 		return h, err
 	}
-	h.ClockFrom = rescueClockFrom(h.Started, h.LastOK, h.Removed, h.Blocked)
+	// 自動の隔離が解けた時刻・止まっていた見回りが戻った時刻も数え始めにする（そのあいだは見えていなかった。オーナー決定 2026-12-21）
+	h.ClockFrom = rescueClockFrom(h.Started, h.LastOK, h.Removed, h.Blocked, h.Released, h.Resumed)
+	if h.Quarantined != nil && h.Quarantined.After(h.ClockFrom) {
+		h.ClockFrom = *h.Quarantined
+	}
 	return h, nil
 }
 
@@ -176,6 +261,18 @@ func rescueProblemText(code string, h homeWatch) string {
 		return "止めている・消したアカウントは切り替えられません（止めているなら、先に戻してください）。"
 	case "moved":
 		return "このアカウントは引っ越しの付け替えを待っています。本人は引っ越し先の鯖から入れます。"
+	case "watch_stale":
+		since := "記録がありません"
+		if h.LastSeen != nil {
+			since = h.LastSeen.In(jst).Format("2006-01-02 15:04") + " から"
+		}
+		return fmt.Sprintf("この鯖は、いまホーム鯖を見張れていません（%s）。見張れないあいだに鯖A が動いていたかもしれないので、救済できません。"+
+			"Aurora-Link（edge・core）が動いているか確かめてください。見張れるようになったら、その時刻から %d 日を数え直します。",
+			since, int(rescueWait()/(24*time.Hour)))
+	case "home_quarantined":
+		return fmt.Sprintf("この鯖の Aurora-Link が、ホーム鯖を自動で隔離しています（%s から・%s）。自動の隔離のあいだは救済できず、日数も数えません。"+
+			"隔離が解けた時刻か、管理者がつながりを消した・止めた時刻から %d 日を数えます。",
+			h.Quarantined.In(jst).Format("2006-01-02 15:04"), quarantineKindText(h.QuarantineKind), int(rescueWait()/(24*time.Hour)))
 	case "home_recent":
 		return fmt.Sprintf("ホーム鯖に届かなくなってから %d 日たっていません。%s 以降に切り替えられます（ホーム鯖が動いているあいだは、本人が引っ越しを使えます）。",
 			int(rescueWait()/(24*time.Hour)), h.readyAt().In(jst).Format("2006-01-02 15:04"))
@@ -184,6 +281,19 @@ func rescueProblemText(code string, h homeWatch) string {
 }
 
 var jst = time.FixedZone("JST", 9*60*60)
+
+// quarantineKindText は自動の隔離のきっかけ（edge の store.Peer.QuarantineKind）を管理者に見せる文にする。
+func quarantineKindText(kind string) string {
+	switch kind {
+	case "report":
+		return "ほかの鯖からの隔離の知らせ"
+	case "isolating":
+		return "相手が孤立すると知らせてきた"
+	case "":
+		return "きっかけは不明"
+	}
+	return "相手のふるまいの点数（" + kind + "）"
+}
 
 // rescuedDisplayName は救済したアカウントの表示名（7.3・8 章の 12）：「@」から後ろを落とす。
 // 残った「@」「＠」は「_」に。表示名の決まり（usernameProblem）に合わなければユーザー名にする。
@@ -261,8 +371,8 @@ func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash
 	if code := rescueAccountProblem(provider, isAdmin, status, homeState); code != "" {
 		return r, &rescueRefusal{http.StatusForbidden, rescueProblemText(code, h)}
 	}
-	if !h.ready(now) {
-		return r, &rescueRefusal{http.StatusForbidden, rescueProblemText("home_recent", h)}
+	if code := h.problem(now); code != "" {
+		return r, &rescueRefusal{http.StatusForbidden, rescueProblemText(code, h)}
 	}
 	if username != nil {
 		r.oldUsername = *username
@@ -392,8 +502,8 @@ func adminAuroraRescueHandler(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": rescueProblemText(code, h)})
 		return
 	}
-	if !h.ready(time.Now()) {
-		c.JSON(http.StatusForbidden, gin.H{"error": rescueProblemText("home_recent", h)})
+	if code := h.problem(time.Now()); code != "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": rescueProblemText(code, h)})
 		return
 	}
 	if username == nil || strings.TrimSpace(req.ConfirmName) != *username {

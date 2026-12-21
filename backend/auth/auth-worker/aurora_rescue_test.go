@@ -171,10 +171,10 @@ func (f rescueFixture) exec(q string, args ...any) {
 	}
 }
 
-// setWatchStarted は記録を始めた時刻を動かす（表は 1 行だけ）。
+// setWatchStarted は記録を始めた時刻を動かす（表は 1 行だけ）。見回りは、いま成功していて、止まったことが無い扱いにする。
 func setWatchStarted(t *testing.T, ctx context.Context, ago time.Duration) {
 	t.Helper()
-	if _, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_watch SET started_at = $1 WHERE id = 1", time.Now().Add(-ago)); err != nil {
+	if _, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_watch SET started_at = $1, last_seen_at = now(), resumed_at = NULL WHERE id = 1", time.Now().Add(-ago)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -204,7 +204,7 @@ func TestRescueConditions(t *testing.T) {
 	}
 
 	// 1. 鯖A は動いている（edge の一覧でオンライン）が、だれも 7 日以上使っていない（最後のログインは 30 日前・セッションも無い）
-	if err := observeAuroraHomes(ctx, loginPeers{Self: testSelf, Peers: []loginPeer{{NodeID: home, Online: true, RemoteLogin: false}}}); err != nil {
+	if err := observeAuroraHomes(ctx, loginPeers{Quarantined: &[]heldLoginPeer{}, Self: testSelf, Peers: []loginPeer{{NodeID: home, Online: true, RemoteLogin: false}}}); err != nil {
 		t.Fatal(err)
 	}
 	refused("home online, nobody used it", try(idA))
@@ -214,7 +214,7 @@ func TestRescueConditions(t *testing.T) {
 	refused("6 days", try(idA))
 
 	// 3. つながりを消した（一覧に無い）：消した時刻から 7 日を数える。すぐには救済できない
-	if err := observeAuroraHomes(ctx, loginPeers{Self: testSelf}); err != nil {
+	if err := observeAuroraHomes(ctx, loginPeers{Quarantined: &[]heldLoginPeer{}, Self: testSelf}); err != nil {
 		t.Fatal(err)
 	}
 	var removed *time.Time
@@ -225,7 +225,7 @@ func TestRescueConditions(t *testing.T) {
 	refused("peer just removed", try(idA))
 
 	// 4. 一覧に戻ったら消えた時刻は消え、オフラインの相手には「届いた」を書かない
-	if err := observeAuroraHomes(ctx, loginPeers{Self: testSelf, Peers: []loginPeer{{NodeID: home, Online: false}}}); err != nil {
+	if err := observeAuroraHomes(ctx, loginPeers{Quarantined: &[]heldLoginPeer{}, Self: testSelf, Peers: []loginPeer{{NodeID: home, Online: false}}}); err != nil {
 		t.Fatal(err)
 	}
 	var lastOK time.Time
@@ -238,7 +238,7 @@ func TestRescueConditions(t *testing.T) {
 
 	// 5. まとめて止めた：止めた時刻から数える。止めているあいだは、オンラインでも「届いた」を書かない
 	f.exec("INSERT INTO auth_aurora_home_blocks (node_id, blocked_at) VALUES ($1, now() - interval '2 days')", home)
-	if err := observeAuroraHomes(ctx, loginPeers{Self: testSelf, Peers: []loginPeer{{NodeID: home, Online: true}}}); err != nil {
+	if err := observeAuroraHomes(ctx, loginPeers{Quarantined: &[]heldLoginPeer{}, Self: testSelf, Peers: []loginPeer{{NodeID: home, Online: true}}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := dbAuth.QueryRow(ctx, "SELECT last_ok_at FROM auth_aurora_home_status WHERE node_id = $1", home).Scan(&lastOK); err != nil || time.Since(lastOK) < 19*24*time.Hour {

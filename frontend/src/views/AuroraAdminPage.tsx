@@ -1953,6 +1953,24 @@ const homeReachText = (w: AuroraHomeWatch): string => {
   return `${formatUnixTime(w.watch_started_at)} から記録しているが、まだ届いていない`;
 };
 
+/** 見回りが止まっているときの文（S-3。オーナー決定 2026-12-21）。 */
+const watchStaleText = (w: AuroraHomeWatch): string =>
+  `見張れていない（${w.watch_last_seen_at ? `${formatUnixTime(w.watch_last_seen_at)} から` : 'まだ一度も見張れていない'}）`;
+
+/** 自動の隔離の文（S-2。オーナー決定 2026-12-21）。 */
+const autoQuarantineText = (w: AuroraHomeWatch): string =>
+  `自動で隔離中（救済までの日数は数えません。${w.quarantined_at ? `${formatUnixTime(w.quarantined_at)} から・` : ''}${w.quarantine_kind ?? ''}）`;
+
+/** 救済を断るホーム鯖の側の理由（見張れていない・自動で隔離中）。無ければ空。 */
+const rescueHoldText = (w: AuroraHomeWatch | undefined, days: number): string => {
+  if (!w) return '';
+  if (w.watch_stale)
+    return `この鯖は、いまホーム鯖を${watchStaleText(w)}ので、切り替えられません。Aurora-Link（edge・core）が動いているか確かめてください。見張れるようになった時刻から ${days} 日を数え直します。`;
+  if (w.auto_quarantined)
+    return `この鯖の Aurora-Link が、ホーム鯖を${autoQuarantineText(w)}。隔離が解けた時刻か、管理者がつながりを消した・止めた時刻から ${days} 日を数えます。`;
+  return '';
+};
+
 /**
  * 救済（ほかの鯖のアカウントを、この鯖のふつうのアカウントに切り替える）のダイアログ。Docs/AuroraLoginMove.md 7.2〜7.4。
  * 本人確認の手引きを出し、新しいユーザー名・確かめたことのメモ・表示名の打ち込み・管理者のパスワードを入れさせる。
@@ -1962,12 +1980,17 @@ const RescueDialog = ({
   account,
   homeName,
   isLocalAdmin,
+  watch,
+  waitDays,
   onClose,
   onDone,
 }: {
   account: AuroraLinkedAccount | null;
   homeName: string;
   isLocalAdmin: boolean;
+  /** ホーム鯖の見張りの状態（見張れていない・自動で隔離中なら、理由を出して切り替えさせない） */
+  watch?: AuroraHomeWatch;
+  waitDays: number;
   onClose: () => void;
   onDone: () => void;
 }) => {
@@ -1997,7 +2020,8 @@ const RescueDialog = ({
 
   if (!account) return null;
   const nameOk = confirmName.trim() === account.username;
-  const canSubmit = !busy && loginId.trim() !== '' && note.trim() !== '' && nameOk && (!isLocalAdmin || adminPassword !== '');
+  const hold = rescueHoldText(watch, waitDays);
+  const canSubmit = !busy && !hold && loginId.trim() !== '' && note.trim() !== '' && nameOk && (!isLocalAdmin || adminPassword !== '');
 
   const submit = async () => {
     if (!canSubmit) return;
@@ -2068,6 +2092,7 @@ const RescueDialog = ({
                 ホーム鯖での ID：<Box component="span" sx={{ fontFamily: 'monospace' }}>{account.home_user_id}</Box>
               </Typography>
             </Box>
+            {hold && <Alert severity="error">{hold}</Alert>}
             <Typography variant="body2">
               ホーム鯖が無くなって入れなくなった人を、この鯖のユーザー名とパスワードで入れるアカウントに切り替えます。
               作品・チームはそのまま本人のものです。元には戻せません。
@@ -2252,6 +2277,8 @@ const LoginSharingSection = ({
     }));
   }, [accounts, blocked, status.peers, homeWatch]);
 
+  const staleWatch = homeWatch.find((w) => w.watch_stale);
+
   const homeName = (id: string, fallback?: string) =>
     status.peers.some((p) => p.node_id === id) ? nameOf(id) : fallback || formatNodeId(id);
 
@@ -2355,6 +2382,12 @@ const LoginSharingSection = ({
 
       <Divider sx={{ my: 2 }} />
       <SubHeading>アカウント（{accounts.length}）</SubHeading>
+      {staleWatch && (
+        <Alert severity="warning" sx={{ mb: 1.5 }}>
+          この鯖は、いまホーム鯖を{watchStaleText(staleWatch)}。そのあいだは救済できず、見張れるようになった時刻から {rescueWaitDays}{' '}
+          日を数え直します。Aurora-Link（edge・core）が動いているか確かめてください。
+        </Alert>
+      )}
       {homes.length > 0 && (
         <Stack spacing={0.5} sx={{ mb: 1.5 }}>
           {homes.map((h) => (
@@ -2368,6 +2401,7 @@ const LoginSharingSection = ({
               {h.blocked && <Chip size="small" color="warning" label="ログインを止めている" />}
               {h.watch?.removed_at && <Chip size="small" variant="outlined" label="つながりを消した（ログイン共有の相手に無い）" />}
               {/* 救済できるか（サーバーの rescue_ready）と同じ条件で出す。つながりを消した直後などは、最後に届いてから 7 日たっていても出さない */}
+              {h.watch?.auto_quarantined && <Chip size="small" color="warning" label="自動で隔離中（救済までの日数は数えません）" />}
               {h.watch?.rescue_ready && <Chip size="small" color="error" variant="outlined" label={`${rescueWaitDays} 日以上届いていない`} />}
               <Button
                 size="small"
@@ -2382,9 +2416,13 @@ const LoginSharingSection = ({
               {h.watch && (
                 <Typography variant="caption" color="text.secondary" sx={{ flexBasis: '100%', pl: { xs: 0, sm: 1 } }}>
                   {homeReachText(h.watch)}
-                  {h.watch.rescue_ready
-                    ? '。この鯖の人は、ふつうのアカウントに切り替えられます（救済）'
-                    : `。救済できるのは ${formatUnixTime(h.watch.rescue_ready_at)} 以降（届かない日が続けば）`}
+                  {h.watch.watch_stale
+                    ? `。${watchStaleText(h.watch)}ので、救済できません`
+                    : h.watch.auto_quarantined
+                      ? `。${autoQuarantineText(h.watch)}。救済できません`
+                      : h.watch.rescue_ready
+                        ? '。この鯖の人は、ふつうのアカウントに切り替えられます（救済）'
+                        : `。救済できるのは ${formatUnixTime(h.watch.rescue_ready_at)} 以降（届かない日が続けば）`}
                 </Typography>
               )}
             </Stack>
@@ -2438,7 +2476,8 @@ const LoginSharingSection = ({
                         flexWrap="wrap"
                         useFlexGap
                       >
-                        {a.rescue_ok && (
+                        {/* 見張れていない・自動で隔離中も押せる（ダイアログで理由を見せる。切り替えはさせない） */}
+                        {(a.rescue_ok || a.rescue_problem === 'watch_stale' || a.rescue_problem === 'home_quarantined') && (
                           <Button
                             size="small"
                             color="warning"
@@ -2567,6 +2606,8 @@ const LoginSharingSection = ({
           account={rescueTarget}
           homeName={homeName(rescueTarget.home_node_id, rescueTarget.home_name)}
           isLocalAdmin={isLocalAdmin}
+          watch={homeWatch.find((w) => w.node_id === rescueTarget.home_node_id)}
+          waitDays={rescueWaitDays}
           onClose={() => setRescueTarget(null)}
           onDone={() => {
             notify('success', '切り替えました。仮パスワードを本人に渡してください。');

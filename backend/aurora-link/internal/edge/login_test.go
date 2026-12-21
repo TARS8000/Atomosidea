@@ -267,3 +267,63 @@ func TestLoginRelayToPeer(t *testing.T) {
 		t.Fatalf("core violations %d want 3", got)
 	}
 }
+
+// 救済（Docs/AuroraLoginMove.md 7.1）のための一覧：ログイン共有をオンにしている相手を隔離したら、peers から外し、
+// quarantined に理由（自動か管理者か）つきで載せる。止めた（無効）・ログイン共有を外した相手は載せない。孤立中は isolated。
+func TestLoginPeersQuarantined(t *testing.T) {
+	fn := newFakeNet()
+	b := newTestNode(t, fn, nodeOpt{name: "B", threshold: 1e9})
+	m := newEvilPeer(t, fn, nil)
+	b.addPeer(peerRecord(m.id, "M"))
+	mid := m.id.NodeID
+	b.updatePeer(mid, func(p *store.Peer) { p.AllowLogin = true })
+	type held struct {
+		NodeID string `json:"node_id"`
+		By     string `json:"by"`
+		Kind   string `json:"kind"`
+		Since  int64  `json:"since"`
+	}
+	type list struct {
+		Peers []struct {
+			NodeID string `json:"node_id"`
+		} `json:"peers"`
+		Quarantined []held `json:"quarantined"`
+		Isolated    bool   `json:"isolated"`
+	}
+	get := func() list {
+		t.Helper()
+		resp, body := b.call("GET", "/internal/v1/login/peers", "", testKey)
+		var l list
+		if resp.StatusCode != 200 || json.Unmarshal(body, &l) != nil {
+			t.Fatalf("login peers: %d %s", resp.StatusCode, body)
+		}
+		return l
+	}
+	if l := get(); len(l.Peers) != 1 || len(l.Quarantined) != 0 || l.Isolated {
+		t.Fatalf("before: %+v", l)
+	}
+	b.updatePeer(mid, func(p *store.Peer) {
+		p.Quarantined, p.QuarantineKind, p.QuarantinedAt, p.QuarantineReason = true, kindReport, 1234, "3"+reasonReportsSuffix
+	})
+	l := get()
+	if len(l.Peers) != 0 || len(l.Quarantined) != 1 || l.Quarantined[0] != (held{mid, "auto", kindReport, 1234}) {
+		t.Fatalf("auto quarantine: %+v", l)
+	}
+	b.updatePeer(mid, func(p *store.Peer) { p.QuarantineKind = kindAdmin })
+	if l := get(); len(l.Quarantined) != 1 || l.Quarantined[0].By != "admin" {
+		t.Fatalf("admin quarantine: %+v", l)
+	}
+	b.updatePeer(mid, func(p *store.Peer) { p.QuarantineKind = kindIsolating; p.Enabled = false })
+	if l := get(); len(l.Peers) != 0 || len(l.Quarantined) != 0 {
+		t.Fatalf("disabled: %+v", l)
+	}
+	b.updatePeer(mid, func(p *store.Peer) { p.Enabled = true; p.AllowLogin = false })
+	if l := get(); len(l.Peers) != 0 || len(l.Quarantined) != 0 {
+		t.Fatalf("login off: %+v", l)
+	}
+	b.updatePeer(mid, func(p *store.Peer) { p.AllowLogin = true; p.Unquarantine() })
+	b.n.forceIsolated.Store(true)
+	if l := get(); len(l.Peers) != 0 || len(l.Quarantined) != 0 || !l.Isolated {
+		t.Fatalf("isolated: %+v", l)
+	}
+}

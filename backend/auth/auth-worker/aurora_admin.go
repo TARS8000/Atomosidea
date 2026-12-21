@@ -111,7 +111,21 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 			return
 		}
 		watch[n] = w
-		e := gin.H{"node_id": n, "watch_started_at": w.Started.Unix(), "rescue_ready": w.ready(now), "rescue_ready_at": w.readyAt().Unix()}
+		e := gin.H{"node_id": n, "watch_started_at": w.Started.Unix(), "rescue_ready": w.problem(now) == "", "rescue_ready_at": w.readyAt().Unix(),
+			"watch_stale": w.watchStale(now), "auto_quarantined": w.autoQuarantined()}
+		if w.LastSeen != nil {
+			e["watch_last_seen_at"] = w.LastSeen.Unix()
+		}
+		if w.Resumed != nil {
+			e["watch_resumed_at"] = w.Resumed.Unix()
+		}
+		if w.Quarantined != nil {
+			e["quarantined_at"] = w.Quarantined.Unix()
+			e["quarantine_kind"] = quarantineKindText(w.QuarantineKind)
+		}
+		if w.Released != nil {
+			e["released_at"] = w.Released.Unix()
+		}
 		if w.LastOK != nil {
 			e["last_ok_at"] = w.LastOK.Unix()
 		}
@@ -126,8 +140,8 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 	out := make([]gin.H, 0, len(accts))
 	for _, a := range accts {
 		code := rescueAccountProblem(a.provider, a.isAdmin, a.status, a.state)
-		if code == "" && !watch[a.node].ready(now) {
-			code = "home_recent"
+		if code == "" {
+			code = watch[a.node].problem(now)
 		}
 		a.h["rescue_ok"] = code == ""
 		if code != "" {

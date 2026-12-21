@@ -191,13 +191,25 @@ CREATE TABLE IF NOT EXISTS auth_aurora_home_status (
     last_ok_at  TIMESTAMPTZ,
     removed_at  TIMESTAMPTZ,
     closing_at  TIMESTAMPTZ,
-    moved_count INT NOT NULL DEFAULT 0
+    moved_count INT NOT NULL DEFAULT 0,
+    quarantined_at  TIMESTAMPTZ,
+    quarantine_kind TEXT,
+    released_at     TIMESTAMPTZ
 );
+-- 自動の隔離（edge が通報・相手の孤立化などで自分で隔離した）の始まりと、解けた時刻（7.1。オーナー決定 2026-12-21）
+ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS quarantined_at TIMESTAMPTZ;
+ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS quarantine_kind TEXT;
+ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS released_at TIMESTAMPTZ;
 -- 届いた時刻を記録し始めた時刻（1 行だけ）。記録の無いホーム鯖は、ここから 7 日を数える
 CREATE TABLE IF NOT EXISTS auth_aurora_watch (
     id         SMALLINT PRIMARY KEY CHECK (id = 1),
-    started_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ,
+    resumed_at   TIMESTAMPTZ
 );
+-- 見回りが最後に成功した時刻と、止まっていた見回りが戻った時刻（7.1。オーナー決定 2026-12-21）
+ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS resumed_at TIMESTAMPTZ;
 INSERT INTO auth_aurora_watch (id) VALUES (1) ON CONFLICT DO NOTHING;
 -- 救済（ふつうのアカウントへの切り替え）の記録。消さない（Docs/AuroraLoginMove.md 7 章）
 CREATE TABLE IF NOT EXISTS auth_aurora_rescues (
@@ -305,11 +317,23 @@ type loginPeer struct {
 	RemoteLogin   bool   `json:"remote_login"`
 }
 
+// heldLoginPeer は、ログイン共有をオンにしているが edge がいま隔離している相手（by は auto か admin）。
+type heldLoginPeer struct {
+	NodeID string `json:"node_id"`
+	By     string `json:"by"`
+	Kind   string `json:"kind"`
+	Since  int64  `json:"since"`
+}
+
 type loginPeers struct {
 	Self        string      `json:"self"`
 	SelfDisplay string      `json:"self_display"`
 	Name        string      `json:"name"`
 	Peers       []loginPeer `json:"peers"`
+	// Quarantined は隔離中の相手（古い edge は送らない＝nil。そのときは自動か管理者かが分からないので、見回りは失敗にする）
+	Quarantined *[]heldLoginPeer `json:"quarantined"`
+	// Isolated はこの鯖の edge が孤立中か（そのあいだは相手を見張れない）
+	Isolated bool `json:"isolated"`
 }
 
 var peersCache struct {
