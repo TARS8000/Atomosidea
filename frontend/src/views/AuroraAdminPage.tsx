@@ -2177,7 +2177,10 @@ const RescueDialog = ({
               <Alert severity="info">
                 {movedToText(account.moved_to)}
                 <br />
-                {account.moved_to.name || '引っ越し先の鯖'} とつなげば、本人は救済しなくても {account.moved_to.name || 'その鯖'} から入れます。
+                {watch?.blocked_at
+                  ? // 元のホーム鯖を止めている：止めた鯖を通る引っ越しは断るので、引っ越し先からは入れない（止めた日から数えて救済する）
+                    `元のホーム鯖をこの鯖で止めているので、本人は引っ越し先からも入れません。${formatUnixTime(watch.rescue_ready_at)} 以降に、ここで切り替えられます。`
+                  : `${account.moved_to.name || '引っ越し先の鯖'} とつなげば、本人は救済しなくても ${account.moved_to.name || 'その鯖'} から入れます。`}
               </Alert>
             )}
             <Typography variant="body2">

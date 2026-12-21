@@ -155,7 +155,7 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 			if v := targets.movedToView(to); v != nil {
 				a.h["moved_to"] = v
 			}
-			state = targets.rescueState(state, to)
+			state = watch[a.node].movedRescueState(state, func() string { return targets.rescueState(state, to) })
 		}
 		code := rescueAccountProblem(a.provider, a.isAdmin, a.status, state)
 		if code == "" {
@@ -301,7 +301,14 @@ func adminAuroraHomeBlockHandler(block bool) gin.HandlerFunc {
 		ctx := c.Request.Context()
 		admin := c.MustGet("userUUID").(uuid.UUID)
 		if !block {
-			if _, err := dbAuth.Exec(ctx, "DELETE FROM auth_aurora_home_blocks WHERE node_id = $1", node); err != nil {
+			// 救済・付け替えと同じロックを取ってやめる（止めた前提で動いている救済のあいだに、やめるのが割り込まないように）
+			if err := pgx.BeginFunc(ctx, dbAuth, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", homeBlocksLock); err != nil {
+					return err
+				}
+				_, err := tx.Exec(ctx, "DELETE FROM auth_aurora_home_blocks WHERE node_id = $1", node)
+				return err
+			}); err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "戻せませんでした。"})
 				return
 			}

@@ -287,6 +287,19 @@ func loadHomeWatch(ctx context.Context, q singleRowQuerier, node string) (homeWa
 	return h, nil
 }
 
+// movedRescueState は、引っ越した人（home_state moved）を救済の条件で見るときの home_state。
+// 元のホームをまとめて止めているなら、止めたホームが出した moved は数えず、ふつうのアカウントと同じ "ok"（止めた日から 7 日。
+// オーナーの決定 2026-12-21。止めた鯖の言う「引っ越した」で救済の道を閉じさせない）。そうでなければ byTarget（引っ越し先が置かれているかで決める）。
+func (h homeWatch) movedRescueState(homeState string, byTarget func() string) string {
+	if homeState != "moved" {
+		return homeState
+	}
+	if h.Blocked != nil {
+		return "ok"
+	}
+	return byTarget()
+}
+
 // rescueAccountProblem はアカウントの側の条件（7.1）。救済できなければ理由（記号）を返す。
 func rescueAccountProblem(provider string, isAdmin bool, status, homeState string) string {
 	switch {
@@ -334,6 +347,11 @@ func rescueProblemText(code string, h homeWatch) string {
 			"隔離が解けた時刻か、管理者がつながりを消した・止めた時刻から %d 日を数えます。",
 			h.quarantineShownAt().In(jst).Format("2006-01-02 15:04"), quarantineKindText(h.QuarantineKind), int(rescueWait()/(24*time.Hour)))
 	case "home_recent":
+		if h.Blocked != nil {
+			// 止めているホーム鯖：止めた鯖を通る引っ越しは断るので（4.8）、「引っ越しを使えます」とは言わない
+			return fmt.Sprintf("この鯖はホーム鯖をまとめて止めています。止めてから（数え始めが遅れたときはそこから）%d 日たっていないので、まだ切り替えられません。%s 以降に切り替えられます。",
+				int(rescueWait()/(24*time.Hour)), h.readyAt().In(jst).Format("2006-01-02 15:04"))
+		}
 		return fmt.Sprintf("ホーム鯖に届かなくなってから %d 日たっていません。%s 以降に切り替えられます（ホーム鯖が動いているあいだは、本人が引っ越しを使えます）。",
 			int(rescueWait()/(24*time.Hour)), h.readyAt().In(jst).Format("2006-01-02 15:04"))
 	}
@@ -410,6 +428,10 @@ func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash
 		return r, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// 「まとめて止める・やめる」と順に並べる（止めた行を読んだあとに、やめる操作が割り込まないように。見直し L-1）
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared($1)", homeBlocksLock); err != nil {
+		return r, err
+	}
 	var (
 		provider, status, homeState, providerID string
 		username                                *string
@@ -429,9 +451,7 @@ func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash
 	if err != nil {
 		return r, err
 	}
-	if homeState == "moved" {
-		homeState = targets.rescueState(homeState, movedToOf(ctx, tx, userID))
-	}
+	homeState = h.movedRescueState(homeState, func() string { return targets.rescueState(homeState, movedToOf(ctx, tx, userID)) })
 	if code := rescueAccountProblem(provider, isAdmin, status, homeState); code != "" {
 		return r, &rescueRefusal{http.StatusForbidden, rescueProblemText(code, h)}
 	}
@@ -562,9 +582,7 @@ func adminAuroraRescueHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 		return
 	}
-	if homeState == "moved" {
-		homeState = loadMoveTargets(ctx).rescueState(homeState, movedToOf(ctx, dbAuth, id))
-	}
+	homeState = h.movedRescueState(homeState, func() string { return loadMoveTargets(ctx).rescueState(homeState, movedToOf(ctx, dbAuth, id)) })
 	if code := rescueAccountProblem(provider, isAdmin, status, homeState); code != "" {
 		c.JSON(http.StatusForbidden, gin.H{"error": rescueProblemText(code, h)})
 		return

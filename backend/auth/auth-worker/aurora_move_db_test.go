@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1008,6 +1009,103 @@ func TestRescueMoved(t *testing.T) {
 	if err := try(edgeView{quar: none}, "f"); err != nil {
 		t.Fatalf("not rescued after the admin removed the new home: %v", err)
 	}
+
+	// 元のホームをまとめて止めている：止めたホームが出した moved は数えない（オーナーの決定 2026-12-21）。
+	// 引っ越し先がログイン共有の相手にいても、ふつうのアカウントと同じく止めた日から 7 日で救済できる
+	core.mu.Lock()
+	core.peers, core.quar, core.isol = listed, none, false
+	core.mu.Unlock()
+	resetPeersCache()
+	admin := newLocalUser(t, ctx, "rescueadmin")
+	if _, err := dbAuth.Exec(ctx, "UPDATE users SET is_admin = TRUE WHERE id = $1", admin); err != nil {
+		t.Fatal(err)
+	}
+	blockedMoved := func(name string, ago time.Duration) rescueFixture {
+		f := readyAccount(t, ctx, name+"@A")
+		f.exec("UPDATE auth_aurora_accounts SET home_state = 'moved' WHERE user_id = $1", f.userID)
+		f.exec("INSERT INTO auth_aurora_account_moves (user_id, moved_to) VALUES ($1, $2)", f.userID, to)
+		f.exec("INSERT INTO auth_aurora_home_blocks (node_id, blocked_at) VALUES ($1, now() - $2::interval)", f.home, fmt.Sprintf("%d seconds", int(ago.Seconds())))
+		return f
+	}
+	// 一覧の rescue_ok と、引っ越し先の表示（そのまま出す）
+	listed1 := func(f rescueFixture) map[string]any {
+		w := callH(adminAuroraAccountsHandler, admin, nil)
+		var body struct {
+			Accounts []map[string]any `json:"accounts"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		for _, a := range body.Accounts {
+			if a["id"] == f.userID.String() {
+				return a
+			}
+		}
+		t.Fatalf("account not listed: %d %s", w.Code, w.Body)
+		return nil
+	}
+	g := blockedMoved("g", 8*24*time.Hour)
+	if a := listed1(g); a["rescue_ok"] != true || a["moved_to"] == nil {
+		t.Fatalf("list: blocked home, moved: %v", a)
+	}
+	if _, err := rescueAccount(ctx, g.userID, uuid.New(), randomLoginID(t, "g"), testHash(t), "test", time.Now()); err != nil {
+		t.Fatalf("not rescued although the old home is blocked for 8 days: %v", err)
+	}
+	// 止めてから 7 日たっていない：救済しない（今の 7 日の数え方のまま）
+	h := blockedMoved("h", 24*time.Hour)
+	if a := listed1(h); a["rescue_ok"] != false || a["rescue_problem"] != "home_recent" {
+		t.Fatalf("list: blocked 1 day ago: %v", a)
+	}
+	_, err := rescueAccount(ctx, h.userID, uuid.New(), randomLoginID(t, "h"), testHash(t), "test", time.Now())
+	var rr *rescueRefusal
+	if !errors.As(err, &rr) || !strings.Contains(rr.msg, "止めています") || strings.Contains(rr.msg, "引っ越しを使えます") {
+		t.Fatalf("rescued 1 day after the block, or the reason talks about moving: %v", err)
+	}
+
+	// 救済の前の確かめ（ハンドラー）：止めて 8 日なら条件は通り、表示名の確かめ（400）まで進む。止めるのをやめると moved の決まりに戻り 403
+	k := blockedMoved("k", 8*24*time.Hour)
+	pre := func() *httptest.ResponseRecorder {
+		return callH(adminAuroraRescueHandler, admin, map[string]string{"login_id": randomLoginID(t, "k"), "note": "test", "confirm_name": "違う名前"},
+			gin.Param{Key: "id", Value: k.userID.String()})
+	}
+	if w := pre(); w.Code != 400 || !strings.Contains(w.Body.String(), "表示名") {
+		t.Fatalf("handler, blocked 8 days, moved: %d %s", w.Code, w.Body)
+	}
+	if w := callH(adminAuroraHomeBlockHandler(false), admin, nil, gin.Param{Key: "node", Value: k.home}); w.Code != 204 {
+		t.Fatalf("unblock: %d", w.Code)
+	}
+	if w := pre(); w.Code != 403 {
+		t.Fatalf("handler after unblock: %d %s", w.Code, w.Body)
+	}
+	if a := listed1(k); a["rescue_ok"] != false || a["rescue_problem"] != "moved" {
+		t.Fatalf("list after unblock: %v", a)
+	}
+	if _, err := rescueAccount(ctx, k.userID, uuid.New(), randomLoginID(t, "k"), testHash(t), "test", time.Now()); err == nil {
+		t.Fatal("rescued after unblock while the new home is a login peer")
+	}
+
+	// 止めるのをやめる操作は、救済のトランザクション（共有のロック）が終わるのを待つ（見直し L-1）
+	m := blockedMoved("m", 8*24*time.Hour)
+	ltx, err := dbAuth.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ltx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared($1)", homeBlocksLock); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() {
+		done <- callH(adminAuroraHomeBlockHandler(false), admin, nil, gin.Param{Key: "node", Value: m.home}).Code
+	}()
+	select {
+	case code := <-done:
+		t.Fatalf("unblock did not wait for a rescue in progress: %d", code)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := ltx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if code := <-done; code != 204 {
+		t.Fatalf("unblock: %d", code)
+	}
 }
 
 // TestRelinkBlockedHome（鯖B）：鯖B が「まとめて止めた」鯖が鎖の中にあり、鎖の中の引っ越し元のアカウントがこの鯖にあれば付け替えない
@@ -1153,11 +1251,24 @@ func TestRelinkBlockedHome(t *testing.T) {
 	unblock(a.node)
 	unblock(c.node)
 
-	// 元の行が引っ越し済み（moved）：救済は開かないので、連絡だけ
+	// 元の行が引っ越し済み（moved）でも、元のホームを止めているなら救済は開く（止めたホームの moved は数えない。
+	// オーナーの決定 2026-12-21）：救済の文
 	mv := newAuroraAccount(t, ctx, a.node, "はちろう@鯖A")
 	mv.exec("UPDATE auth_aurora_accounts SET home_state = 'moved' WHERE user_id = $1", mv.userID)
 	block(a.node)
-	refusedContact(try(mv, uuid.NewString()))
+	refused403(try(mv, uuid.NewString()))
+	// 止めて 7 日たって救済したあと、引っ越し先から鎖を添えて来る：付け替えず 403「ユーザー名とパスワードで入ってください」
+	setWatchStarted(t, ctx, 30*24*time.Hour)
+	mv.exec("UPDATE auth_aurora_home_blocks SET blocked_at = now() - interval '8 days' WHERE node_id = $1", a.node)
+	mv.exec("INSERT INTO auth_aurora_home_status (node_id, last_ok_at) VALUES ($1, now() - interval '9 days') ON CONFLICT (node_id) DO UPDATE SET last_ok_at = EXCLUDED.last_ok_at", a.node)
+	if _, err := rescueAccount(ctx, mv.userID, uuid.New(), randomLoginID(t, "mv"), testHash(t), "test", time.Now()); err != nil {
+		t.Fatalf("rescue a moved account of a blocked home: %v", err)
+	}
+	if r := try(mv, uuid.NewString()); r.err == nil || !strings.Contains(r.err.Error(), "ユーザー名とパスワード") {
+		t.Fatalf("chain login after the rescue: %+v %v", r.u, r.err)
+	}
+	stillAtA(mv)
+	mv.exec("UPDATE auth_aurora_home_blocks SET blocked_at = now() WHERE node_id = $1", a.node)
 	stillAtA(mv)
 	unblock(a.node)
 
