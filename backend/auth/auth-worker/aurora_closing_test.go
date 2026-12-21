@@ -419,16 +419,18 @@ func TestHomeClosingB(t *testing.T) {
 	}
 }
 
-// TestPlainText（見直し L-4）：一言・連絡先は、改行の数と、制御文字・向きを変える文字を断る。
+// TestPlainText（見直し L-4・2 回目の N-2）：一言・連絡先は、改行の数と、制御文字・向きを変える文字を断る。ZWJ の絵文字は使える。
 func TestPlainText(t *testing.T) {
 	for s, ok := range map[string]bool{
-		"ありがとうございました":         true,
-		"1\n2\n3\n4\n5":       true,
-		"1\n2\n3\n4\n5\n6":    false,
-		"管理者\u202eexample.jp": false, // 向きを変える
-		"タブ\tあり":              false,
-		"ゼロ幅\u200bあり":         false,
-		"\xff":                false,
+		"ありがとうございました":                                  true,
+		"1\n2\n3\n4\n5":                                true,
+		"1\n2\n3\n4\n5\n6":                             false,
+		"管理者\u202eexample.jp":                          false, // 向きを変える
+		"タブ\tあり":                                       false,
+		"家族\U0001F468\u200d\U0001F469\u200d\U0001F467": true, // ZWJ でつなぐ絵文字は使える
+		"左から右\u200eの印":                                 false,
+		"隔離\u2066あり":                                   false,
+		"\xff":                                         false,
 	} {
 		if plainText(s, closingMessageLines) != ok {
 			t.Errorf("%q: want %v", s, ok)

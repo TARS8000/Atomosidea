@@ -64,13 +64,13 @@ const (
 )
 
 // plainText は、帯・ログインの画面に出す文として使えるか（正しい UTF-8・改行は maxLines 行まで・改行のほかの制御文字
-// （Cc）と、向きを変える文字などの書式文字（Cf）は使わない。見直し L-4）。
+// （Cc）と、向きを変える文字（Bidi_Control）は使わない。見直し L-4。ZWJ でつなぐ絵文字は使えるよう、書式文字（Cf）全部は断らない）。
 func plainText(s string, maxLines int) bool {
 	if !utf8.ValidString(s) || strings.Count(s, "\n") >= maxLines {
 		return false
 	}
 	for _, r := range s {
-		if r != '\n' && (unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r)) {
+		if r != '\n' && (unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Bidi_Control, r)) {
 			return false
 		}
 	}
