@@ -633,6 +633,8 @@ func adminTempPasswordHandler(c *gin.Context) {
 	if !requireAdmin(c) {
 		return
 	}
+	// 仮パスワードを返すので、どこにも控えさせない
+	c.Header("Cache-Control", "no-store")
 	var req struct {
 		Username      string `json:"username"`
 		Email         string `json:"email"` // 古い画面のため

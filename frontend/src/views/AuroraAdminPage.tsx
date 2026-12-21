@@ -1918,6 +1918,32 @@ const HOME_STATE: Record<string, string> = {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+const HIDE_XS = { display: { xs: 'none', sm: 'table-cell' } } as const;
+
+/** アカウントの状態の札と、ホーム鯖の状態・救済の記録（一覧の「状態」の列。スマホでは表示名の下）。 */
+const AccountStateInfo = ({ account: a }: { account: AuroraLinkedAccount }) => {
+  const st = ACCOUNT_STATUS[a.status] ?? { label: a.status, color: 'default' as const };
+  return (
+    <>
+      <Chip size="small" variant="outlined" color={st.color} label={st.label} />
+      {HOME_STATE[a.home_state] && (
+        <Typography variant="caption" color="text.secondary" display="block">
+          {HOME_STATE[a.home_state]}
+        </Typography>
+      )}
+      {a.rescue && (
+        <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
+          {formatUnixTime(a.rescue.at)}・{a.rescue.by || '(消した管理者)'}・ユーザー名 {a.rescue.login_id}
+          <br />
+          元の表示名：{a.rescue.old_username}
+          <br />
+          メモ：{a.rescue.note}
+        </Typography>
+      )}
+    </>
+  );
+};
+
 /** ホーム鯖に最後に届いた時刻の 1 行（救済の条件。Docs/AuroraLoginMove.md 7.1）。 */
 const homeReachText = (w: AuroraHomeWatch): string => {
   if (w.last_ok_at) {
@@ -1999,7 +2025,8 @@ const RescueDialog = ({
   };
 
   return (
-    <Dialog open onClose={busy ? undefined : onClose} maxWidth="sm" fullWidth scroll="body">
+    // 仮パスワードを出したあとは、外側を触っても Esc でも閉じない（写す前に消えると、もう出せない）。「閉じる」だけで閉じる
+    <Dialog open onClose={busy || result ? undefined : onClose} maxWidth="sm" fullWidth scroll="body">
       <DialogTitle>ふつうのアカウントに切り替える（救済）</DialogTitle>
       <DialogContent>
         {result ? (
@@ -2340,9 +2367,8 @@ const LoginSharingSection = ({
               </Typography>
               {h.blocked && <Chip size="small" color="warning" label="ログインを止めている" />}
               {h.watch?.removed_at && <Chip size="small" variant="outlined" label="つながりを消した（ログイン共有の相手に無い）" />}
-              {h.watch && Date.now() - (h.watch.last_ok_at ?? h.watch.watch_started_at) * 1000 >= rescueWaitDays * DAY_MS && (
-                <Chip size="small" color="error" variant="outlined" label={`${rescueWaitDays} 日以上届いていない`} />
-              )}
+              {/* 救済できるか（サーバーの rescue_ready）と同じ条件で出す。つながりを消した直後などは、最後に届いてから 7 日たっていても出さない */}
+              {h.watch?.rescue_ready && <Chip size="small" color="error" variant="outlined" label={`${rescueWaitDays} 日以上届いていない`} />}
               <Button
                 size="small"
                 color={h.blocked ? 'primary' : 'warning'}
@@ -2370,86 +2396,87 @@ const LoginSharingSection = ({
           まだほかの鯖のアカウントはありません。
         </Typography>
       ) : (
-        <TableContainer sx={{ maxHeight: 420 }}>
-          {/* スマホでは横にスクロールさせる（救済の記録や操作のボタンで、列が細くなって縦に伸びないように） */}
-          <Table size="small" stickyHeader sx={{ minWidth: 980 }}>
+        // スマホ（xs）では、ジャンルの表と同じく、ホーム鯖・日付・状態の列を隠して表示名の下にまとめ、操作は縦に並べる。
+        // 入れ物の中のスクロールもやめる（縦と横の両方にスクロールしなくても「切り替える」が押せるように）
+        <TableContainer sx={{ maxHeight: { sm: 420 } }}>
+          <Table size="small" stickyHeader sx={{ minWidth: { sm: 900 } }}>
             <TableHead>
               <TableRow>
                 <TableCell>表示名</TableCell>
-                <TableCell>ホーム鯖</TableCell>
-                <TableCell>作った日</TableCell>
-                <TableCell>最後のログイン</TableCell>
-                <TableCell>状態</TableCell>
+                <TableCell sx={HIDE_XS}>ホーム鯖</TableCell>
+                <TableCell sx={HIDE_XS}>作った日</TableCell>
+                <TableCell sx={HIDE_XS}>最後のログイン</TableCell>
+                <TableCell sx={HIDE_XS}>状態</TableCell>
                 <TableCell align="right">操作</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
-              {accounts.map((a) => {
-                const st = ACCOUNT_STATUS[a.status] ?? { label: a.status, color: 'default' as const };
-                return (
-                  <TableRow key={a.id}>
-                    <TableCell sx={{ wordBreak: 'break-word', minWidth: 140 }}>{a.username || '—'}</TableCell>
-                    <TableCell sx={{ wordBreak: 'break-word', minWidth: 120 }}>{homeName(a.home_node_id, a.home_name)}</TableCell>
-                    <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(a.created_at)}</TableCell>
-                    <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(a.last_login_at)}</TableCell>
-                    <TableCell sx={{ minWidth: a.rescue ? 300 : 120 }}>
-                      <Chip size="small" variant="outlined" color={st.color} label={st.label} />
-                      {HOME_STATE[a.home_state] && (
-                        <Typography variant="caption" color="text.secondary" display="block">
-                          {HOME_STATE[a.home_state]}
-                        </Typography>
-                      )}
-                      {a.rescue && (
-                        <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
-                          {formatUnixTime(a.rescue.at)}・{a.rescue.by || '(消した管理者)'}・ユーザー名 {a.rescue.login_id}
-                          <br />
-                          元の表示名：{a.rescue.old_username}
-                          <br />
-                          メモ：{a.rescue.note}
-                        </Typography>
-                      )}
-                    </TableCell>
-                    <TableCell align="right">
-                      {a.status !== 'deleted_data' && (
-                        <Stack direction="row" spacing={1} justifyContent="flex-end" flexWrap="wrap" useFlexGap>
-                          {a.rescue_ok && (
-                            <Button
-                              size="small"
-                              color="warning"
-                              sx={{ whiteSpace: 'nowrap' }}
-                              title="ふつうのアカウントに切り替える"
-                              onClick={() => setRescueTarget(a)}
-                            >
-                              切り替える（救済）
-                            </Button>
-                          )}
-                          {a.home_state !== 'rescued' && (
-                            <Button
-                              size="small"
-                              onClick={() => {
-                                setConfirmError('');
-                                setConfirm({ kind: a.status === 'suspended' ? 'resume' : 'suspend', account: a });
-                              }}
-                            >
-                              {a.status === 'suspended' ? '戻す' : '止める'}
-                            </Button>
-                          )}
+              {accounts.map((a) => (
+                <TableRow key={a.id}>
+                  <TableCell sx={{ wordBreak: 'break-word', minWidth: { sm: 140 } }}>
+                    {a.username || '—'}
+                    <Box sx={{ display: { xs: 'block', sm: 'none' }, mt: 0.5 }}>
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        {homeName(a.home_node_id, a.home_name)}・最後のログイン {formatUnixTime(a.last_login_at)}
+                      </Typography>
+                      <AccountStateInfo account={a} />
+                    </Box>
+                  </TableCell>
+                  <TableCell sx={{ ...HIDE_XS, wordBreak: 'break-word', minWidth: 120 }}>{homeName(a.home_node_id, a.home_name)}</TableCell>
+                  <TableCell sx={{ ...HIDE_XS, whiteSpace: 'nowrap' }}>{formatUnixTime(a.created_at)}</TableCell>
+                  <TableCell sx={{ ...HIDE_XS, whiteSpace: 'nowrap' }}>{formatUnixTime(a.last_login_at)}</TableCell>
+                  <TableCell sx={{ ...HIDE_XS, minWidth: a.rescue ? 300 : 120 }}>
+                    <AccountStateInfo account={a} />
+                  </TableCell>
+                  <TableCell align="right" sx={{ verticalAlign: { xs: 'top', sm: 'middle' } }}>
+                    {a.status !== 'deleted_data' && (
+                      <Stack
+                        direction={{ xs: 'column', sm: 'row' }}
+                        spacing={{ xs: 0.5, sm: 1 }}
+                        justifyContent="flex-end"
+                        alignItems={{ xs: 'flex-end', sm: 'center' }}
+                        flexWrap="wrap"
+                        useFlexGap
+                      >
+                        {a.rescue_ok && (
                           <Button
                             size="small"
-                            color="error"
+                            color="warning"
+                            sx={{ whiteSpace: 'nowrap' }}
+                            title="ふつうのアカウントに切り替える"
+                            onClick={() => setRescueTarget(a)}
+                          >
+                            切り替える（救済）
+                          </Button>
+                        )}
+                        {a.home_state !== 'rescued' && (
+                          <Button
+                            size="small"
+                            sx={{ whiteSpace: 'nowrap' }}
                             onClick={() => {
                               setConfirmError('');
-                              setConfirm({ kind: 'delete', account: a });
+                              setConfirm({ kind: a.status === 'suspended' ? 'resume' : 'suspend', account: a });
                             }}
                           >
-                            消す
+                            {a.status === 'suspended' ? '戻す' : '止める'}
                           </Button>
-                        </Stack>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
+                        )}
+                        <Button
+                          size="small"
+                          color="error"
+                          sx={{ whiteSpace: 'nowrap' }}
+                          onClick={() => {
+                            setConfirmError('');
+                            setConfirm({ kind: 'delete', account: a });
+                          }}
+                        >
+                          消す
+                        </Button>
+                      </Stack>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
             </TableBody>
           </Table>
         </TableContainer>
@@ -2533,16 +2560,20 @@ const LoginSharingSection = ({
         </TableContainer>
       )}
 
-      <RescueDialog
-        account={rescueTarget}
-        homeName={rescueTarget ? homeName(rescueTarget.home_node_id, rescueTarget.home_name) : ''}
-        isLocalAdmin={isLocalAdmin}
-        onClose={() => setRescueTarget(null)}
-        onDone={() => {
-          notify('success', '切り替えました。仮パスワードを本人に渡してください。');
-          load();
-        }}
-      />
+      {/* 閉じたら部品ごと外す（仮パスワードを画面のメモリに残さない） */}
+      {rescueTarget && (
+        <RescueDialog
+          key={rescueTarget.id}
+          account={rescueTarget}
+          homeName={homeName(rescueTarget.home_node_id, rescueTarget.home_name)}
+          isLocalAdmin={isLocalAdmin}
+          onClose={() => setRescueTarget(null)}
+          onDone={() => {
+            notify('success', '切り替えました。仮パスワードを本人に渡してください。');
+            load();
+          }}
+        />
+      )}
 
       <ConfirmDialog
         open={!!confirm}

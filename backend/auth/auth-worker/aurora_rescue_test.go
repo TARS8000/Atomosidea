@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -125,6 +126,16 @@ func randomNodeID(t *testing.T) string {
 	return string(b)
 }
 
+// randomLoginID は prefix_ と 8 文字の乱数のユーザー名（loginIDProblem に合う）。
+func randomLoginID(t *testing.T, prefix string) string {
+	t.Helper()
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%s_%x", prefix, b)
+}
+
 // rescueFixture はほかの鯖のアカウントを 1 つ作る。
 type rescueFixture struct {
 	ctx      context.Context
@@ -177,6 +188,8 @@ func TestRescueConditions(t *testing.T) {
 	home := randomNodeID(t)
 	f := newAuroraAccount(t, ctx, home, "たろう@A")
 	admin := uuid.New()
+	// ログイン ID に乱数を混ぜる（同じ DB で流し直しても「もう使われています」で落ちないように）
+	idA, idB, idJ := randomLoginID(t, "taro"), randomLoginID(t, "taro"), randomLoginID(t, "jiro")
 	hash, _ := bcrypt.GenerateFromPassword([]byte("temp-password-1"), bcrypt.MinCost)
 	try := func(loginID string) error {
 		_, err := rescueAccount(ctx, f.userID, admin, loginID, string(hash), "test", time.Now())
@@ -194,11 +207,11 @@ func TestRescueConditions(t *testing.T) {
 	if err := observeAuroraHomes(ctx, loginPeers{Self: testSelf, Peers: []loginPeer{{NodeID: home, Online: true, RemoteLogin: false}}}); err != nil {
 		t.Fatal(err)
 	}
-	refused("home online, nobody used it", try("taro_a"))
+	refused("home online, nobody used it", try(idA))
 
 	// 2. 最後に届いたのが 6 日前：まだ
 	f.exec("UPDATE auth_aurora_home_status SET last_ok_at = now() - interval '6 days' WHERE node_id = $1", home)
-	refused("6 days", try("taro_a"))
+	refused("6 days", try(idA))
 
 	// 3. つながりを消した（一覧に無い）：消した時刻から 7 日を数える。すぐには救済できない
 	if err := observeAuroraHomes(ctx, loginPeers{Self: testSelf}); err != nil {
@@ -209,7 +222,7 @@ func TestRescueConditions(t *testing.T) {
 		t.Fatalf("removed_at not written: %v", err)
 	}
 	f.exec("UPDATE auth_aurora_home_status SET last_ok_at = now() - interval '20 days' WHERE node_id = $1", home)
-	refused("peer just removed", try("taro_a"))
+	refused("peer just removed", try(idA))
 
 	// 4. 一覧に戻ったら消えた時刻は消え、オフラインの相手には「届いた」を書かない
 	if err := observeAuroraHomes(ctx, loginPeers{Self: testSelf, Peers: []loginPeer{{NodeID: home, Online: false}}}); err != nil {
@@ -231,14 +244,14 @@ func TestRescueConditions(t *testing.T) {
 	if err := dbAuth.QueryRow(ctx, "SELECT last_ok_at FROM auth_aurora_home_status WHERE node_id = $1", home).Scan(&lastOK); err != nil || time.Since(lastOK) < 19*24*time.Hour {
 		t.Fatalf("blocked home got last_ok: %v %v", lastOK, err)
 	}
-	refused("blocked 2 days ago", try("taro_a"))
+	refused("blocked 2 days ago", try(idA))
 	f.exec("DELETE FROM auth_aurora_home_blocks WHERE node_id = $1", home)
 
 	// 6. 記録を始めたばかり（M2 を入れた直後）：記録の無い鯖もすぐには救済できない
 	home2 := randomNodeID(t)
 	f2 := newAuroraAccount(t, ctx, home2, "jiro@B")
 	setWatchStarted(t, ctx, time.Hour)
-	if _, err := rescueAccount(ctx, f2.userID, admin, "jiro_b", string(hash), "test", time.Now()); err == nil {
+	if _, err := rescueAccount(ctx, f2.userID, admin, idJ, string(hash), "test", time.Now()); err == nil {
 		t.Fatal("rescued right after the watch started")
 	}
 	setWatchStarted(t, ctx, 30*24*time.Hour)
@@ -246,17 +259,17 @@ func TestRescueConditions(t *testing.T) {
 	// 7. 管理者・止めているアカウントは、7 日届いていなくても対象外
 	f.exec("UPDATE auth_aurora_home_status SET last_ok_at = now() - interval '8 days', removed_at = now() - interval '8 days' WHERE node_id = $1", home)
 	f.exec("UPDATE users SET is_admin = TRUE WHERE id = $1", f.userID)
-	refused("admin", try("taro_a"))
+	refused("admin", try(idA))
 	f.exec("UPDATE users SET is_admin = FALSE, status = 'suspended' WHERE id = $1", f.userID)
-	refused("suspended", try("taro_a"))
+	refused("suspended", try(idA))
 	f.exec("UPDATE users SET status = 'active' WHERE id = $1", f.userID)
 
 	// 8. 7 日たった：救済できる
-	if err := try("taro_a"); err != nil {
+	if err := try(idA); err != nil {
 		t.Fatalf("rescue after 8 days: %v", err)
 	}
 	// 2 回目は断る
-	refused("twice", try("taro_b"))
+	refused("twice", try(idB))
 }
 
 // appRolePool は auth-db の init.sql と同じ権限のロール（users は SELECT・INSERT・UPDATE・DELETE だけ）でつなぐ。
@@ -375,7 +388,8 @@ func TestRescueFlow(t *testing.T) {
 		adminAuroraRescueHandler(c)
 		return w
 	}
-	good := map[string]string{"login_id": "Taro_Flow", "note": "非公開の作品の題名で確かめた", "confirm_name": "たろう@鯖A", "admin_password": "admin-password"}
+	flowID := randomLoginID(t, "taro")
+	good := map[string]string{"login_id": strings.ToUpper(flowID), "note": "非公開の作品の題名で確かめた", "confirm_name": "たろう@鯖A", "admin_password": "admin-password"}
 	with := func(k, v string) map[string]string {
 		m := map[string]string{}
 		for a, b := range good {
@@ -423,7 +437,7 @@ func TestRescueFlow(t *testing.T) {
 		Username string `json:"username"`
 		Warning  string `json:"warning"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || len(resp.Temp) != 14 || resp.LoginID != "taro_flow" || resp.Username != "たろう" || resp.Warning != "" {
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || len(resp.Temp) != 14 || resp.LoginID != flowID || resp.Username != "たろう" || resp.Warning != "" {
 		t.Fatalf("response: %+v %v", resp, err)
 	}
 	if after := columns(); after != before {
@@ -441,7 +455,7 @@ func TestRescueFlow(t *testing.T) {
 		Scan(&provider, &email, &providerID, &username, &isAdmin, &status, &created); err != nil {
 		t.Fatal(err)
 	}
-	if provider != "local" || email != "taro_flow" || providerID != nil || username != "たろう" || isAdmin || status != "active" || time.Since(created) < 59*24*time.Hour {
+	if provider != "local" || email != flowID || providerID != nil || username != "たろう" || isAdmin || status != "active" || time.Since(created) < 59*24*time.Hour {
 		t.Fatalf("user row: %s %s %v %s admin=%v %s %v", provider, email, providerID, username, isAdmin, status, created)
 	}
 	if err := superPool.QueryRow(ctx, "SELECT must_change FROM auth_password_state WHERE user_id = $1", f.userID).Scan(&mustChange); err != nil || !mustChange {
@@ -455,7 +469,7 @@ func TestRescueFlow(t *testing.T) {
 	if err := superPool.QueryRow(ctx, "SELECT count(*) FROM auth_sessions WHERE user_id = $1", f.userID).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("sessions left: %d %v", n, err)
 	}
-	if err := superPool.QueryRow(ctx, "SELECT count(*) FROM auth_aurora_rescues WHERE user_id = $1 AND admin_id = $2 AND login_id = 'taro_flow' AND profile_synced", f.userID, adminID).Scan(&n); err != nil || n != 1 {
+	if err := superPool.QueryRow(ctx, "SELECT count(*) FROM auth_aurora_rescues WHERE user_id = $1 AND admin_id = $2 AND login_id = $3 AND profile_synced", f.userID, adminID, flowID).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("rescue record: %d %v", n, err)
 	}
 	prof.mu.Lock()
@@ -474,11 +488,11 @@ func TestRescueFlow(t *testing.T) {
 		loginHandler(c)
 		return w
 	}
-	lw := login("TARO_FLOW", resp.Temp)
+	lw := login(strings.ToUpper(flowID), resp.Temp)
 	if lw.Code != http.StatusOK || !strings.Contains(lw.Body.String(), `"must_change_password":true`) {
 		t.Fatalf("local login: %d %s", lw.Code, lw.Body)
 	}
-	if lw := login("taro_flow", "wrong-password"); lw.Code != http.StatusUnauthorized {
+	if lw := login(flowID, "wrong-password"); lw.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong password: %d", lw.Code)
 	}
 

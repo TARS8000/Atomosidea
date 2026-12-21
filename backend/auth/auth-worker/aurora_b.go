@@ -452,6 +452,11 @@ func pollHandler(c *gin.Context) {
 		return
 	}
 	token, _, err := issueTokens(c, u)
+	if errors.Is(err, errAuroraAccountSwitched) {
+		auroraAudit(ctx, "login_refused", v.Home, &u.ID, "account rescued")
+		fail(http.StatusForbidden, "このアカウントは、この鯖のふつうのアカウントに切り替えました。ユーザー名とパスワードで入ってください。")
+		return
+	}
 	if err != nil {
 		log.Printf("ERROR: aurora issue session for %s: %v", u.ID, err)
 		fail(http.StatusInternalServerError, "ログインの処理に失敗しました。")
@@ -530,11 +535,15 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion) (
 		WHERE a.home_node_id = $1 AND a.home_user_id = $2`, v.Home, homeUser).Scan(&userID, &homeState, &username, &status, &provider, &linkedAt)
 	if err == nil {
 		switch {
-		case homeState == "rescued" || homeState == "superseded" || (provider.Valid && provider.String != "aurora"):
+		case !provider.Valid:
+			// users の行が無い（救済したあと本人が消した、など）
+			auroraAudit(ctx, "login_refused", v.Home, &userID, "account deleted")
+			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では消されています。"}
+		case homeState == "rescued" || homeState == "superseded" || provider.String != "aurora":
 			// 救済したアカウント（Docs/AuroraLoginMove.md 7.5）：鯖A が戻っても、鯖A の証明では入れない
 			auroraAudit(ctx, "login_refused", v.Home, &userID, "account rescued")
 			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖のふつうのアカウントに切り替えました。ユーザー名とパスワードで入ってください。"}
-		case !provider.Valid || status.String == "deleted_data":
+		case status.String == "deleted_data":
 			auroraAudit(ctx, "login_refused", v.Home, &userID, "account deleted")
 			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では消されています。"}
 		case !isLoginAllowedStatus(status.String):

@@ -79,14 +79,19 @@ func watchAuroraHomes(ctx context.Context) {
 	}
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
+	var lastWarn time.Time
 	for {
 		c, cancel := context.WithTimeout(ctx, 30*time.Second)
-		if lp, err := auroraLoginPeers(c); err == nil {
-			if err := observeAuroraHomes(c, lp); err != nil {
-				log.Printf("WARN: aurora watch homes: %v", err)
-			}
+		lp, err := auroraLoginPeers(c)
+		if err == nil {
+			err = observeAuroraHomes(c, lp)
 		}
 		cancel()
+		// 見回れないあいだは、どの鯖にも「届いた」を書けない（そのあいだも 7 日に数える）。管理者が気づけるよう、1 時間に 1 回ログに出す
+		if err != nil && time.Since(lastWarn) >= time.Hour {
+			lastWarn = time.Now()
+			log.Printf("WARN: aurora watch homes: cannot read the login peers from Aurora-Link (home servers are not marked reachable while this lasts): %v", err)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -213,7 +218,18 @@ type rescueResult struct {
 	homeNode    string
 	oldUsername string
 	newUsername string
+	revoked     []revokedSession // トランザクションの中で消したセッション（COMMIT のあと、アクセストークンをブロックリストへ）
 }
+
+// loginIDTaken は新しいユーザー名がもう使われているか（ローカルのアカウントと、消したアカウントの名前）。
+func loginIDTaken(ctx context.Context, q singleRowQuerier, loginID string) (bool, error) {
+	var taken bool
+	err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE provider = 'local' AND email = $1)
+		OR EXISTS (SELECT 1 FROM auth_retired_login_ids WHERE login_id = $1)`, loginID).Scan(&taken)
+	return taken, err
+}
+
+const loginIDTakenMsg = "このユーザー名はもう使われています。別の名前にしてください。"
 
 // rescueAccount は 1 つのトランザクションで切り替える（7.3）。users の列は変えず、行の値を UPDATE する。
 func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash, note string, now time.Time) (rescueResult, error) {
@@ -253,13 +269,10 @@ func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash
 	}
 	r.newUsername = rescuedDisplayName(r.oldUsername, loginID)
 
-	var taken bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE provider = 'local' AND email = $1)
-		OR EXISTS (SELECT 1 FROM auth_retired_login_ids WHERE login_id = $1)`, loginID).Scan(&taken); err != nil {
+	if taken, err := loginIDTaken(ctx, tx, loginID); err != nil {
 		return r, err
-	}
-	if taken {
-		return r, &rescueRefusal{http.StatusBadRequest, "このユーザー名はもう使われています。別の名前にしてください。"}
+	} else if taken {
+		return r, &rescueRefusal{http.StatusBadRequest, loginIDTakenMsg}
 	}
 	// is_admin は触らない（条件で FALSE を確かめる）。id・status・created_at もそのまま（作品・チームは id を指す）
 	tag, err := tx.Exec(ctx, `UPDATE users SET provider = 'local', email = $2, provider_id = NULL, password_hash = $3, username = $4
@@ -267,7 +280,7 @@ func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash
 	if err != nil {
 		var pe *pgconn.PgError
 		if errors.As(err, &pe) && pe.Code == "23505" {
-			return r, &rescueRefusal{http.StatusBadRequest, "このユーザー名はもう使われています。別の名前にしてください。"}
+			return r, &rescueRefusal{http.StatusBadRequest, loginIDTakenMsg}
 		}
 		return r, err
 	}
@@ -290,7 +303,34 @@ func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash
 		}
 		return r, err
 	}
+	// ログインは全部、同じトランザクションで消す（COMMIT のあとに管理者の接続が切れても、古いセッションが残らないように）。
+	// 共通ログインのログインは、行を FOR SHARE で読んでからセッションを作る（issueTokens）ので、ここより前に作られたものは必ずここで消える
+	if r.revoked, err = deleteSessions(ctx, tx, "user_id = $1", userID); err != nil {
+		return r, err
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM auth_aurora_sessions WHERE user_id = $1", userID); err != nil {
+		return r, err
+	}
 	return r, tx.Commit(ctx)
+}
+
+// finishRescue は COMMIT のあとの後始末：消したセッションのアクセストークンを使えなくし、プロフィールの表示名を替え、記録を書く。
+// 管理者の接続が切れても止まらないよう、呼び出し側はリクエストの ctx でなく、独立した ctx を渡す。プロフィールを替えられたら true。
+func finishRescue(ctx context.Context, id, adminID uuid.UUID, loginID string, r rescueResult) bool {
+	for _, s := range r.revoked {
+		blocklistSession(ctx, s.id, s.jti, s.exp)
+	}
+	profileSynced := true
+	if err := syncProfileName(ctx, id, r.newUsername); err != nil {
+		profileSynced = false
+		log.Printf("ERROR: aurora rescue: profile name of %s: %v", id, err)
+	} else if _, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_rescues SET profile_synced = TRUE WHERE user_id = $1", id); err != nil {
+		log.Printf("WARN: aurora rescue: profile_synced of %s: %v", id, err)
+	}
+	clearLoginFailures(ctx, loginID)
+	auroraAudit(ctx, "account_rescued", r.homeNode, &id, "login_id "+loginID+" by "+adminID.String())
+	log.Printf("WARN: admin %s rescued aurora account %s (home %s) as local login id %s and issued a temporary password", adminID, id, r.homeNode, loginID)
+	return profileSynced
 }
 
 // adminAuroraRescueHandler: POST /api/auth/admin/aurora/accounts/:id/rescue
@@ -299,6 +339,8 @@ func adminAuroraRescueHandler(c *gin.Context) {
 	if !requireAdmin(c) {
 		return
 	}
+	// 仮パスワードを返すので、どこにも控えさせない
+	c.Header("Cache-Control", "no-store")
 	var req struct {
 		LoginID       string `json:"login_id"`
 		Note          string `json:"note"`
@@ -358,6 +400,14 @@ func adminAuroraRescueHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "確かめのため、このアカウントの表示名をそのまま打ってください。"})
 		return
 	}
+	// 使われている名前も、管理者のパスワードを打たせる前に断る（トランザクションの中でも、もう一度見る）
+	if taken, err := loginIDTaken(ctx, dbAuth, loginID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return
+	} else if taken {
+		c.JSON(http.StatusBadRequest, gin.H{"error": loginIDTakenMsg})
+		return
+	}
 	adminID := c.MustGet("userUUID").(uuid.UUID)
 	if !reauthenticate(c, adminID, req.AdminPassword, req.AdminCode) {
 		return
@@ -386,21 +436,10 @@ func adminAuroraRescueHandler(c *gin.Context) {
 		}
 		return
 	}
-	// トランザクションの外：ログインを全部切る・プロフィールの表示名・記録
-	if _, err := revokeSessions(ctx, "user_id = $1", id); err != nil {
-		log.Printf("WARN: aurora rescue revoke sessions: %v", err)
-	}
-	_, _ = dbAuth.Exec(ctx, "DELETE FROM auth_aurora_sessions WHERE user_id = $1", id)
-	profileSynced := true
-	if err := syncProfileName(ctx, id, r.newUsername); err != nil {
-		profileSynced = false
-		log.Printf("ERROR: aurora rescue: profile name of %s: %v", id, err)
-	} else {
-		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_rescues SET profile_synced = TRUE WHERE user_id = $1", id)
-	}
-	clearLoginFailures(ctx, loginID)
-	auroraAudit(ctx, "account_rescued", r.homeNode, &id, "login_id "+loginID+" by "+adminID.String())
-	log.Printf("WARN: admin %s rescued aurora account %s (home %s) as local login id %s and issued a temporary password", adminID, id, r.homeNode, loginID)
+	// COMMIT のあと：管理者の画面が閉じても（接続が切れても）後始末を途中で止めない
+	bg, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	profileSynced := finishRescue(bg, id, adminID, loginID, r)
 	resp := gin.H{"temp_password": temp, "login_id": loginID, "username": r.newUsername}
 	if !profileSynced {
 		resp["warning"] = "プロフィールの表示名を替えられませんでした。本人がプロフィールの画面で直せます。"
