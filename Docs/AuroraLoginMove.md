@@ -1,6 +1,6 @@
 # 共通ログイン：ホーム鯖が無くなったとき（バックアップ・引っ越し・管理者による救済）
 
-> **2026-12-20 時点：3 章（バックアップ。9 章の M1）だけ作った。ほかはまだ設計だけ。** 作って分かったこと・設計から変えたことは 3.8。
+> **2026-12-21 時点：3 章（バックアップ。9 章の M1）と 7 章（救済。M2）を作った。ほかはまだ設計だけ。** 作って分かったこと・設計から変えたことは 3.8 と 7.6。
 > オーナーは 8 章の 16 項目を推奨案のまま認め、「バックアップから作る」と決めた（2026-12-20）。
 > [AuroraLogin.md](AuroraLogin.md)（共通ログイン。ホーム鯖で承認する方式）に足す設計です。読む前提として、同じ文書の 3〜5 章（流れ・データ・ログインのあと）を読んでください。
 > オーナーの決定（2026-12-20）：次の 3 つを設計する。**回復キーはあとで**（12 章）。
@@ -535,8 +535,9 @@ INSERT INTO auth_aurora_relinks (...) VALUES (...);                       -- 前
 | テーブル | 列 | 内容 |
 |---|---|---|
 | `auth_aurora_relinks` | `id BIGSERIAL`、`user_id`、`mid`、`from_node_id`、`from_user_id`、`to_node_id`、`to_user_id`、`at`、`profile_synced BOOL`、`undone_at` | 付け替えの記録（戻すときにも使う）。`UNIQUE(mid, user_id)` |
-| `auth_aurora_home_status` | `node_id PK`、`last_ok_at`、`closing_at`、`moved_count` | ホーム鯖ごとの「最後に届いた時刻」（許可の確かめが返ってきたとき、1 分に 1 回まで書く）と、閉鎖の予定（6.4）。救済の条件（7.1）と管理画面に使う |
-| `auth_aurora_rescues` | `user_id UUID PK`、`home_node_id`、`home_user_id`、`old_provider_id`、`old_username`、`login_id`、`rescued_at`、`admin_id`、`note` | 救済の記録（7 章）。消さない |
+| `auth_aurora_home_status` | `node_id PK`、`last_ok_at`、`removed_at`、`closing_at`、`moved_count` | ホーム鯖ごとの「最後に届いた時刻」と、閉鎖の予定（6.4）。救済の条件（7.1）と管理画面に使う（**作った**。M2）。`last_ok_at` は**利用者の動きと関係なく**進める：auth-service が 1 分ごとに edge の一覧（`/auth/v1/login/peers`）を見て、オンライン（トンネルと心拍）の相手に書く。許可の確かめに鯖A が答えたとき・鯖A の証明でログインが通ったときも書く。どれも 1 分に 1 回まで。まとめて止めている鯖には書かない。`removed_at` は、アカウントのあるホーム鯖がその一覧から消えた時刻（つながりを消した・停止した・ログイン共有をやめた）。一覧に戻ると消す |
+| `auth_aurora_watch` | `id SMALLINT PK`（1 行だけ）、`started_at` | 届いた時刻を記録し始めた時刻（表を作った時刻＝M2 を入れた時刻）。記録の無いホーム鯖も、ここから 7 日を数える（**作った**） |
+| `auth_aurora_rescues` | `user_id UUID PK`、`home_node_id`、`home_user_id`、`old_provider_id`、`old_username`、`login_id`、`rescued_at`、`admin_id`、`note`、`profile_synced` | 救済の記録（7 章）。消さない（**作った**） |
 
 `auth_aurora_accounts.home_state` に値を足す：`moved`（鯖A が「引っ越した」と答えた。付け替え待ち）・`superseded`（4.9 の 4）・`rescued`（7 章）。
 
@@ -622,12 +623,12 @@ INSERT INTO auth_aurora_relinks (...) VALUES (...);                       -- 前
 | 条件 | 理由 |
 |---|---|
 | `provider = 'aurora'`、`is_admin = FALSE`、`status` が `active`（止めている・消したものは、先に戻す） | |
-| ホーム鯖に**7 日以上届いていない**（`auth_aurora_home_status.last_ok_at`。5 章）、または鯖B の管理者がその鯖とのつながりを消した、またはその鯖の閉鎖の予定日（6.4）を過ぎた | 鯖A が動いているなら、救済でなく引っ越しを使う（鯖A の本人が確かめられる）。7 日は、今のログインが切れる日数（`AURORA_LOGIN_OFFLINE_GRACE_DAYS`）と同じで、「鯖A の再起動中に、なりすました人が救済を頼む」を防ぐ |
+| ホーム鯖に**7 日以上届いていない**。7 日は、最後に届いた時刻（`auth_aurora_home_status.last_ok_at`。5 章）・つながりの一覧から消えた時刻（`removed_at`）・まとめて止めた時刻（`auth_aurora_home_blocks.blocked_at`）・記録を始めた時刻（`auth_aurora_watch.started_at`）の**いちばん遅いもの**から数える。つながりを消した・まとめて止めたときも、すぐではなく、そこから 7 日。閉鎖の予定日（6.4）を過ぎたときは M5 で足す | 鯖A が動いているなら、救済でなく引っ越しを使う（鯖A の本人が確かめられる）。7 日は、今のログインが切れる日数（`AURORA_LOGIN_OFFLINE_GRACE_DAYS`）と同じで、「鯖A の再起動中に、なりすました人が救済を頼む」を防ぐ。届いた時刻は利用者の動きと関係なく記録する（5 章）ので、「鯖A は動いているが、だれも 7 日使っていない」では救済できない。記録の無い人を、すぐ救済できる扱いにもしない |
 | `home_state` が `moved` でない（引っ越し済みで付け替え待ちなら、本人は鯖C から入れる） | |
 
 - 鯖A が動いていて、鯖A の管理者と連絡がつかない・鯖A が悪くなったときは、鯖B の管理者が鯖A を「まとめて止める」（今の `home_blocks`）か、
-  つながりを消してから 7 日待つ。7 日を飛ばす道は作らない（推奨。8 章の 11）。
-- 管理画面のアカウントの一覧に「ホーム鯖に最後に届いた日」を出す（`auth_aurora_home_status`）。
+  つながりを消してから 7 日待つ。7 日を飛ばす道は作らない（8 章の 11。設定でも短くできない。`AURORA_LOGIN_OFFLINE_GRACE_DAYS` が 7 より長ければ、そちらに合わせる）。
+- 管理画面のアカウントの一覧に「ホーム鯖に最後に届いた日」を出す（`auth_aurora_home_status`）。7 日以上届いていない鯖には赤い札、一覧から消えた鯖には「つながりを消した」の札を出す。
 
 ### 7.2 手順（管理画面）
 
@@ -708,6 +709,49 @@ INSERT INTO auth_aurora_rescues (...) VALUES (...);
   そのアカウントで、ほかの鯖へのログインを許可する（ホーム鯖になる）こともできる。
 - 管理画面のアカウントの一覧（共通ログインの節）には「救済した」として残し、`auth_aurora_rescues` の記録（日時・管理者・メモ）を出す。
 
+### 7.6 作ったもの（M2）と、作って分かったこと
+
+**ファイル**
+
+| どこ | 何 |
+|---|---|
+| `backend/auth/auth-worker/aurora_rescue.go` | 届いた時刻の記録（`markHomeReached`・1 分ごとの見回り `watchAuroraHomes`）、条件（`loadHomeWatch`・`rescueAccountProblem`）、表示名（`rescuedDisplayName`）、切り替え（`rescueAccount`）、API（`adminAuroraRescueHandler`） |
+| `backend/auth/auth-worker/aurora.go` | 表 `auth_aurora_home_status`・`auth_aurora_watch`・`auth_aurora_rescues` |
+| `backend/auth/auth-worker/aurora_b.go` | `findOrCreateAuroraAccount` の直し（7.5）、許可の確かめ・証明が届いたときに `markHomeReached` |
+| `backend/auth/auth-worker/aurora_admin.go` | アカウントの一覧に、ホーム鯖ごとの時刻・救済できるか・救済の記録。救済したアカウントは「止める・戻す」で触らない（409）。消すときは今の `provider`（`local`）で消す |
+| `backend/profile-service/profile-worker/main.go` | 内部 API `PUT /internal/users/:userId/username`（`X-Internal-Key`。「@」を含む名前は断る） |
+| `frontend/src/views/AuroraAdminPage.tsx` | ホーム鯖ごとの「最後に届いた」・札、「切り替える（救済）」のボタン、ダイアログ（手引き・ユーザー名・メモ・表示名の打ち込み・管理者のパスワード、仮パスワードは 1 回だけ） |
+| `backend/auth/auth-worker/aurora_rescue_test.go` | 11 章の救済の試験 |
+
+**設計から変えたこと・足したこと**
+
+| 設計 | 作ったもの | 理由 |
+|---|---|---|
+| `last_ok_at` は許可の確かめが返ってきたときに書く | edge の一覧でオンラインの相手にも 1 分ごとに書く（共通ログインがオフでも、core との鍵があれば見る） | 鯖A の人が 7 日鯖B を使わないと、鯖A が動いていても `last_ok_at` が古いままで、すぐ救済できてしまう（7 日を飛ばす道になる）。オーナーの確かめ（2026-12-21） |
+| 「つながりを消した」ときは救済できる | 消した時刻から 7 日（`removed_at`）。まとめて止めたときも止めた時刻から 7 日 | 消してすぐ救済できると、鯖A が動いているのに 7 日を飛ばせる（8 章の 11）。オーナーの確かめ（2026-12-21） |
+| — | `auth_aurora_watch.started_at`（記録を始めた時刻）から 7 日は、どの鯖も救済できない | M2 を入れる前には記録が無い。無いことを「届いていない」と数えない |
+| 7 日 | `max(7 日, AURORA_LOGIN_OFFLINE_GRACE_DAYS)` | 設定で短くできないように。届かなくてもログインが続くあいだに切り替えないように |
+| 管理者自身のパスワードと打ち込みの確かめ | それに加えて、確かめたことのメモ（`note`）を必須にした | 7.4 の「確かめたことをメモに残す」を、あとで別の管理者が見られるように |
+| 管理者のパスワードを確かめる前に条件を見る | 条件・入力の形・表示名の打ち込みを先に見て、満たさなければ管理者のパスワードを打たせる前に断る。トランザクションの中でも行を `FOR UPDATE` で取り直して、もう一度確かめる | 断られる操作で管理者のパスワードの失敗を数えないように。同時に 2 人の管理者が押しても 1 回だけ |
+| 新しいユーザー名の重なり | `UNIQUE(provider, email)` に加えて、先にローカルのアカウントと `auth_retired_login_ids`（消したアカウントの名前）を見る | 消したアカウントの名前で、なりすませないように（登録と同じ） |
+| 表示名は最後の「@」より前 | **最初の**「@」より前。`auroraDisplayName` は名前の側の「@」を消してから「名前@鯖」を作るので、最初の「@」が区切り。残った「@」「＠」は「_」に。表示名の決まり（`usernameProblem`）に合わなければユーザー名 | 鯖の名前の側には「@」が入らないことを、作る側で保っている |
+| — | `findOrCreateAuroraAccount` は `auth_aurora_accounts` を `users` と LEFT JOIN で引く。ひもづきの行があれば、`users` の行が無くても（救済したあと本人が消した）新しく作らない（403）。`home_state` は `gone`・`revoked` のときだけ `ok` に戻す | JOIN のままだと、救済したアカウントを本人が消したあと（ローカルのアカウントは行ごと消える）、同じ人の証明で INSERT に進み、UNIQUE の違反で 500 になる。`rescued` を `ok` に戻さないように |
+| — | 新しいアカウントの数の上限（`AURORA_LOGIN_MAX_ACCOUNTS`）に、救済したアカウントを数えない | もうこの鯖のふつうのアカウントなので |
+| — | 救済したアカウントは「ほかの鯖のアカウント」の止める・戻すでは触らない（409）。消すことはできる（今の `provider` で消す。ユーザー名は `auth_retired_login_ids` に控える） | `provider` が `local` になったので、`provider = 'aurora'` の UPDATE は何もしなかった |
+| プロフィールの表示名の書き換え | 失敗しても切り替えは終える（`profile_synced = FALSE`・応答に `warning`）。本人があとでプロフィールの画面で直せる | `users` の切り替えはトランザクションで終わっていて、profile-service だけのために戻すと仮パスワードの渡し直しになる |
+| 「入れなくなったとき」に連絡先を書く（7.2 の 1） | 入れていない | ログインの画面の文は、鯖ごとの連絡先の設定が要る（今は無い）。あとで |
+
+**分かったこと**
+
+- `users` は ALTER しなくても、行の値の UPDATE だけで切り替えられた。試験は `auth-db` の init.sql と同じ権限のロール（`users` は SELECT・INSERT・UPDATE・DELETE だけ）に `SET ROLE` して動かし、そのロールで ALTER が断られることと、`users` の列が前後で同じことを確かめた。
+- 救済の記録（`auth_aurora_rescues`）の `admin_id` は、管理者を消すと名前が引けない（画面は「(消した管理者)」と出す）。
+- 鯖B の edge そのものが止まっている・孤立しているあいだも「届いていない」と数える（鯖B から見て届かないのは同じ）。鯖B を長く止めていたあとに救済するときは、鯖A が本当に無くなったかを管理者が確かめる（ダイアログの手引き）。
+- :3002（dev）と P1 に入れて確かめた（2026-12-21）：P1 が届いているあいだは一覧で切り替えられず、API も 403。dev で P1 を停止すると、1 分の見回りで `removed_at` が入るが、まだ 403。
+  試し用に dev の `auth_aurora_home_status`（P1 の `last_ok_at`・`removed_at`）と `auth_aurora_watch.started_at` を前にずらすと切り替えられ、画面から切り替えた。
+  仮パスワードで入れて変更を求められ、変えたあとはふつうに入れる。表示名は「p1_rescue@相手の鯖 P1（deskmini）」→「p1_rescue」（auth とプロフィールの両方）、作品（静的サイト）はそのまま、`is_admin` は false・管理者の API は 403。
+  P1 を有効に戻すと、`last_ok_at` が進んで `removed_at` が消え、P1 で本人が許可しても dev は 403（「ふつうのアカウントに切り替えました」）で、新しいアカウントは作らない。両方向のふつうの共通ログインと、管理者の断りは前どおり。
+- 一覧の表は、救済の記録やボタンで列が細くなり、スマホで行が縦に伸びた → 出来事の記録と同じく、表に最小の幅を付けて横にスクロールさせた。
+
 ---
 
 ## 8. 決めること（推奨案つき）
@@ -742,7 +786,7 @@ INSERT INTO auth_aurora_rescues (...) VALUES (...);
 |---|---|---|---|
 | M0 | オーナーが 8 章を選ぶ。この文書を直す | — | — |
 | M1 **バックアップ**（**作った**。3.8） | `backup.sh`・`restore.sh`・`.bat`、`site_backups`、`GET /api/auth/admin/backup`、管理画面の知らせ、許可の前の確かめ（3.7）、README・[Auth.md](Auth.md) の手順。deskmini の別のディレクトリで、空の機械に戻す試し（Aurora-Link は起こさない） | スクリプト 400 行、Go 150 行、画面 150 行（作ったもの：スクリプト 1250 行（.bat 280 行・試験 220 行を含む）、Go 420 行（試験 210 行を含む）、画面 190 行） | 2〜3 日 |
-| M2 **救済** | `auth_aurora_home_status`（届いた時刻を書く）、救済の API と表、`findOrCreateAuroraAccount` の直し（7.5）、profile-service の表示名の内部 API、管理画面（条件・ダイアログ・手引き）、試験（条件・ALTER しない UPDATE・鯖A が戻ったときの 403・管理者にならない） | Go 400 行（profile-service 60 行を含む）、画面 250 行、試験 300 行 | 2〜3 日 |
+| M2 **救済**（**作った**。7.6） | `auth_aurora_home_status`（届いた時刻を書く）、救済の API と表、`findOrCreateAuroraAccount` の直し（7.5）、profile-service の表示名の内部 API、管理画面（条件・ダイアログ・手引き）、試験（条件・ALTER しない UPDATE・鯖A が戻ったときの 403・管理者にならない） | Go 400 行（profile-service 60 行を含む）、画面 250 行、試験 300 行（作ったもの：Go 590 行（profile-service 30 行を含む）、画面 350 行、試験 520 行） | 2〜3 日 |
 | M3 **引っ越し（本体）** | protocol・edge（`login_move`、`purpose`・`to_sub`、`scheduled`、`moves`、`login/moves/{mid}`、上限）、鯖A（予約・3 日の見回り・署名・取り消し・`moved`）、鯖C（始める・受け取る・鎖を添える）、鯖B（確かめ・付け替え・表示名）、画面（鯖C の始める画面、鯖A の承認画面の引っ越し版と帯、鯖B の帯）、試験（署名・鎖・文脈・古い edge と混ざったとき） | Go 1500 行（edge 300・auth 1200）、画面 600 行、試験 800 行 | 6〜8 日 |
 | M4 同じ人のアカウントが 2 つ | 選ぶ画面と `superseded`、付け替えを戻す（6.5） | Go 300 行、画面 250 行 | 2 日 |
 | M5 閉鎖の予告 | `auth_site_closing`、`closing_at` を鯖B へ、帯、管理画面の数、受け取り済みの確かめ | Go 250 行、画面 250 行 | 2 日 |
@@ -759,13 +803,13 @@ M3 からは、引っ越しに対応しない古い鯖と混ざっても点数�
 
 | どこ | 何を |
 |---|---|
-| `aurora_b.go` の `findOrCreateAuroraAccount` | 見つけたアカウントの `provider = 'aurora'` と `home_state`（`rescued`・`superseded`）を確かめる（7.5）。鎖の確かめと付け替え（4.8） |
-| `aurora_b.go` の `auroraRefreshVerdict` | 届いたときに `auth_aurora_home_status.last_ok_at` を書く。`moving`・`closing_at`・`moved_to` を読む |
+| `aurora_b.go` の `findOrCreateAuroraAccount` | 見つけたアカウントの `provider = 'aurora'` と `home_state`（`rescued`・`superseded`）を確かめる（7.5。**直した**）。鎖の確かめと付け替え（4.8） |
+| `aurora_b.go` の `auroraRefreshVerdict` | 届いたときに `auth_aurora_home_status.last_ok_at` を書く（**直した**。edge の一覧の見回りでも書く。7.6）。`moving`・`closing_at`・`moved_to` を読む |
 | `aurora.go` の `peerGrantStatus` | `moving`・`closing_at`・理由 `moved`（相手が `login_move` のときだけ） |
 | `aurora.go` の `lookupApprove`・`approveHandler` | `purpose: "move"` の分かれ道、必ずの確かめ直し、バックアップの確かめ（3.7） |
 | `aurora.go` の `revokeAuroraGrants` を呼ぶ場面 | 予約中の引っ越しも取り消す（4.5） |
 | `protocol/login.go` | 6.6 の形・状態・上限 |
-| profile-service | 内部 API に表示名の書き換え |
+| profile-service | 内部 API に表示名の書き換え（**足した**。`PUT /internal/users/:userId/username`） |
 | [AuroraLogin.md](AuroraLogin.md) 6.7 | 「ノード ID が変わった」の行を、バックアップ（3 章）と救済（7 章）を指すように直す |
 
 ---
@@ -778,7 +822,7 @@ M3 からは、引っ越しに対応しない古い鯖と混ざっても点数�
 | 鎖 | `to`・`to_sub` のつながりの誤り、2 つ目を 1 つ目の `to_pub` で確かめる、5 つ以上、同じ鯖に戻る、最後の `to_kid` と控えた鍵の違い |
 | 予約 | 確かめ直しが無いと 403、待ちのあいだ証明を作らない、取り消し（本人・管理者・パスワードの変更）、24 時間の待ち、1 人 1 つ |
 | 付け替え | 表の 4 つの場面（4.8）、`is_admin` が変わらない、作品の持ち主（`users.id`）が変わらない、古いセッションが消える、同じ `mid` は 1 回 |
-| 救済 | 条件（7 日・管理者・止めている）、`users` の UPDATE のあとローカルのログインで入れる、パスワードの変更を求める、鯖A の証明で 403、新しいアカウントができない、`is_admin` が `FALSE` |
+| 救済（**入れた**） | 条件（7 日・管理者・止めている）、`users` の UPDATE のあとローカルのログインで入れる、パスワードの変更を求める、鯖A の証明で 403、新しいアカウントができない、`is_admin` が `FALSE`。作ったもの：`aurora_rescue_test.go`（7 日の数え方、鯖A は動いているがだれも 7 日使っていない・つながりを消した直後・まとめて止めた・記録を始めたばかりは断る、ALTER の権限の無いロールで切り替えて列が変わらない、管理者でない人・確かめの名前・予約名・消した名前・使われている名前・メモ・管理者のパスワード、ローカルのログインと変更の要求、2 回目は断る、鯖A の証明で 403・新しいアカウントを作らない・本人が消したあとも作らない、ほかの人はふつうに入れる） |
 | 古い版と混ざる | `login_move` を名乗らない相手に新しい項目を送らない、古い edge が新しい応答で点数を付けない |
 | バックアップ（**入れた**） | `restore.sh --check` が壊れたファイル・違う合言葉・目録と違う鍵で止まる、`site_backups` が無いと許可が 403。作ったもの：`backup/test/test-tool.sh`（取る・確かめる・空の DB とボリュームに戻す・途中で切れたファイル・目録と合わない中身・`--force` 無しで上書きしない・`--all`・残す数・記録）と、`backup_test.go`（知らせの組み立て、許可の 403・別の鍵の行では通らない・古いだけなら通る・管理者だけ） |
 

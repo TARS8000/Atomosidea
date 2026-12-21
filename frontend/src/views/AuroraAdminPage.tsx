@@ -2371,7 +2371,8 @@ const LoginSharingSection = ({
         </Typography>
       ) : (
         <TableContainer sx={{ maxHeight: 420 }}>
-          <Table size="small" stickyHeader>
+          {/* スマホでは横にスクロールさせる（救済の記録や操作のボタンで、列が細くなって縦に伸びないように） */}
+          <Table size="small" stickyHeader sx={{ minWidth: 980 }}>
             <TableHead>
               <TableRow>
                 <TableCell>表示名</TableCell>
@@ -2391,7 +2392,7 @@ const LoginSharingSection = ({
                     <TableCell sx={{ wordBreak: 'break-word', minWidth: 120 }}>{homeName(a.home_node_id, a.home_name)}</TableCell>
                     <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(a.created_at)}</TableCell>
                     <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(a.last_login_at)}</TableCell>
-                    <TableCell>
+                    <TableCell sx={{ minWidth: a.rescue ? 300 : 120 }}>
                       <Chip size="small" variant="outlined" color={st.color} label={st.label} />
                       {HOME_STATE[a.home_state] && (
                         <Typography variant="caption" color="text.secondary" display="block">
@@ -2401,7 +2402,8 @@ const LoginSharingSection = ({
                       {a.rescue && (
                         <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
                           {formatUnixTime(a.rescue.at)}・{a.rescue.by || '(消した管理者)'}・ユーザー名 {a.rescue.login_id}
-                          ・元の表示名 {a.rescue.old_username}
+                          <br />
+                          元の表示名：{a.rescue.old_username}
                           <br />
                           メモ：{a.rescue.note}
                         </Typography>
@@ -2411,8 +2413,14 @@ const LoginSharingSection = ({
                       {a.status !== 'deleted_data' && (
                         <Stack direction="row" spacing={1} justifyContent="flex-end" flexWrap="wrap" useFlexGap>
                           {a.rescue_ok && (
-                            <Button size="small" color="warning" onClick={() => setRescueTarget(a)}>
-                              ふつうのアカウントに切り替える
+                            <Button
+                              size="small"
+                              color="warning"
+                              sx={{ whiteSpace: 'nowrap' }}
+                              title="ふつうのアカウントに切り替える"
+                              onClick={() => setRescueTarget(a)}
+                            >
+                              切り替える（救済）
                             </Button>
                           )}
                           {a.home_state !== 'rescued' && (

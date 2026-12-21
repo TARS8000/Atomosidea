@@ -56,6 +56,7 @@ Google ログインは今までどおり。`/login/success?code=...` のコー�
 - `POST /api/auth/register` に `{"username", "password", "display_name"?, "adminCode"?}` を送る。メールアドレスは聞かない。
 - 一般ユーザーのユーザー名での登録は `LOCAL_REGISTRATION_ENABLED=true` のときだけ受け付ける（既定は false）。画面は `GET /api/auth/config` を見て、登録の欄を出すか決める。
 - 管理者コード（`ADMIN_REGISTRATION_CODE`）を付けた登録は、`LOCAL_REGISTRATION_ENABLED` に関係なく管理者アカウントになる（今までどおり）。
+- アカウントをあとから管理者にする API は無い（`UPDATE ... SET is_admin` はコードのどこにも無い）。将来作るときは、救済したアカウント（`auth_aurora_rescues` に行がある）と、ほかの鯖のアカウント（`provider = 'aurora'`）を断ること（[AuroraLoginMove.md](AuroraLoginMove.md) 7.5）。
 - 回数の上限：接続元 IP ごとに 1 時間 `REGISTER_LIMIT_PER_HOUR` 回（既定 10）、サイト全体で 1 時間 `REGISTER_GLOBAL_LIMIT_PER_HOUR` 回（既定 50）。超えたら 429。
   - 数えるのは形の正しい申し込みだけ（壊れたリクエストで、ほかの人の枠を使い切られないように）。
   - 管理者コードの照合は数えたあとにするので、管理者コードの総当たりも同じ上限で止まる。
@@ -176,6 +177,7 @@ Redis への接続・読み書きのタイムアウトは 2 秒。
 | POST | `/admin/temp-password` | JWT（管理者。DB の `is_admin` で確かめる） | `{"username", "reset_mfa", "admin_password", "admin_code"?}`（`username` は相手のユーザー名。古いアカウントはメールアドレス。`"email"` のキーでも受け付ける） | `{"temp_password", "mfa_reset"}` / 400（相手の名前が空・管理者本人の確認に失敗・相手が削除済み）/ 403（管理者でない・相手が管理者・Google の管理者で再ログインが要る）/ 404（そのユーザー名のローカルのアカウントが無い） |
 
 | GET | `/admin/backup` | JWT（管理者） | — | `{"home", "node_id", "kid", "last_at", "last_scope", "last_bytes", "last_file", "last_node_id_ok", "last_kid_ok", "current_ok", "last_check_at", "warn", "notices": [{"code", "level", "days"}], "warn_days", "alert_days", "check_days", "blocks_approve"}`。`warn` は `""`・`warn`（黄）・`alert`（赤）。`code` は `none`・`key_changed`・`old`・`no_check`（[AuroraLoginMove.md](AuroraLoginMove.md) 3.6） |
+| POST | `/admin/aurora/accounts/:id/rescue` | JWT（管理者） | `{"login_id", "note", "confirm_name", "admin_password", "admin_code"?}` | `{"temp_password", "login_id", "username", "warning"?}` / 400（ユーザー名の形・もう使われている・メモが空・表示名の打ち込みが違う・管理者本人の確認に失敗）/ 403（管理者でない・条件を満たさない：ホーム鯖に 7 日届いていない、でない・管理者・止めている）/ 404 / 409（同時に替えた）。ほかの鯖のアカウントを、この鯖のふつうのアカウントに切り替える（救済。[AuroraLoginMove.md](AuroraLoginMove.md) 7 章）。`users` は ALTER せず UPDATE する。`is_admin` は触らない |
 
 - `/admin/temp-password` は、乗っ取られた管理者のログインで使われないよう、管理者本人を確かめ直す。
   ユーザー名で登録した管理者は自分のパスワード（`admin_password`）、二段階認証があれば 6 桁のコードか予備コード（`admin_code`）も要る。
