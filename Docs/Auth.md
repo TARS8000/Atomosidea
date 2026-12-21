@@ -163,7 +163,7 @@ Redis への接続・読み書きのタイムアウトは 2 秒。
 | POST | `/logout` | Cookie（あれば JWT も） | — | 200。Cookie のセッションを消し、JWT が正しければその `jti` もブロックリストへ。トークンが切れていてもできる |
 | POST | `/oauth/exchange` | — | `{"code"}` | 200 `{"token", "must_change_password"}` + Cookie / 400 / 401 |
 | GET | `/google/login`、`/google/callback` | — | — | 今までどおり（Google の認証情報があるときだけ） |
-| GET | `/me` | JWT | — | `{"id", "email", "login_id", "username", "provider", "isAdmin", "status"}`。`login_id` はローカルのアカウントのログイン ID（Google は `""`）。`email` は Google のアカウントと古いアカウントだけ本物のアドレスで、新しいローカルのアカウントは `""`。`username` は表示名（auth-db のもの） |
+| GET | `/me` | JWT | — | `{"id", "email", "login_id", "username", "provider", "isAdmin", "status"}`。`login_id` はローカルのアカウントのログイン ID（Google は `""`）。`email` は Google のアカウントと古いアカウントだけ本物のアドレスで、新しいローカルのアカウントは `""`。`username` は表示名（auth-db のもの）。`aurora_move` は引っ越しの帯の知らせ（`moving_out`・`home_moving`・`relinked`。[AuroraLoginMove.md](AuroraLoginMove.md) 4.5・4.8） |
 | DELETE | `/me` | JWT | — | 今までどおり。セッション・二段階認証・予備コード・パスワードの状態の行も消す |
 | POST | `/password` | JWT | `{"current_password", "new_password"}` | 200 `{"message", "revoked_sessions"}` / 400（今のパスワードが違う、など）/ 409（同時に変えられた）/ 429 |
 | GET | `/mfa` | JWT | — | `{"available", "enabled", "recovery_codes_left", "provider", "login_id", "must_change_password"}`（`login_id` は画面がパスワード管理アプリに渡すため。以前の `email` は無くなった） |
@@ -177,7 +177,15 @@ Redis への接続・読み書きのタイムアウトは 2 秒。
 | POST | `/admin/temp-password` | JWT（管理者。DB の `is_admin` で確かめる） | `{"username", "reset_mfa", "admin_password", "admin_code"?}`（`username` は相手のユーザー名。古いアカウントはメールアドレス。`"email"` のキーでも受け付ける） | `{"temp_password", "mfa_reset"}` / 400（相手の名前が空・管理者本人の確認に失敗・相手が削除済み）/ 403（管理者でない・相手が管理者・Google の管理者で再ログインが要る）/ 404（そのユーザー名のローカルのアカウントが無い） |
 
 | GET | `/admin/backup` | JWT（管理者） | — | `{"home", "node_id", "kid", "last_at", "last_scope", "last_bytes", "last_file", "last_node_id_ok", "last_kid_ok", "current_ok", "last_check_at", "warn", "notices": [{"code", "level", "days"}], "warn_days", "alert_days", "check_days", "blocks_approve"}`。`warn` は `""`・`warn`（黄）・`alert`（赤）。`code` は `none`・`key_changed`・`old`・`no_check`（[AuroraLoginMove.md](AuroraLoginMove.md) 3.6） |
-| POST | `/admin/aurora/accounts/:id/rescue` | JWT（管理者） | `{"login_id", "note", "confirm_name", "admin_password", "admin_code"?}` | `{"temp_password", "login_id", "username", "warning"?}` / 400（ユーザー名の形・もう使われている・メモが空・表示名の打ち込みが違う・管理者本人の確認に失敗）/ 403（管理者でない・条件を満たさない：ホーム鯖に 7 日届いていない、でない・管理者・止めている）/ 404 / 409（同時に替えた）。ほかの鯖のアカウントを、この鯖のふつうのアカウントに切り替える（救済。[AuroraLoginMove.md](AuroraLoginMove.md) 7 章）。`users` は ALTER せず UPDATE する。`is_admin` は触らない |
+| POST | `/admin/aurora/accounts/:id/rescue` | JWT（管理者） | `{"login_id", "note", "confirm_name", "admin_password", "admin_code"?}` | `{"temp_password", "login_id", "username", "warning"?}` / 400（ユーザー名の形・もう使われている・メモが空・表示名の打ち込みが違う・管理者本人の確認に失敗）/ 403（管理者でない・条件を満たさない：ホーム鯖に 7 日届いていない、でない・管理者・止めている・引っ越した人で、引っ越し先がログイン共有の相手にいる）/ 404 / 409（同時に替えた）。ほかの鯖のアカウントを、この鯖のふつうのアカウントに切り替える（救済。[AuroraLoginMove.md](AuroraLoginMove.md) 7 章）。`users` は ALTER せず UPDATE する。`is_admin` は触らない |
+| GET | `/aurora/move` | JWT | — | 引っ越しの状態（[AuroraLoginMove.md](AuroraLoginMove.md) 4 章）：`{"enabled", "delay_hours", "sources", "unavailable"?, "out"?, "in"?, "can_start", "start_problem"?}`。`out` はこの鯖からの引っ越し（`waiting`・`done`）、`in` はこの鯖への引っ越し（`requested`・`waiting`・`done`・`denied`・`expired`・`cancelled`・`failed`。許可していた鯖とのつながり `peers`） |
+| POST | `/aurora/move/start` | JWT | `{"from"}`（引っ越し元のノード ID） | `{"code", "expires_in", "from_name", "from_node_id_display", "from_url"?}` / 403（管理者・ほかの鯖のアカウント・もう受けた・予約中・相手が引っ越しに対応していない）/ 409 / 429 / 502 |
+| POST | `/aurora/move/poll` | JWT | — | `{"state"}`（`pending`・`denied`・`waiting`＝予約された）/ 410（期限切れ・要求が無い） |
+| POST | `/aurora/move/in/cancel` | JWT | — | 204。許可を待っている要求を取り下げる / 409（予約のあとは引っ越し元で取り消す） |
+| POST | `/aurora/move/out/cancel` | JWT | — | 204。この鯖からの予約中の引っ越しを取り消す（確かめ直しは要らない）/ 404 |
+| POST | `/aurora/relinked/seen` | JWT | — | 204。付け替えの知らせを閉じた |
+| GET | `/admin/aurora/moves` | JWT（管理者） | — | `{"moves": [{"id", "user_id", "username", "to_name", "to_node_id_display", "requested_at", "effective_at", "state", "cancelled_at", "cancelled_by", "done_at", "fetched_at"}], "delay_hours"}`（この鯖からの引っ越し。予約中が先、新しい順 200 件） |
+| POST | `/admin/aurora/moves/:id/cancel` | JWT（管理者） | — | 204。本人から連絡を受けて予約を取り消す / 404（もう決まった・取り消した） |
 
 - `/admin/temp-password` は、乗っ取られた管理者のログインで使われないよう、管理者本人を確かめ直す。
   ユーザー名で登録した管理者は自分のパスワード（`admin_password`）、二段階認証があれば 6 桁のコードか予備コード（`admin_code`）も要る。

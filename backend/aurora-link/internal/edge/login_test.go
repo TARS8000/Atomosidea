@@ -92,6 +92,8 @@ func TestLoginServeConditionAndRelay(t *testing.T) {
 	if err := json.Unmarshal(hb, &h); err != nil || !h.Login {
 		t.Fatalf("hello login should be true: %s", hb)
 	}
+	// 結果・許可の確かめは、相手の版（login_move）を知ってから受ける（Docs/AuroraLoginMove.md 6.6）。ここでは心拍を聞いたことにする
+	b.n.handleSignal(b.peer(a.id.NodeID), protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: a.id.NodeID, Status: "ok", Version: "new", Login: true})
 	resp, body := send("POST", "/aurora/v1/login/requests", loginReqBody(b))
 	if resp.StatusCode != 201 || string(body) != `{"state":"pending"}` {
 		t.Fatalf("create: %d %s", resp.StatusCode, body)

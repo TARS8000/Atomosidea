@@ -23,6 +23,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { setMustChangePassword } from '../api/session';
 import { AuroraGrant, auroraLoginApi, loginErrorText } from '../api/auroraLogin';
+import { AuroraMoveSection } from '../components/AuroraMoveSection';
 
 /**
  * セキュリティ設定（auth-worker の account.go / mfa.go / session.go）。
@@ -30,6 +31,7 @@ import { AuroraGrant, auroraLoginApi, loginErrorText } from '../api/auroraLogin'
  *  - 二段階認証（認証アプリの 6 桁のコードと予備コード。同上）
  *  - ログイン中の端末（一覧と、ほかの端末のログアウト）
  *  - ほかの鯖へのログイン（共通ログインで許可した鯖の一覧と取り消し。Docs/AuroraLogin.md 8.4）
+ *  - 引っ越し（ほかの鯖からこの鯖へ・この鯖からの予約の取り消し。Docs/AuroraLoginMove.md 4 章）
  *  - 管理者だけ：パスワードを忘れた人への仮パスワードの発行
  */
 
@@ -674,6 +676,7 @@ const SecuritySettingsPage = () => {
           )}
           {!force && <SessionsSection sessions={sessions} reload={load} />}
           {!force && user?.auroraCanApprove && <AuroraGrantsSection />}
+          {!force && user?.auroraCanApprove && <AuroraMoveSection />}
           {!force && user?.isAdmin && <AdminTempPasswordSection isLocal={isLocal} mfaEnabled={status.enabled} />}
         </Stack>
       </Paper>

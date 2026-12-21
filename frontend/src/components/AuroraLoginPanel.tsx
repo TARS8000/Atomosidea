@@ -98,7 +98,7 @@ export const AuroraHomePicker = ({ onStart }: { onStart: (r: AuroraStartResult) 
 };
 
 /** 確認コードを 4 文字ずつ大きく（読み上げ・書き写し用）。 */
-const CodeBig = ({ code }: { code: string }) => (
+export const CodeBig = ({ code }: { code: string }) => (
   <Box
     aria-label={`確認コード ${code.split('').join(' ')}`}
     sx={{
@@ -117,7 +117,7 @@ const CodeBig = ({ code }: { code: string }) => (
   </Box>
 );
 
-const mmss = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+export const mmss = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
 
 /**
  * 確認コードを出して、ホーム鯖での許可を待つ（2 秒ごとに poll）。許可されたら onDone でログインを終える。

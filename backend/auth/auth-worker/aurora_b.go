@@ -404,8 +404,9 @@ func pollHandler(c *gin.Context) {
 		return
 	}
 	var resp struct {
-		State     string `json:"state"`
-		Assertion string `json:"assertion"`
+		State     string   `json:"state"`
+		Assertion string   `json:"assertion"`
+		Moves     []string `json:"moves"` // 引っ越し証明の鎖（Docs/AuroraLoginMove.md 4.4）
 	}
 	if json.Unmarshal(data, &resp) != nil {
 		pending()
@@ -440,7 +441,9 @@ func pollHandler(c *gin.Context) {
 		fail(http.StatusInternalServerError, "ログインの処理に失敗しました。")
 		return
 	}
-	u, err := findOrCreateAuroraAccount(ctx, v, a)
+	// 引っ越し証明の鎖が添えられていれば確かめる（通らなければ記録して、ふつうのログインを続ける。4.4）
+	chain := checkMoveChain(ctx, v.Home, a, resp.Moves)
+	u, err := findOrCreateAuroraAccount(ctx, v, a, chain)
 	if err != nil {
 		var ae *assertionRefusal
 		if errors.As(err, &ae) {
@@ -513,13 +516,20 @@ func acceptAssertion(ctx context.Context, v bReq, rid, tok string) (auroraAssert
 }
 
 // findOrCreateAuroraAccount はひもづいたアカウントを探すか作る（is_admin は必ず FALSE）。
-func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion) (sessionUser, error) {
+// chain（確かめた引っ越し証明の鎖）があれば、先に引っ越し元のアカウントの付け替えを試す（Docs/AuroraLoginMove.md 4.8）。
+func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, chain *moveChainResult) (sessionUser, error) {
 	homeUser, _ := uuid.Parse(a.Sub)
 	gid, _ := uuid.Parse(a.Gid)
+	// まとめて止めているかは、今のホーム鯖（鯖C）を見て決める（引っ越し元を止めていても、付け替えは鯖C を見る。4.8）
 	if blocked, err := homeBlocked(ctx, v.Home); err != nil {
 		return sessionUser{}, err
 	} else if blocked {
 		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "この鯖では、その鯖からのログインを止めています。"}
+	}
+	if chain != nil {
+		if u, handled, err := relinkFromChain(ctx, v, a, *chain); handled || err != nil {
+			return u, err
+		}
 	}
 	var (
 		userID    uuid.UUID
@@ -550,9 +560,11 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion) (
 			auroraAudit(ctx, "login_refused", v.Home, &userID, "account suspended")
 			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では止められています。"}
 		}
-		// ホーム鯖が「無い・止めた」と言っていた状態だけを戻す（ほかの状態は、ここでは変えない）
+		// ホーム鯖が「無い・止めた・引っ越した」と言っていた状態だけを戻す（ほかの状態は、ここでは変えない。
+		// moved は A → C → A のように同じ鯖へ戻ってきたとき）
 		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_accounts SET last_login_at = now(),
-			home_state = CASE WHEN home_state IN ('gone', 'revoked') THEN 'ok' ELSE home_state END WHERE user_id = $1`, userID)
+			home_state = CASE WHEN home_state IN ('gone', 'revoked', 'moved') THEN 'ok' ELSE home_state END WHERE user_id = $1`, userID)
+		retryRelinkProfile(ctx, userID)
 		var created time.Time
 		if linkedAt != nil {
 			created = *linkedAt
@@ -638,9 +650,10 @@ func cancelHandler(c *gin.Context) {
 
 // auroraVerdict は更新の前の確かめの結果。
 type auroraVerdict struct {
-	aurora bool   // このセッションは共通ログインのもの
-	home   string // ホーム鯖
-	revoke string // 空でなければ切る（理由）
+	aurora  bool   // このセッションは共通ログインのもの
+	home    string // ホーム鯖
+	revoke  string // 空でなければ切る（理由）
+	movedTo string // ホーム鯖が「引っ越した」と答えたときの引っ越し先（Docs/AuroraLoginMove.md 4.6）
 }
 
 // auroraRefreshVerdict はセッションが共通ログインのものなら、鯖A に許可を聞く（60 秒覚える）。
@@ -682,8 +695,13 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 		switch {
 		case st == http.StatusOK:
 			var r struct {
-				Active bool   `json:"active"`
-				Reason string `json:"reason"`
+				Active  bool   `json:"active"`
+				Reason  string `json:"reason"`
+				MovedTo string `json:"moved_to"`
+				Moving  *struct {
+					ToName string `json:"to_name"`
+					At     int64  `json:"at"`
+				} `json:"moving"`
 			}
 			if json.Unmarshal(data, &r) != nil {
 				reachable = false
@@ -691,8 +709,14 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 			}
 			markHomeReached(ctx, home) // 鯖A が答えた（有効でも無効でも、動いている）
 			if !r.Active {
-				v.revoke = "home: " + r.Reason
+				v.revoke, v.movedTo = "home: "+r.Reason, r.MovedTo
 				return v, nil
+			}
+			// 予約中の引っ越しの知らせ（Docs/AuroraLoginMove.md 4.5 の鯖B の帯）
+			if r.Moving != nil {
+				recordHomeMoving(ctx, userID, r.Moving.ToName, r.Moving.At)
+			} else {
+				recordHomeMoving(ctx, userID, "", 0)
 			}
 			redisClient.Set(ctx, bGrantOKKey(gid.String()), 1, aurora.cacheOK)
 			_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_sessions SET last_check_ok_at = now(), last_check_at = now() WHERE grant_id = $1", gid)
@@ -737,8 +761,12 @@ func endAuroraUser(ctx context.Context, sid uuid.UUID, v auroraVerdict) {
 			log.Printf("WARN: aurora revoke sessions: %v", err)
 		}
 		// ホーム鯖でアカウントが無くなった・止められたときだけ、アカウントの状態に残す（許可ひとつの取り消しでは変えない）
-		if state, ok := map[string]string{"home: gone": "gone", "home: disabled": "revoked", "home: admin": "revoked"}[v.revoke]; ok {
-			_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_accounts SET home_state = $2 WHERE user_id = $1", userID, state)
+		if state, ok := map[string]string{"home: gone": "gone", "home: disabled": "revoked", "home: admin": "revoked", "home: moved": "moved"}[v.revoke]; ok {
+			// moved は付け替え待ち（本人は引っ越し先から入ると付け替わる。Docs/AuroraLoginMove.md 4.6）。救済したアカウントは変えない
+			_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_accounts SET home_state = $2 WHERE user_id = $1 AND home_state NOT IN ('rescued', 'superseded')", userID, state)
+			if state == "moved" {
+				recordHomeMoved(ctx, userID, v.movedTo)
+			}
 		}
 	default:
 		if _, err := revokeSessions(ctx, "id = $1", sid); err != nil {

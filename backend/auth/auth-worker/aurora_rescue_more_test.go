@@ -197,10 +197,10 @@ func TestRescueAfterwards(t *testing.T) {
 		t.Fatal(err)
 	}
 	aurora.maxAccts = int64(active + 1)
-	if _, err := findOrCreateAuroraAccount(ctx, bReq{Home: f.home, HomeName: "A"}, auroraAssertion{Sub: uuid.NewString(), Gid: uuid.NewString(), Name: "new1"}); err != nil {
+	if _, err := findOrCreateAuroraAccount(ctx, bReq{Home: f.home, HomeName: "A"}, auroraAssertion{Sub: uuid.NewString(), Gid: uuid.NewString(), Name: "new1"}, nil); err != nil {
 		t.Fatalf("new account under the limit (rescued not counted): %v", err)
 	}
-	if _, err := findOrCreateAuroraAccount(ctx, bReq{Home: f.home, HomeName: "A"}, auroraAssertion{Sub: uuid.NewString(), Gid: uuid.NewString(), Name: "new2"}); err == nil {
+	if _, err := findOrCreateAuroraAccount(ctx, bReq{Home: f.home, HomeName: "A"}, auroraAssertion{Sub: uuid.NewString(), Gid: uuid.NewString(), Name: "new2"}, nil); err == nil {
 		t.Fatal("limit not applied")
 	}
 	aurora.maxAccts = 1000
@@ -213,7 +213,7 @@ func TestRescueAfterwards(t *testing.T) {
 		t.Fatal("login id not retired")
 	}
 	before := f.count("SELECT count(*) FROM users")
-	_, err := findOrCreateAuroraAccount(ctx, bReq{Home: f.home, HomeName: "A"}, auroraAssertion{Sub: f.homeUser.String(), Gid: uuid.NewString(), Name: "saburo"})
+	_, err := findOrCreateAuroraAccount(ctx, bReq{Home: f.home, HomeName: "A"}, auroraAssertion{Sub: f.homeUser.String(), Gid: uuid.NewString(), Name: "saburo"}, nil)
 	var ae *assertionRefusal
 	if !errors.As(err, &ae) || ae.status != http.StatusForbidden || !strings.Contains(ae.msg, "消されています") {
 		t.Fatalf("home login after the rescued account was deleted: %v", err)

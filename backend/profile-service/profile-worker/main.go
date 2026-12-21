@@ -314,7 +314,20 @@ func createInternalProfileHandler(c *gin.Context) {
 
 // setInternalUsernameHandler は auth-service から呼ばれ、表示名を書き換える（Docs/AuroraLoginMove.md 7.3：
 // ほかの鯖のアカウントを、この鯖のふつうのアカウントに切り替えたとき「名前@鯖」から「@」以降を落とす）。
+// linked: true は引っ越しの付け替え（4.8）：ほかの鯖のアカウントの表示名「名前@鯖C」に替える。このときだけ半角の「@」を
+// ちょうど 1 つ認める（前後が空でないこと。全角の「＠」は認めない）。
 // 名前の決まりは auth-service が確かめる。行が無ければ作る。冪等で、成功時は 204。
+func internalUsernameOK(name string, linked bool) bool {
+	if strings.ContainsRune(name, '＠') {
+		return false
+	}
+	if !linked {
+		return !strings.ContainsRune(name, '@')
+	}
+	before, after, ok := strings.Cut(name, "@")
+	return ok && strings.TrimSpace(before) != "" && strings.TrimSpace(after) != "" && !strings.ContainsRune(after, '@')
+}
+
 func setInternalUsernameHandler(c *gin.Context) {
 	userID, err := uuid.Parse(c.Param("userId"))
 	if err != nil {
@@ -323,9 +336,10 @@ func setInternalUsernameHandler(c *gin.Context) {
 	}
 	var req struct {
 		Username string `json:"username"`
+		Linked   bool   `json:"linked"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Username) == "" || len(req.Username) > 255 ||
-		strings.ContainsAny(req.Username, "@＠") {
+		!internalUsernameOK(req.Username, req.Linked) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid username"})
 		return
 	}

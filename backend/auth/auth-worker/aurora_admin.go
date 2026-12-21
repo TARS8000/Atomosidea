@@ -141,8 +141,23 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 		homesOut = append(homesOut, e)
 	}
 	out := make([]gin.H, 0, len(accts))
+	var targets *moveTargets
 	for _, a := range accts {
-		code := rescueAccountProblem(a.provider, a.isAdmin, a.status, a.state)
+		state := a.state
+		if state == "moved" {
+			// 引っ越した人：引っ越し先と、救済できるか（Docs/AuroraLoginMove.md 7.1）
+			if targets == nil {
+				t := loadMoveTargets(ctx)
+				targets = &t
+			}
+			id, _ := uuid.Parse(a.h["id"].(string))
+			to := movedToOf(ctx, dbAuth, id)
+			if v := targets.movedToView(to); v != nil {
+				a.h["moved_to"] = v
+			}
+			state = targets.rescueState(state, to)
+		}
+		code := rescueAccountProblem(a.provider, a.isAdmin, a.status, state)
 		if code == "" {
 			code = watch[a.node].problem(now)
 		}

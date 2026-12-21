@@ -316,7 +316,7 @@ func rescueProblemText(code string, h homeWatch) string {
 	case "not_active":
 		return "止めている・消したアカウントは切り替えられません（止めているなら、先に戻してください）。"
 	case "moved":
-		return "このアカウントは引っ越しの付け替えを待っています。本人は引っ越し先の鯖から入れます。"
+		return "このアカウントは別の鯖に引っ越しました。引っ越し先の鯖がこの鯖のログイン共有の相手にいるあいだは（自動で隔離しているあいだも）、本人はそこから入れるので切り替えられません。"
 	case "watch_stale":
 		since := "記録がありません"
 		if h.LastSeen != nil {
@@ -404,6 +404,7 @@ const loginIDTakenMsg = "このユーザー名はもう使われています。�
 // rescueAccount は 1 つのトランザクションで切り替える（7.3）。users の列は変えず、行の値を UPDATE する。
 func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash, note string, now time.Time) (rescueResult, error) {
 	var r rescueResult
+	targets := loadMoveTargets(ctx) // 引っ越した人の救済の条件（トランザクションの外で、edge の一覧を読む）
 	tx, err := dbAuth.Begin(ctx)
 	if err != nil {
 		return r, err
@@ -427,6 +428,9 @@ func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash
 	h, err := loadHomeWatch(ctx, tx, r.homeNode)
 	if err != nil {
 		return r, err
+	}
+	if homeState == "moved" {
+		homeState = targets.rescueState(homeState, movedToOf(ctx, tx, userID))
 	}
 	if code := rescueAccountProblem(provider, isAdmin, status, homeState); code != "" {
 		return r, &rescueRefusal{http.StatusForbidden, rescueProblemText(code, h)}
@@ -557,6 +561,9 @@ func adminAuroraRescueHandler(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 		return
+	}
+	if homeState == "moved" {
+		homeState = loadMoveTargets(ctx).rescueState(homeState, movedToOf(ctx, dbAuth, id))
 	}
 	if code := rescueAccountProblem(provider, isAdmin, status, homeState); code != "" {
 		c.JSON(http.StatusForbidden, gin.H{"error": rescueProblemText(code, h)})

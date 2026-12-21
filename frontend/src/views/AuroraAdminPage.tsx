@@ -73,6 +73,7 @@ import { copyText } from '../utils/clipboard';
 import { BackupState, backupApi } from '../api/backup';
 import { BackupAlerts, BackupStatusLine, backupSummary } from '../components/BackupNotice';
 import {
+  AuroraAdminMove,
   AuroraHomeWatch,
   AuroraLinkedAccount,
   AuroraLoginEvent,
@@ -1914,7 +1915,25 @@ const HOME_STATE: Record<string, string> = {
   revoked: 'ホーム鯖で許可が取り消された',
   gone: 'ホーム鯖にアカウントが無い',
   rescued: 'この鯖のふつうのアカウントに切り替えた（救済）',
+  moved: 'ホーム鯖から引っ越した（本人は引っ越し先から入る）',
 };
+
+const MOVE_STATE: Record<AuroraAdminMove['state'], { label: string; color: 'default' | 'success' | 'warning' | 'error' }> = {
+  waiting: { label: '予約中', color: 'warning' },
+  done: { label: '決まった', color: 'success' },
+  cancelled: { label: '取り消した', color: 'default' },
+};
+
+const CANCELLED_BY: Record<string, string> = {
+  self: '本人',
+  admin: '管理者',
+  password: 'パスワードの変更など',
+  deleted: 'アカウントを消した',
+  system: '条件を満たさなくなった',
+};
+
+/** 引っ越し先の 1 行（「引っ越し先：鯖C（ノード ID）」。Docs/AuroraLoginMove.md 7.1） */
+const movedToText = (m: NonNullable<AuroraLinkedAccount['moved_to']>) => `引っ越し先：${m.name || '(名前なし)'}（${m.node_id_display}）`;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -1929,6 +1948,12 @@ const AccountStateInfo = ({ account: a }: { account: AuroraLinkedAccount }) => {
       {HOME_STATE[a.home_state] && (
         <Typography variant="caption" color="text.secondary" display="block">
           {HOME_STATE[a.home_state]}
+        </Typography>
+      )}
+      {a.moved_to && (
+        <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-all' }}>
+          {movedToText(a.moved_to)}
+          {a.moved_to.known && !a.moved_to.registered && '・ログイン共有の相手にいない'}
         </Typography>
       )}
       {a.rescue && (
@@ -2048,7 +2073,11 @@ const RescueDialog = ({
 
   if (!account) return null;
   const nameOk = confirmName.trim() === account.username;
-  const hold = rescueHoldText(watch, waitDays);
+  // 引っ越した人で、引っ越し先がまだログイン共有の相手にいる（自動の隔離中も）：本人はそこから入れるので切り替えない（7.1）
+  const hold =
+    account.rescue_problem === 'moved'
+      ? '引っ越し先の鯖が、この鯖のログイン共有の相手にいます（オフライン・自動の隔離中も含む）。本人はその鯖から入れるので、切り替えられません。'
+      : rescueHoldText(watch, waitDays);
   const canSubmit = !busy && !hold && loginId.trim() !== '' && note.trim() !== '' && nameOk && (!isLocalAdmin || adminPassword !== '');
 
   const submit = async () => {
@@ -2121,6 +2150,13 @@ const RescueDialog = ({
               </Typography>
             </Box>
             {hold && <Alert severity="error">{hold}</Alert>}
+            {account.moved_to && (
+              <Alert severity="info">
+                {movedToText(account.moved_to)}
+                <br />
+                {account.moved_to.name || '引っ越し先の鯖'} とつなげば、本人は救済しなくても {account.moved_to.name || 'その鯖'} から入れます。
+              </Alert>
+            )}
             <Typography variant="body2">
               ホーム鯖が無くなって入れなくなった人を、この鯖のユーザー名とパスワードで入れるアカウントに切り替えます。
               作品・チームはそのまま本人のものです。元には戻せません。
@@ -2228,7 +2264,8 @@ const RescueDialog = ({
 type LoginConfirm =
   | { kind: 'suspend' | 'resume' | 'delete'; account: AuroraLinkedAccount }
   | { kind: 'block' | 'unblock'; node: string }
-  | { kind: 'accept'; key: AuroraPeerKey };
+  | { kind: 'accept'; key: AuroraPeerKey }
+  | { kind: 'cancelMove'; move: AuroraAdminMove };
 
 const SubHeading = ({ children, action }: { children: ReactNode; action?: ReactNode }) => (
   <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={2} sx={{ mb: 1 }}>
@@ -2258,6 +2295,7 @@ const LoginSharingSection = ({
   const [blocked, setBlocked] = useState<string[]>([]);
   const [keys, setKeys] = useState<AuroraPeerKey[]>([]);
   const [events, setEvents] = useState<AuroraLoginEvent[]>([]);
+  const [moves, setMoves] = useState<AuroraAdminMove[]>([]);
   const [error, setError] = useState('');
   const [backup, setBackup] = useState<BackupState | null>(null);
   const [confirm, setConfirm] = useState<LoginConfirm | null>(null);
@@ -2282,6 +2320,12 @@ const LoginSharingSection = ({
       setError('');
     } catch (err) {
       setError(loginErrorText(err, '共通ログインの状態を読み込めませんでした。'));
+    }
+    // この鯖からの引っ越し（読めなくても、ほかは出す）
+    try {
+      setMoves((await auroraLoginAdminApi.moves()).moves);
+    } catch {
+      setMoves([]);
     }
     // バックアップの記録（読めなくても、ほかは出す）
     try {
@@ -2343,6 +2387,10 @@ const LoginSharingSection = ({
           await auroraLoginAdminApi.acceptKey(confirm.key.node_id, confirm.key.pending_kid || '');
           notify('success', `「${homeName(confirm.key.node_id)}」の新しいログインの鍵を認めました。`);
           break;
+        case 'cancelMove':
+          await auroraLoginAdminApi.cancelMove(confirm.move.id);
+          notify('success', `「${confirm.move.username}」の引っ越しの予約を取り消しました。`);
+          break;
       }
       setConfirm(null);
       load();
@@ -2368,6 +2416,8 @@ const LoginSharingSection = ({
         return 'この鯖からのログインを戻しますか？';
       case 'accept':
         return '新しいログインの鍵を認めますか？';
+      case 'cancelMove':
+        return '引っ越しの予約を取り消しますか？';
     }
   })();
 
@@ -2505,7 +2555,10 @@ const LoginSharingSection = ({
                         useFlexGap
                       >
                         {/* 見張れていない・自動で隔離中も押せる（ダイアログで理由を見せる。切り替えはさせない） */}
-                        {(a.rescue_ok || a.rescue_problem === 'watch_stale' || a.rescue_problem === 'home_quarantined') && (
+                        {(a.rescue_ok ||
+                          a.rescue_problem === 'watch_stale' ||
+                          a.rescue_problem === 'home_quarantined' ||
+                          (a.rescue_problem === 'moved' && !!a.moved_to)) && (
                           <Button
                             size="small"
                             color={a.rescue_ok ? 'warning' : 'inherit'}
@@ -2590,6 +2643,72 @@ const LoginSharingSection = ({
       )}
 
       <Divider sx={{ my: 2 }} />
+      <SubHeading>この鯖からの引っ越し（{moves.filter((m) => m.state === 'waiting').length} 件が予約中）</SubHeading>
+      {moves.length === 0 ? (
+        <Typography variant="body2" color="text.secondary">
+          まだありません。この鯖の人が、ほかの鯖へ引っ越すと出ます。
+        </Typography>
+      ) : (
+        <TableContainer sx={{ maxHeight: 360 }}>
+          <Table size="small" stickyHeader sx={{ minWidth: 720 }}>
+            <TableHead>
+              <TableRow>
+                <TableCell>人</TableCell>
+                <TableCell>引っ越し先</TableCell>
+                <TableCell>予約した日</TableCell>
+                <TableCell>決まる・決まった日</TableCell>
+                <TableCell>状態</TableCell>
+                <TableCell align="right">操作</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {moves.map((m) => (
+                <TableRow key={m.id}>
+                  <TableCell sx={{ wordBreak: 'break-word' }}>{m.username || '(消したアカウント)'}</TableCell>
+                  <TableCell sx={{ wordBreak: 'break-word', minWidth: 140 }}>
+                    {m.to_name || '(名前なし)'}
+                    <Typography variant="caption" color="text.secondary" display="block" sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
+                      {m.to_node_id_display}
+                    </Typography>
+                  </TableCell>
+                  <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(m.requested_at)}</TableCell>
+                  <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatUnixTime(m.done_at ?? m.effective_at)}</TableCell>
+                  <TableCell>
+                    <Chip size="small" variant="outlined" color={MOVE_STATE[m.state]?.color ?? 'default'} label={MOVE_STATE[m.state]?.label ?? m.state} />
+                    {m.state === 'cancelled' && m.cancelled_by && (
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        {CANCELLED_BY[m.cancelled_by] ?? m.cancelled_by}
+                      </Typography>
+                    )}
+                    {m.state === 'done' && (
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        {m.fetched_at ? '引っ越し先が受け取った' : 'まだ受け取られていない'}
+                      </Typography>
+                    )}
+                  </TableCell>
+                  <TableCell align="right">
+                    {m.state === 'waiting' && (
+                      <Button
+                        size="small"
+                        color="warning"
+                        sx={{ whiteSpace: 'nowrap' }}
+                        onClick={() => {
+                          setConfirmError('');
+                          setConfirm({ kind: 'cancelMove', move: m });
+                        }}
+                      >
+                        取り消す
+                      </Button>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      )}
+
+      <Divider sx={{ my: 2 }} />
       <SubHeading>
         記録
         <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 1 }}>
@@ -2655,9 +2774,11 @@ const LoginSharingSection = ({
               ? '止める'
               : confirm?.kind === 'accept'
                 ? '認める'
-                : '戻す'
+                : confirm?.kind === 'cancelMove'
+                  ? '取り消す'
+                  : '戻す'
         }
-        color={confirm?.kind === 'delete' ? 'error' : confirm?.kind === 'suspend' || confirm?.kind === 'block' || confirm?.kind === 'accept' ? 'warning' : 'primary'}
+        color={confirm?.kind === 'delete' ? 'error' : confirm?.kind === 'suspend' || confirm?.kind === 'block' || confirm?.kind === 'accept' || confirm?.kind === 'cancelMove' ? 'warning' : 'primary'}
         typeWord={
           confirm?.kind === 'delete'
             ? 'DELETE'
@@ -2694,6 +2815,17 @@ const LoginSharingSection = ({
               {confirm.kind === 'block'
                 ? 'この鯖のアカウントで入っている人を全員すぐにログアウトさせ、新しく入れないようにします。アカウントと作品は残ります。'
                 : 'この鯖のアカウントで、また入れるようにします（ログイン共有がオンのときだけ）。'}
+            </Typography>
+          </Stack>
+        )}
+        {confirm && confirm.kind === 'cancelMove' && (
+          <Stack spacing={1.5}>
+            <Typography sx={{ wordBreak: 'break-word' }}>
+              「{confirm.move.username}」→「{confirm.move.to_name || confirm.move.to_node_id_display}」
+            </Typography>
+            <Typography variant="body2">
+              本人から「自分は引っ越しを始めていない」と連絡を受けたときに取り消します。取り消すと、引っ越しは決まらず、何も残りません。
+              本人には、パスワードを変えるよう伝えてください。
             </Typography>
           </Stack>
         )}

@@ -166,6 +166,9 @@ type peerRuntime struct {
 	remoteMusic bool
 	// remoteLogin は相手が最後の心拍・hello で「この鯖とのログイン共有をオンにしている」と知らせてきたか（表示だけ。メモリだけ）
 	remoteLogin bool
+	// remoteLoginMove は相手が最後の心拍・hello で「引っ越しの形を知っている」と名乗ったか（Docs/AuroraLoginMove.md 6.6。メモリだけ）。
+	// false の相手には引っ越しの項目・口（purpose・to_sub・login/moves）を送らず、応答から新しい項目を落とす
+	remoteLoginMove bool
 	// card は相手の公開カード（確かめたもの。紹介で相手に渡す。メモリだけ）と、その期限（Unix 秒）
 	card    string
 	cardExp int64
@@ -563,7 +566,7 @@ func (n *Node) setRemoteTeams(nodeID string, v bool) {
 func (n *Node) forgetRemoteShares(nodeID string) {
 	n.mu.Lock()
 	r := n.rtLocked(nodeID)
-	r.remoteApps, r.remoteTeams, r.remoteMusic, r.remoteLogin = false, false, false, false
+	r.remoteApps, r.remoteTeams, r.remoteMusic, r.remoteLogin, r.remoteLoginMove = false, false, false, false, false
 	n.mu.Unlock()
 }
 
@@ -582,6 +585,14 @@ func (n *Node) remoteLoginState(nodeID string) (heard, on bool) {
 // 相手が有効で未隔離・招待の相手・その相手の「ログイン共有」（allow_login）。相手の側のオンは相手の edge が見る。
 func (n *Node) loginShared(snap store.State, p store.Peer) bool {
 	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) && !p.IsPublic() && p.AllowLogin
+}
+
+// remoteLoginMove は相手が最後の hello・心拍で login_move（引っ越しの形を知っている）を名乗ったか。
+func (n *Node) remoteLoginMove(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteLoginMove
 }
 
 // remoteLogin は相手が最後に「この鯖とのログイン共有をオンにしている」と知らせてきたか。

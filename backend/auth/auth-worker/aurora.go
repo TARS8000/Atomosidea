@@ -103,6 +103,7 @@ func loadAuroraConfig() error {
 	if c.listen == "" {
 		c.listen = ":8090"
 	}
+	moveDelay = envDur("AURORA_MOVE_DELAY_HOURS", 72*time.Hour, time.Hour, 720)
 	if !c.enabled {
 		aurora = c
 		return nil
@@ -321,6 +322,8 @@ type loginPeer struct {
 	Name          string `json:"name"`
 	Online        bool   `json:"online"`
 	RemoteLogin   bool   `json:"remote_login"`
+	// RemoteLoginMove は相手が引っ越しの形を知っているか（Docs/AuroraLoginMove.md 6.6）
+	RemoteLoginMove bool `json:"remote_login_move"`
 }
 
 // heldLoginPeer は、ログイン共有をオンにしているが edge がいま隔離している相手（by は auto か admin）。
@@ -400,6 +403,8 @@ func startAuroraPeerServer() {
 	mux.HandleFunc("GET /aurora/v1/peer/login/requests/{rid}", peerHandler(peerGetRequest))
 	mux.HandleFunc("DELETE /aurora/v1/peer/login/requests/{rid}", peerHandler(peerDeleteRequest))
 	mux.HandleFunc("GET /aurora/v1/peer/login/grants/{gid}", peerHandler(peerGrantStatus))
+	// 引っ越しの証明の受け取り（Docs/AuroraLoginMove.md 4.6。鯖A の役目）
+	mux.HandleFunc("GET /aurora/v1/peer/login/moves/{mid}", peerHandler(peerMoveStatus))
 	// 相手（ホーム鯖）がつながりを切る前の知らせ・この鯖が相手を外したとき（5.1）。鯖B の役目なので、署名の鍵は要らない
 	mux.HandleFunc("DELETE /aurora/v1/peer/login/sessions", peerHandlerAny(peerEndSessions))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -482,14 +487,25 @@ func peerLoginKey(w http.ResponseWriter, _ *http.Request, _ string) {
 
 // aReq は鯖A が覚える、相手から来た要求。
 type aReq struct {
-	Peer      string `json:"peer"`
-	RID       string `json:"rid"`
-	CodeHash  string `json:"code_hash"`
-	State     string `json:"state"` // pending | approved | denied
-	Assertion string `json:"assertion,omitempty"`
-	Created   int64  `json:"created"`
-	Exp       int64  `json:"exp"`
+	Peer      string   `json:"peer"`
+	RID       string   `json:"rid"`
+	CodeHash  string   `json:"code_hash"`
+	State     string   `json:"state"` // pending | approved | denied | scheduled（引っ越しの予約）
+	Assertion string   `json:"assertion,omitempty"`
+	Moves     []string `json:"moves,omitempty"` // approved のとき、この人が受け取った引っ越し証明の鎖（Docs/AuroraLoginMove.md 4.7）
+	Created   int64    `json:"created"`
+	Exp       int64    `json:"exp"`
+	// 引っ越しの要求（Docs/AuroraLoginMove.md 4.3）：Purpose は "move"、ToSub は引っ越し先（鯖C）の users.id
+	Purpose string `json:"purpose,omitempty"`
+	ToSub   string `json:"to_sub,omitempty"`
+	// 予約したあと（scheduled）：引っ越しの ID・決まる時刻・本人が許可していた鯖
+	Mid   string          `json:"mid,omitempty"`
+	At    int64           `json:"at,omitempty"`
+	Peers []movePeerEntry `json:"peers,omitempty"`
 }
+
+// isMove は引っ越しの要求か。
+func (v aReq) isMove() bool { return v.Purpose == "move" }
 
 func aReqKey(peer, rid string) string { return "aurora_login_a:req:" + peer + ":" + rid }
 func aCodeKey(hash string) string     { return "aurora_login_a:code:" + hash }
@@ -518,12 +534,31 @@ func peerCreateRequest(w http.ResponseWriter, r *http.Request, peer string) {
 		RID      string `json:"rid"`
 		CodeHash string `json:"code_hash"`
 		Exp      int64  `json:"exp"`
+		Purpose  string `json:"purpose"`
+		ToSub    string `json:"to_sub"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	now := time.Now()
 	if dec.Decode(&req) != nil || req.V != 1 || !uuidRe.MatchString(req.RID) || len(req.CodeHash) != 64 ||
 		req.Exp <= now.Unix() || req.Exp > now.Add(15*time.Minute).Unix() {
+		peerJSON(w, http.StatusBadRequest, gin.H{"error": "bad_request"})
+		return
+	}
+	// 引っ越しの要求（Docs/AuroraLoginMove.md 4.3）：to_sub は move のときだけ・必ず
+	switch req.Purpose {
+	case "", "login":
+		req.Purpose = ""
+		if req.ToSub != "" {
+			peerJSON(w, http.StatusBadRequest, gin.H{"error": "bad_request"})
+			return
+		}
+	case "move":
+		if !uuidRe.MatchString(req.ToSub) {
+			peerJSON(w, http.StatusBadRequest, gin.H{"error": "bad_request"})
+			return
+		}
+	default:
 		peerJSON(w, http.StatusBadRequest, gin.H{"error": "bad_request"})
 		return
 	}
@@ -557,7 +592,8 @@ func peerCreateRequest(w http.ResponseWriter, r *http.Request, peer string) {
 		peerJSON(w, http.StatusConflict, gin.H{"error": "code_conflict"})
 		return
 	}
-	v, _ := json.Marshal(aReq{Peer: peer, RID: req.RID, CodeHash: req.CodeHash, State: "pending", Created: now.Unix(), Exp: req.Exp})
+	v, _ := json.Marshal(aReq{Peer: peer, RID: req.RID, CodeHash: req.CodeHash, State: "pending", Created: now.Unix(), Exp: req.Exp,
+		Purpose: req.Purpose, ToSub: req.ToSub})
 	if ok, err := redisClient.SetNX(ctx, aReqKey(peer, req.RID), v, ttl).Result(); err != nil || !ok {
 		redisClient.Del(ctx, aCodeKey(req.CodeHash))
 		peerJSON(w, http.StatusConflict, gin.H{"error": "duplicate"})
@@ -620,7 +656,20 @@ func peerGetRequest(w http.ResponseWriter, r *http.Request, peer string) {
 			return
 		}
 		dropAReq(ctx, v)
-		peerJSON(w, http.StatusOK, gin.H{"state": "approved", "assertion": v.Assertion})
+		resp := gin.H{"state": "approved", "assertion": v.Assertion}
+		if len(v.Moves) > 0 {
+			// 引っ越し証明の鎖（edge は、login_move を名乗らない相手には落として渡す。6.6）
+			resp["moves"] = v.Moves
+		}
+		peerJSON(w, http.StatusOK, resp)
+	case "scheduled":
+		// 引っ越しの予約（秘密ではないので、鯖C が受け取りそこねても期限まで何度でも返す。4.6）
+		dropAReq(ctx, v)
+		peers := v.Peers
+		if peers == nil {
+			peers = []movePeerEntry{}
+		}
+		peerJSON(w, http.StatusOK, gin.H{"state": "scheduled", "mid": v.Mid, "at": v.At, "peers": peers})
 	case "denied":
 		redisClient.Del(ctx, aReqKey(peer, rid))
 		dropAReq(ctx, v)
@@ -657,14 +706,16 @@ func peerGrantStatus(w http.ResponseWriter, r *http.Request, peer string) {
 		return
 	}
 	var (
-		revoked  *time.Time
-		lastUsed time.Time
-		isAdmin  *bool
-		status   *string
+		revoked       *time.Time
+		revokedReason *string
+		lastUsed      time.Time
+		isAdmin       *bool
+		status        *string
+		userID        uuid.UUID
 	)
-	err = dbAuth.QueryRow(ctx, `SELECT g.revoked_at, g.last_used_at, u.is_admin, u.status
+	err = dbAuth.QueryRow(ctx, `SELECT g.revoked_at, g.revoked_reason, g.last_used_at, u.is_admin, u.status, g.user_id
 		  FROM auth_aurora_grants g LEFT JOIN users u ON u.id = g.user_id
-		 WHERE g.id = $1 AND g.peer_node_id = $2`, gid, peer).Scan(&revoked, &lastUsed, &isAdmin, &status)
+		 WHERE g.id = $1 AND g.peer_node_id = $2`, gid, peer).Scan(&revoked, &revokedReason, &lastUsed, &isAdmin, &status, &userID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		peerJSON(w, http.StatusNotFound, gin.H{"error": "not_found"})
 		return
@@ -674,7 +725,12 @@ func peerGrantStatus(w http.ResponseWriter, r *http.Request, peer string) {
 		return
 	}
 	reason := ""
+	movedTo, moving := grantMoveInfo(ctx, userID, revokedReason)
 	switch {
+	case revoked != nil && movedTo != "":
+		// 引っ越した（Docs/AuroraLoginMove.md 4.6。edge は、login_move を名乗らない相手には revoked にして渡す）
+		peerJSON(w, http.StatusOK, gin.H{"active": false, "reason": "moved", "moved_to": movedTo})
+		return
 	case revoked != nil:
 		reason = "revoked"
 	case isAdmin == nil || status == nil:
@@ -688,6 +744,11 @@ func peerGrantStatus(w http.ResponseWriter, r *http.Request, peer string) {
 	}
 	if time.Since(lastUsed) > 10*time.Minute {
 		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_grants SET last_used_at = now() WHERE id = $1", gid)
+	}
+	if moving != nil {
+		// 予約中の引っ越しの知らせ（4.5 の鯖B の帯）
+		peerJSON(w, http.StatusOK, gin.H{"active": true, "moving": moving})
+		return
 	}
 	peerJSON(w, http.StatusOK, gin.H{"active": true})
 }
@@ -753,6 +814,14 @@ func lookupApprove(c *gin.Context, userID uuid.UUID, rawCode string) (approveTar
 	}
 	if !userIsHomeAccount(ctx, userID) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "ほかの鯖のアカウントで入っているときは、許可できません。"})
+		return t, false
+	}
+	// 引っ越したあとは、ほかの鯖へのログインも、もう一度の引っ越しも許可できない（Docs/AuroraLoginMove.md 4.6）
+	if st, err := loadMoveOut(ctx, dbAuth, userID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return t, false
+	} else if st.MovedTo != "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": movedAwayText(st), "moved": true})
 		return t, false
 	}
 	locked, err := codeLockedOut(ctx, userID)
@@ -856,6 +925,35 @@ func approveLookupHandler(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if t.req.isMove() {
+		// 引っ越しの確かめ（Docs/AuroraLoginMove.md 4.5）：予約できるか・今許可している鯖（引っ越しが決まると、そこへのログインは切れる）
+		st, err := loadMoveOut(c.Request.Context(), dbAuth, userID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+			return
+		}
+		if msg := moveOutProblem(st); msg != "" {
+			c.JSON(http.StatusForbidden, gin.H{"error": msg})
+			return
+		}
+		grants := []gin.H{}
+		for _, p := range userGrantPeers(c.Request.Context(), userID, t.self) {
+			grants = append(grants, gin.H{"node_id_display": formatNodeID(p.NodeID), "name": p.Name, "same_as_destination": p.NodeID == t.req.Peer})
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"purpose":         "move",
+			"node_id":         t.peer.NodeID,
+			"node_id_display": t.peer.NodeIDDisplay,
+			"name":            t.peer.Name,
+			"requested_at":    t.req.Created,
+			"already_granted": false,
+			"reauth_required": true, // 引っ越しは必ず確かめ直す
+			"grants":          grants,
+			"delay_hours":     int(moveDelay / time.Hour),
+			"confirm_word":    moveConfirmWord,
+		})
+		return
+	}
 	var granted bool
 	_ = dbAuth.QueryRow(c.Request.Context(), "SELECT EXISTS (SELECT 1 FROM auth_aurora_grants WHERE user_id = $1 AND peer_node_id = $2 AND revoked_at IS NULL)",
 		userID, t.req.Peer).Scan(&granted)
@@ -876,6 +974,7 @@ func approveHandler(c *gin.Context) {
 		Decision string `json:"decision"`
 		Password string `json:"password"`
 		MFACode  string `json:"mfa_code"`
+		Confirm  string `json:"confirm"` // 引っ越しのときの打ち込みの確かめ（「引っ越す」）
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || (req.Decision != "allow" && req.Decision != "deny") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "許可か拒否を選んでください。"})
@@ -894,8 +993,12 @@ func approveHandler(c *gin.Context) {
 			return
 		}
 		redisClient.Del(ctx, aCodeKey(t.req.CodeHash))
-		auroraAudit(ctx, "denied", t.req.Peer, &userID, "")
+		auroraAudit(ctx, "denied", t.req.Peer, &userID, map[bool]string{true: "move"}[t.req.isMove()])
 		c.JSON(http.StatusOK, gin.H{"state": "denied"})
+		return
+	}
+	if t.req.isMove() {
+		approveMove(c, userID, t, req.Password, req.MFACode, req.Confirm)
 		return
 	}
 	if needsReauth(c, userID) && !reauthenticate(c, userID, req.Password, req.MFACode) {
@@ -954,6 +1057,8 @@ func grantAndApprove(ctx context.Context, userID uuid.UUID, displayName string, 
 	}
 	req := t.req
 	req.State, req.Assertion = "approved", tok
+	// この人が引っ越してきた人なら、受け取った証明の鎖を添える（鯖B が付け替える。Docs/AuroraLoginMove.md 4.7）
+	req.Moves = userMoveChain(ctx, userID)
 	if err := saveAReq(ctx, req); err != nil {
 		return uuid.Nil, err
 	}
@@ -1074,6 +1179,8 @@ func revokeAuroraGrants(ctx context.Context, userID uuid.UUID, reason string) {
 	if tag.RowsAffected() > 0 {
 		auroraAudit(ctx, "grant_revoked", "", &userID, reason)
 	}
+	// 予約中の引っ越しも取り消す（Docs/AuroraLoginMove.md 4.5。アカウントを盗まれたときのため）
+	cancelMoves(ctx, "user_id = $1", cancelReasonOf(reason), userID)
 }
 
 // formatNodeID はノード ID を画面の形（4 文字ずつ）にする。

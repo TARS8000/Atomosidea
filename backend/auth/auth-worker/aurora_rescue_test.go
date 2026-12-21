@@ -505,7 +505,7 @@ func TestRescueFlow(t *testing.T) {
 	var usersBefore int
 	_ = superPool.QueryRow(ctx, "SELECT count(*) FROM users").Scan(&usersBefore)
 	aurora.maxAccts, aurora.newDay = 1000, 20
-	_, err := findOrCreateAuroraAccount(ctx, bReq{Home: home, HomeName: "鯖A"}, auroraAssertion{Sub: f.homeUser.String(), Gid: uuid.NewString(), Name: "たろう"})
+	_, err := findOrCreateAuroraAccount(ctx, bReq{Home: home, HomeName: "鯖A"}, auroraAssertion{Sub: f.homeUser.String(), Gid: uuid.NewString(), Name: "たろう"}, nil)
 	ae, ok := err.(*assertionRefusal)
 	if !ok || ae.status != http.StatusForbidden || !strings.Contains(ae.msg, "ふつうのアカウントに切り替えました") {
 		t.Fatalf("login from home after rescue: %v", err)
@@ -520,7 +520,7 @@ func TestRescueFlow(t *testing.T) {
 	}
 	// 本人が消したあとでも（users の行が無い）、鯖A の証明で新しいアカウントを作らない
 	f.exec("DELETE FROM users WHERE id = $1", f.userID)
-	_, err = findOrCreateAuroraAccount(ctx, bReq{Home: home, HomeName: "鯖A"}, auroraAssertion{Sub: f.homeUser.String(), Gid: uuid.NewString(), Name: "たろう"})
+	_, err = findOrCreateAuroraAccount(ctx, bReq{Home: home, HomeName: "鯖A"}, auroraAssertion{Sub: f.homeUser.String(), Gid: uuid.NewString(), Name: "たろう"}, nil)
 	if ae, ok := err.(*assertionRefusal); !ok || ae.status != http.StatusForbidden {
 		t.Fatalf("login from home after the rescued account was deleted: %v", err)
 	}
@@ -530,7 +530,7 @@ func TestRescueFlow(t *testing.T) {
 	}
 
 	// ほかの鯖のアカウント（救済していない）は、今までどおり鯖A の証明で入れる
-	u, err := findOrCreateAuroraAccount(ctx, bReq{Home: other.home, HomeName: "C"}, auroraAssertion{Sub: other.homeUser.String(), Gid: uuid.NewString(), Name: "hanako"})
+	u, err := findOrCreateAuroraAccount(ctx, bReq{Home: other.home, HomeName: "C"}, auroraAssertion{Sub: other.homeUser.String(), Gid: uuid.NewString(), Name: "hanako"}, nil)
 	if err != nil || u.ID != other.userID {
 		t.Fatalf("normal aurora login: %v %v", u.ID, err)
 	}

@@ -34,6 +34,83 @@ export interface AuroraApproveLookup {
   requested_at: number;
   already_granted: boolean;
   reauth_required: boolean;
+  /** 'move' なら引っ越しの要求（Docs/AuroraLoginMove.md 4.5）。無ければふつうのログイン */
+  purpose?: 'login' | 'move';
+  /** 引っ越し：今許可している鯖（引っ越しが決まるとログインが切れる） */
+  grants?: { node_id_display: string; name: string; same_as_destination: boolean }[];
+  delay_hours?: number;
+  confirm_word?: string;
+}
+
+/** 引っ越し（Docs/AuroraLoginMove.md 4 章）。out はこの鯖からの、in はこの鯖への引っ越し */
+export interface AuroraMoveOut {
+  state: 'waiting' | 'done';
+  id?: string;
+  to_name: string;
+  to_node_id_display: string;
+  effective_at?: number;
+  requested_at?: number;
+  done_at?: number;
+}
+
+export interface AuroraMovePeer {
+  node_id_display: string;
+  name: string;
+  connected: boolean;
+  self: boolean;
+}
+
+export interface AuroraMoveIn {
+  state: 'requested' | 'waiting' | 'done' | 'denied' | 'expired' | 'cancelled' | 'failed';
+  from_name: string;
+  from_node_id_display: string;
+  requested_at: number;
+  effective_at?: number;
+  done_at?: number;
+  request_expires_at?: number;
+  peers: AuroraMovePeer[];
+}
+
+export interface AuroraMoveStatus {
+  enabled: boolean;
+  delay_hours: number;
+  sources: AuroraHome[];
+  unavailable?: boolean;
+  out?: AuroraMoveOut;
+  in?: AuroraMoveIn;
+  can_start?: boolean;
+  start_problem?: string;
+}
+
+export interface AuroraMoveStart {
+  code: string;
+  expires_in: number;
+  from_name: string;
+  from_node_id_display: string;
+  from_url?: string;
+}
+
+/** /api/auth/me の aurora_move（帯に出す知らせ） */
+export interface AuroraMoveNotices {
+  moving_out?: { to_name: string; effective_at: number };
+  home_moving?: { to_name: string; at: number };
+  relinked?: { id: number; from_name: string; to_name: string };
+}
+
+/** 管理者：この鯖からの引っ越し */
+export interface AuroraAdminMove {
+  id: string;
+  user_id: string;
+  username: string;
+  to_node_id_display: string;
+  to_name: string;
+  requested_at: number;
+  effective_at: number;
+  state: 'waiting' | 'done' | 'cancelled';
+  cancelled_at: number | null;
+  cancelled_by: string;
+  done_at: number | null;
+  fetched_at: number | null;
 }
 
 export interface AuroraGrant {
@@ -61,6 +138,8 @@ export interface AuroraLinkedAccount {
   rescue_ok: boolean;
   /** できない理由（rescued・not_aurora・admin・not_active・moved・watch_stale・home_quarantined・home_recent） */
   rescue_problem?: string;
+  /** 引っ越した人（home_state moved）の引っ越し先。registered は、この鯖のログイン共有の相手に置かれているか */
+  moved_to?: { node_id: string; node_id_display: string; name: string; registered: boolean; known: boolean };
   /** 救済した記録 */
   rescue?: { at: number; login_id: string; note: string; old_username: string; by: string };
 }
@@ -154,11 +233,25 @@ export const auroraLoginApi = {
   },
 
   lookup: async (code: string): Promise<AuroraApproveLookup> => (await axios.post('/api/auth/aurora/approve/lookup', { code })).data,
-  approve: async (body: { code: string; decision: 'allow' | 'deny'; password?: string; mfa_code?: string }) =>
-    (await axios.post<{ state: string; name?: string }>('/api/auth/aurora/approve', body)).data,
+  approve: async (body: { code: string; decision: 'allow' | 'deny'; password?: string; mfa_code?: string; confirm?: string }) =>
+    (await axios.post<{ state: string; name?: string; effective_at?: number }>('/api/auth/aurora/approve', body)).data,
   grants: async (): Promise<{ enabled: boolean; grants: AuroraGrant[] }> => (await axios.get('/api/auth/aurora/grants')).data,
   revokeGrant: async (id: string): Promise<void> => {
     await axios.delete(`/api/auth/aurora/grants/${encodeURIComponent(id)}`);
+  },
+
+  // 引っ越し（Docs/AuroraLoginMove.md 4 章）
+  moveStatus: async (): Promise<AuroraMoveStatus> => (await axios.get('/api/auth/aurora/move')).data,
+  moveStart: async (from: string): Promise<AuroraMoveStart> => (await axios.post('/api/auth/aurora/move/start', { from })).data,
+  movePoll: async (): Promise<{ state: string }> => (await axios.post('/api/auth/aurora/move/poll')).data,
+  moveInCancel: async (): Promise<void> => {
+    await axios.post('/api/auth/aurora/move/in/cancel');
+  },
+  moveOutCancel: async (): Promise<void> => {
+    await axios.post('/api/auth/aurora/move/out/cancel');
+  },
+  relinkedSeen: async (): Promise<void> => {
+    await axios.post('/api/auth/aurora/relinked/seen');
   },
 };
 
@@ -182,6 +275,8 @@ export const auroraLoginAdminApi = {
     axios.post(`/api/auth/admin/aurora/homes/${encodeURIComponent(node)}/${block ? 'block' : 'unblock'}`),
   keys: async (): Promise<{ keys: AuroraPeerKey[] }> => (await axios.get('/api/auth/admin/aurora/keys')).data,
   acceptKey: async (node: string, kid: string) => axios.post(`/api/auth/admin/aurora/keys/${encodeURIComponent(node)}/accept`, { kid }),
+  moves: async (): Promise<{ moves: AuroraAdminMove[]; delay_hours: number }> => (await axios.get('/api/auth/admin/aurora/moves')).data,
+  cancelMove: async (id: string) => axios.post(`/api/auth/admin/aurora/moves/${encodeURIComponent(id)}/cancel`),
   audit: async (limit = 100): Promise<{ events: AuroraLoginEvent[] }> =>
     (await axios.get('/api/auth/admin/aurora/audit', { params: { limit } })).data,
 };
@@ -215,4 +310,17 @@ export const LOGIN_EVENT_LABELS: Record<string, string> = {
   home_blocked: 'その鯖からのログインを止めた',
   home_unblocked: 'その鯖からのログインを戻した',
   new_account_limit: '新しいアカウントの上限',
+  move_requested: '引っ越しを予約した',
+  move_cancelled: '引っ越しを取り消した',
+  move_done: '引っ越しが決まった',
+  move_started: '引っ越しの要求を送った',
+  move_scheduled: '引っ越しが予約された',
+  move_received: '引っ越し証明を受け取った',
+  move_failed: '引っ越し証明を受け取れなかった',
+  move_rejected: '引っ越し証明を断った',
+  relinked: '引っ越しでアカウントを付け替えた',
 };
+
+/** 日時（引っ越しの帯・画面）。 */
+export const moveTimeText = (unix: number): string =>
+  new Date(unix * 1000).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
