@@ -135,6 +135,13 @@ type moveChainResult struct {
 	// Pending：鍵の違いで確かめられなかったが、鎖の中の引っ越し元のアカウントがこの鯖にある（鯖B の管理者が鍵を確かめるまで、
 	// 新しいアカウントを作らずに待たせる。見直し S-3）
 	Pending bool
+	// Nodes：鎖の中のどの証明の iss・to（署名を確かめる前の値）。付け替えのトランザクションで、止めた鯖が無いかをもう一度見る
+	Nodes []string
+	// Blocked：Nodes に、鯖B がまとめて止めた鯖がある（付け替えず 403、新しいアカウントも作らない。4.8。オーナーの決定 2026-12-21）。
+	// blockedMsg：そのときの断りの文。blockErr：止めた鯖を読めなかった（断るほうに倒す）
+	Blocked    bool
+	blockedMsg string
+	blockErr   error
 }
 
 // errMoveKeyChanged は証明の鍵が控えと違う（key_changed と同じ扱い。鯖B の管理者が認めてから）。
@@ -241,6 +248,25 @@ func verifyMoveChain(certs []string, home, homeSub, homeKid string, keys map[str
 		}
 	}
 	return res, nil
+}
+
+// moveChainNodes は鎖の中のどの証明の iss・to も集める（署名を確かめる前の値。読めない証明は飛ばす）。
+func moveChainNodes(certs []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, tok := range certs {
+		c, _, _, err := parseMoveCert(tok)
+		if err != nil {
+			continue
+		}
+		for _, n := range []string{c.Iss, c.To} {
+			if !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+	}
+	return out
 }
 
 // hasSource は (node, sub) が付け替えの元（控えた鍵で確かめた証明）にあるか。

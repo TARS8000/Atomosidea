@@ -520,11 +520,30 @@ func acceptAssertion(ctx context.Context, v bReq, rid, tok string) (auroraAssert
 func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, chain *moveChainResult) (sessionUser, error) {
 	homeUser, _ := uuid.Parse(a.Sub)
 	gid, _ := uuid.Parse(a.Gid)
-	// まとめて止めているかは、今のホーム鯖（鯖C）を見て決める（引っ越し元を止めていても、付け替えは鯖C を見る。4.8）
+	// まとめて止めているか：今のホーム鯖（鯖C）
 	if blocked, err := homeBlocked(ctx, v.Home); err != nil {
 		return sessionUser{}, err
 	} else if blocked {
 		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "この鯖では、その鯖からのログインを止めています。"}
+	}
+	// 引っ越し証明の鎖の中に止めた鯖が 1 つでもあれば、付け替えず、新しいアカウントも作らない
+	// （元のホームでも途中の鯖でも、鎖が通らなくても。4.8。オーナーの決定 2026-12-21）。
+	// ただし今のホーム鯖のアカウントがもうある人（前に引っ越しを終えた人。鯖C は毎回古い鎖を添える）は、ふつうに入る
+	if chain != nil && (chain.Blocked || chain.blockErr != nil) {
+		var exists bool
+		if err := dbAuth.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM auth_aurora_accounts WHERE home_node_id = $1 AND home_user_id = $2)",
+			v.Home, homeUser).Scan(&exists); err != nil {
+			return sessionUser{}, err
+		}
+		switch {
+		case exists:
+			chain = nil // 付け替えは起きない。鎖は使わない
+		case chain.blockErr != nil:
+			return sessionUser{}, chain.blockErr
+		default:
+			auroraAudit(ctx, "login_refused", v.Home, nil, "blocked server in the move chain")
+			return sessionUser{}, &assertionRefusal{http.StatusForbidden, chain.blockedMsg}
+		}
 	}
 	if chain != nil && !chain.Pending {
 		if u, handled, err := relinkFromChain(ctx, v, a, *chain); handled || err != nil {

@@ -309,7 +309,8 @@ func adminAuroraHomeBlockHandler(block bool) gin.HandlerFunc {
 			c.Status(http.StatusNoContent)
 			return
 		}
-		if _, err := dbAuth.Exec(ctx, "INSERT INTO auth_aurora_home_blocks (node_id) VALUES ($1) ON CONFLICT DO NOTHING", node); err != nil {
+		// 付け替えと同時でも抜けないように、付け替えと同じロックを取って止める（aurora_move_b.go の homeBlocksLock）
+		if err := pgx.BeginFunc(ctx, dbAuth, func(tx pgx.Tx) error { return insertHomeBlock(ctx, tx, node) }); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "止められませんでした。"})
 			return
 		}

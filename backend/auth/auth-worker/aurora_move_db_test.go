@@ -1009,3 +1009,241 @@ func TestRescueMoved(t *testing.T) {
 		t.Fatalf("not rescued after the admin removed the new home: %v", err)
 	}
 }
+
+// TestRelinkBlockedHome（鯖B）：鯖B が「まとめて止めた」鯖が鎖の中にあり、鎖の中の引っ越し元のアカウントがこの鯖にあれば付け替えない
+// （403、新しいアカウントも作らない。鎖が通らなくても。オーナーの決定 2026-12-21。Docs/AuroraLoginMove.md 4.8・4.10）。
+// 止めるのをやめれば今までどおり付け替える。前に引っ越しを終えた人・引っ越し元のアカウントが無い人は、ふつうに入る。
+func TestRelinkBlockedHome(t *testing.T) {
+	ctx := testDB(t)
+	a, c, d := newTestServer(t, 'a'), newTestServer(t, 'c'), newTestServer(t, 'd')
+	a.node, c.node, d.node = randomNodeID(t), randomNodeID(t), randomNodeID(t)
+	profile := &fakeProfile{names: map[string]string{}}
+	psrv := httptest.NewServer(profile)
+	defer psrv.Close()
+	oldProfile, oldKey := profileServiceURL, internalAPIKey
+	profileServiceURL, internalAPIKey = psrv.URL, "test-internal-key"
+	defer func() { profileServiceURL, internalAPIKey = oldProfile, oldKey }()
+	core := newFakeCore(randomNodeID(t))
+	srv := httptest.NewServer(core)
+	defer srv.Close()
+	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, maxAccts: 1000, newDay: 1000}
+	resetPeersCache()
+	for _, s := range []testServer{a, c, d} {
+		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_peer_keys (node_id, kid, pub) VALUES ($1, $2, $3)`, s.node, s.kid(), []byte(s.pub)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	block := func(node string) {
+		if _, err := dbAuth.Exec(ctx, "INSERT INTO auth_aurora_home_blocks (node_id) VALUES ($1) ON CONFLICT DO NOTHING", node); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unblock := func(node string) {
+		if _, err := dbAuth.Exec(ctx, "DELETE FROM auth_aurora_home_blocks WHERE node_id = $1", node); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eff := time.Now().Add(-time.Hour).Unix()
+	v := bReq{Home: c.node, HomeName: "鯖C"}
+	type tryRes struct {
+		u   sessionUser
+		err error
+	}
+	// 鯖A の人 f の、鯖C への引っ越し証明でログインする
+	try := func(f rescueFixture, toSub string) tryRes {
+		as := auroraAssertion{Iss: c.node, Sub: toSub, Gid: uuid.NewString(), Name: "たろう"}
+		chain := checkMoveChain(ctx, c.node, as, []string{certFor(t, a, f.homeUser.String(), c, toSub, eff)})
+		if chain == nil {
+			t.Fatal("chain rejected")
+		}
+		u, err := findOrCreateAuroraAccount(ctx, v, as, chain)
+		return tryRes{u, err}
+	}
+	try2 := func(f rescueFixture, toSub string) tryRes {
+		as := auroraAssertion{Iss: c.node, Sub: toSub, Gid: uuid.NewString(), Name: "たろう"}
+		chain := checkMoveChain(ctx, c.node, as, []string{certFor(t, a, f.homeUser.String(), c, toSub, eff)})
+		u, err := findOrCreateAuroraAccount(ctx, v, as, chain)
+		return tryRes{u, err}
+	}
+	stillAtA := func(f rescueFixture) {
+		t.Helper()
+		if h := scalar[string](t, ctx, "SELECT home_node_id || ':' || home_user_id FROM auth_aurora_accounts WHERE user_id = $1", f.userID); h != a.node+":"+f.homeUser.String() {
+			t.Fatalf("relinked although the old home is blocked: %s", h)
+		}
+		if n := scalar[int](t, ctx, "SELECT count(*) FROM auth_aurora_relinks WHERE user_id = $1", f.userID); n != 0 {
+			t.Fatal("relink recorded although the old home is blocked")
+		}
+	}
+	// 403。「7 日で救済」は、元の行のホームが止めた鯖で救済の条件が当たるときだけ（ほかは管理者への連絡だけ）
+	check403 := func(r tryRes, rescue bool) {
+		t.Helper()
+		var refused *assertionRefusal
+		if !errors.As(r.err, &refused) || refused.status != 403 || !strings.Contains(refused.msg, "管理者") || strings.Contains(refused.msg, "7 日") != rescue {
+			t.Fatalf("want 403 (rescue hint %v): %+v %v", rescue, r.u, r.err)
+		}
+	}
+	refused403 := func(r tryRes) { t.Helper(); check403(r, true) }
+	refusedContact := func(r tryRes) { t.Helper(); check403(r, false) }
+
+	// 鯖A を止めている：付け替えず 403、新しいアカウントも作らない
+	f := newAuroraAccount(t, ctx, a.node, "たろう@鯖A")
+	block(a.node)
+	y := uuid.NewString()
+	n0 := scalar[int](t, ctx, "SELECT count(*) FROM users")
+	refused403(try(f, y))
+	stillAtA(f)
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM users"); n != n0 {
+		t.Fatal("created a new account while the old home is blocked")
+	}
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM auth_aurora_audit WHERE kind = 'login_refused' AND peer_node_id = $1 AND detail = 'blocked server in the move chain'", c.node); n == 0 {
+		t.Fatal("no login_refused record")
+	}
+	// 止めるのをやめる：今までどおり付け替える
+	unblock(a.node)
+	if r := try(f, y); r.err != nil || r.u.ID != f.userID {
+		t.Fatalf("relink after unblock: %+v %v", r.u, r.err)
+	}
+	if h := scalar[string](t, ctx, "SELECT home_node_id FROM auth_aurora_accounts WHERE user_id = $1", f.userID); h != c.node {
+		t.Fatalf("not relinked after unblock: %s", h)
+	}
+
+	// 鎖の途中の鯖を止めている（A → C → D で、鯖C を止めた。鯖B にあるのは鯖A のアカウント）：付け替えず 403
+	g := newAuroraAccount(t, ctx, a.node, "じろう@鯖A")
+	block(c.node)
+	csub, dsub := uuid.NewString(), uuid.NewString()
+	as := auroraAssertion{Iss: d.node, Sub: dsub, Gid: uuid.NewString(), Name: "じろう"}
+	chain := checkMoveChain(ctx, d.node, as, []string{certFor(t, a, g.homeUser.String(), c, csub, eff), certFor(t, c, csub, d, dsub, eff)})
+	if chain == nil {
+		t.Fatal("chain rejected")
+	}
+	u, err := findOrCreateAuroraAccount(ctx, bReq{Home: d.node, HomeName: "鯖D"}, as, chain)
+	refusedContact(tryRes{u, err}) // 途中の鯖を止めた：救済は開かないので、連絡だけ
+	stillAtA(g)
+	unblock(c.node)
+
+	// 元の行が引っ越し済み（moved）：救済は開かないので、連絡だけ
+	mv := newAuroraAccount(t, ctx, a.node, "はちろう@鯖A")
+	mv.exec("UPDATE auth_aurora_accounts SET home_state = 'moved' WHERE user_id = $1", mv.userID)
+	block(a.node)
+	refusedContact(try(mv, uuid.NewString()))
+	stillAtA(mv)
+	unblock(a.node)
+
+	// 付け替えを決めるトランザクションの中でも確かめる（前の確かめのあとに止めた）
+	h := newAuroraAccount(t, ctx, a.node, "さぶろう@鯖A")
+	hy := uuid.NewString()
+	has := auroraAssertion{Iss: c.node, Sub: hy, Gid: uuid.NewString(), Name: "さぶろう"}
+	hchain := checkMoveChain(ctx, c.node, has, []string{certFor(t, a, h.homeUser.String(), c, hy, eff)})
+	if hchain == nil {
+		t.Fatal("chain rejected")
+	}
+	src := relinkCandidate{UserID: h.userID, HomeNode: a.node, HomeSub: h.homeUser}
+	block(a.node)
+	_, err = relinkAccount(ctx, v, has, src, *hchain)
+	refused403(tryRes{err: err})
+	stillAtA(h)
+	unblock(a.node)
+
+	// 鎖の中の引っ越し元のアカウントがこの鯖に無い（鯖A の人が鯖B に来たことが無い）：取られるものが無いので、鎖を無いものとして
+	// 今のホーム鯖の人としてふつうに入る（新しく作る）
+	nobody := rescueFixture{homeUser: uuid.New()}
+	block(a.node)
+	n0 = scalar[int](t, ctx, "SELECT count(*) FROM users")
+	if r := try2(nobody, uuid.NewString()); r.err != nil || r.u.ID == uuid.Nil || r.u.Home != c.node {
+		t.Fatalf("no old account, chain with a blocked server: %+v %v", r.u, r.err)
+	}
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM users"); n != n0+1 {
+		t.Fatal("no new account for a person without an old account")
+	}
+	// 鎖が通らないときも同じ
+	{
+		other := newTestServer(t, 'y')
+		ny := uuid.NewString()
+		bad, _ := signMoveCert(a.priv, moveCert{Iss: a.node, Kid: a.kid(), Mid: uuid.NewString(), Sub: uuid.NewString(), To: c.node,
+			ToKid: other.kid(), ToPub: other.b64(), ToSub: ny, Iat: eff, Eff: eff})
+		nas := auroraAssertion{Iss: c.node, Sub: ny, Gid: uuid.NewString(), Name: "はなこ"}
+		if r, err := findOrCreateAuroraAccount(ctx, v, nas, checkMoveChain(ctx, c.node, nas, []string{bad})); err != nil || r.ID == uuid.Nil {
+			t.Fatalf("no old account, bad chain with a blocked server: %+v %v", r, err)
+		}
+	}
+	// 鎖が通らなくても（鯖C の鍵が証明と違う）、止めた鯖の名前があれば 403
+	other := newTestServer(t, 'z')
+	k := newAuroraAccount(t, ctx, a.node, "しろう@鯖A")
+	ky := uuid.NewString()
+	bad, _ := signMoveCert(a.priv, moveCert{Iss: a.node, Kid: a.kid(), Mid: uuid.NewString(), Sub: k.homeUser.String(), To: c.node,
+		ToKid: other.kid(), ToPub: other.b64(), ToSub: ky, Iat: eff, Eff: eff})
+	kas := auroraAssertion{Iss: c.node, Sub: ky, Gid: uuid.NewString(), Name: "しろう"}
+	kchain := checkMoveChain(ctx, c.node, kas, []string{bad})
+	n0 = scalar[int](t, ctx, "SELECT count(*) FROM users")
+	u, err = findOrCreateAuroraAccount(ctx, v, kas, kchain)
+	refused403(tryRes{u, err})
+	stillAtA(k)
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM users"); n != n0 {
+		t.Fatal("created a new account with a bad chain from a blocked server")
+	}
+	unblock(a.node)
+	// 鎖を添えなければ、ふつうのログイン（今までどおり）
+	if r, err := findOrCreateAuroraAccount(ctx, v, kas, nil); err != nil || r.ID == uuid.Nil {
+		t.Fatalf("login without a chain: %+v %v", r, err)
+	}
+
+	// 止めるのと付け替えが同時：止める側がロックを持つあいだ付け替えは待ち、止めたあとは付け替えない
+	m := newAuroraAccount(t, ctx, a.node, "ごろう@鯖A")
+	my := uuid.NewString()
+	mas := auroraAssertion{Iss: c.node, Sub: my, Gid: uuid.NewString(), Name: "ごろう"}
+	mchain := checkMoveChain(ctx, c.node, mas, []string{certFor(t, a, m.homeUser.String(), c, my, eff)})
+	if mchain == nil || mchain.Blocked {
+		t.Fatalf("chain: %+v", mchain)
+	}
+	tx, err := dbAuth.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := insertHomeBlock(ctx, tx, a.node); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan tryRes, 1)
+	go func() {
+		u, err := findOrCreateAuroraAccount(ctx, v, mas, mchain)
+		done <- tryRes{u, err}
+	}()
+	select {
+	case r := <-done:
+		t.Fatalf("relink did not wait for the block: %+v %v", r.u, r.err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	refused403(<-done)
+	stillAtA(m)
+	unblock(a.node)
+
+	// 前に引っ越しを終えた人（鯖B ではもう鯖C のアカウント）：鯖C が毎回添える古い鎖に止めた鯖があっても、ふつうに入る
+	if r := try(f, y); r.err != nil || r.u.ID != f.userID {
+		t.Fatalf("before block: %+v %v", r.u, r.err)
+	}
+	block(a.node)
+	n0 = scalar[int](t, ctx, "SELECT count(*) FROM users")
+	if r := try2(f, y); r.err != nil || r.u.ID != f.userID {
+		t.Fatalf("already moved, old chain with a blocked server: %+v %v", r.u, r.err)
+	}
+	// 鎖が通らなくても同じ（鍵の違う古い鎖）
+	stale, _ := signMoveCert(a.priv, moveCert{Iss: a.node, Kid: a.kid(), Mid: uuid.NewString(), Sub: f.homeUser.String(), To: c.node,
+		ToKid: other.kid(), ToPub: other.b64(), ToSub: y, Iat: eff, Eff: eff})
+	fas := auroraAssertion{Iss: c.node, Sub: y, Gid: uuid.NewString(), Name: "たろう"}
+	if r, err := findOrCreateAuroraAccount(ctx, v, fas, checkMoveChain(ctx, c.node, fas, []string{stale})); err != nil || r.ID != f.userID {
+		t.Fatalf("already moved, bad old chain with a blocked server: %+v %v", r, err)
+	}
+	if n := scalar[int](t, ctx, "SELECT count(*) FROM users"); n != n0 {
+		t.Fatal("created an account for a person who already moved")
+	}
+	// 鯖A のアカウントと鯖C のアカウントが両方ある（4.9 の 4）：鯖A を止めていても、鯖C のアカウントでふつうに入る（付け替えない）
+	pa := newAuroraAccount(t, ctx, a.node, "ろくろう@鯖A")
+	pc := newAuroraAccount(t, ctx, c.node, "ろくろう@鯖C")
+	if r := try(pa, pc.homeUser.String()); r.err != nil || r.u.ID != pc.userID {
+		t.Fatalf("both accounts, blocked old home: %+v %v", r.u, r.err)
+	}
+	stillAtA(pa)
+	unblock(a.node)
+}
