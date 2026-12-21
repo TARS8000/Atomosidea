@@ -696,7 +696,7 @@ func TestRelink(t *testing.T) {
 	core := newFakeCore(randomNodeID(t))
 	srv := httptest.NewServer(core)
 	defer srv.Close()
-	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, maxAccts: 1000, newDay: 1000}
+	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, maxAccts: 1 << 30, newDay: 1 << 30}
 	resetPeersCache()
 	for _, s := range []testServer{a, c} {
 		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_peer_keys (node_id, kid, pub) VALUES ($1, $2, $3)`, s.node, s.kid(), []byte(s.pub)); err != nil {
@@ -1127,7 +1127,7 @@ func TestRelinkBlockedHome(t *testing.T) {
 	core := newFakeCore(randomNodeID(t))
 	srv := httptest.NewServer(core)
 	defer srv.Close()
-	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, maxAccts: 1000, newDay: 1000}
+	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, maxAccts: 1 << 30, newDay: 1 << 30}
 	resetPeersCache()
 	for _, s := range []testServer{a, c, d} {
 		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_peer_keys (node_id, kid, pub) VALUES ($1, $2, $3)`, s.node, s.kid(), []byte(s.pub)); err != nil {

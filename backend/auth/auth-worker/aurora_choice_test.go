@@ -39,7 +39,7 @@ func newChoiceEnv(t *testing.T) *choiceEnv {
 	core := newFakeCore(randomNodeID(t))
 	srv := httptest.NewServer(core)
 	t.Cleanup(srv.Close)
-	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, maxAccts: 1000, newDay: 1000, sessMax: 24 * time.Hour}
+	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, maxAccts: 1 << 30, newDay: 1 << 30, sessMax: 24 * time.Hour}
 	resetPeersCache()
 	for _, s := range []testServer{e.a, e.c, e.d} {
 		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_peer_keys (node_id, kid, pub) VALUES ($1, $2, $3)`, s.node, s.kid(), []byte(s.pub)); err != nil {
@@ -593,6 +593,23 @@ func TestChoiceBlockedAndConcurrent(t *testing.T) {
 	}
 	if choiceNotice(e.ctx, y.userID, uuid.Nil) == nil {
 		t.Fatal("notice not back after unblocking")
+	}
+	// 候補の元の行より前の鯖だけを止めている（D → A → C で D だけ）：選べるので帯も出す（2 回目の見直し L-1）
+	p := newAuroraAccount(t, e.ctx, e.a.node, "まさお@鯖A")
+	q := newAuroraAccount(t, e.ctx, e.c.node, "まさお@鯖C")
+	dsub := uuid.NewString()
+	pchain := []string{certFor(t, e.d, dsub, e.a, p.homeUser.String(), e.eff), certFor(t, e.a, p.homeUser.String(), e.c, q.homeUser.String(), e.eff)}
+	if _, err := e.login(e.c, "鯖C", q.homeUser.String(), pchain); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dbAuth.Exec(e.ctx, "INSERT INTO auth_aurora_home_blocks (node_id) VALUES ($1)", e.d.node); err != nil {
+		t.Fatal(err)
+	}
+	if choiceNotice(e.ctx, q.userID, uuid.Nil) == nil {
+		t.Fatal("notice hidden although only a server before the old account is blocked")
+	}
+	if _, err := dbAuth.Exec(e.ctx, "DELETE FROM auth_aurora_home_blocks WHERE node_id = $1", e.d.node); err != nil {
+		t.Fatal(err)
 	}
 	// 同時に 2 回：1 回は 200、もう 1 回は 404（FOR UPDATE で待ち、行が消えている）
 	sid := e.session(y.userID, e.c.node)

@@ -121,18 +121,30 @@ func choiceNotice(ctx context.Context, userID uuid.UUID, sid uuid.UUID) gin.H {
 	var deferred *uuid.UUID
 	var home string
 	var chain []string
-	if err := dbAuth.QueryRow(ctx, "SELECT cardinality(candidates), deferred_sid, home_node_id, chain FROM auth_aurora_choices WHERE user_id = $1", userID).
-		Scan(&n, &deferred, &home, &chain); err != nil {
+	var cands []uuid.UUID
+	if err := dbAuth.QueryRow(ctx, "SELECT cardinality(candidates), deferred_sid, home_node_id, chain, candidates FROM auth_aurora_choices WHERE user_id = $1", userID).
+		Scan(&n, &deferred, &home, &chain, &cands); err != nil {
 		return nil
 	}
 	if deferred != nil && sid != uuid.Nil && *deferred == sid {
 		return nil
 	}
-	// 鎖の鯖を止めているあいだは選べない（選ぶと 403）ので、帯も出さない（見直し L-2）
+	// 鎖の鯖を止めているあいだは選べない（選ぶと 403）ので、帯も出さない（見直し L-2）。
+	// 見る範囲は選ぶとき（resolveChoice）と同じ：今のホームと、候補の元の行から後ろの鯖（2 回目の見直し L-1）
 	nodes := []string{home}
-	for _, h := range parseMoveHops(chain) {
-		nodes = append(nodes, h.iss, h.to)
+	hops := parseMoveHops(chain)
+	rows, err := dbAuth.Query(ctx, "SELECT home_node_id, home_user_id FROM auth_aurora_accounts WHERE user_id = ANY($1)", cands)
+	if err != nil {
+		return nil
 	}
+	for rows.Next() {
+		var node string
+		var sub uuid.UUID
+		if rows.Scan(&node, &sub) == nil {
+			nodes = append(nodes, moveNodesFrom(hops, node, sub.String())...)
+		}
+	}
+	rows.Close()
 	if blocked, err := blockedHomes(ctx, dbAuth, nodes); err != nil || len(blocked) > 0 {
 		return nil
 	}

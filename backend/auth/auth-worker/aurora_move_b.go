@@ -360,6 +360,18 @@ func relinkAccount(ctx context.Context, v bReq, a auroraAssertion, src relinkCan
 	if err != nil {
 		return sessionUser{}, err
 	}
+	if cur.HomeNode == v.Home && cur.HomeSub == homeSub && (cur.HomeNode != src.HomeNode || cur.HomeSub != src.HomeSub) {
+		// 同じ証明の、同時のもう 1 本のログインが先に付け替えた：付け替えは済んでいるので、そのアカウントでふつうに入る
+		// （409 にしない。TestRelink の「同時に 2 本」がまれに落ちていた）
+		if st, msg, _ := cur.refusal(); st != 0 {
+			return sessionUser{}, &assertionRefusal{st, msg}
+		}
+		var created time.Time
+		if cur.Created != nil {
+			created = *cur.Created
+		}
+		return sessionUser{ID: cur.UserID, Username: cur.Username.String, CreatedAt: created, Home: v.Home, GrantID: gid}, nil
+	}
 	if cur.HomeNode != src.HomeNode || cur.HomeSub != src.HomeSub {
 		return sessionUser{}, &assertionRefusal{http.StatusConflict, "アカウントが同時に変わりました。もう一度お試しください。"}
 	}
