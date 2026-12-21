@@ -18,6 +18,7 @@ import {
   Stack,
   Typography,
 } from '@mui/material';
+import { alpha } from '@mui/material/styles';
 import { useAuth } from '../context/AuthContext';
 import { AuroraChoiceAccount, auroraLoginApi, loginErrorText } from '../api/auroraLogin';
 import { formatUnixTime } from '../api/aurora';
@@ -46,7 +47,7 @@ const AccountCard = ({
     sx={{
       borderWidth: 2,
       borderColor: selected ? 'primary.main' : 'divider',
-      bgcolor: selected ? 'action.selected' : 'background.paper',
+      bgcolor: (t) => (selected ? alpha(t.palette.primary.main, 0.06) : t.palette.background.paper),
     }}
   >
     <CardActionArea onClick={onSelect} aria-pressed={selected}>
@@ -188,12 +189,13 @@ const AuroraChoosePage = () => {
             {error}
           </Alert>
         )}
-        <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} justifyContent="flex-end">
+        {/* スマホでは「使う」を上に */}
+        <Stack direction={{ xs: 'column-reverse', sm: 'row' }} spacing={1} justifyContent="flex-end">
           <Button onClick={later} disabled={busy}>
             あとで決める
           </Button>
           <Button variant="contained" disabled={!chosen || busy} onClick={() => setConfirm(true)}>
-            {chosen ? `「${chosen.username}」を使う` : '使うアカウントを選んでください'}
+            {chosen ? '選んだアカウントを使う' : '使うアカウントを選んでください'}
           </Button>
         </Stack>
         <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>

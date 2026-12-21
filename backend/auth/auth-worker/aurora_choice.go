@@ -847,7 +847,7 @@ func loadChoiceAdminInfo(ctx context.Context) (choiceAdminInfo, error) {
 		}
 	}
 	rows.Close()
-	rows, err = dbAuth.Query(ctx, `SELECT s.user_id, s.home_node_id, s.home_user_id, s.home_name, s.at, s.kept_user_id, COALESCE(u.username, '')
+	rows, err = dbAuth.Query(ctx, `SELECT s.user_id, s.home_node_id, s.home_user_id, s.home_name, s.at, s.kept_user_id, COALESCE(u.username, ''), u.created_at
 		FROM auth_aurora_supersedes s LEFT JOIN users u ON u.id = s.kept_user_id WHERE s.undone_at IS NULL`)
 	if err != nil {
 		return ci, err
@@ -856,8 +856,12 @@ func loadChoiceAdminInfo(ctx context.Context) (choiceAdminInfo, error) {
 		var uid, sub, kept uuid.UUID
 		var node, name, keptName string
 		var at time.Time
-		if rows.Scan(&uid, &node, &sub, &name, &at, &kept, &keptName) == nil {
+		var keptCreated *time.Time
+		if rows.Scan(&uid, &node, &sub, &name, &at, &kept, &keptName, &keptCreated) == nil {
 			ci.superseded[uid] = gin.H{"at": at.Unix(), "kept_id": kept.String(), "kept_username": keptName}
+			if keptCreated != nil {
+				ci.superseded[uid]["kept_created_at"] = keptCreated.Unix()
+			}
 			ci.origHome[uid] = [3]string{node, sub.String(), name}
 		}
 	}

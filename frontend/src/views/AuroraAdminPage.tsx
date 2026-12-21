@@ -1982,6 +1982,7 @@ const AccountStateInfo = ({ account: a }: { account: AuroraLinkedAccount }) => {
       {a.superseded && (
         <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
           {formatUnixTime(a.superseded.at)}・使うほう：{a.superseded.kept_username || '(消したアカウント)'}
+          {a.superseded.kept_created_at ? `（${formatUnixTime(a.superseded.kept_created_at)} に作ったアカウント）` : ''}
         </Typography>
       )}
       {a.relink && (
