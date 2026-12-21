@@ -1972,6 +1972,32 @@ const rescueHoldText = (w: AuroraHomeWatch | undefined, days: number): string =>
 };
 
 /**
+ * Aurora-Link の状態が読めない（edge・core が止まっている）ときにも、共通ログインの見回りが止まっていることを出す（S-3）。
+ * そのときは下の共通ログインの欄が出ないので、ここで知らせる。
+ */
+const LoginWatchNotice = () => {
+  const [w, setW] = useState<AuroraHomeWatch | null>(null);
+  useEffect(() => {
+    let alive = true;
+    auroraLoginAdminApi
+      .accounts()
+      .then((a) => {
+        if (alive) setW((a.homes ?? []).find((h) => h.watch_stale) ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+  if (!w) return null;
+  return (
+    <Alert severity="warning" sx={{ mt: 2 }}>
+      {`共通ログイン：この鯖は、いまホーム鯖を${watchStaleText(w)}。そのあいだは救済（ふつうのアカウントへの切り替え）はできず、見張れるようになった時刻から日数を数え直します。`}
+    </Alert>
+  );
+};
+
+/**
  * 救済（ほかの鯖のアカウントを、この鯖のふつうのアカウントに切り替える）のダイアログ。Docs/AuroraLoginMove.md 7.2〜7.4。
  * 本人確認の手引きを出し、新しいユーザー名・確かめたことのメモ・表示名の打ち込み・管理者のパスワードを入れさせる。
  * 仮パスワードは 1 回だけ出す。
@@ -2384,8 +2410,7 @@ const LoginSharingSection = ({
       <SubHeading>アカウント（{accounts.length}）</SubHeading>
       {staleWatch && (
         <Alert severity="warning" sx={{ mb: 1.5 }}>
-          この鯖は、いまホーム鯖を{watchStaleText(staleWatch)}。そのあいだは救済できず、見張れるようになった時刻から {rescueWaitDays}{' '}
-          日を数え直します。Aurora-Link（edge・core）が動いているか確かめてください。
+          {`この鯖は、いまホーム鯖を${watchStaleText(staleWatch)}。そのあいだは救済できず、見張れるようになった時刻から ${rescueWaitDays} 日を数え直します。Aurora-Link（edge・core）が動いているか確かめてください。`}
         </Alert>
       )}
       {homes.length > 0 && (
@@ -2903,6 +2928,7 @@ const AuroraAdminPage = () => {
             {loadError || '状態を読み込めませんでした。'}
           </Alert>
         )}
+        {!unavailable && <LoginWatchNotice />}
       </Container>
     );
   }
