@@ -347,6 +347,11 @@ func rescueProblemText(code string, h homeWatch) string {
 			"隔離が解けた時刻か、管理者がつながりを消した・止めた時刻から %d 日を数えます。",
 			h.quarantineShownAt().In(jst).Format("2006-01-02 15:04"), quarantineKindText(h.QuarantineKind), int(rescueWait()/(24*time.Hour)))
 	case "home_recent":
+		if h.Blocked != nil {
+			// 止めているホーム鯖：止めた鯖を通る引っ越しは断るので（4.8）、「引っ越しを使えます」とは言わない
+			return fmt.Sprintf("この鯖はホーム鯖をまとめて止めています。止めてから（数え始めが遅れたときはそこから）%d 日たっていないので、まだ切り替えられません。%s 以降に切り替えられます。",
+				int(rescueWait()/(24*time.Hour)), h.readyAt().In(jst).Format("2006-01-02 15:04"))
+		}
 		return fmt.Sprintf("ホーム鯖に届かなくなってから %d 日たっていません。%s 以降に切り替えられます（ホーム鯖が動いているあいだは、本人が引っ越しを使えます）。",
 			int(rescueWait()/(24*time.Hour)), h.readyAt().In(jst).Format("2006-01-02 15:04"))
 	}
@@ -423,6 +428,10 @@ func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash
 		return r, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// 「まとめて止める・やめる」と順に並べる（止めた行を読んだあとに、やめる操作が割り込まないように。見直し L-1）
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared($1)", homeBlocksLock); err != nil {
+		return r, err
+	}
 	var (
 		provider, status, homeState, providerID string
 		username                                *string
