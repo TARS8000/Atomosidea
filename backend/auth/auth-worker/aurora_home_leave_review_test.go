@@ -41,10 +41,11 @@ func TestHomeLeaveNotPaired(t *testing.T) {
 	}
 }
 
-// L-1：外したあとの鯖A をバックアップから戻した（鯖A は done、鯖C は peer_left）。鯖A は ended にせず、外し直せる。
-func TestHomeLeaveAgainAfterRestore(t *testing.T) {
+// L-1（再見直し N-1・N-2）：外したあとの鯖A をバックアップから戻した（鯖A は done、鯖C は peer_left）。
+// 鯖C は ended に鯖A の外す証明を添えて答え、鯖A は自分の鍵で確かめられたときだけ、本人の手を借りずに left に戻す。
+func TestHomeLeaveRestoredFromPeer(t *testing.T) {
 	e := newHomeEnv(t)
-	e.pair()
+	hid := e.pair()
 	e.forget()
 	if st, body := e.leave(e.a, e.xa, nil); st != 204 {
 		t.Fatalf("leave: %d %s", st, body)
@@ -53,27 +54,62 @@ func TestHomeLeaveAgainAfterRestore(t *testing.T) {
 	if lc := e.step(e.c, e.xc); lc.State != "peer_left" {
 		t.Fatalf("C: %s", lc.State)
 	}
-	// 鯖A を外す前に戻す
-	if _, err := dbAuth.Exec(e.ctx, "UPDATE auth_aurora_home_links SET state = 'done', left_cert = '', left_at = NULL, last_try_at = NULL WHERE user_id = $1", e.xa); err != nil {
-		t.Fatal(err)
+	var goodLeft string
+	if err := dbAuth.QueryRow(e.ctx, "SELECT left_cert FROM auth_aurora_home_links WHERE user_id = $1", e.xa).Scan(&goodLeft); err != nil || goodLeft == "" {
+		t.Fatal("no leave cert")
 	}
-	if la := e.step(e.a, e.xa); la.State != "done" || la.PeerState != "you_left" {
-		t.Fatalf("A after restore: %s %s", la.State, la.PeerState)
+	restore := func() {
+		t.Helper()
+		if _, err := dbAuth.Exec(e.ctx, "UPDATE auth_aurora_home_links SET state = 'done', left_cert = '', left_at = NULL, last_try_at = NULL WHERE user_id = $1", e.xa); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dbAuth.Exec(e.ctx, "UPDATE auth_aurora_grants SET revoked_at = NULL, revoked_reason = NULL WHERE user_id = $1", e.xa); err != nil {
+			t.Fatal(err)
+		}
 	}
-	e.as(e.a)
-	if w := e.call(homeLinkStatusHandler, e.xa, nil); !strings.Contains(w.Body.String(), `"peer_state":"you_left"`) {
-		t.Fatalf("status: %s", w.Body)
+	setCLeft := func(cert string) {
+		t.Helper()
+		if _, err := dbAuth.Exec(e.ctx, "UPDATE auth_aurora_home_links SET left_cert = $2 WHERE user_id = $1", e.xc, cert); err != nil {
+			t.Fatal(err)
+		}
 	}
+	// 確かめられない外す証明（悪い鯖C）：何もしない（終えもしない）。記録 home_rejected
+	restore()
+	now := time.Now().Unix()
+	for name, c := range map[string]struct {
+		key  testServer
+		cert homeCert
+	}{
+		"peer key":  {e.c, homeCert{Act: "leave", Iss: e.a.node, Kid: e.a.kid(), Hid: hid.String(), Sub: e.xa.String(), Iat: now, Eff: now}},
+		"other sub": {e.a, homeCert{Act: "leave", Iss: e.a.node, Kid: e.a.kid(), Hid: hid.String(), Sub: uuid.NewString(), Iat: now, Eff: now}},
+		"other hid": {e.a, homeCert{Act: "leave", Iss: e.a.node, Kid: e.a.kid(), Hid: uuid.NewString(), Sub: e.xa.String(), Iat: now, Eff: now}},
+		"add":       {e.a, homeCert{Act: "add", Iss: e.a.node, Kid: e.a.kid(), Hid: hid.String(), Sub: e.xa.String(), To: e.c.node, ToKid: e.c.kid(), ToPub: e.c.b64(), ToSub: e.xc.String(), Iat: now, Eff: now}},
+	} {
+		tok, err := signHomeCert(c.key.priv, c.cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setCLeft(tok)
+		e.forget()
+		if la := e.step(e.a, e.xa); la.State != "done" {
+			t.Fatalf("%s: A became %s", name, la.State)
+		}
+	}
+	if n := scalar[int](t, e.ctx, "SELECT count(*) FROM auth_aurora_audit WHERE kind = 'home_rejected' AND user_id = $1", e.xa); n < 4 {
+		t.Fatalf("home_rejected: %d", n)
+	}
+	if n := scalar[int](t, e.ctx, "SELECT count(*) FROM auth_aurora_grants WHERE user_id = $1 AND revoked_at IS NULL", e.xa); n == 0 {
+		t.Fatal("grants revoked by a forged certificate")
+	}
+	// 本物の外す証明：left に戻し、許可を理由 left で終える
+	setCLeft(goodLeft)
 	e.forget()
-	if chk := e.leaveCheck(e.a, e.xa); chk.PeerLeft || !chk.PeerReached {
-		t.Fatalf("check: %+v", chk)
+	la := e.step(e.a, e.xa)
+	if la.State != "left" {
+		t.Fatalf("A after the real certificate: %s", la.State)
 	}
-	e.forget()
-	if st, body := e.leave(e.a, e.xa, nil); st != 204 {
-		t.Fatalf("leave again: %d %s", st, body)
-	}
-	if la := e.link(e.xa); la.State != "left" {
-		t.Fatalf("A: %s", la.State)
+	if n := scalar[int](t, e.ctx, "SELECT count(*) FROM auth_aurora_grants WHERE user_id = $1 AND (revoked_at IS NULL OR revoked_reason <> 'left')", e.xa); n != 0 {
+		t.Fatalf("grants not ended: %d", n)
 	}
 	if c := userHomeCerts(e.ctx, e.xa); len(c) != 3 {
 		t.Fatalf("leaver certs: %d", len(c))

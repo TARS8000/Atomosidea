@@ -498,12 +498,14 @@ func CleanLoginResponse(r LoginRoute, method string, status int, body []byte) ([
 		if !homeStates[v.State] || !homeAccounts[v.Account] || !validMovePeers(v.Peers) {
 			return nil, errors.New("protocol: bad login home")
 		}
-		// at は予約中だけ。こちらの足す証明は決まったあと（done・left・ended）だけで、done には必ず。外す証明は left だけに必ず
+		// at は予約中だけ。こちらの足す証明は決まったあと（done・left・ended）だけで、done には必ず。外す証明は left には必ず。
+		// ended にも添えてよい（答えた鯖の行が peer_left のとき、聞いてきた鯖の外す証明を返す。Docs/AuroraLoginMultiHome.md 6.2・PR #48 再見直し）
 		certOK := v.Cert == "" || validHomeCert(v.Cert)
 		leftOK := v.LeftCert == "" || validHomeCert(v.LeftCert)
 		hasCert := v.State == "done" || v.State == "left" || v.State == "ended"
 		if (v.State == "waiting") != (v.At > 0) || v.At < 0 || !certOK || !leftOK ||
-			(v.State == "done" && v.Cert == "") || (v.Cert != "" && !hasCert) || (v.State == "left") != (v.LeftCert != "") {
+			(v.State == "done" && v.Cert == "") || (v.Cert != "" && !hasCert) ||
+			(v.State == "left" && v.LeftCert == "") || (v.LeftCert != "" && v.State != "left" && v.State != "ended") {
 			return nil, errors.New("protocol: bad login home state")
 		}
 		return json.Marshal(v)

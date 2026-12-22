@@ -85,7 +85,6 @@ type homeLeaveInfo struct {
 	PeerReached bool     // 相手に今の状態を聞けた
 	PeerLeft    bool     // 相手がもう外している・終えている（外させない）
 	PeerBusy    bool     // 相手の edge の回数制限に当たった（届かないとは扱わない）
-	YouLeft     bool     // 相手は「この鯖が外した」と記録している（この鯖をバックアップから戻した。外し直す。6.2）
 	AskServers  []string // 「鯖C を外す」を頼む鯖（この鯖で許可している鯖）
 	NotEntered  []string // 相手からまだ入っていない鯖（外すと、相手から一度入るまで入れない）
 }
@@ -109,7 +108,6 @@ func leaveInfo(ctx context.Context, l *homeLink, now time.Time) homeLeaveInfo {
 	var info homeLeaveInfo
 	info.PeerReached, info.PeerBusy = askPeerForUser(ctx, l, now)
 	info.PeerLeft = l.State != "done" || l.PeerState == "left" || l.PeerState == "ended"
-	info.YouLeft = l.PeerState == "you_left"
 	lp, _ := auroraLoginPeers(ctx)
 	for _, p := range userGrantPeers(ctx, l.UserID, lp) {
 		name := nameOr(p.Name, p.NodeID)
@@ -340,8 +338,10 @@ func receivePeerLeave(ctx context.Context, l *homeLink, a peerHomeAnswer) {
 	}
 	switch a.State {
 	case "ended":
-		if a.PeerLeft {
-			// 相手は「この鯖が外した」と記録している（この鯖をバックアップから戻した）。終えずに、本人に外し直してもらう（6.2。PR #48 見直し L-1）
+		if a.LeftCert != "" {
+			// 相手は「この鯖が外した」と記録していて、この鯖の外す証明を返してきた（この鯖をバックアップから戻した）。
+			// 自分の鍵で確かめられたら、本人の手を借りずに left に戻す。確かめられなければ何もしない（6.2・PR #48 再見直し N-1・N-2）
+			restoreOwnLeave(ctx, l, a.LeftCert)
 			return
 		}
 		tag, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_home_links SET state = 'ended', left_at = now(), cancelled_by = 'peer' WHERE id = $1 AND state = 'done'", l.ID)
@@ -398,4 +398,52 @@ func homeLinkEndedView(ctx context.Context, l *homeLink, lp loginPeers) gin.H {
 		v["ended_by"] = l.CancelledBy // self：本人が終えた・peer：相手が終えた（PR #48 見直し L-2）
 	}
 	return v
+}
+
+// restoreOwnLeave は、相手が返してきたこの鯖の外す証明を自分の鍵で確かめ（この鯖・この組・この人）、
+// 通れば行を left に戻して、外したときと同じく本人の許可を理由 left で終える（6.2。バックアップから戻した鯖）。
+func restoreOwnLeave(ctx context.Context, l *homeLink, leftCert string) {
+	lp, err := auroraLoginPeers(ctx)
+	if err != nil {
+		return
+	}
+	hc, err := verifyHomeCert(leftCert, lp.Self, kidOf(aurora.pub()), aurora.pub())
+	if err == nil {
+		switch {
+		case hc.Act != "leave" || hc.Hid != l.Hid.String():
+			err = errors.New("home cert: not a leave certificate of this pair")
+		case hc.Sub != l.UserID.String():
+			err = errors.New("home cert: another account")
+		case hc.Eff > time.Now().Add(time.Minute).Unix():
+			err = errors.New("home cert: effective in the future")
+		}
+	}
+	if err != nil {
+		log.Printf("WARN: aurora home link %d: rejected our own leave certificate from %s: %v", l.ID, l.PeerNode, err)
+		auroraAudit(ctx, "home_rejected", l.PeerNode, &l.UserID, fmt.Sprintf("link %d: own leave: %v", l.ID, err))
+		return
+	}
+	tx, err := dbAuth.Begin(ctx)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := tx.Exec(ctx, "SELECT 1 FROM users WHERE id = $1 FOR UPDATE", l.UserID); err != nil {
+		return
+	}
+	tag, err := tx.Exec(ctx, `UPDATE auth_aurora_home_links SET state = 'left', left_cert = $2, left_at = to_timestamp($3)
+		WHERE id = $1 AND state = 'done'`, l.ID, leftCert, hc.Eff)
+	if err != nil || tag.RowsAffected() != 1 {
+		return
+	}
+	if _, err := tx.Exec(ctx, "UPDATE auth_aurora_grants SET revoked_at = now(), revoked_reason = 'left' WHERE user_id = $1 AND revoked_at IS NULL", l.UserID); err != nil {
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return
+	}
+	bg := context.WithoutCancel(ctx)
+	auroraAudit(bg, "home_left", l.PeerNode, &l.UserID, "left pair "+l.Hid.String()+" (restored from the peer)")
+	auroraAudit(bg, "grant_revoked", "", &l.UserID, "left")
+	log.Printf("INFO: aurora home link %d of user %s: restored the leave of the pair with %s", l.ID, l.UserID, l.PeerNode)
 }

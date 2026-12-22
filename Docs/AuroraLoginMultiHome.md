@@ -631,7 +631,7 @@ X は本人 taro の鯖B のアカウント。h1・h2 は組の `hid`。L はロ
   「最後の入口は外せない」は、外すものに `ok` の行が入っていて、残りの `ok` が 0 になるとき（もう入口が 0 のアカウントの `left` の行を `cut` にするのは断らない）。戻すと `left_at`・`cut_at` も消す。
 - **PR #48 見直しの直し**：
   - M-1：外せるのは、両方の証明がそろった組（paired）だけ。鯖A が署名して鯖C がまだ署名していないあいだ（`done` で paired でない）は、確かめも外すも 409「『鯖C』の証明を受け取るまで外せません」。画面もボタンを出さない。外すと鯖C の組が `cancelled` になり、鯖B では入口が 0 になるため。
-  - L-1：鯖C の行が `peer_left` のとき、`homes/{hid}` は `{"state":"ended","peer_left":true}` と答える。受けた鯖A は `ended` にせず、`peer_state = you_left` にして［外す］を出し続ける（画面に「『鯖C』は、この鯖がもう組から外したと記録しています。もう一度外してください」）。鯖A をバックアップから戻したとき、6.2 の「鯖A でもう一度外してもらう」ができるようにするため。
+  - L-1（PR #48 再見直し N-1・N-2 で作り直した）：鯖C の行が `peer_left` のとき、`homes/{hid}` は `{"state":"ended","left_cert":<鯖A の外す証明>}` と答える（protocol の `LoginHomeResp` は `ended` に `left_cert` を許す。edge は両方の版がこの形を知るまで 503 にするので、鯖A・鯖C の edge を先に上げる）。受けた鯖A は、**自分の鍵**で確かめ（`iss` ＝ 自分・この組の `hid`・`sub` ＝ 本人・`act = leave`）、通れば本人の手を借りずに行を `left`・`left_cert` に戻し、本人の許可を理由 `left` で終える（記録 `home_left`「restored from the peer」）。通らなければ何もしない（`ended` にもしない。記録 `home_rejected`）。相手の言い分だけで「外してください」と促すことはしない（悪い鯖C が本人に外させる道を作らない。5.2）。鯖A をバックアップから戻したとき、6.2 の手作業（鯖A でもう一度外す）は要らなくなる。
   - L-2：`ended` の行に、だれが終えたか（`cancelled_by` に `self`・`peer`）を持ち、画面の文を分ける。どちらのときも「『鯖C』からも入れるままです（外すには、各鯖の管理者に頼みます）」を添える。
   - L-3：1 分ごとの見回りは、同じ相手に 1 回 5 件まで聞く（edge は 1 秒 1 回・続けて 10 回まで。残りは次の分）。相手の edge が 429 を返したら、届かないとは扱わず、次の分の見回りで聞き直す。本人の［外す］の確かめと外すは 503「混み合っています」で、`accept_unreachable` の道に入れない。
   - L-5・L-6：管理者の［外す］の文を「同じ相手と組み直したときと、ここの［戻す］で戻ります」にした。ホームの行が 1 つでも `ok` でない行があれば、管理画面に［ホーム］を出す。
@@ -780,7 +780,7 @@ M-0b の③（止めた鯖が元の行より後ろの途中の鯖だけ・元の
 **H2 の実装**（edge・protocol）
 
 - `login_multihome` は `login_move` と一緒に名乗ったときだけ信じる。core の `GET /internal/v1/login/peers` の相手ごとに `remote_login_multihome`。
-- `GET login/homes/{hid}` の応答の形：`{"state","at"?,"cert"?,"left_cert"?,"peers"?,"account"?}`。`state` は `waiting`（`at` が要る）・`done`（`cert` ＝ 答えた鯖の足す証明が要る）・`left`（`left_cert` ＝ 答えた鯖の外す証明が要る。`cert` もあってよい）・`cancelled`・`ended`（`cert` があってよい）・`failed`。**H3 の実装**（PR #46 見直し L-3）：`peers` は `waiting`・`done` のときだけ返す（取り消した・終わった組の相手に、許可している鯖を見せない）。**H5 の実装**：`ended` に `peer_left: true` が付くことがある（答えた鯖の行が `peer_left`。聞いてきた鯖が外したと記録している。PR #48 見直し L-1）。
+- `GET login/homes/{hid}` の応答の形：`{"state","at"?,"cert"?,"left_cert"?,"peers"?,"account"?}`。`state` は `waiting`（`at` が要る）・`done`（`cert` ＝ 答えた鯖の足す証明が要る）・`left`（`left_cert` ＝ 答えた鯖の外す証明が要る。`cert` もあってよい）・`cancelled`・`ended`（`cert` があってよい）・`failed`。**H3 の実装**（PR #46 見直し L-3）：`peers` は `waiting`・`done` のときだけ返す（取り消した・終わった組の相手に、許可している鯖を見せない）。**H5 の実装**：`ended` に `left_cert`（聞いてきた鯖の外す証明）が付くことがある（答えた鯖の行が `peer_left`。聞いてきた鯖は自分の鍵で確かめる。PR #48 再見直し N-1・N-2）。
   `peers` は本人が答えた鯖で許可している鯖（3.6・3.7）、`account` は答えた鯖のアカウントが消された `gone`・止められた `revoked`（5.4）。証明は 1 つ 1 KiB まで・頭 `aurorahome1.`。組の相手かどうか（404）は auth-service が見る。
 - 予約の応答は `mid`（引っ越し）か `hid`（増やす）のどちらか 1 つ（予約でなければどちらも無い）。`homes` は `approved` のときだけ。`adding_home` は有効な許可にだけで、`moving` とは同時に持てない（7.5）。
 - 許可の確かめの `left` は `hid`（外した組）を持てる（4.2.3・付録 A.4。無くてもよい。`left` のほかには付けない）。名乗らない相手へは `hid` も落として `revoked`。

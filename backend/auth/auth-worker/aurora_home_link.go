@@ -996,8 +996,10 @@ func peerHomeStatus(w http.ResponseWriter, r *http.Request, peer string) {
 		}
 	case state == "peer_left" || state == "ended":
 		resp["state"] = "ended"
-		if state == "peer_left" {
-			resp["peer_left"] = true // 聞いてきた鯖が外したと記録している（向こうがバックアップから戻ったなら、外し直してもらう。6.2）
+		if state == "peer_left" && leftCert != "" {
+			// 聞いてきた鯖が外したと記録している：その鯖の外す証明を返す（向こうがバックアップから戻ったなら、
+			// 向こうは自分の鍵で確かめて left に戻る。6.2・PR #48 再見直し N-1・N-2）
+			resp["left_cert"] = leftCert
 		}
 		if myCert != "" {
 			resp["cert"] = myCert
@@ -1080,9 +1082,7 @@ type peerHomeAnswer struct {
 	LeftCert string          `json:"left_cert"`
 	Peers    []movePeerEntry `json:"peers"`
 	Account  string          `json:"account"`
-	// PeerLeft：相手の行は peer_left（相手は「こちらが外した」と記録している。こちらをバックアップから戻したときなど。6.2）
-	PeerLeft bool `json:"peer_left"`
-	limited  bool // 相手の edge の回数制限（429）に当たった
+	limited  bool            // 相手の edge の回数制限（429）に当たった
 }
 
 // askPeerHome は相手の homes/{hid} を聞き、答えを行に書く（last_try_at・peer_state・peers・account・last_ok_at）。
@@ -1126,12 +1126,7 @@ func askPeerHome(ctx context.Context, l *homeLink) peerHomeAnswer {
 	}
 	if a.State == "left" || a.State == "ended" {
 		// 相手が外した・終えた：相手の許可はもう終わっているので、控え（前の組のころ許可していた鯖）は替えない（5.1 の入り直しの勧め）。
-		// 相手が「こちらが外した」と記録している（peer_left）なら you_left（こちらは外し直せる。PR #48 見直し L-1）
-		ps := a.State
-		if a.State == "ended" && a.PeerLeft {
-			ps = "you_left"
-		}
-		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_home_links SET peer_state = $2, peer_account = $3, last_ok_at = now() WHERE id = $1`, l.ID, ps, account)
+		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_home_links SET peer_state = $2, peer_account = $3, last_ok_at = now() WHERE id = $1`, l.ID, a.State, account)
 		return a
 	}
 	snap, _ := json.Marshal(cleanMovePeers(a.Peers))
