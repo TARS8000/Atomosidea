@@ -415,7 +415,7 @@ cmd_apply() {
       fi
       finish "$EXIT_CREDENTIAL" "auth key で参加できませんでした（鍵の期限・タグの持ち主を確かめてください）"
     elif [ "$rc" -ne 0 ]; then
-      finish "$EXIT_TIMEOUT" "サイドカーが tailnet に入りませんでした（docker logs atmosidea-tailscale を見てください）"
+      finish "$EXIT_TIMEOUT" "サイドカーが tailnet に入りませんでした（docker logs atmosidea-tailscale を見てください。コンテナから外へ出られないホスト（Docker の iptables を切っている等）なら Docs/Tailscale.md「コンテナから外へ出られないホスト」）"
     fi
   fi
   config_set JOINED 1

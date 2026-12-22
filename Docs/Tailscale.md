@@ -149,6 +149,31 @@ EXIT_CODE=0
   `.env` の `AURORA_PUBLIC_ENDPOINTS` に足す（自動では書かない）。この経路では相手が全部サイドカーの IP に見える（edge の接続元ごとの上限も同じ）。
 - `AURORA_APPS_ORIGIN` は今までどおり別のドメインが要る（ts.net はワイルドカードが無いので使えない）。
 
+### コンテナから外へ出られないホスト
+
+サイドカーは Tailscale の制御サーバー・DERP へ外向きにつなぐ（受け口のポートを開ける必要は無い）。Docker の `daemon.json` で
+`"iptables": false` にしているホスト（OpenStack と同居する deskmini など）では、Docker が新しいネットワークに NAT（MASQUERADE）を
+付けないので、コンテナのパケットが送信元のプライベート IP のまま出ていき、返ってこない。サイドカーはログインの URL も出せず、
+`EXIT_CODE=6`（時間切れ）になる。
+
+直し方（ホストの設定なので、ホストの持ち主が判断する）：`tailscale-net` のサブネットを決め、そこだけ外向きの NAT を足す。
+
+```yaml
+# override（--compose-file で重ねる）
+networks:
+  tailscale-net:
+    ipam:
+      config:
+        - subnet: 10.250.99.0/24
+```
+
+```sh
+# そのサブネットから外（例 wlp3s0）へ出るものだけ NAT する。戻すときは -A を -D にして同じ行
+sudo iptables -t nat -A POSTROUTING -s 10.250.99.0/24 -o wlp3s0 -j MASQUERADE
+```
+
+ずっと使うなら、ホストの起動スクリプト（deskmini なら `/usr/local/sbin/tars-net.sh` のような所）に同じ 1 行を入れる。
+
 ## 6. 実機で試す手順（オーナーの了承のうえで）
 
 本番・atmtest・テスト環境を変えないよう、**使い捨ての VM か、まだ本番でない鯖**で試します。

@@ -74,7 +74,7 @@ if [ "$rc" -eq 10 ]; then
   out NEXT_ACTION "run_setup"
   finish "$EXIT_NEEDS_HUMAN" "サイドカーが tailnet から外れています（ノードの鍵が消えた・失効した）。tailscale/setup.sh を流し直してください"
 elif [ "$rc" -ne 0 ]; then
-  finish "$EXIT_TIMEOUT" "サイドカーが tailnet に入りませんでした（docker logs atmosidea-tailscale を見てください）"
+  finish "$EXIT_TIMEOUT" "サイドカーが tailnet に入りませんでした（docker logs atmosidea-tailscale を見てください。コンテナから外へ出られないホスト（Docker の iptables を切っている等）なら Docs/Tailscale.md「コンテナから外へ出られないホスト」）"
 fi
 
 dns=$(ts_dns_name)
