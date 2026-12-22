@@ -259,10 +259,19 @@ compose() {
   local tags hostname
   tags=$(config_get TAGS)
   hostname=$(config_get HOSTNAME)
-  # shellcheck disable=SC2086
-  ATOMOSIDEA_TS_HOSTNAME=${hostname:-$DEFAULT_HOSTNAME} \
-    ATOMOSIDEA_TS_EXTRA_ARGS=${tags:+--advertise-tags=$tags} \
-    $DOCKER compose --project-directory "$REPO_ROOT" "${files[@]}" "$@"
+  local envs=(
+    "ATOMOSIDEA_TS_HOSTNAME=${hostname:-$DEFAULT_HOSTNAME}"
+    "ATOMOSIDEA_TS_EXTRA_ARGS=${tags:+--advertise-tags=$tags}"
+    "ATOMOSIDEA_TS_AUTHKEY_REF=${ATOMOSIDEA_TS_AUTHKEY_REF:-}"
+  )
+  # DOCKER="sudo docker" のとき、sudo は環境変数を落とすので env で渡す（値は秘密ではない。鍵はファイルの場所だけ）
+  local dk=()
+  read -r -a dk <<<"$DOCKER"
+  if [ "${dk[0]}" = sudo ]; then
+    sudo env "${envs[@]}" "${dk[@]:1}" compose --project-directory "$REPO_ROOT" "${files[@]}" "$@"
+  else
+    env "${envs[@]}" "${dk[@]}" compose --project-directory "$REPO_ROOT" "${files[@]}" "$@"
+  fi
 }
 
 # ts_cli ARGS...：サイドカーの中の tailscale CLI

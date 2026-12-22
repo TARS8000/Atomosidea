@@ -31,7 +31,7 @@ Atomosidea を Tailscale で外へ出すためのスクリプトです。管理�
 | MagicDNS | `POST /tailnet/-/dns/preferences {"magicDNS":true}` | 不要 |
 | HTTPS 証明書 | `PATCH /tailnet/-/settings {"httpsEnabled":true}`（スコープ `networking_settings`） | **tailnet で初めて有効にするときは断られることがある**（下） |
 | 公開・tailnet だけ・やめる | サイドカーの `serve.json` を書き換える（すぐ反映） | 不要 |
-| tailnet から外す | サイドカーで `tailscale logout`、`--delete-device` なら `DELETE /device/{id}` | 不要 |
+| tailnet から外す | `--delete-device` なら `DELETE /device/{id}`（タグつきのノードは `tailscale logout` に失敗することがあるので、こちらを使う）。無ければログアウトだけ | 不要 |
 | **API の秘密値そのものを作る** | API では作れない（作るのに秘密値が要る） | **1 回だけ要る** |
 
 **API でできないこと（と、いちばん小さい代わり）**

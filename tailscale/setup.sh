@@ -563,10 +563,15 @@ cmd_cleanup() {
   if sidecar_running; then
     TS_STATE_JSON=$(ts_status_json)
     node_id=$(printf '%s' "$TS_STATE_JSON" | jq -r '.Self.ID // empty')
-    if [ "$DRY_RUN" -eq 1 ]; then
+    # API で消すならログアウトは要らない（タグつきのノードはログアウトに失敗することがある：実機で
+    # "register request ... context canceled"）。API で消さないときだけログアウトする
+    if [ "$delete_device" -eq 1 ]; then
+      :
+    elif [ "$DRY_RUN" -eq 1 ]; then
       log "(dry-run) ノードからログアウトする"
     else
-      ts_cli logout >&2 || warn "ログアウトできませんでした"
+      ts_cli logout >&2 2>/dev/null ||
+        warn "ログアウトできませんでした（タグつきのノードでは起こる。tailnet から外すには --delete-device と API の秘密値）"
     fi
   fi
   if [ "$delete_device" -eq 1 ]; then
