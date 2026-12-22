@@ -122,6 +122,11 @@ func TestLoginMultiHomeShapes(t *testing.T) {
 		{homes, `{"state":"cancelled","cert":"` + c1 + `"}`, false},
 		{homes, `{"state":"ended","cert":"` + c1 + `"}`, true},
 		{homes, `{"state":"ended"}`, true},
+		{homes, `{"state":"ended","cert":"` + c1 + `","left_cert":"` + c1 + `"}`, true}, // 答えた鯖の行が peer_left（聞いてきた鯖の外す証明）
+		{homes, `{"state":"ended","left_cert":"bad"}`, false},
+		{homes, `{"state":"cancelled","left_cert":"` + c1 + `"}`, false},
+		{homes, `{"state":"failed","left_cert":"` + c1 + `"}`, false},
+		{homes, `{"state":"ended","peer_left":true}`, false},
 		{homes, `{"state":"failed"}`, true},
 		{homes, `{"state":"requested"}`, false},
 		{homes, `{"state":"waiting","at":-1}`, false},

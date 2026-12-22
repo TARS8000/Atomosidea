@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS auth_aurora_account_homes (
 );
 CREATE INDEX IF NOT EXISTS auth_aurora_account_homes_user_idx ON auth_aurora_account_homes (user_id);
 CREATE UNIQUE INDEX IF NOT EXISTS auth_aurora_account_homes_display_idx ON auth_aurora_account_homes (user_id) WHERE display;
+-- 表示のホームを替えた行（次にそのホームから入ったとき表示名を替える。4.5。H5）
+ALTER TABLE auth_aurora_account_homes ADD COLUMN IF NOT EXISTS display_pending BOOLEAN NOT NULL DEFAULT FALSE;
 -- 付け替えた元へ戻る引っ越し（A → C → A）で閉じた記録（4.2.1 の「付け替えた元」。8 回目 M-1）
 ALTER TABLE auth_aurora_relinks ADD COLUMN IF NOT EXISTS returned_at TIMESTAMPTZ;
 -- 選ばなかったアカウントのホームの行（全部。戻すときに入れ直す。M4 の行は home_node_id などの 1 つだけ）

@@ -585,6 +585,12 @@ func findOrCreateAuroraAccountHomes(ctx context.Context, v bReq, a auroraAsserti
 		if retry {
 			return sessionUser{}, &assertionRefusal{http.StatusConflict, "アカウントが同時に変わりました。もう一度お試しください。"}
 		}
+		if err == nil && u.ID != uuid.Nil {
+			// 表示のホームを替えた行から入った：表示名を「名前@このホーム」に替える（Docs/AuroraLoginMultiHome.md 4.5）
+			if name := applyDisplayRename(ctx, u.ID, v.Home, homeUser, a.Name, v.HomeName); name != "" {
+				u.Username = name
+			}
+		}
 		return u, err
 	}
 }
@@ -827,6 +833,7 @@ type auroraVerdict struct {
 	home    string // ホーム鯖
 	revoke  string // 空でなければ切る（理由）
 	movedTo string // ホーム鯖が「引っ越した」と答えたときの引っ越し先（Docs/AuroraLoginMove.md 4.6）
+	leftHid string // ホーム鯖が「外した」と答えたときの組（Docs/AuroraLoginMultiHome.md 付録 A.4）
 }
 
 // auroraRefreshVerdict はセッションが共通ログインのものなら、鯖A に許可を聞く（60 秒覚える）。
@@ -870,6 +877,7 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 			var r struct {
 				Active  bool   `json:"active"`
 				Reason  string `json:"reason"`
+				Hid     string `json:"hid"`
 				MovedTo string `json:"moved_to"`
 				Moving  *struct {
 					ToName string `json:"to_name"`
@@ -889,8 +897,14 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 			markHomeReached(ctx, home) // 鯖A が答えた（有効でも無効でも、動いている）
 			if !r.Active {
 				v.revoke, v.movedTo = "home: "+r.Reason, r.MovedTo
+				if r.Reason == "left" {
+					v.leftHid = r.Hid
+				}
 				return v, nil
 			}
+			// 有効：そのホームの答え（消えた・止めた・引っ越した）を消す（付録 A.4）
+			_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_account_homes SET home_note = '' WHERE user_id = $1 AND home_node_id = $2 AND state = 'ok' AND home_note <> ''`,
+				userID, home)
 			// 予約中の引っ越しの知らせ（Docs/AuroraLoginMove.md 4.5 の鯖B の帯）
 			if r.Moving != nil {
 				recordHomeMoving(ctx, userID, r.Moving.ToName, r.Moving.At)
@@ -957,6 +971,14 @@ func endAuroraUser(ctx context.Context, sid uuid.UUID, v auroraVerdict) {
 			if state == "moved" {
 				recordHomeMoved(ctx, userID, v.movedTo)
 			}
+			if state == "gone" {
+				// 表示のホームでアカウントが消えたら、残ったホームに替える（4.5。止められただけでは替えない）
+				noteGoneDisplay(ctx, userID)
+			}
+		}
+		if v.revoke == "home: left" {
+			// 本人がそのホームで外した（付録 A.4）：行を left にし、そのホームから入ったセッションを消す
+			applyGrantLeft(ctx, userID, v.home, v.leftHid)
 		}
 	default:
 		if _, err := revokeSessions(ctx, "id = $1", sid); err != nil {

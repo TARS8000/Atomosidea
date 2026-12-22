@@ -73,6 +73,8 @@ import { copyText } from '../utils/clipboard';
 import { BackupState, backupApi } from '../api/backup';
 import { BackupAlerts, BackupStatusLine, backupSummary } from '../components/BackupNotice';
 import {
+  AuroraAccountHome,
+  AuroraAddedViaHome,
   AuroraAdminMove,
   AuroraAdminHomeLink,
   AuroraMoveBlock,
@@ -88,6 +90,7 @@ import {
   loginErrorText,
 } from '../api/auroraLogin';
 import { invalidateSiteNotice } from '../components/SiteNotice';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 // 自動で読み直す間隔
 const REFRESH_MS = 15000;
@@ -208,88 +211,6 @@ const NodeIdBig = ({ id }: { id: string }) => (
     ))}
   </Box>
 );
-
-/** 打ち込んで確かめる言葉の比べ方（全角・半角、大文字・小文字、空白と「-」の違いは問わない）。 */
-const normalizeWord = (s: string): string => s.normalize('NFKC').replace(/[\s\-‐－―ー]/g, '').toLowerCase();
-
-/**
- * 確かめるためのダイアログ。typeWord を渡すと、その言葉を打ち込むまで実行のボタンを押せない（危ない操作用）。
- */
-const ConfirmDialog = ({
-  open,
-  title,
-  children,
-  confirmLabel,
-  color = 'primary',
-  busy,
-  error,
-  disabled,
-  typeWord,
-  onConfirm,
-  onClose,
-}: {
-  open: boolean;
-  title: string;
-  children: ReactNode;
-  confirmLabel: string;
-  color?: 'primary' | 'error' | 'warning';
-  busy: boolean;
-  error?: string;
-  disabled?: boolean;
-  typeWord?: string;
-  onConfirm: () => void;
-  onClose: () => void;
-}) => {
-  const [typed, setTyped] = useState('');
-  // 開き直すたびに打ち込んだ言葉を消す
-  useEffect(() => {
-    if (open) setTyped('');
-  }, [open, typeWord]);
-  const typedOk = !typeWord || normalizeWord(typed) === normalizeWord(typeWord);
-  const canConfirm = !busy && !disabled && typedOk;
-  return (
-    <Dialog open={open} onClose={busy ? undefined : onClose} maxWidth="sm" fullWidth>
-      <DialogTitle>{title}</DialogTitle>
-      <DialogContent>
-        {children}
-        {typeWord && (
-          <Box sx={{ mt: 2 }}>
-            <Typography variant="body2" sx={{ mb: 1 }}>
-              確かめのため、<Box component="strong" sx={{ fontFamily: 'monospace', fontSize: '1.05em' }}>{typeWord}</Box>{' '}
-              と打ち込んでください。
-            </Typography>
-            <TextField
-              value={typed}
-              onChange={(e) => setTyped(e.target.value)}
-              size="small"
-              fullWidth
-              autoComplete="off"
-              placeholder={typeWord}
-              inputProps={{ maxLength: 64, spellCheck: false, 'aria-label': `確かめの言葉（${typeWord}）` }}
-              InputProps={{ sx: { fontFamily: 'monospace' } }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && canConfirm) onConfirm();
-              }}
-            />
-          </Box>
-        )}
-        {error && (
-          <Alert severity="error" sx={{ mt: 2 }}>
-            {error}
-          </Alert>
-        )}
-      </DialogContent>
-      <DialogActions>
-        <Button onClick={onClose} disabled={busy}>
-          やめる
-        </Button>
-        <Button onClick={onConfirm} variant="contained" color={color} disabled={!canConfirm}>
-          {busy ? <CircularProgress size={20} color="inherit" /> : confirmLabel}
-        </Button>
-      </DialogActions>
-    </Dialog>
-  );
-};
 
 /** 相手の状態の札。 */
 const PeerStateChip = ({ peer }: { peer: AuroraPeerStatus }) => {
@@ -2246,6 +2167,269 @@ const RevertDialog = ({
   );
 };
 
+/** ホームの行の名前（打ち込みの言葉にも使う。サーバーと同じく、名前が無ければノード ID）。 */
+const homeRowName = (h: AuroraAccountHome): string => h.name || h.node_id_display;
+
+/**
+ * アカウントのホームを外す・戻す（Docs/AuroraLoginMultiHome.md 5.3）。行を選び、外すなら理由のメモ・管理者のパスワード・ホームの名前の打ち込み。
+ * 外すときは、そのホームの証明で足したホーム（added_via）を一緒に外せる（悪い管理者のホームが足したホームを残さないため）。
+ */
+const HomeEditDialog = ({
+  account: a,
+  isLocalAdmin,
+  homeName,
+  onClose,
+  onDone,
+}: {
+  account: AuroraLinkedAccount;
+  isLocalAdmin: boolean;
+  homeName: (id: string, fallback?: string) => string;
+  onClose: () => void;
+  onDone: (msg: string) => void;
+}) => {
+  const rows = a.homes ?? [];
+  const [target, setTarget] = useState<{ kind: 'cut' | 'restore'; row: AuroraAccountHome } | null>(null);
+  const [also, setAlso] = useState<string[]>([]);
+  const [note, setNote] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminCode, setAdminCode] = useState('');
+  const [needCode, setNeedCode] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const okCount = rows.filter((h) => h.state === 'ok').length;
+  const key = (h: { node_id: string; user_id: string }) => `${h.node_id}:${h.user_id}`;
+  const addedVia = target ? rows.filter((h) => h.state !== 'cut' && h.added_via === target.row.node_id && key(h) !== key(target.row)) : [];
+
+  const choose = (kind: 'cut' | 'restore', row: AuroraAccountHome) => {
+    setTarget({ kind, row });
+    setAlso([]);
+    setNote('');
+    setError('');
+  };
+  const submit = async () => {
+    if (!target) return;
+    setBusy(true);
+    setError('');
+    try {
+      const body = { node_id: target.row.node_id, user_id: target.row.user_id, note, admin_password: adminPassword, admin_code: adminCode };
+      if (target.kind === 'cut') {
+        const list = addedVia.filter((h) => also.includes(key(h))).map((h) => ({ node_id: h.node_id, user_id: h.user_id }));
+        await auroraLoginAdminApi.cutHome(a.id, { ...body, also: list, confirm: homeRowName(target.row) });
+        onDone(`「${a.username}」のホーム「${homeName(target.row.node_id, target.row.name)}」を外しました。`);
+      } else {
+        await auroraLoginAdminApi.restoreHome(a.id, body);
+        onDone(`「${a.username}」のホーム「${homeName(target.row.node_id, target.row.name)}」を戻しました。`);
+      }
+    } catch (err) {
+      const data = (err as { response?: { data?: { mfa_required?: boolean } } }).response?.data;
+      if (data?.mfa_required) setNeedCode(true);
+      setError(loginErrorText(err));
+    } finally {
+      setAdminPassword('');
+      setAdminCode('');
+      setBusy(false);
+    }
+  };
+
+  if (!target) {
+    return (
+      <Dialog open onClose={onClose} maxWidth="sm" fullWidth>
+        <DialogTitle>ホームを外す・戻す</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" sx={{ mb: 1.5 }}>
+            「{a.username}」の入口のホームです。外すと、そのホームからは入れなくなり、そのホームから入っているセッションは切れます（ほかのホームからは入れます）。
+            本人から連絡を受けたとき（盗まれた・心当たりの無いホームが足された）に使います。
+          </Typography>
+          <Stack divider={<Divider flexItem />} spacing={1}>
+            {rows.map((h) => (
+              <Stack
+                key={key(h)}
+                direction={{ xs: 'column', sm: 'row' }}
+                spacing={1}
+                justifyContent="space-between"
+                alignItems={{ xs: 'stretch', sm: 'center' }}
+              >
+                <Box sx={{ minWidth: 0 }}>
+                  <Typography variant="body2" sx={{ wordBreak: 'break-word' }}>
+                    {homeName(h.node_id, h.name)}
+                    {h.display && (
+                      <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 1 }}>
+                        表示のホーム
+                      </Typography>
+                    )}
+                  </Typography>
+                  <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
+                    {h.state === 'ok' ? '入口' : HOME_ROW_STATE[h.state]}
+                    {h.state === 'cut' && h.cut_at ? `（${formatUnixTime(h.cut_at)}）` : ''}
+                    {h.state === 'left' && h.left_at ? `（${formatUnixTime(h.left_at)}）` : ''}
+                    {h.added_by === 'cert' && h.added_via ? `・${homeName(h.added_via)} の証明で足した` : ''}
+                  </Typography>
+                </Box>
+                <Box sx={{ flexShrink: 0, textAlign: 'right' }}>
+                  {h.state !== 'cut' && (
+                    <Button
+                      size="small"
+                      color="error"
+                      disabled={h.state === 'ok' && okCount <= 1}
+                      title={h.state === 'ok' && okCount <= 1 ? '最後の入口は外せません' : undefined}
+                      onClick={() => choose('cut', h)}
+                    >
+                      外す
+                    </Button>
+                  )}
+                  {h.state !== 'ok' && (
+                    <Button size="small" color="warning" disabled={okCount >= 2} onClick={() => choose('restore', h)}>
+                      戻す
+                    </Button>
+                  )}
+                </Box>
+              </Stack>
+            ))}
+          </Stack>
+          {okCount <= 1 && (
+            <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1.5 }}>
+              最後の入口は外せません。止めるか、ホームが消えていれば救済を使ってください。
+            </Typography>
+          )}
+          {okCount >= 2 && rows.some((h) => h.state !== 'ok') && (
+            <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1.5 }}>
+              入口は 2 つまでです。外したホームを戻すには、先にほかのホームを外してください。
+            </Typography>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={onClose}>閉じる</Button>
+        </DialogActions>
+      </Dialog>
+    );
+  }
+
+  const name = homeName(target.row.node_id, target.row.name);
+  return (
+    <ConfirmDialog
+      open
+      title={target.kind === 'cut' ? 'ホームを外す' : 'ホームを戻す'}
+      confirmLabel={target.kind === 'cut' ? '外す' : '戻す'}
+      color={target.kind === 'cut' ? 'error' : 'warning'}
+      busy={busy}
+      error={error}
+      disabled={note.trim() === '' || (isLocalAdmin && adminPassword === '')}
+      typeWord={target.kind === 'cut' ? homeRowName(target.row) : undefined}
+      onConfirm={submit}
+      onClose={() => setTarget(null)}
+    >
+      {target.kind === 'cut' ? (
+        <Stack spacing={1.5}>
+          <Typography variant="body2">
+            「{a.username}」から、ホーム「{name}」を外します。そのホームからは入れなくなり、そのホームから入っているセッションは切れます。
+            外したホームは、別の相手との組では戻りません（同じ相手と組み直したときと、ここの［戻す］で戻ります）。
+          </Typography>
+          {target.row.display && (
+            <Typography variant="body2" color="text.secondary">
+              表示のホームなので、表示名は残ったホームのものに替わります（本人がそのホームから次に入ったとき）。戻しても表示のホームは戻りません。
+            </Typography>
+          )}
+          {addedVia.length > 0 && (
+            <Box>
+              <Typography variant="body2">「{name}」の証明で足したホームです。一緒に外すものを選んでください：</Typography>
+              {addedVia.map((h) => (
+                <FormControlLabel
+                  key={key(h)}
+                  control={
+                    <Checkbox
+                      size="small"
+                      checked={also.includes(key(h))}
+                      onChange={(e) => setAlso((v) => (e.target.checked ? [...v, key(h)] : v.filter((k) => k !== key(h))))}
+                    />
+                  }
+                  label={<Typography variant="body2">{homeName(h.node_id, h.name)}</Typography>}
+                  sx={{ display: 'flex', ml: 0 }}
+                />
+              ))}
+            </Box>
+          )}
+        </Stack>
+      ) : (
+        <Stack spacing={1.5}>
+          <Typography variant="body2">
+            「{a.username}」のホーム「{name}」を、入口に戻します（{HOME_ROW_STATE[target.row.state]}もの）。本人から連絡を受け、本人と確かめたときに使ってください。
+          </Typography>
+          <Typography variant="body2" color="text.secondary">
+            戻した時刻より前の「外す」の知らせでは、また外れません。表示のホームは戻しません。
+          </Typography>
+        </Stack>
+      )}
+      <Stack spacing={1.5} sx={{ mt: 1.5 }}>
+        <TextField
+          label="理由のメモ"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          size="small"
+          fullWidth
+          required
+          multiline
+          minRows={2}
+          inputProps={{ maxLength: 500 }}
+        />
+        {isLocalAdmin && (
+          <TextField
+            label="あなた（管理者）のパスワード"
+            type="password"
+            value={adminPassword}
+            onChange={(e) => setAdminPassword(e.target.value)}
+            size="small"
+            fullWidth
+            required
+            autoComplete="current-password"
+          />
+        )}
+        {isLocalAdmin && needCode && (
+          <TextField
+            label="あなたの 6 桁のコード または 予備コード"
+            value={adminCode}
+            onChange={(e) => setAdminCode(e.target.value)}
+            size="small"
+            fullWidth
+            required
+            autoComplete="one-time-code"
+          />
+        )}
+      </Stack>
+    </ConfirmDialog>
+  );
+};
+
+/** まとめて止めるときに出す、その鯖の証明で足したホーム（Docs/AuroraLoginMultiHome.md 5.3。見直し M-2）。 */
+const AddedViaList = ({ node, homeName }: { node: string; homeName: (id: string, fallback?: string) => string }) => {
+  const [list, setList] = useState<AuroraAddedViaHome[] | null>(null);
+  useEffect(() => {
+    let alive = true;
+    auroraLoginAdminApi
+      .addedVia(node)
+      .then((r) => alive && setList(r.homes.filter((h) => h.state !== 'cut')))
+      .catch(() => alive && setList([]));
+    return () => {
+      alive = false;
+    };
+  }, [node]);
+  if (!list || list.length === 0) return null;
+  return (
+    <Alert severity="warning">
+      「{homeName(node)}」の証明で足したホームがあります。止めても、これらのホームからは入れます。心当たりが無ければ、アカウントの［ホーム］から一緒に外してください：
+      <Box component="ul" sx={{ m: 0, mt: 0.5, pl: 2.5 }}>
+        {list.slice(0, 20).map((h) => (
+          <li key={`${h.node_id}:${h.user_id}`}>
+            <Typography variant="body2" sx={{ wordBreak: 'break-word' }}>
+              {h.username || '—'}：{homeName(h.node_id, h.name)}
+            </Typography>
+          </li>
+        ))}
+      </Box>
+      {list.length > 20 && <Typography variant="caption">ほか {list.length - 20} 件</Typography>}
+    </Alert>
+  );
+};
+
 /**
  * 止めた鯖を含む引っ越しを、手で付け替える（Docs/AuroraLoginMultiHome.md 5.6）。理由のメモ・管理者のパスワード・付け替え先の名前の打ち込み。
  * 付け替える直前に、サーバーが表 M を通し直す（鎖の署名・戻した引っ越し・止めた鯖が増えていないか）。
@@ -2622,6 +2806,7 @@ const LoginSharingSection = ({
   const [homeLinks, setHomeLinks] = useState<AuroraAdminHomeLink[]>([]);
   const [moveBlocks, setMoveBlocks] = useState<AuroraMoveBlock[]>([]);
   const [relinkTarget, setRelinkTarget] = useState<AuroraMoveBlock | null>(null);
+  const [homeTarget, setHomeTarget] = useState<AuroraLinkedAccount | null>(null);
   const [error, setError] = useState('');
   const [backup, setBackup] = useState<BackupState | null>(null);
   const [confirm, setConfirm] = useState<LoginConfirm | null>(null);
@@ -2940,6 +3125,11 @@ const LoginSharingSection = ({
                             選び直させる
                           </Button>
                         )}
+                        {a.home_state !== 'rescued' && a.home_state !== 'superseded' && ((a.homes ?? []).length > 1 || (a.homes ?? []).some((h) => h.state !== 'ok')) && (
+                          <Button size="small" sx={{ whiteSpace: 'nowrap' }} onClick={() => setHomeTarget(a)}>
+                            ホーム
+                          </Button>
+                        )}
                         {a.home_state !== 'rescued' && a.home_state !== 'superseded' && (
                           <Button
                             size="small"
@@ -3217,6 +3407,20 @@ const LoginSharingSection = ({
         </TableContainer>
       )}
 
+      {homeTarget && (
+        <HomeEditDialog
+          key={homeTarget.id}
+          account={homeTarget}
+          isLocalAdmin={isLocalAdmin}
+          homeName={homeName}
+          onClose={() => setHomeTarget(null)}
+          onDone={(msg) => {
+            setHomeTarget(null);
+            notify('success', msg);
+            load();
+          }}
+        />
+      )}
       {relinkTarget && (
         <MoveBlockRelinkDialog
           key={relinkTarget.id}
@@ -3318,6 +3522,7 @@ const LoginSharingSection = ({
                 ? 'この鯖のアカウントで入っている人を全員すぐにログアウトさせ、新しく入れないようにします。アカウントと作品は残ります。'
                 : 'この鯖のアカウントで、また入れるようにします（ログイン共有がオンのときだけ）。'}
             </Typography>
+            {confirm.kind === 'block' && <AddedViaList node={confirm.node} homeName={homeName} />}
           </Stack>
         )}
         {confirm && confirm.kind === 'cancelMove' && (

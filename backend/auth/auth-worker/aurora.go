@@ -749,6 +749,15 @@ func peerGrantStatus(w http.ResponseWriter, r *http.Request, peer string) {
 	}
 	reason := ""
 	movedTo, moving := grantMoveInfo(ctx, userID, revokedReason)
+	if revoked != nil && revokedReason != nil && *revokedReason == "left" {
+		// 本人がこの鯖をホームから外した（Docs/AuroraLoginMultiHome.md 5.1・付録 A.4。edge は、login_multihome を名乗らない相手には revoked にして渡す）
+		resp := gin.H{"active": false, "reason": "left"}
+		if hid := grantLeftHid(ctx, userID); hid != "" {
+			resp["hid"] = hid
+		}
+		peerJSON(w, http.StatusOK, resp)
+		return
+	}
 	switch {
 	case revoked != nil && movedTo != "":
 		// 引っ越した（Docs/AuroraLoginMove.md 4.6。edge は、login_move を名乗らない相手には revoked にして渡す）

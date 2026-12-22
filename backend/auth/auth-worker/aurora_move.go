@@ -131,6 +131,7 @@ type moveOutState struct {
 	Waiting     *moveOutRow
 	CooldownTil time.Time
 	HomeLink    bool // ホームを増やす予約か組がある（引っ越しと同時に持てない。Docs/AuroraLoginMultiHome.md 7.5）
+	HomeLeft    bool // ホームの組から外した（引っ越せない。Docs/AuroraLoginMultiHome.md 5.1）
 }
 
 type moveOutRow struct {
@@ -180,6 +181,9 @@ func loadMoveOut(ctx context.Context, q singleRowQuerier, userID uuid.UUID) (mov
 	if s.HomeLink, err = hasActiveHomeLink(ctx, q, userID); err != nil {
 		return s, err
 	}
+	if s.HomeLeft, err = isHomeLeaver(ctx, q, userID); err != nil {
+		return s, err
+	}
 	return s, nil
 }
 
@@ -195,6 +199,8 @@ func moveOutProblem(s moveOutState) string {
 		return movedAwayText(s)
 	case s.HomeLink:
 		return homeLinkMoveText
+	case s.HomeLeft:
+		return homeLeftMoveText
 	case s.Waiting != nil:
 		return fmt.Sprintf("もう %s への引っ越しを予約しています（%s に決まります）。別の鯖へ引っ越すなら、先に取り消してください。",
 			s.Waiting.ToName, s.Waiting.EffectiveAt.In(jst).Format("2006-01-02 15:04"))
@@ -249,6 +255,12 @@ func scheduleMove(ctx context.Context, userID uuid.UUID, t approveTarget, toKid 
 		return uuid.Nil, time.Time{}, err
 	} else if linked {
 		return uuid.Nil, time.Time{}, errHomeLinkBusy
+	}
+	// ホームの組から外した人は引っ越せない（Docs/AuroraLoginMultiHome.md 5.1。外したことをまだ知らない鯖B で付け替えさせない）
+	if left, err := isHomeLeaver(ctx, tx, userID); err != nil {
+		return uuid.Nil, time.Time{}, err
+	} else if left {
+		return uuid.Nil, time.Time{}, errHomeLeft
 	}
 	toSub, err := uuid.Parse(t.req.ToSub)
 	if err != nil {
@@ -350,6 +362,9 @@ func approveMove(c *gin.Context, userID uuid.UUID, t approveTarget, password, mf
 		return
 	case errors.Is(err, errHomeLinkBusy):
 		c.JSON(http.StatusConflict, gin.H{"error": homeLinkMoveText})
+		return
+	case errors.Is(err, errHomeLeft):
+		c.JSON(http.StatusForbidden, gin.H{"error": homeLeftMoveText})
 		return
 	case errors.Is(err, errPasswordChanged):
 		c.JSON(http.StatusConflict, gin.H{"error": "パスワードが変わったため、引っ越しを予約しませんでした。"})

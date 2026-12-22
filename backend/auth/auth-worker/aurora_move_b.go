@@ -479,7 +479,8 @@ func applyRelink(ctx context.Context, tx pgx.Tx, cur relinkCandidate, home strin
 	conflict := &assertionRefusal{http.StatusConflict, "アカウントが同時に変わりました。もう一度お試しください。"}
 	// 書く順は初めてのログイン（T2-1）と同じく、ホームの行 → users（互いの書きかけの一意キーを待ち合わないように。PR #44 見直し L-4）
 	tag, err := tx.Exec(ctx, `UPDATE auth_aurora_account_homes SET home_node_id = $3, home_user_id = $4, home_name = $5, home_note = '',
-		  hid = NULL, hid_eff = extract(epoch FROM now())::bigint, kid = '', last_login_at = now()
+		  hid = NULL, hid_eff = extract(epoch FROM now())::bigint, kid = '', last_login_at = now(),
+		  display_pending = FALSE
 		WHERE home_node_id = $1 AND home_user_id = $2 AND user_id = $6`, cur.HomeNode, cur.HomeSub, home, homeSub, cleanDisplayText(homeName, 64), cur.UserID)
 	if isUniqueViolation(err) {
 		// 今のホーム鯖の行が同時に作られた（主キー）：付け替えない

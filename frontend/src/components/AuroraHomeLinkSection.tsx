@@ -20,7 +20,17 @@ import {
 } from '@mui/material';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import { copyText } from '../utils/clipboard';
-import { AuroraHomeLink, AuroraHomeLinkStatus, AuroraMovePeer, AuroraMoveStart, auroraLoginApi, loginErrorText, moveTimeText } from '../api/auroraLogin';
+import {
+  AuroraHomeLeaveCheck,
+  AuroraHomeLink,
+  AuroraHomeLinkStatus,
+  AuroraMovePeer,
+  AuroraMoveStart,
+  auroraLoginApi,
+  loginErrorText,
+  moveTimeText,
+} from '../api/auroraLogin';
+import { ConfirmDialog } from './ConfirmDialog';
 import { useAuth } from '../context/AuthContext';
 import { CodeBig, mmss } from './AuroraLoginPanel';
 import { invalidateMoveNotices } from './AuroraMoveNotice';
@@ -29,7 +39,8 @@ import { invalidateMoveNotices } from './AuroraMoveNotice';
  * セキュリティ設定の「ホーム」（Docs/AuroraLoginMultiHome.md 3.7）。
  *  - 組に入っていない：この鯖を、ほかの鯖のアカウントのもう 1 つのホームにする（今のホームを選ぶ → 確かめ直し → コード）
  *  - 予約中：相手・決まる日時・取り消し
- *  - 組のあと：ホームの 2 つと、相手の鯖で許可している鯖とのつながり
+ *  - 組のあと：ホームの 2 つと、相手の鯖で許可している鯖とのつながり。[この鯖をホームから外す]（5.1）・相手に 30 日届かなければ [組を終える]（6.2）
+ *  - 組が終わったあと：外した・相手が外した・終えた。前の組のころ相手で許可していた鯖に入り直すよう勧める
  * 鯖A（許可した側）と鯖C（始めた側）のどちらでも同じ形で出す。
  */
 
@@ -186,7 +197,19 @@ const HomeWait = ({ start, onEnd }: { start: AuroraMoveStart; onEnd: (msg?: stri
 };
 
 /** 予約中・組のあとの状態。 */
-const LinkState = ({ link, busy, onCancel }: { link: AuroraHomeLink; busy: boolean; onCancel: () => void }) => {
+const LinkState = ({
+  link,
+  busy,
+  onCancel,
+  onLeave,
+  onEnd,
+}: {
+  link: AuroraHomeLink;
+  busy: boolean;
+  onCancel: () => void;
+  onLeave: () => void;
+  onEnd: () => void;
+}) => {
   const peer = link.peer_name || 'ほかの鯖';
   const silentDays = link.last_ok_at ? Math.floor((Date.now() / 1000 - link.last_ok_at) / DAY) : 0;
   const nodeId = (
@@ -242,7 +265,282 @@ const LinkState = ({ link, busy, onCancel }: { link: AuroraHomeLink; busy: boole
           「{peer}」に {silentDays} 日届いていません。
         </Typography>
       )}
+      {link.can_end && (
+        <Typography variant="body2" color="text.secondary">
+          「{peer}」に 30 日届いていないので、組を終えられます（「{peer}」が別のノード ID で戻ったときなど）。
+        </Typography>
+      )}
+      {link.paired && (
+        <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+          <Button size="small" color="error" variant="outlined" onClick={onLeave} disabled={busy}>
+            この鯖をホームから外す
+          </Button>
+          {link.can_end && (
+            <Button size="small" color="warning" variant="outlined" onClick={onEnd} disabled={busy}>
+              組を終える
+            </Button>
+          )}
+        </Stack>
+      )}
     </Stack>
+  );
+};
+
+/** 組が終わったあと（外した・相手が外した・終えた）。 */
+const EndedState = ({ last }: { last: AuroraHomeLink }) => {
+  const peer = last.peer_name || 'ほかの鯖';
+  const when = last.left_at ? `${moveTimeText(last.left_at)} に` : '';
+  const reenter = last.reenter ?? [];
+  return (
+    <Stack spacing={1} sx={{ mb: 2 }}>
+      {last.state === 'left' && (
+        <Alert severity="info">
+          {when}この鯖を、「{peer}」とのホームの組から外しました。ほかの鯖のこのアカウントには、「{peer}」から入ってください。{''}
+          この鯖のアカウントは、ふつうのアカウントに戻りました（このアカウントでは、ほかの鯖のアカウントを引っ越せません）。
+        </Alert>
+      )}
+      {last.state === 'peer_left' && (
+        <Alert severity="info">
+          {when}「{peer}」がホームの組から外れました。この鯖のアカウントは、ふつうのアカウントに戻りました。ほかの鯖のこのアカウントには、この鯖から今までどおり入れます。
+        </Alert>
+      )}
+      {last.state === 'ended' && last.ended_by === 'peer' && (
+        <Alert severity="info">
+          {when}「{peer}」が組を終えました。この鯖のアカウントは、ふつうのアカウントに戻りました。ほかの鯖のこのアカウントには、この鯖から今までどおり入れます。{''}
+          「{peer}」からも入れるままです（外すには、各鯖の管理者に頼みます）。
+        </Alert>
+      )}
+      {last.state === 'ended' && last.ended_by !== 'peer' && (
+        <Alert severity="info">
+          {when}「{peer}」との組を終えました。この鯖のアカウントは、ふつうのアカウントに戻りました。ほかの鯖のこのアカウントには、この鯖から今までどおり入れます。{''}
+          「{peer}」からも入れるままです（外すには、各鯖の管理者に頼みます）。
+        </Alert>
+      )}
+      {last.state !== 'left' && reenter.length > 0 && (
+        <Alert severity="warning">
+          前の組のころ「{peer}」で許可していて、この鯖からまだ入っていない鯖があります。次の組を作る前に、この鯖から一度ずつ入ってください（入らないまま次の組を作ると、
+          その鯖では、この鯖から入ると別のアカウントになることがあります）：{reenter.join('・')}
+        </Alert>
+      )}
+    </Stack>
+  );
+};
+
+/** [この鯖をホームから外す] の確かめ（Docs/AuroraLoginMultiHome.md 3.7・5.1）。開くと相手に今の状態を聞く。 */
+const LeaveDialog = ({
+  link,
+  isLocal,
+  needMfa,
+  onClose,
+  onDone,
+}: {
+  link: AuroraHomeLink;
+  isLocal: boolean;
+  needMfa: boolean;
+  onClose: () => void;
+  onDone: (msg: string) => void;
+}) => {
+  const peer = link.peer_name || 'ほかの鯖';
+  const [check, setCheck] = useState<AuroraHomeLeaveCheck | null>(null);
+  const [password, setPassword] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
+  const [askMfa, setAskMfa] = useState(needMfa);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const recheck = useCallback(async () => {
+    try {
+      setCheck(await auroraLoginApi.homeLeaveCheck());
+    } catch (err) {
+      setError(loginErrorText(err, '相手の状態を確かめられませんでした。'));
+    }
+  }, []);
+  useEffect(() => {
+    recheck();
+  }, [recheck]);
+  const submit = async () => {
+    if (!check) return;
+    setBusy(true);
+    setError('');
+    try {
+      await auroraLoginApi.homeLeave({
+        password: isLocal ? password : undefined,
+        mfa_code: isLocal && askMfa ? mfaCode : undefined,
+        confirm: '外す',
+        accept_unreachable: !check.peer_reached,
+      });
+      onDone(`この鯖を、ホームから外しました。ほかの鯖のこのアカウントには、「${peer}」から入ってください。`);
+    } catch (err) {
+      const data = (err as { response?: { data?: { mfa_required?: boolean; peer_unreachable?: boolean } } }).response?.data;
+      if (data?.mfa_required) setAskMfa(true);
+      setError(loginErrorText(err, '外せませんでした。'));
+      if (data?.peer_unreachable) recheck();
+    } finally {
+      setPassword('');
+      setMfaCode('');
+      setBusy(false);
+    }
+  };
+  return (
+    <ConfirmDialog
+      open
+      title="この鯖をホームから外す"
+      confirmLabel="外す"
+      color="error"
+      busy={busy}
+      error={error}
+      disabled={!check || check.peer_left || (isLocal && (!password || (askMfa && !mfaCode)))}
+      typeWord={check && !check.peer_left ? '外す' : undefined}
+      onConfirm={submit}
+      onClose={onClose}
+    >
+      {!check ? (
+        <Stack direction="row" spacing={1} alignItems="center">
+          <CircularProgress size={16} />
+          <Typography variant="body2">「{peer}」の今の状態を確かめています</Typography>
+        </Stack>
+      ) : check.peer_left ? (
+        <Alert severity="info">
+          「{peer}」がもう組から外れているので、外せません（最後の 1 つのホームです）。この鯖のアカウントは、ふつうのアカウントに戻っています。
+        </Alert>
+      ) : (
+        <Stack spacing={1.5}>
+          <Typography variant="body2">
+            外すと、ほかの鯖のこのアカウントには、<strong>「{peer}」からしか入れなくなります</strong>。この鯖からは戻せません（戻すには、各鯖の管理者に頼みます）。
+          </Typography>
+          <Alert severity="error">
+            <strong>「{peer}」に心当たりがなければ、外さないでください。</strong>
+            外すと、アカウントを「{peer}」の持ち主に渡すことになります。その場合は、各鯖の管理者に「{peer} を外す」を頼んでください
+            {check.ask_servers.length > 0 ? `：${check.ask_servers.join('・')}` : '。'}
+          </Alert>
+          {check.not_entered.length > 0 && (
+            <Typography variant="body2">
+              「{peer}」からまだ入っていない鯖では、「{peer}」から一度入るまで、このアカウントに入れません：{check.not_entered.join('・')}
+            </Typography>
+          )}
+          {!check.peer_reached && (
+            <Alert severity="warning">「{peer}」に届きません。「{peer}」がもう外していると、どちらからも入れなくなります。</Alert>
+          )}
+          {isLocal ? (
+            <>
+              <input type="text" name="username" autoComplete="username" value="" readOnly hidden />
+              <TextField
+                size="small"
+                fullWidth
+                type="password"
+                label="この鯖のパスワード"
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+              {askMfa && (
+                <TextField
+                  size="small"
+                  fullWidth
+                  label="6 桁のコード または 予備コード"
+                  autoComplete="one-time-code"
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value)}
+                />
+              )}
+            </>
+          ) : (
+            <Typography variant="body2" color="text.secondary">
+              確かめのため、この鯖にログインし直してから 10 分以内に外してください。
+            </Typography>
+          )}
+        </Stack>
+      )}
+    </ConfirmDialog>
+  );
+};
+
+/** [組を終える]（相手に 30 日届かない。Docs/AuroraLoginMultiHome.md 6.2）。 */
+const EndDialog = ({
+  link,
+  isLocal,
+  needMfa,
+  onClose,
+  onDone,
+}: {
+  link: AuroraHomeLink;
+  isLocal: boolean;
+  needMfa: boolean;
+  onClose: () => void;
+  onDone: (msg: string) => void;
+}) => {
+  const peer = link.peer_name || 'ほかの鯖';
+  const [password, setPassword] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
+  const [askMfa, setAskMfa] = useState(needMfa);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const submit = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await auroraLoginApi.homeEnd({ password: isLocal ? password : undefined, mfa_code: isLocal && askMfa ? mfaCode : undefined, confirm: '終える' });
+      onDone(`「${peer}」との組を終えました。`);
+    } catch (err) {
+      const data = (err as { response?: { data?: { mfa_required?: boolean } } }).response?.data;
+      if (data?.mfa_required) setAskMfa(true);
+      setError(loginErrorText(err, '終えられませんでした。'));
+    } finally {
+      setPassword('');
+      setMfaCode('');
+      setBusy(false);
+    }
+  };
+  return (
+    <ConfirmDialog
+      open
+      title="組を終える"
+      confirmLabel="終える"
+      color="warning"
+      busy={busy}
+      error={error}
+      disabled={isLocal && (!password || (askMfa && !mfaCode))}
+      typeWord="終える"
+      onConfirm={submit}
+      onClose={onClose}
+    >
+      <Stack spacing={1.5}>
+        <Typography variant="body2">
+          「{peer}」に 30 日届いていません。組を終えると、この鯖のアカウントはふつうのアカウントに戻り、別の鯖と組めるようになります。
+          ほかの鯖のこのアカウントには、この鯖から今までどおり入れます。
+        </Typography>
+        <Typography variant="body2" color="text.secondary">
+          「{peer}」の行は、ほかの鯖ではその鯖の管理者が外すまで残ります。「{peer}」が戻ってきても、組は終わったままです。
+        </Typography>
+        {isLocal ? (
+          <>
+            <input type="text" name="username" autoComplete="username" value="" readOnly hidden />
+            <TextField
+              size="small"
+              fullWidth
+              type="password"
+              label="この鯖のパスワード"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+            {askMfa && (
+              <TextField
+                size="small"
+                fullWidth
+                label="6 桁のコード または 予備コード"
+                autoComplete="one-time-code"
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value)}
+              />
+            )}
+          </>
+        ) : (
+          <Typography variant="body2" color="text.secondary">
+            確かめのため、この鯖にログインし直してから 10 分以内に終えてください。
+          </Typography>
+        )}
+      </Stack>
+    </ConfirmDialog>
   );
 };
 
@@ -257,6 +555,7 @@ export const AuroraHomeLinkSection = () => {
   const [needMfa, setNeedMfa] = useState(false);
   const [start, setStart] = useState<AuroraMoveStart | null>(null);
   const [busy, setBusy] = useState(false);
+  const [dialog, setDialog] = useState<'leave' | 'end' | null>(null);
   const starting = useRef(false);
   const isLocal = user?.provider === 'local';
 
@@ -335,9 +634,12 @@ export const AuroraHomeLinkSection = () => {
         ホーム
       </Typography>
 
-      {link && !start && <LinkState link={link} busy={busy} onCancel={cancel} />}
+      {link && !start && (
+        <LinkState link={link} busy={busy} onCancel={cancel} onLeave={() => setDialog('leave')} onEnd={() => setDialog('end')} />
+      )}
       {link && (link.state === 'waiting' || link.state === 'done') && <PeerList peers={link.peers} peerName={link.peer_name || 'ほかの鯖'} />}
-      {!link && last && !start && (
+      {!link && last && !start && (last.state === 'left' || last.state === 'peer_left' || last.state === 'ended') && <EndedState last={last} />}
+      {!link && last && !start && LAST_TEXT[last.state] && (
         <Alert severity="info" sx={{ mb: 2 }}>
           「{last.peer_name || 'ほかの鯖'}」とのホームを増やす要求：{LAST_TEXT[last.state] ?? last.state}
           {last.state === 'cancelled' && last.cancelled_by && <>（{CANCELLED_BY_TEXT[last.cancelled_by] ?? last.cancelled_by}）</>}
@@ -429,6 +731,33 @@ export const AuroraHomeLinkSection = () => {
         <Alert severity={message.ok ? 'success' : 'warning'} sx={{ mt: 1 }}>
           {message.text}
         </Alert>
+      )}
+      {link && dialog === 'leave' && (
+        <LeaveDialog
+          link={link}
+          isLocal={isLocal}
+          needMfa={needMfa}
+          onClose={() => setDialog(null)}
+          onDone={(msg) => {
+            setDialog(null);
+            setMessage({ ok: true, text: msg });
+            invalidateMoveNotices();
+            load();
+          }}
+        />
+      )}
+      {link && dialog === 'end' && (
+        <EndDialog
+          link={link}
+          isLocal={isLocal}
+          needMfa={needMfa}
+          onClose={() => setDialog(null)}
+          onDone={(msg) => {
+            setDialog(null);
+            setMessage({ ok: true, text: msg });
+            load();
+          }}
+        />
       )}
     </Box>
   );
