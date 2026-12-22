@@ -32,6 +32,7 @@ import AuroraTeamPage from './views/AuroraTeamPage';
 import AuroraSitePage from './views/AuroraSitePage';
 import AuroraAdminPage from './views/AuroraAdminPage';
 import AuroraLoginApprovePage from './views/AuroraLoginApprovePage';
+import AuroraChoosePage from './views/AuroraChoosePage';
 import AuroraAppDocumentGuard from './components/AuroraAppDocumentGuard';
 import { BackupBanner } from './components/BackupNotice';
 import { AuroraMoveBanner } from './components/AuroraMoveNotice';
@@ -139,6 +140,7 @@ function App() {
                 {/* Aurora-Link（つながっている他の鯖の動画と、管理者の設定） */}
                 <Route path="/aurora" element={<AuroraPage />} />
                 <Route path="/aurora/login-approve" element={<AuroraLoginApprovePage />} />
+                <Route path="/aurora/choose" element={<AuroraChoosePage />} />
                 <Route path="/aurora/:node/videos/:id" element={<AuroraVideoPage />} />
                 <Route path="/aurora/:node/music/:id" element={<AuroraMusicPage />} />
                 <Route path="/aurora/:node/games/:id" element={<AuroraGamePage />} />

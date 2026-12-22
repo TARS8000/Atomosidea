@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link as RouterLink, useLocation } from 'react-router-dom';
+import { Link as RouterLink, useLocation, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { Alert, AlertTitle, Button, Container, Link } from '@mui/material';
 import { useAuth } from '../context/AuthContext';
@@ -10,6 +10,7 @@ import { AuroraMoveNotices, auroraLoginApi, moveTimeText } from '../api/auroraLo
  *  - moving_out：この鯖からの引っ越しを予約中（鯖A。心当たりがなければ取り消す）
  *  - home_moving：ほかの鯖のアカウントで、ホーム鯖で引っ越しが予約されている（鯖B）
  *  - relinked：引っ越しで付け替えたことを 1 回だけ知らせる（鯖B。閉じたら出さない）
+ *  - choice：同じ人のアカウントが 2 つ以上あり、選んでほしい（鯖B。4.9 の 4）。ログインのあと 1 回だけ選ぶ画面へ連れていく
  */
 
 // 読み込みは数秒に 1 回まで（画面を移るたびに API を呼ばない）
@@ -34,6 +35,7 @@ const loadNotices = async (user: string): Promise<AuroraMoveNotices | null> => {
 export const AuroraMoveBanner = () => {
   const { user } = useAuth();
   const { pathname } = useLocation();
+  const navigate = useNavigate();
   const [n, setN] = useState<AuroraMoveNotices | null>(null);
   const userID = user?.userID ?? '';
 
@@ -48,6 +50,16 @@ export const AuroraMoveBanner = () => {
       alive = false;
     };
   }, [userID, pathname]);
+
+  // 選んでほしいときは、このタブで 1 回だけ選ぶ画面へ（ログインの直後）。あとは帯から
+  const needChoice = !!n?.choice;
+  useEffect(() => {
+    if (!needChoice || !userID || pathname === '/aurora/choose') return;
+    const key = `aurora_choice_prompted:${userID}`;
+    if (sessionStorage.getItem(key)) return;
+    sessionStorage.setItem(key, '1');
+    navigate('/aurora/choose');
+  }, [needChoice, userID, pathname, navigate]);
 
   if (!n) return null;
   const dismissRelinked = () => {
@@ -81,6 +93,20 @@ export const AuroraMoveBanner = () => {
           <Alert severity="warning">
             ホーム鯖で、「{n.home_moving.to_name || 'ほかの鯖'}」への引っ越しが予約されています（{moveTimeText(n.home_moving.at)} に決まります）。
             心当たりがなければ、ホーム鯖で取り消してください。
+          </Alert>
+        </Container>
+      )}
+      {n.choice && pathname !== '/aurora/choose' && (
+        <Container sx={{ mb: 2 }}>
+          <Alert
+            severity="warning"
+            action={
+              <Button color="inherit" size="small" component={RouterLink} to="/aurora/choose">
+                選ぶ
+              </Button>
+            }
+          >
+            この鯖に、あなたのアカウントがほかにもあります（ホーム鯖を引っ越す前のもの）。どれを使うか選んでください。
           </Alert>
         </Container>
       )}

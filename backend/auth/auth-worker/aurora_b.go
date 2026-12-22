@@ -546,7 +546,7 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 		}
 	}
 	if chain != nil && !chain.Pending {
-		if u, handled, err := relinkFromChain(ctx, v, a, *chain); handled || err != nil {
+		if u, handled, err := relinkFromChain(ctx, v, a, chain); handled || err != nil {
 			return u, err
 		}
 	}
@@ -568,7 +568,11 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 			// users の行が無い（救済したあと本人が消した、など）
 			auroraAudit(ctx, "login_refused", v.Home, &userID, "account deleted")
 			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では消されています。"}
-		case homeState == "rescued" || homeState == "superseded" || provider.String != "aurora":
+		case homeState == "superseded":
+			// 同じ人のもう 1 つのアカウントを選んだ（Docs/AuroraLoginMove.md 4.9 の 4）
+			auroraAudit(ctx, "login_refused", v.Home, &userID, "account superseded")
+			return sessionUser{}, &assertionRefusal{http.StatusForbidden, supersededMsg}
+		case homeState == "rescued" || provider.String != "aurora":
 			// 救済したアカウント（Docs/AuroraLoginMove.md 7.5）：鯖A が戻っても、鯖A の証明では入れない
 			auroraAudit(ctx, "login_refused", v.Home, &userID, "account rescued")
 			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖のふつうのアカウントに切り替えました。ユーザー名とパスワードで入ってください。"}
@@ -584,6 +588,7 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_accounts SET last_login_at = now(),
 			home_state = CASE WHEN home_state IN ('gone', 'revoked', 'moved') THEN 'ok' ELSE home_state END WHERE user_id = $1`, userID)
 		retryRelinkProfile(ctx, userID)
+		offerChoice(ctx, userID, v, homeUser, chain)
 		var created time.Time
 		if linkedAt != nil {
 			created = *linkedAt
@@ -605,6 +610,18 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 		}
 		auroraAudit(ctx, "login_refused", v.Home, nil, "account moved away (relinked)")
 		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは「" + movedName + "」へ引っ越しました。引っ越し先の鯖から入ってください。"}
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return sessionUser{}, err
+	}
+	// 選ぶ画面で選ばなかったアカウントの、元のホームの証明（行のホームは印にして空けてある）：新しく作らず 403（見直し M-1）。
+	// 付け替え（relinkFromChain）のあとで見るので、A → C → A のように戻ってきた人は、選んだほうに付け替わる
+	var supID uuid.UUID
+	err = dbAuth.QueryRow(ctx, `SELECT user_id FROM auth_aurora_supersedes WHERE home_node_id = $1 AND home_user_id = $2 AND undone_at IS NULL
+		ORDER BY id DESC LIMIT 1`, v.Home, homeUser).Scan(&supID)
+	if err == nil {
+		auroraAudit(ctx, "login_refused", v.Home, &supID, "account superseded")
+		return sessionUser{}, &assertionRefusal{http.StatusForbidden, supersededMsg}
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return sessionUser{}, err
@@ -668,6 +685,7 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 		log.Printf("ERROR: Failed to create profile for aurora account %s: %v", newID, err)
 	}
 	auroraAudit(ctx, "account_created", v.Home, &newID, "")
+	offerChoice(ctx, newID, v, homeUser, chain)
 	return sessionUser{ID: newID, Username: name, CreatedAt: createdAt, Home: v.Home, GrantID: gid}, nil
 }
 

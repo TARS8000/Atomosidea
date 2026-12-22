@@ -696,7 +696,7 @@ func TestRelink(t *testing.T) {
 	core := newFakeCore(randomNodeID(t))
 	srv := httptest.NewServer(core)
 	defer srv.Close()
-	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, maxAccts: 1000, newDay: 1000}
+	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, maxAccts: 1 << 30, newDay: 1 << 30}
 	resetPeersCache()
 	for _, s := range []testServer{a, c} {
 		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_peer_keys (node_id, kid, pub) VALUES ($1, $2, $3)`, s.node, s.kid(), []byte(s.pub)); err != nil {
@@ -760,7 +760,7 @@ func TestRelink(t *testing.T) {
 		t.Fatalf("second login: %+v %v", u2, err)
 	}
 
-	// 今のホーム鯖のアカウントがもうある：自動では付け替えず、今のアカウントで入る
+	// 今のホーム鯖のアカウントがもうある：自動では付け替えず、今のアカウントで入る（入ったあとで選ばせる。M4）
 	f2 := newAuroraAccount(t, ctx, a.node, "じろう@鯖A")
 	cur := newAuroraAccount(t, ctx, c.node, "じろう@鯖C")
 	u, err = login(f2, cur.homeUser.String())
@@ -808,8 +808,11 @@ func TestRelink(t *testing.T) {
 	if res == nil || len(res.Sources) != 2 {
 		t.Fatalf("two sources: %+v", res)
 	}
-	if _, err := findOrCreateAuroraAccount(ctx, bReq{Home: d.node, HomeName: "鯖D"}, as, res); err == nil {
-		t.Fatal("two old accounts: logged in")
+	// M4：どちらにも付け替えず、鯖D のアカウントを新しく作って入り、選ぶ画面を出す
+	if u, err := findOrCreateAuroraAccount(ctx, bReq{Home: d.node, HomeName: "鯖D"}, as, res); err != nil || u.ID == pa.userID || u.ID == pc.userID {
+		t.Fatalf("two old accounts: %+v %v", u, err)
+	} else if n := scalar[int](t, ctx, "SELECT cardinality(candidates) FROM auth_aurora_choices WHERE user_id = $1", u.ID); n != 2 {
+		t.Fatalf("two old accounts: choice %d", n)
 	}
 
 	// 付け替えるものが無い：ふつうに新しく作る
@@ -1124,7 +1127,7 @@ func TestRelinkBlockedHome(t *testing.T) {
 	core := newFakeCore(randomNodeID(t))
 	srv := httptest.NewServer(core)
 	defer srv.Close()
-	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, maxAccts: 1000, newDay: 1000}
+	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, maxAccts: 1 << 30, newDay: 1 << 30}
 	resetPeersCache()
 	for _, s := range []testServer{a, c, d} {
 		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_peer_keys (node_id, kid, pub) VALUES ($1, $2, $3)`, s.node, s.kid(), []byte(s.pub)); err != nil {
