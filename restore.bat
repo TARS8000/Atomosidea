@@ -100,8 +100,8 @@ if "%R_CHECK%"=="1" (
     if errorlevel 1 exit /b 1
     if not exist ".env" exit /b 0
     call :MAIN_COMPOSE
-    docker compose ps --status running --services 2>nul | findstr /x "auth-db" >nul
-    if errorlevel 1 exit /b 0
+    call backup\lib.bat RUNNING auth-db
+    if not defined L_RUNNING exit /b 0
     call backup\lib.bat DB_IPS
     rem Recorded only when the backup has this site's current keys (node ID and login key)
     docker compose run --rm --no-deps -T backup record-check >nul
@@ -210,8 +210,8 @@ if errorlevel 1 (
     echo [ERROR] Failed to start.
     exit /b 1
 )
-docker compose ps --status running --services 2>nul | findstr /x "aurora-edge" >nul
-if errorlevel 1 goto STARTED
+call backup\lib.bat RUNNING aurora-edge
+if not defined L_RUNNING goto STARTED
 if "!R_NODE!"=="" goto STARTED
 rem A just-started edge may not answer yet: look every 3 seconds, up to 10 times.
 rem (ping, not timeout: timeout fails at once when there is no console, e.g. in Task Scheduler)

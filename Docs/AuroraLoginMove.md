@@ -215,7 +215,7 @@
 | `docker compose cp aurora-edge:/data/...`・`docker exec atmosidea-auth-db pg_dump` | 補助のコンテナ（`backup/compose.yml`）が `aurora_edge_data` を載せて読み、`pg_dump` で書き出す。つなぐのは、入口が `docker compose ps` で調べた**この環境の DB のコンテナの IP**だけ（`auth-db` の名前を引いた IP が全部その中にあるときだけ） | コンテナ名・ボリューム名・ネットワーク名は環境で違う（試しの P1 は `container_name` を変え、`aurora_edge_data` は外のボリューム）。compose に重ねれば正しいものを指す。edge が止まっていても読める。ただし compose のファイルを取り違えると、名前の決まった `backend-db-network` 越しに同じ機械の別の環境の DB に届くので、IP で確かめる（見直しで直した。下） |
 | 平文の置き場所 | 鍵だけのバックアップと、戻す・確かめるときは tmpfs（`/stage-mem`、メモリ）。`--all` を取るときだけ無名ボリューム（`run --rm` で消える。ディスクの上） | 鍵と `.env` の平文を、消してもディスクに残りうる場所に置かない。作品まで入る `--all` はメモリに入りきらないことがある |
 | 暗号は `openssl enc` か `age` | `openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256`。改ざんと壊れは、目録の各ファイルの SHA-256 で見つける | `age` は `postgres:16` に無い（ホストに道具を入れない）。CBC は改ざんを見つけないので、目録で補う |
-| 合言葉のファイル | 1 行目だけを使い、CR と改行を落とす。12 文字以上。`backup.sh` は 600 か 400 でなければ止める。置き場所の中なら止める | Windows で作ったファイル（CRLF）でも同じ合言葉になるように |
+| 合言葉のファイル | 1 行目だけを使い、CR と改行を落とす。12 文字以上。`backup.sh` は 600 か 400 でなければ止める（Windows の Git Bash では知らせるだけ。3.8 の最後）。置き場所の中なら止める | Windows で作ったファイル（CRLF）でも同じ合言葉になるように |
 | 目録の行数は auth_db から数える | **書き出し（ダンプ）の中から数える** | 取っている最中にアカウントが増えると、戻したあとの確かめが合わなくなるため |
 | — | **戻したとき、元にしたバックアップの行を `site_backups` に書く**（取った日時で） | 記録は書き出しのあとに書くので、戻した DB にはそのバックアップの行が無い。無いままだと 3.7 で、戻した直後から許可が止まる |
 | `restore.sh` が 3.4 の 1〜5 を行う | 既定は 4 まで（起動しない）。`--start` で `docker compose up -d --build` と、動いている edge のノード ID の確かめまで | 戻したあと、古い機械が止まっているか・`AURORA_PUBLIC_ENDPOINTS` を直すかを人が確かめてから起こすため（3.4 の「2 台同時に動かさない」） |
@@ -266,6 +266,22 @@
 3. `--all` を戻す前の「作品の DB は空か」が、psql の失敗を「空」と数えていた → 失敗なら止める。
 4. `restore.bat` の `timeout /t 3` は、コンソールの無い実行（タスク スケジューラなど）ですぐ終わる → `ping` で待ち、10 回までやり直す。`restore.sh` も 10 回までやり直す。
 5. 鯖の印が変わったら古いものは手で消すことを、README に書いた。
+
+**Windows で動かして分かったこと（2026-12-22、ノート PC で 2216c83）**
+
+1. `backup.bat` が、auth-db が動いているのに「auth-db is not running」で止まった。`docker compose ps --services` の出力は行末が LF だけで、
+   `findstr /x`（と `$`）は CR の無い行に合わない → `backup\lib.bat RUNNING` で、`for /f`（LF で分け、CR も落とす）で 1 行ずつ名前を比べる。
+   `restore.bat` の auth-db・aurora-edge の確かめも同じに直した。`docker compose ps` のままなので、`COMPOSE_PROJECT_NAME`（環境変数か `.env`）も効く。
+2. Git Bash で `backup.sh` を動かしても止まった。
+   - `pwd` が `/c/...` の形で、compose のラベル（`working_dir` は `C:\...` の形）と合わず、自分の環境を「別の場所」と見た →
+     `uname -s` が `MINGW*`・`MSYS*`・`CYGWIN*` のときだけ、`pwd -W`（無ければ `cygpath -m`）の形にし、`\` と `/`・大文字小文字・後ろの区切りをそろえて比べる。
+     compose のファイルの区切りの既定も、docker compose と同じく Windows では `;`（ラベルの `C:\` の `:` とぶつかるため）。
+   - 合言葉のファイルの 600 の確かめが NTFS では通らない（`chmod` しても 644 のまま）→ Windows では注意を出すだけ。Linux・Mac は今までどおり止める。
+3. Linux・Mac の動きは変えていない（比べ方も区切りも同じ。`backup/test/test-entry.sh` に、Linux では大文字小文字を区別することと、Windows のふりをした確かめを足した）。
+
+Windows での使い方：PowerShell かコマンド プロンプトで `backup.bat`・`restore.bat`（いつもはこちら。タスク スケジューラもこちら）。Git Bash の `./backup.sh`・`./restore.sh` も使える。
+どちらでも、合言葉のファイルは自分のユーザーのフォルダーなど、ほかの人が読めない場所に置く（Windows では権限を確かめない）。
+`docker compose -p 名前` で起こした環境では、同じ名前を `COMPOSE_PROJECT_NAME`（環境変数か `.env`）に入れてから動かす（入口は `-p` を受け取らない）。
 
 ---
 
