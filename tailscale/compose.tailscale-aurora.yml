@@ -1,0 +1,12 @@
+# Aurora-Link の TCP（7443）を tailnet の中の相手に出すとき（setup.sh / run.sh の --aurora-tcp）だけ重ねる。
+# COMPOSE_PROFILES=aurora で aurora-edge が動いているときに使う。Docs/Tailscale.md「Aurora-Link」
+#
+# サイドカーを、サイドカーと aurora-edge だけの internal のネットワーク tailscale-aurora に入れ、serve.json の TCP 7443 → aurora-edge:7443 を届くようにする。
+# tailscale-aurora の宣言と aurora-edge の参加は docker-compose.yml にある（素の docker compose up -d で aurora-edge が作り直されないように）。
+# サイドカーを aurora-edge-net（ポートを公開する、internal でない）には入れない：入れると、サイドカーの外への出口が
+# tailscale-egress と aurora-edge-net のどちらになるかが Docker 次第になる（NAT をサブネットごとに足すホストで外へ出られなくなる）。
+# Funnel（インターネット）には出さない（Funnel は TLS の SNI で振り分けるので、WireGuard の TCP は通らない）。
+services:
+  tailscale:
+    networks:
+      - tailscale-aurora

@@ -57,3 +57,6 @@ monitoring-service/frontend/dist/
 /backend/video-service/video-upload-api/upload-service
 /backend/video-service/video-worker/stream-service
 /backend/music-service/music-api/music-api
+
+# Tailscale のサイドカーの状態（auth key・設定・ポリシーの控え。tailscale/setup.sh が作る）
+/tailscale/state/
