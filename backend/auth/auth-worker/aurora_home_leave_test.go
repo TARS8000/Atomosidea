@@ -282,8 +282,19 @@ func TestHomeEnd(t *testing.T) {
 	// 鯖A が戻った：鯖C は ended と答えるので、鯖A も ended（外す証明は無い）
 	e.setDown(e.a, false)
 	e.forget()
-	if l := e.step(e.a, e.xa); l.State != "ended" {
-		t.Fatalf("A row: %s", l.State)
+	if l := e.step(e.a, e.xa); l.State != "ended" || l.CancelledBy != "peer" {
+		t.Fatalf("A row: %s %s", l.State, l.CancelledBy)
+	}
+	// 画面：だれが終えたか（PR #48 見直し L-2）
+	for _, c := range []struct {
+		s    testServer
+		user uuid.UUID
+		by   string
+	}{{e.a, e.xa, `"ended_by":"peer"`}, {e.c, e.xc, `"ended_by":"self"`}} {
+		e.as(c.s)
+		if w := e.call(homeLinkStatusHandler, c.user, nil); !strings.Contains(w.Body.String(), c.by) {
+			t.Fatalf("status: %s", w.Body)
+		}
 	}
 }
 

@@ -73,6 +73,8 @@ export interface AuroraHomeLink {
   reenter?: string[];
   /** 相手に 30 日届かないので、組を終えられる（Docs/AuroraLoginMultiHome.md 6.2） */
   can_end?: boolean;
+  /** ended の行を終えたのは（self 本人・peer 相手） */
+  ended_by?: string;
 }
 
 /** [この鯖をホームから外す] の前の確かめ（5.1） */

@@ -25,6 +25,7 @@ type relayCore struct {
 	cur   string
 	sites map[string]*homeSite
 	down  map[string]bool
+	busy  map[string]bool // edge の回数制限（429）を返す鯖
 	hits  map[string]int
 }
 
@@ -52,6 +53,11 @@ func (rc *relayCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !known {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"error":"unknown_peer"}`))
+		return
+	}
+	if rc.isBusy(node) && tail != "key" {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
 		return
 	}
 	if down {
@@ -83,6 +89,12 @@ func (rc *relayCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (rc *relayCore) isBusy(node string) bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return rc.busy[node]
+}
+
 type homeEnv struct {
 	t        *testing.T
 	ctx      context.Context
@@ -107,7 +119,7 @@ func newHomeEnv(t *testing.T) *homeEnv {
 	e.core = &relayCore{sites: map[string]*homeSite{
 		e.a.node: {srv: e.a, name: "鯖A", peers: []loginPeer{peer(e.c, "鯖C", true), peer(e.b, "鯖B", true), peer(e.old, "古い鯖", false)}},
 		e.c.node: {srv: e.c, name: "鯖C", peers: []loginPeer{peer(e.a, "鯖A", true), peer(e.b, "鯖B", true), peer(e.old, "古い鯖", false)}},
-	}, down: map[string]bool{}, hits: map[string]int{}}
+	}, down: map[string]bool{}, busy: map[string]bool{}, hits: map[string]int{}}
 	srv := httptest.NewServer(e.core)
 	t.Cleanup(srv.Close)
 	aurora = auroraConfig{enabled: true, authKey: strings.Repeat("s", 40), coreURL: srv.URL, codeTTL: 10 * time.Minute, asrtTTL: 2 * time.Minute,

@@ -40,6 +40,8 @@ const (
 	homeGiveUp     = 30 * 24 * time.Hour
 	// homeAtSkew は鯖C が鯖A の決まる時刻を確かめるときに許すずれ（3.6）。
 	homeAtSkew = 5 * time.Minute
+	// homePerPeerRun は 1 分ごとの見回りで、同じ相手に聞く数の上限（edge は 1 秒 1 回・続けて 10 回まで）。
+	homePerPeerRun = 5
 )
 
 // homeLinkSchemaSQL は組の表（8 章。H3 の実装：主キーは id。鯖C の requested の行には hid がまだ無いため）。
@@ -994,6 +996,9 @@ func peerHomeStatus(w http.ResponseWriter, r *http.Request, peer string) {
 		}
 	case state == "peer_left" || state == "ended":
 		resp["state"] = "ended"
+		if state == "peer_left" {
+			resp["peer_left"] = true // 聞いてきた鯖が外したと記録している（向こうがバックアップから戻ったなら、外し直してもらう。6.2）
+		}
 		if myCert != "" {
 			resp["cert"] = myCert
 		}
@@ -1046,11 +1051,17 @@ func runHomeLinks(ctx context.Context) {
 		}
 	}
 	rows.Close()
+	// 同じ相手には 1 回の見回りで homePerPeerRun 件まで（相手の edge の回数制限に当てない。残りは次の分に。PR #48 見直し L-3）
+	perPeer := map[string]int{}
 	for _, id := range ids {
 		l, err := loadHomeLink(ctx, dbAuth, id)
 		if err != nil || l == nil {
 			continue
 		}
+		if perPeer[l.PeerNode] >= homePerPeerRun {
+			continue
+		}
+		perPeer[l.PeerNode]++
 		if l.State == "requested" {
 			pollHomeRequest(ctx, l)
 			continue
@@ -1069,6 +1080,9 @@ type peerHomeAnswer struct {
 	LeftCert string          `json:"left_cert"`
 	Peers    []movePeerEntry `json:"peers"`
 	Account  string          `json:"account"`
+	// PeerLeft：相手の行は peer_left（相手は「こちらが外した」と記録している。こちらをバックアップから戻したときなど。6.2）
+	PeerLeft bool `json:"peer_left"`
+	limited  bool // 相手の edge の回数制限（429）に当たった
 }
 
 // askPeerHome は相手の homes/{hid} を聞き、答えを行に書く（last_try_at・peer_state・peers・account・last_ok_at）。
@@ -1083,6 +1097,12 @@ func askPeerHome(ctx context.Context, l *homeLink) peerHomeAnswer {
 		return a
 	}
 	switch st {
+	case http.StatusTooManyRequests:
+		// 回数制限：届かないとは扱わず、次の分の見回りでもう一度聞く（PR #48 見直し L-3）
+		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_home_links SET last_try_at = now() - $2::interval WHERE id = $1", l.ID,
+			fmt.Sprintf("%d seconds", int((homeCheckEvery-time.Minute).Seconds())))
+		a.limited = true
+		return a
 	case http.StatusOK:
 		if json.Unmarshal(data, &a) != nil || a.State == "" {
 			return peerHomeAnswer{}
@@ -1105,8 +1125,13 @@ func askPeerHome(ctx context.Context, l *homeLink) peerHomeAnswer {
 		return a
 	}
 	if a.State == "left" || a.State == "ended" {
-		// 相手が外した・終えた：相手の許可はもう終わっているので、控え（前の組のころ許可していた鯖）は替えない（5.1 の入り直しの勧め）
-		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_home_links SET peer_state = $2, peer_account = $3, last_ok_at = now() WHERE id = $1`, l.ID, a.State, account)
+		// 相手が外した・終えた：相手の許可はもう終わっているので、控え（前の組のころ許可していた鯖）は替えない（5.1 の入り直しの勧め）。
+		// 相手が「こちらが外した」と記録している（peer_left）なら you_left（こちらは外し直せる。PR #48 見直し L-1）
+		ps := a.State
+		if a.State == "ended" && a.PeerLeft {
+			ps = "you_left"
+		}
+		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_home_links SET peer_state = $2, peer_account = $3, last_ok_at = now() WHERE id = $1`, l.ID, ps, account)
 		return a
 	}
 	snap, _ := json.Marshal(cleanMovePeers(a.Peers))
@@ -1116,19 +1141,23 @@ func askPeerHome(ctx context.Context, l *homeLink) peerHomeAnswer {
 }
 
 // processHomeLink は 1 つの行を進める：相手に聞き、取り消し・署名・相手の証明の受け取りをする（3.6）。
-func processHomeLink(ctx context.Context, l *homeLink, now time.Time) {
+// done の行では、相手の答えを返す（ほかは空）。
+func processHomeLink(ctx context.Context, l *homeLink, now time.Time) peerHomeAnswer {
 	switch l.State {
 	case "waiting":
 	case "done":
 		a := askPeerHome(ctx, l)
+		if a.limited {
+			return a
+		}
 		if !l.paired() {
 			receivePeerCert(ctx, l, a, now)
 		}
 		// 相手が外した・終えた（H5。5.1・6.2）
 		receivePeerLeave(ctx, l, a)
-		return
+		return a
 	default:
-		return
+		return peerHomeAnswer{}
 	}
 	due := l.EffectiveAt != nil && !l.EffectiveAt.After(now)
 	if !due {
@@ -1136,12 +1165,13 @@ func processHomeLink(ctx context.Context, l *homeLink, now time.Time) {
 		if a.reached && (a.State == "cancelled" || a.State == "failed") {
 			cancelHomeLinkByPeer(ctx, l, a.State)
 		}
-		return
+		return a
 	}
 	if l.SignAfter != nil && l.SignAfter.After(now) {
-		return
+		return peerHomeAnswer{}
 	}
 	finalizeHomeLink(ctx, l, now)
+	return peerHomeAnswer{}
 }
 
 // cancelHomeLinkByPeer は相手が取り消した（failed もここ）ので自分も取り消す（24 時間の間隔には数えない）。
@@ -1248,6 +1278,10 @@ func finalizeHomeLink(ctx context.Context, l *homeLink, now time.Time) {
 	}
 	// 署名する前に相手に聞く（相手が取り消していれば署名しない。届かなければ延ばす）
 	a := askPeerHome(ctx, l)
+	if a.limited {
+		postponeHomeLink(ctx, l, now, time.Minute, "the peer is busy")
+		return
+	}
 	if !a.reached || a.notFound {
 		postponeHomeLink(ctx, l, now, homeCheckEvery, "the peer is unreachable")
 		return

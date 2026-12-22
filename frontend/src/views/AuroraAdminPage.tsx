@@ -2322,7 +2322,7 @@ const HomeEditDialog = ({
         <Stack spacing={1.5}>
           <Typography variant="body2">
             「{a.username}」から、ホーム「{name}」を外します。そのホームからは入れなくなり、そのホームから入っているセッションは切れます。
-            外したホームは、別の相手との組では戻りません（戻すのはここの［戻す］だけです）。
+            外したホームは、別の相手との組では戻りません（同じ相手と組み直したときと、ここの［戻す］で戻ります）。
           </Typography>
           {target.row.display && (
             <Typography variant="body2" color="text.secondary">
@@ -3125,7 +3125,7 @@ const LoginSharingSection = ({
                             選び直させる
                           </Button>
                         )}
-                        {a.home_state !== 'rescued' && a.home_state !== 'superseded' && (a.homes ?? []).length > 1 && (
+                        {a.home_state !== 'rescued' && a.home_state !== 'superseded' && ((a.homes ?? []).length > 1 || (a.homes ?? []).some((h) => h.state !== 'ok')) && (
                           <Button size="small" sx={{ whiteSpace: 'nowrap' }} onClick={() => setHomeTarget(a)}>
                             ホーム
                           </Button>

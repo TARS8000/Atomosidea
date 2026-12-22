@@ -253,6 +253,11 @@ const LinkState = ({
           決まりました。「{peer}」の証明を受け取るのを待っています（届くまで、はじめの 1 日は 5 分ごと、そのあとは 1 時間ごとに聞きます）。
         </Alert>
       )}
+      {link.peer_state === 'you_left' && (
+        <Alert severity="warning">
+          「{peer}」は、この鯖がもう組から外したと記録しています（この鯖をバックアップから戻したのかもしれません）。ほかの鯖にもそう伝わるよう、もう一度［この鯖をホームから外す］を押してください。
+        </Alert>
+      )}
       {link.peer_state === 'not_found' && (
         <Alert severity="warning">
           「{peer}」に組の記録がありません（「{peer}」をバックアップから戻したのかもしれません）。この鯖の管理者に相談してください。
@@ -270,16 +275,18 @@ const LinkState = ({
           「{peer}」に 30 日届いていないので、組を終えられます（「{peer}」が別のノード ID で戻ったときなど）。
         </Typography>
       )}
-      <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-        <Button size="small" color="error" variant="outlined" onClick={onLeave} disabled={busy}>
-          この鯖をホームから外す
-        </Button>
-        {link.can_end && (
-          <Button size="small" color="warning" variant="outlined" onClick={onEnd} disabled={busy}>
-            組を終える
+      {link.paired && (
+        <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+          <Button size="small" color="error" variant="outlined" onClick={onLeave} disabled={busy}>
+            この鯖をホームから外す
           </Button>
-        )}
-      </Stack>
+          {link.can_end && (
+            <Button size="small" color="warning" variant="outlined" onClick={onEnd} disabled={busy}>
+              組を終える
+            </Button>
+          )}
+        </Stack>
+      )}
     </Stack>
   );
 };
@@ -293,20 +300,25 @@ const EndedState = ({ last }: { last: AuroraHomeLink }) => {
     <Stack spacing={1} sx={{ mb: 2 }}>
       {last.state === 'left' && (
         <Alert severity="info">
-          {when}この鯖を、「{peer}」とのホームの組から外しました。ほかの鯖のこのアカウントには、「{peer}」から入ってください。
+          {when}この鯖を、「{peer}」とのホームの組から外しました。ほかの鯖のこのアカウントには、「{peer}」から入ってください。{''}
           この鯖のアカウントは、ふつうのアカウントに戻りました（このアカウントでは、ほかの鯖のアカウントを引っ越せません）。
         </Alert>
       )}
       {last.state === 'peer_left' && (
         <Alert severity="info">
-          {when}「{peer}」がホームの組から外れました。この鯖のアカウントは、ふつうのアカウントに戻りました。ほかの鯖のこのアカウントには、
-          この鯖から今までどおり入れます。
+          {when}「{peer}」がホームの組から外れました。この鯖のアカウントは、ふつうのアカウントに戻りました。ほかの鯖のこのアカウントには、この鯖から今までどおり入れます。
         </Alert>
       )}
-      {last.state === 'ended' && (
+      {last.state === 'ended' && last.ended_by === 'peer' && (
         <Alert severity="info">
-          {when}「{peer}」との組を終えました。この鯖のアカウントは、ふつうのアカウントに戻りました。ほかの鯖のこのアカウントには、
-          この鯖から今までどおり入れます。
+          {when}「{peer}」が組を終えました。この鯖のアカウントは、ふつうのアカウントに戻りました。ほかの鯖のこのアカウントには、この鯖から今までどおり入れます。{''}
+          「{peer}」からも入れるままです（外すには、各鯖の管理者に頼みます）。
+        </Alert>
+      )}
+      {last.state === 'ended' && last.ended_by !== 'peer' && (
+        <Alert severity="info">
+          {when}「{peer}」との組を終えました。この鯖のアカウントは、ふつうのアカウントに戻りました。ほかの鯖のこのアカウントには、この鯖から今までどおり入れます。{''}
+          「{peer}」からも入れるままです（外すには、各鯖の管理者に頼みます）。
         </Alert>
       )}
       {last.state !== 'left' && reenter.length > 0 && (

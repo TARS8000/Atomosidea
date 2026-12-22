@@ -84,29 +84,32 @@ func grantLeftHid(ctx context.Context, userID uuid.UUID) string {
 type homeLeaveInfo struct {
 	PeerReached bool     // 相手に今の状態を聞けた
 	PeerLeft    bool     // 相手がもう外している・終えている（外させない）
+	PeerBusy    bool     // 相手の edge の回数制限に当たった（届かないとは扱わない）
+	YouLeft     bool     // 相手は「この鯖が外した」と記録している（この鯖をバックアップから戻した。外し直す。6.2）
 	AskServers  []string // 「鯖C を外す」を頼む鯖（この鯖で許可している鯖）
 	NotEntered  []string // 相手からまだ入っていない鯖（外すと、相手から一度入るまで入れない）
 }
 
-// askPeerForUser は本人の操作で相手に聞く（10 秒に 1 回まで。間が短ければ最後の答えを使う）。届いたかを返す。
-func askPeerForUser(ctx context.Context, l *homeLink, now time.Time) bool {
+// askPeerForUser は本人の操作で相手に聞く（10 秒に 1 回まで。間が短ければ最後の答えを使う）。届いたか・回数制限に当たったかを返す。
+func askPeerForUser(ctx context.Context, l *homeLink, now time.Time) (reached, busy bool) {
 	if l.LastTryAt != nil && now.Sub(*l.LastTryAt) < homeAskGap {
-		return l.LastOkAt != nil && !l.LastOkAt.Before(*l.LastTryAt)
+		return l.LastOkAt != nil && !l.LastOkAt.Before(*l.LastTryAt), false
 	}
-	processHomeLink(ctx, l, now)
+	a := processHomeLink(ctx, l, now)
 	cur, err := loadHomeLink(ctx, dbAuth, l.ID)
 	if err != nil || cur == nil {
-		return false
+		return false, a.limited
 	}
 	*l = *cur
-	return l.LastOkAt != nil && l.LastTryAt != nil && !l.LastOkAt.Before(*l.LastTryAt)
+	return a.reached, a.limited
 }
 
 // leaveInfo は外す前の確かめ（相手に聞き、頼む鯖・まだ入っていない鯖を数える）。l は done の組の行。
 func leaveInfo(ctx context.Context, l *homeLink, now time.Time) homeLeaveInfo {
 	var info homeLeaveInfo
-	info.PeerReached = askPeerForUser(ctx, l, now)
+	info.PeerReached, info.PeerBusy = askPeerForUser(ctx, l, now)
 	info.PeerLeft = l.State != "done" || l.PeerState == "left" || l.PeerState == "ended"
+	info.YouLeft = l.PeerState == "you_left"
 	lp, _ := auroraLoginPeers(ctx)
 	for _, p := range userGrantPeers(ctx, l.UserID, lp) {
 		name := nameOr(p.Name, p.NodeID)
@@ -131,7 +134,15 @@ func homeLeaveCheckHandler(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "外せる組はありません。"})
 		return
 	}
+	if !l.paired() {
+		c.JSON(http.StatusConflict, gin.H{"error": homeNotPairedText(nameOr(l.PeerName, l.PeerNode))})
+		return
+	}
 	info := leaveInfo(ctx, l, time.Now())
+	if info.PeerBusy {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": homePeerBusyText(nameOr(l.PeerName, l.PeerNode))})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"peer_name": nameOr(l.PeerName, l.PeerNode), "peer_reached": info.PeerReached, "peer_left": info.PeerLeft,
 		"ask_servers": nonNilStrings(info.AskServers), "not_entered": nonNilStrings(info.NotEntered)})
 }
@@ -141,6 +152,16 @@ func nonNilStrings(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// homeNotPairedText は、組が決まりきる前（相手の証明をまだ受け取っていない）の断り（PR #48 見直し M-1）。
+func homeNotPairedText(peer string) string {
+	return fmt.Sprintf("「%s」の証明を受け取るまで外せません。受け取ると、ここに［この鯖をホームから外す］が出ます。", peer)
+}
+
+// homePeerBusyText は相手の edge の回数制限に当たったときの断り。
+func homePeerBusyText(peer string) string {
+	return fmt.Sprintf("「%s」が混み合っています。少し待ってから、もう一度お試しください。", peer)
 }
 
 // homePeerLeftText は相手がもう外していたときの断り（最後の 1 つは外せない。5.1）。
@@ -176,6 +197,10 @@ func homeLeaveHandler(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "外せる組はありません。"})
 		return
 	}
+	if !l.paired() {
+		c.JSON(http.StatusConflict, gin.H{"error": homeNotPairedText(nameOr(l.PeerName, l.PeerNode))})
+		return
+	}
 	if msg, err := homeAccountProblem(ctx, dbAuth, userID); err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは受け付けられません。"})
 		return
@@ -191,6 +216,10 @@ func homeLeaveHandler(c *gin.Context) {
 	info := leaveInfo(ctx, l, time.Now())
 	if info.PeerLeft {
 		c.JSON(http.StatusConflict, gin.H{"error": homePeerLeftText(peer)})
+		return
+	}
+	if info.PeerBusy {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": homePeerBusyText(peer)})
 		return
 	}
 	if !info.PeerReached && !req.AcceptUnreachable {
@@ -216,7 +245,7 @@ func homeLeaveHandler(c *gin.Context) {
 		return
 	}
 	cur, err := scanHomeLink(tx.QueryRow(ctx, "SELECT "+homeLinkCols+" FROM auth_aurora_home_links WHERE id = $1 AND state = 'done' FOR UPDATE", l.ID))
-	if err != nil || cur == nil || cur.Hid == nil {
+	if err != nil || cur == nil || cur.Hid == nil || !cur.paired() {
 		c.JSON(http.StatusConflict, gin.H{"error": "組が同時に変わりました。読み込み直してください。"})
 		return
 	}
@@ -282,7 +311,7 @@ func homeEndHandler(c *gin.Context) {
 	if !reauthenticate(c, userID, req.Password, req.MFACode) {
 		return
 	}
-	tag, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_home_links SET state = 'ended', left_at = now() WHERE id = $1 AND state = 'done'", l.ID)
+	tag, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_home_links SET state = 'ended', left_at = now(), cancelled_by = 'self' WHERE id = $1 AND state = 'done'", l.ID)
 	if err != nil || tag.RowsAffected() != 1 {
 		c.JSON(http.StatusConflict, gin.H{"error": "組が同時に変わりました。読み込み直してください。"})
 		return
@@ -311,7 +340,11 @@ func receivePeerLeave(ctx context.Context, l *homeLink, a peerHomeAnswer) {
 	}
 	switch a.State {
 	case "ended":
-		tag, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_home_links SET state = 'ended', left_at = now() WHERE id = $1 AND state = 'done'", l.ID)
+		if a.PeerLeft {
+			// 相手は「この鯖が外した」と記録している（この鯖をバックアップから戻した）。終えずに、本人に外し直してもらう（6.2。PR #48 見直し L-1）
+			return
+		}
+		tag, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_home_links SET state = 'ended', left_at = now(), cancelled_by = 'peer' WHERE id = $1 AND state = 'done'", l.ID)
 		if err == nil && tag.RowsAffected() == 1 {
 			auroraAudit(context.WithoutCancel(ctx), "home_ended", l.PeerNode, &l.UserID, "the peer ended pair "+l.Hid.String())
 		}
@@ -360,6 +393,9 @@ func homeLinkEndedView(ctx context.Context, l *homeLink, lp loginPeers) gin.H {
 			re = append(re, nameOr(cleanDisplayText(pp.Name, 64), p.NodeID))
 		}
 		v["reenter"] = re
+	}
+	if l.State == "ended" {
+		v["ended_by"] = l.CancelledBy // self：本人が終えた・peer：相手が終えた（PR #48 見直し L-2）
 	}
 	return v
 }
