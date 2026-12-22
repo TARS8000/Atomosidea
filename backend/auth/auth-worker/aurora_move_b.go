@@ -317,6 +317,15 @@ func relinkFromChain(ctx context.Context, v bReq, a auroraAssertion, chain *move
 				return sessionUser{}, true, &assertionRefusal{http.StatusForbidden, removedHomeMsg}
 			}
 		}
+		// 同じアカウントに元の行が 2 つ以上（A → C → D で、鯖A と鯖C の行がどちらも X）：付け替えると片方だけが替わり、
+		// 新しく作るとアカウントが割れて戻せない。どちらもせず断る（表 M の M-3。PR #44 再見直し N-2・まとめ役の確認 2026-12-22）
+		for id, n := range sourceRowsPerAccount(found) {
+			if n > 1 {
+				auroraAudit(ctx, "move_rejected", v.Home, &id, fmt.Sprintf("%d old home rows of one account in the chain", n))
+				auroraAudit(ctx, "login_refused", v.Home, &id, "two old home rows of one account")
+				return sessionUser{}, true, &assertionRefusal{http.StatusForbidden, twoSourcesMsg}
+			}
+		}
 		chain.offer = usableCandidates(found)
 		return sessionUser{}, false, nil
 	}

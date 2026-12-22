@@ -86,15 +86,29 @@ func isSupersededMark(node string) bool { return strings.HasPrefix(node, "supers
 
 // usableCandidates は付け替えの元になりうるアカウントのうち、選ばせてよいもの（救済した・選ばなかった・止めた・消した・管理者でなく、
 // 元の行が外れていない（left・cut でない）。外したホームからの引っ越しでは、そのアカウントを選ばせない。表 M の M-6・PR #44 見直し L-3）。
+// 元の行が 2 つ以上あるアカウントは出さない（自動では付け替えない。表 M の M-3・PR #44 再見直し N-1・N-2）。
 func usableCandidates(found []relinkCandidate) []uuid.UUID {
+	rows := sourceRowsPerAccount(found)
 	var out []uuid.UUID
 	for _, f := range found {
-		if st, _, _ := f.refusal(); st == 0 && f.RowState == "ok" {
+		if st, _, _ := f.refusal(); st == 0 && f.RowState == "ok" && rows[f.UserID] == 1 {
 			out = append(out, f.UserID)
 		}
 	}
 	return out
 }
+
+// sourceRowsPerAccount は、鎖の引っ越し元の行の数をアカウントごとに数える。
+func sourceRowsPerAccount(found []relinkCandidate) map[uuid.UUID]int {
+	n := make(map[uuid.UUID]int, len(found))
+	for _, f := range found {
+		n[f.UserID]++
+	}
+	return n
+}
+
+// twoSourcesMsg は、同じアカウントに鎖の引っ越し元の行が 2 つ以上あるときの断り（表 M の M-3。PR #44 再見直し N-2）。
+const twoSourcesMsg = "このアカウントは、引っ越し元のホームが 2 つあるため、自動ではつなぎ替えられません。この鯖の管理者に、アカウントのつなぎ替えを頼んでください。"
 
 // offerChoice は、入ったアカウント userID に選ばせる（鎖に選べるアカウントがあるときだけ）。前の「あとで」は次のセッションでまた出す。
 func offerChoice(ctx context.Context, userID uuid.UUID, v bReq, homeUser uuid.UUID, chain *moveChainResult) {
@@ -399,17 +413,22 @@ func resolveChoice(ctx context.Context, userID, keep, sid uuid.UUID) (choiceOutc
 	}
 	// 選べるもの：今も鎖の引っ越し元の行（ok）を持ち、止めていない。x の HomeNode などは、その元の行にする
 	hops := parseMoveHops(ch.chain)
+	// 鎖の引っ越し元の行が 2 つ以上あるアカウントは選ばせない（付け替えると片方だけが替わる。表 M の M-3・PR #44 再見直し N-1・N-2）。
+	// 候補はアカウントごとに 1 つ
 	var usable []relinkCandidate
 	for _, id := range ch.candidates {
+		if slices.ContainsFunc(usable, func(x relinkCandidate) bool { return x.UserID == id }) {
+			continue
+		}
 		var x relinkCandidate
-		found := false
+		found := 0
 		for _, r := range accRows[id] {
-			if r.RowState == "ok" && slices.Contains(res.Sources, [2]string{r.HomeNode, r.HomeSub.String()}) {
-				x, found = r, true
-				break
+			if slices.Contains(res.Sources, [2]string{r.HomeNode, r.HomeSub.String()}) {
+				found++
+				x = r
 			}
 		}
-		if !found {
+		if found != 1 || x.RowState != "ok" {
 			continue
 		}
 		if st, _, _ := x.refusal(); st != 0 {
