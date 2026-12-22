@@ -289,11 +289,13 @@ type MovePeer struct {
 // LoginGrantResp は GET login/grants/{gid} の応答。
 // 引っ越しで足した項目：理由 "moved" と MovedTo（引っ越し先のノード ID）、有効なあいだの Moving（予約中の引っ越し。4.5 の鯖B の知らせ）。
 // 閉鎖の予告で足した項目：有効なあいだの ClosingAt（ホーム鯖が閉じる日。Unix 秒。6.4 の 3。login_close を名乗った相手にだけ送る）。
-// ホームを増やすで足した項目：理由 "left"（本人がこのホームを外した。5.1）と、有効なあいだの AddingHome（増やす予約。3.6）。
+// ホームを増やすで足した項目：理由 "left"（本人がこのホームを外した。5.1）とその組の Hid（無くてもよい。付録 A.4）、
+// 有効なあいだの AddingHome（増やす予約。3.6。引っ越しの予約 Moving とは同時に持てない。7.5）。
 // login_multihome を名乗った相手にだけ送る（7.7）。
 type LoginGrantResp struct {
 	Active     bool         `json:"active"`
 	Reason     string       `json:"reason,omitempty"`
+	Hid        string       `json:"hid,omitempty"`
 	MovedTo    string       `json:"moved_to,omitempty"`
 	Moving     *LoginMoving `json:"moving,omitempty"`
 	AddingHome *LoginMoving `json:"adding_home,omitempty"`
@@ -447,10 +449,10 @@ func CleanLoginResponse(r LoginRoute, method string, status int, body []byte) ([
 		if (len(v.Homes) > 0 && v.State != "approved") || !validHomeCerts(v.Homes) {
 			return nil, errors.New("protocol: bad login homes")
 		}
-		// 予約は引っ越し（mid）か、ホームを増やす（hid）のどちらか 1 つ
+		// 予約は引っ越し（mid）か、ホームを増やす（hid）のどちらか 1 つ。予約でなければどちらも無い
 		scheduled := v.State == "scheduled"
 		mid, hid := UUIDRe.MatchString(v.Mid), UUIDRe.MatchString(v.Hid)
-		if (v.Mid != "" && !mid) || (v.Hid != "" && !hid) || scheduled != (mid != hid) || scheduled != (v.At > 0) ||
+		if (v.Mid != "" && !mid) || (v.Hid != "" && !hid) || (mid && hid) || scheduled != (mid || hid) || scheduled != (v.At > 0) ||
 			(len(v.Peers) > 0 && !scheduled) || !validMovePeers(v.Peers) {
 			return nil, errors.New("protocol: bad login move schedule")
 		}
@@ -469,8 +471,11 @@ func CleanLoginResponse(r LoginRoute, method string, status int, body []byte) ([
 		if v.Moving != nil && !validMoving(v.Active, v.Moving) {
 			return nil, errors.New("protocol: bad login grant moving")
 		}
-		if v.AddingHome != nil && !validMoving(v.Active, v.AddingHome) {
+		if v.AddingHome != nil && (!validMoving(v.Active, v.AddingHome) || v.Moving != nil) {
 			return nil, errors.New("protocol: bad login grant adding_home")
+		}
+		if v.Hid != "" && (v.Reason != "left" || !UUIDRe.MatchString(v.Hid)) {
+			return nil, errors.New("protocol: bad login grant hid")
 		}
 		if v.ClosingAt < 0 || v.ClosingAt > maxClosingAt || (v.ClosingAt != 0 && !v.Active) {
 			return nil, errors.New("protocol: bad login grant closing_at")
@@ -504,6 +509,17 @@ func CleanLoginResponse(r LoginRoute, method string, status int, body []byte) ([
 		return json.Marshal(v)
 	}
 	return nil, errors.New("protocol: unexpected login response")
+}
+
+// LoginRespLimit は、相手の名乗りに応じた、共通ログインの応答の大きさの上限（相手から読むとき。古い版の相手は大きな応答を返さない）。
+func LoginRespLimit(move, multiHome bool) int {
+	switch {
+	case move && multiHome:
+		return MaxLoginRespBytes
+	case move:
+		return MaxLoginRespBytesV2
+	}
+	return MaxLoginRespBytesV1
 }
 
 // validMoving は予約中の知らせ（moving・adding_home）の形。有効な許可にだけ付く。
@@ -550,13 +566,13 @@ func dropLoginMultiHome(r LoginRoute, method string, clean []byte) ([]byte, erro
 		if err := json.Unmarshal(clean, &v); err != nil {
 			return nil, err
 		}
-		if v.Reason != "left" && v.AddingHome == nil {
+		if v.Reason != "left" && v.AddingHome == nil && v.Hid == "" {
 			return clean, nil
 		}
 		if v.Reason == "left" {
 			v.Reason = "revoked"
 		}
-		v.AddingHome = nil
+		v.Hid, v.AddingHome = "", nil
 		return json.Marshal(v)
 	}
 	return clean, nil

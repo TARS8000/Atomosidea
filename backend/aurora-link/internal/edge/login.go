@@ -98,6 +98,7 @@ func (n *Node) serveLogin(w http.ResponseWriter, r *http.Request, peer store.Pee
 		return
 	}
 	var body []byte
+	addHome := false
 	if r.Method == http.MethodPost {
 		if r.ContentLength > protocol.MaxLoginBodyBytes {
 			n.score(id, monitor.KindOversizeReq, "login body too large")
@@ -111,12 +112,13 @@ func (n *Node) serveLogin(w http.ResponseWriter, r *http.Request, peer store.Pee
 			writeError(w, http.StatusRequestEntityTooLarge, "too_large")
 			return
 		}
-		if _, err := protocol.DecodeLoginRequest(b, n.now()); err != nil {
+		req, err := protocol.DecodeLoginRequest(b, n.now())
+		if err != nil {
 			n.score(id, monitor.KindBadSignal, err.Error())
 			writeError(w, http.StatusBadRequest, "bad_request")
 			return
 		}
-		body = b
+		body, addHome = b, req.IsAddHome()
 	} else if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
 		n.score(id, monitor.KindOversizeReq, "body on "+r.Method)
 		w.Header().Set("Connection", "close")
@@ -137,11 +139,26 @@ func (n *Node) serveLogin(w http.ResponseWriter, r *http.Request, peer store.Pee
 	// 応答に引っ越しの項目が入りうる口（要求の結果・許可の確かめ）は、相手の版（login_move）をまだ知らなければ受けない
 	// （起動の直後など。知らないまま古い版として項目を落とすと、新しい版の相手が付け替えずに新しいアカウントを作ってしまう。
 	// 503 は相手が「届かない」として、あとでやり直す。Docs/AuroraLoginMove.md 6.6）
-	if heard, _ := n.remoteLoginState(id); !heard && r.Method == http.MethodGet &&
+	heard, _ := n.remoteLoginState(id)
+	if !heard && r.Method == http.MethodGet &&
 		(route.Kind == protocol.LoginRequest || route.Kind == protocol.LoginGrant) {
 		w.Header().Set("Retry-After", "5")
 		writeError(w, http.StatusServiceUnavailable, "busy")
 		return
+	}
+	// ホームを増やすの要求・口（add_home・login/homes）は、login_multihome を名乗った相手からだけ受ける
+	// （名乗らない相手に予約の答え hid は返せないので、承認しても進まない要求を残さない。点数にはしない。PR #45 見直し L-1）。
+	// 版を知る前は 503（あとでやり直してもらう）
+	if route.Kind == protocol.LoginHome || addHome {
+		if !heard {
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusServiceUnavailable, "busy")
+			return
+		}
+		if !n.remoteLoginMultiHome(id) {
+			writeError(w, http.StatusForbidden, "no_multihome")
+			return
+		}
 	}
 	n.mon.Log(id, monitor.KindInfo, "login: "+r.Method+" "+route.Kind.String())
 	n.loginToCore(w, r, id, route, body, n.remoteLoginMove(id), n.remoteLoginClose(id), n.remoteLoginMultiHome(id))
@@ -469,6 +486,10 @@ func (n *Node) loginToPeer(ctx context.Context, p store.Peer, route protocol.Log
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return http.StatusServiceUnavailable, []byte(`{"error":"busy"}`), nil
+	}
+	// 相手の名乗りに応じた上限（login_multihome を名乗らない相手は 8 KiB、login_move も名乗らない相手は 4 KiB までしか返さない。PR #45 見直し L-2）
+	if limit := protocol.LoginRespLimit(n.remoteLoginMove(p.NodeID), n.remoteLoginMultiHome(p.NodeID)); len(data) > limit {
+		return 0, nil, &badLoginResponse{msg: "protocol: login response too large for the peer's version"}
 	}
 	if !protocol.LoginStatusOK(resp.StatusCode) {
 		return http.StatusBadGateway, []byte(`{"error":"peer_error"}`), nil

@@ -321,3 +321,184 @@ func (tn *testNode) call2xxMethod(t *testing.T, method, path string) bool {
 	resp, _ := tn.call(method, path, "", testKey)
 	return resp.StatusCode/100 == 2
 }
+
+// 名乗らない相手からの add_home・login/homes は受けない（403 no_multihome。点数にしない。core に届かない）。版を知る前は 503。
+// 許可の確かめの left は、版を知る前（忘れたあと）は revoked に変えずに 503。名乗りが変われば、その場で落とし方も変わる
+// （PR #45 見直し L-1・L-5）。
+func TestLoginMultiHomeServeFromOldPeers(t *testing.T) {
+	fn := newFakeNet()
+	a := newTestNode(t, fn, nodeOpt{name: "A"})
+	b := newTestNode(t, fn, nodeOpt{name: "B", threshold: 1e9})
+	link(a, b)
+	cert := certOf(t, a.id)
+	var mu sync.Mutex
+	hits := 0
+	coreBody := `{"state":"pending"}`
+	coreStatus := 201
+	b.core.set(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		mu.Lock()
+		hits++
+		st, body := coreStatus, coreBody
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(st)
+		fmt.Fprint(w, body)
+	})
+	setCore := func(st int, body string) {
+		mu.Lock()
+		coreStatus, coreBody = st, body
+		mu.Unlock()
+	}
+	hitCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return hits
+	}
+	send := func(method, path, body string) (int, string) {
+		t.Helper()
+		raw := method + " " + path + " HTTP/1.1\r\nHost: x\r\n"
+		if body != "" {
+			raw += fmt.Sprintf("Content-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		} else {
+			raw += "\r\n"
+		}
+		resp, data, err := peerRaw(t, fn, a.id.TunnelIP, cert, b, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(data)
+	}
+	hb := func(move, multi bool) {
+		b.n.handleSignal(b.peer(a.id.NodeID), protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: a.id.NodeID, Status: "ok", Version: "v",
+			Login: true, LoginMove: move, LoginClose: move, LoginMultiHome: multi})
+	}
+	b.updatePeer(a.id.NodeID, func(p *store.Peer) { p.AllowLogin = true })
+	addReq := strings.Replace(loginReqBody(b), `}`, `,"purpose":"add_home","to_sub":"`+loginRID+`"}`, 1)
+	homes := "/aurora/v1/login/homes/" + loginRID
+
+	// 版を知る前：503（core に届かない）
+	if st, body := send("POST", "/aurora/v1/login/requests", addReq); st != 503 || !strings.Contains(body, "busy") {
+		t.Fatalf("add_home before heard: %d %s", st, body)
+	}
+	if st, body := send("GET", homes, ""); st != 503 || !strings.Contains(body, "busy") {
+		t.Fatalf("homes before heard: %d %s", st, body)
+	}
+	// 名乗らない（login_move だけ・古い版・login_move の無い login_multihome）：403、core に届かない
+	for _, c := range [][2]bool{{true, false}, {false, false}, {false, true}} {
+		hb(c[0], c[1])
+		if st, body := send("POST", "/aurora/v1/login/requests", addReq); st != 403 || !strings.Contains(body, "no_multihome") {
+			t.Fatalf("%v add_home: %d %s", c, st, body)
+		}
+		if st, body := send("GET", homes, ""); st != 403 || !strings.Contains(body, "no_multihome") {
+			t.Fatalf("%v homes: %d %s", c, st, body)
+		}
+	}
+	if hitCount() != 0 {
+		t.Fatalf("core hit %d times", hitCount())
+	}
+	// ふつうのログイン・引っ越しの要求は名乗らなくても受ける
+	hb(true, false)
+	moveReq := strings.Replace(loginReqBody(b), `}`, `,"purpose":"move","to_sub":"`+loginRID+`"}`, 1)
+	for _, body := range []string{loginReqBody(b), moveReq} {
+		if st, out := send("POST", "/aurora/v1/login/requests", body); st != 201 {
+			t.Fatalf("login/move from move-only peer: %d %s", st, out)
+		}
+	}
+
+	// 許可の確かめの left：名乗りが true → false → true と変わるたびに落とし方が変わる
+	left := `{"active":false,"reason":"left","hid":"` + loginRID + `"}`
+	setCore(200, left)
+	for _, c := range []struct {
+		multi bool
+		want  string
+	}{{true, left}, {false, `{"active":false,"reason":"revoked"}`}, {true, left}} {
+		hb(true, c.multi)
+		if st, body := send("GET", "/aurora/v1/login/grants/"+loginRID, ""); st != 200 || body != c.want {
+			t.Fatalf("multi=%v left: %d %s", c.multi, st, body)
+		}
+	}
+	// 忘れたあと（次の心拍の前）は revoked にせず 503
+	b.n.forgetRemoteShares(a.id.NodeID)
+	if st, body := send("GET", "/aurora/v1/login/grants/"+loginRID, ""); st != 503 || strings.Contains(body, "revoked") {
+		t.Fatalf("left after forgetting: %d %s", st, body)
+	}
+	hb(true, true)
+	if st, body := send("GET", "/aurora/v1/login/grants/"+loginRID, ""); st != 200 || body != left {
+		t.Fatalf("left after the next heartbeat: %d %s", st, body)
+	}
+	if ks := scored(b, a.id.NodeID); len(ks) != 0 {
+		t.Fatalf("scored: %v", ks)
+	}
+}
+
+// 相手から読む応答の上限は、相手の名乗りで 16・8・4 KiB（PR #45 見直し L-2・L-5）。超えたら 502 と相手の点数。
+func TestLoginRelayResponseLimitByVersion(t *testing.T) {
+	fn := newFakeNet()
+	b := newTestNode(t, fn, nodeOpt{name: "B", threshold: 1e9})
+	m := newEvilPeer(t, fn, nil)
+	b.addPeer(peerRecord(m.id, "M"))
+	mid := m.id.NodeID
+	b.updatePeer(mid, func(p *store.Peer) { p.AllowLogin = true })
+	mc := protocol.MoveCertPrefix + strings.Repeat("m", protocol.MaxMoveCertLen-len(protocol.MoveCertPrefix)-4) + ".sig"
+	hc := protocol.HomeCertPrefix + strings.Repeat("h", protocol.MaxHomeCertLen-len(protocol.HomeCertPrefix)-4) + ".sig"
+	// 正しい形で約 9.3 KiB（ログインの証明 2 KiB・鎖 4 つ・ホームの証明 1 つ）
+	mid9k := `{"state":"approved","assertion":"` + strings.Repeat("a", protocol.MaxAssertionLen) + `","moves":["` + strings.Join([]string{mc, mc, mc, mc}, `","`) + `"],"homes":["` + hc + `"]}`
+	// いちばん大きい正しい形（ホームの証明 5 つ。約 13.3 KiB）
+	max13k := strings.Replace(mid9k, `"homes":["`+hc+`"]`, `"homes":["`+strings.Join([]string{hc, hc, hc, hc, hc}, `","`)+`"]`, 1)
+	over := `{"state":"approved","assertion":"a","x":"` + strings.Repeat("z", protocol.MaxLoginRespBytes) + `"}`
+	if len(mid9k) <= protocol.MaxLoginRespBytesV2 || len(max13k) > protocol.MaxLoginRespBytes || len(over) <= protocol.MaxLoginRespBytes {
+		t.Fatalf("sizes %d %d %d", len(mid9k), len(max13k), len(over))
+	}
+	var mu sync.Mutex
+	resp := ""
+	m.set(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		body := resp
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+	get := func(body string) int {
+		t.Helper()
+		mu.Lock()
+		resp = body
+		mu.Unlock()
+		r, _ := b.call("GET", "/internal/v1/login/"+mid+"/requests/"+loginRID, "", testKey)
+		return r.StatusCode
+	}
+	hb := func(move, multi bool) {
+		b.n.handleSignal(b.peer(mid), protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: mid, Status: "ok", Version: "v", Login: true, LoginMove: move, LoginMultiHome: multi})
+	}
+	hb(true, true)
+	for _, body := range []string{mid9k, max13k} {
+		if st := get(body); st != 200 {
+			t.Fatalf("multihome peer, %d bytes: %d", len(body), st)
+		}
+	}
+	if ks := scored(b, mid); len(ks) != 0 {
+		t.Fatalf("scored for valid responses: %v", ks)
+	}
+	if st := get(over); st != 502 {
+		t.Fatalf("over 16 KiB: %d", st)
+	}
+	if ks := scored(b, mid); len(ks) != 1 {
+		t.Fatalf("over 16 KiB events: %v", ks)
+	}
+	// login_move だけの相手は 8 KiB まで
+	hb(true, false)
+	if st := get(`{"state":"approved","assertion":"a","moves":["` + mc + `"]}`); st != 200 {
+		t.Fatalf("move-only small: %d", st)
+	}
+	if st := get(mid9k); st != 502 {
+		t.Fatalf("move-only over 8 KiB: %d", st)
+	}
+	// 古い版は 4 KiB まで
+	hb(false, false)
+	if st := get(`{"state":"approved","assertion":"` + strings.Repeat("a", protocol.MaxAssertionLen) + `","moves":["` + mc + `","` + mc + `"]}`); st != 502 {
+		t.Fatalf("old over 4 KiB: %d", st)
+	}
+	if ks := scored(b, mid); len(ks) != 3 {
+		t.Fatalf("events: %v", ks)
+	}
+}

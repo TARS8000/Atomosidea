@@ -84,11 +84,21 @@ func TestLoginMultiHomeShapes(t *testing.T) {
 		{req, `{"state":"pending","hid":"` + hid + `"}`, false},
 		{req, `{"state":"approved","assertion":"a","hid":"` + hid + `"}`, false},
 		{req, `{"state":"scheduled","hid":"x","mid":"` + hid + `","at":1}`, false},
+		// 予約でないのに mid と hid が両方（PR #45 見直し M-2）
+		{req, `{"state":"pending","mid":"` + hid + `","hid":"` + hid + `"}`, false},
+		{req, `{"state":"approved","assertion":"a","mid":"` + hid + `","hid":"` + hid + `"}`, false},
+		{req, `{"state":"pending","mid":"x","hid":"x"}`, false},
 		// 許可の確かめの left・adding_home
 		{grant, `{"active":false,"reason":"left"}`, true},
 		{grant, `{"active":true,"reason":"left"}`, false},
 		{grant, `{"active":true,"adding_home":{"to_name":"C","at":5}}`, true},
-		{grant, `{"active":true,"moving":{"to_name":"D","at":5},"adding_home":{"to_name":"C","at":5}}`, true},
+		// 引っ越しの予約と増やす予約は同時に持てない（7.5。PR #45 見直し L-4）
+		{grant, `{"active":true,"moving":{"to_name":"D","at":5},"adding_home":{"to_name":"C","at":5}}`, false},
+		// left の組の hid（付録 A.4。無くてもよい。PR #45 見直し M-1）
+		{grant, `{"active":false,"reason":"left","hid":"` + hid + `"}`, true},
+		{grant, `{"active":false,"reason":"left","hid":"x"}`, false},
+		{grant, `{"active":false,"reason":"revoked","hid":"` + hid + `"}`, false},
+		{grant, `{"active":true,"hid":"` + hid + `"}`, false},
 		{grant, `{"active":false,"reason":"revoked","adding_home":{"to_name":"C","at":5}}`, false},
 		{grant, `{"active":true,"adding_home":{"to_name":"C","at":0}}`, false},
 		{grant, `{"active":true,"adding_home":{"to_name":"` + strings.Repeat("x", 201) + `","at":5}}`, false},
@@ -149,8 +159,9 @@ func TestDropLoginMultiHome(t *testing.T) {
 		{req, `{"state":"pending"}`, `{"state":"pending"}`, `{"state":"pending"}`},
 		{grant, `{"active":false,"reason":"left"}`, `{"active":false,"reason":"revoked"}`, `{"active":false,"reason":"revoked"}`},
 		{grant, `{"active":true,"adding_home":{"to_name":"C","at":5}}`, `{"active":true}`, `{"active":true}`},
-		{grant, `{"active":true,"moving":{"to_name":"D","at":5},"adding_home":{"to_name":"C","at":5}}`,
-			`{"active":true,"moving":{"to_name":"D","at":5}}`, `{"active":true}`},
+		{grant, `{"active":false,"reason":"left","hid":"` + hid + `"}`, `{"active":false,"reason":"revoked"}`, `{"active":false,"reason":"revoked"}`},
+		{grant, `{"active":true,"moving":{"to_name":"D","at":5},"closing_at":1800000000}`,
+			`{"active":true,"moving":{"to_name":"D","at":5},"closing_at":1800000000}`, `{"active":true}`},
 		{grant, `{"active":false,"reason":"moved","moved_to":"` + strings.Repeat("a", 32) + `"}`,
 			`{"active":false,"reason":"moved","moved_to":"` + strings.Repeat("a", 32) + `"}`, `{"active":false,"reason":"revoked"}`},
 		{homes, `{"state":"done","cert":"` + c1 + `"}`, `{"state":"done","cert":"` + c1 + `"}`, `{"state":"done","cert":"` + c1 + `"}`},
@@ -206,5 +217,17 @@ func TestSignalLoginMultiHome(t *testing.T) {
 	s, err := DecodeSignal([]byte(`{"type":"heartbeat","node_id":"` + strings.Repeat("a", 32) + `","status":"ok","version":"v","time":1,"login_move":true,"login_multihome":true}`))
 	if err != nil || !s.LoginMultiHome || !s.LoginMove {
 		t.Fatalf("signal: %+v %v", s, err)
+	}
+}
+
+// 相手から読む上限は、相手の名乗りで分ける（PR #45 見直し L-2）。
+func TestLoginRespLimit(t *testing.T) {
+	for _, c := range []struct {
+		move, multi bool
+		want        int
+	}{{true, true, 16 << 10}, {true, false, 8 << 10}, {false, false, 4 << 10}, {false, true, 4 << 10}} {
+		if got := LoginRespLimit(c.move, c.multi); got != c.want {
+			t.Fatalf("%v %v: %d", c.move, c.multi, got)
+		}
 	}
 }
