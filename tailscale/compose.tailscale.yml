@@ -63,10 +63,16 @@ services:
         max-size: "10m"
         max-file: "3"
     networks:
-      # frontend とだけ。外（Tailscale の制御サーバー・DERP）へ出るのもここから
+      # frontend とだけ（internal。docker-compose.yml で宣言）
       - tailscale-net
+      # 外（Tailscale の制御サーバー・DERP）へ出るだけ。サイドカーしかいない
+      - tailscale-egress
 
-# tailscale-net（サイドカーと frontend だけ）は docker-compose.yml で宣言し、frontend もそこで入れている
+# tailscale-net（サイドカーと frontend だけ、internal）は docker-compose.yml で宣言し、frontend もそこで入れている
+networks:
+  # サイドカーだけ。外へ出るため（internal にしない）。名前は固定しない
+  tailscale-egress:
+    driver: bridge
 
 volumes:
   tailscale_state:

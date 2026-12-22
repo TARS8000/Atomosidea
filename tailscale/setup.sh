@@ -40,7 +40,11 @@
 #   --tag tag:NAME             鍵のタグ（既定 tag:atomosidea）
 #   --mode funnel|serve        受け取った人の公開のしかた（funnel ならポリシーに Funnel の nodeAttr を足す）
 #   --hostname NAME            手順の文に入れる名前（鍵が名前を決めるのではない）
-#   --no-policy-edit・--no-isolate   apply と同じ
+#   --no-policy-edit・--no-isolate   apply と同じ。鯖どうしが見えなくなっていない（ISOLATION が ok・updated でない）なら、
+#                              --no-isolate を付けない限り鍵を作らない
+#   --skip-https-check         HTTPS 証明書の設定を API で確かめない（管理画面で有効なのを確かめたとき。受け取った人の setup が確かめる）
+#
+# remove-device のオプション：--node-id ID、--yes、--tag tag:NAME（既定 tag:atomosidea。このタグが無い機器は消さない）、--force（タグが無くても消す）
 # 共通：--json（結果を JSON で）、--dry-run（何も変えずに、することを出す）、--timeout 秒、-q、
 #       --compose-file PATH（docker-compose.yml にさらに重ねる。試しの環境でネットワーク名を変えるときなど）
 # PATH に - を書くと標準入力から読む。秘密値のファイルは権限 600（か 400）にしておく。
@@ -128,23 +132,41 @@ oauth_token() {
 # ---------------------------------------------------------------------------
 
 # ポリシーを読む jq の関数
+#   srcs：許可のルールの送り元。今の書き方は src、古い ACL の書き方は users（ports と組）。どちらも見る
 #   funnel_ok：タグに Funnel の nodeAttr があるか
-#   open_rules：src に "*"（全員・全機器）がある許可のルールの数（acls の accept と grants）
-#   tag_out_rules：src にこのタグか autogroup:tagged がある許可のルールの数（人が書いたものなので触らない）
-#   isolate：src の "*" を autogroup:member とほかのタグに置き換える（このタグの機器から出る通信だけが許されなくなる）
+#   open_rules：送り元に "*"（全員・全機器）がある許可のルールの数（acls の accept と grants）
+#   stale_rules：前にこの仕組みが直した形のルール（送り元が autogroup:member とタグだけ・行き先が全部）で、
+#                あとで足したタグが入っていないものの数（足さないと、そのタグの機器からどこにも届かない）
+#   tag_out_rules：送り元にこのタグか autogroup:tagged がある許可のルールの数（人が書いたものなので触らない）
+#   isolate：送り元の "*" を autogroup:member とほかのタグに置き換え、stale_rules のルールに足りないタグを足す
+#            （このタグの機器から出る通信だけが許されなくなる）
 # shellcheck disable=SC2016
 POLICY_JQ_DEFS='
 def rules: [(.acls // [] | .[]? | select((.action // "accept") == "accept")), (.grants // [] | .[]?)];
-def has_star: (.src // []) | any(.[]; . == "*");
+def srckey: if has("src") then "src" elif has("users") then "users" else "src" end;
+def srcs: (.src // .users // []);
+def has_star: srcs | any(.[]; . == "*");
+def dst_all: ((.dst // .ports // []) | (. == ["*"] or . == ["*:*"]));
+def our_shape($tag): (srcs | index("autogroup:member")) != null
+  and (srcs | all(.[]; . == "autogroup:member" or startswith("tag:")))
+  and (srcs | any(.[]; startswith("tag:")))
+  and (srcs | index($tag)) == null
+  and dst_all;
+def others($tag): [(.tagOwners // {}) | keys[] | select(. != $tag)];
 def funnel_ok($tag): [.nodeAttrs[]? | select((.attr // []) | index("funnel")) | (.target // [])[]] | any(. == $tag or . == "*");
 def open_rules: [rules[] | select(has_star)] | length;
-def tag_out_rules($tag): [rules[] | select((.src // []) | any(.[]; . == $tag or . == "autogroup:tagged"))] | length;
+def stale_rules($tag): others($tag) as $o | [rules[] | select(our_shape($tag) and (($o - srcs) | length > 0))] | length;
+def tag_out_rules($tag): [rules[] | select(srcs | any(.[]; . == $tag or . == "autogroup:tagged"))] | length;
 def has_rule_keys: has("acls") or has("grants");
-def fixsrc($o): if has_star then .src = (([.src[] | select(. != "*")] + ["autogroup:member"] + $o) | unique) else . end;
-def isolate($tag): ([(.tagOwners // {}) | keys[] | select(. != $tag)]) as $o
-  | (if (.acls | type) == "array" then .acls |= map(if (.action // "accept") == "accept" then fixsrc($o) else . end) else . end)
-  | (if (.grants | type) == "array" then .grants |= map(fixsrc($o)) else . end);
+def fixsrc($o; $tag): srckey as $k
+  | if has_star then .[$k] = (([srcs[] | select(. != "*")] + ["autogroup:member"] + $o) | unique)
+    elif our_shape($tag) then .[$k] = ((srcs + $o) | unique)
+    else . end;
+def isolate($tag): others($tag) as $o
+  | (if (.acls | type) == "array" then .acls |= map(if (.action // "accept") == "accept" then fixsrc($o; $tag) else . end) else . end)
+  | (if (.grants | type) == "array" then .grants |= map(fixsrc($o; $tag)) else . end);
 '
+
 
 # ポリシー：タグの持ち主（tagOwners）、Funnel の nodeAttr（funnel モードのとき）、
 # 鯖どうしを見えなくする（ISOLATE=1：tag の機器から、ほかの tag の機器・tailnet のほかの機器へ届かない）
@@ -159,17 +181,17 @@ ensure_policy() {
   local etag=$API_ETAG current=$API_BODY
   local check
   check=$(printf '%s' "$current" | jq -r --arg tag "$tag" "$POLICY_JQ_DEFS"'
-    [((.tagOwners // {}) | has($tag)), funnel_ok($tag), open_rules, tag_out_rules($tag), has_rule_keys]
+    [((.tagOwners // {}) | has($tag)), funnel_ok($tag), open_rules, tag_out_rules($tag), has_rule_keys, stale_rules($tag)]
     | map(tostring) | join(" ")') ||
     finish "$EXIT_ERROR" "ポリシーを読む：応答が JSON ではありません"
-  local has_tag has_funnel open_n tag_out has_keys
-  read -r has_tag has_funnel open_n tag_out has_keys <<<"$check"
+  local has_tag has_funnel open_n tag_out has_keys stale_n
+  read -r has_tag has_funnel open_n tag_out has_keys stale_n <<<"$check"
   local need_iso=0
   if [ "$isolate" = 1 ]; then
     if [ "$has_keys" != true ]; then
       out ISOLATION "unknown"
       warn "ポリシーに acls・grants がありません。鯖どうしを見えなくするルールは足していません（Docs/Tailscale.md「鯖どうしを見えなくする」）"
-    elif [ "$open_n" -gt 0 ]; then
+    elif [ "$open_n" -gt 0 ] || [ "$stale_n" -gt 0 ]; then
       need_iso=1
     else
       out ISOLATION "ok"
@@ -194,10 +216,10 @@ ensure_policy() {
     '(if $t == 1 then {tagOwners: {($tag): ["autogroup:admin"]}} else {} end)
      + (if $f == 1 then {nodeAttrs: [{target: [$tag], attr: ["funnel"]}]} else {} end)')
   [ "$snippet" = "{}" ] && snippet=""
-  local iso_change='acls（accept）・grants の src にある "*" を "autogroup:member" と、ほかのタグ（tagOwners の '"$tag"' 以外）に置き換える'
+  local iso_change='acls（accept）・grants の送り元（src、古い書き方なら users）にある "*" を "autogroup:member" と、ほかのタグ（tagOwners の '"$tag"' 以外）に置き換える。前に置き換えたルールには、あとで足したタグを足す'
   if [ "$need_iso" = 1 ]; then
     [ "$tag_out" -gt 0 ] || out ISOLATION "missing"
-    out ISOLATION_RULES "$open_n"
+    out ISOLATION_RULES "$((open_n + stale_n))"
   fi
   # need_policy_human CODE MESSAGE：足すもの・変えるものを出して止まる
   need_policy_human() {
@@ -251,8 +273,8 @@ ensure_policy() {
       if [ "$need_iso" = 1 ]; then
         if [ "$tag_out" -gt 0 ]; then out ISOLATION "partial"; else out ISOLATION "updated"; fi
       fi
-      [ -n "$snippet" ] && log "ポリシーに足しました: $snippet"
-      [ "$need_iso" = 1 ] && log "ポリシーを変えました: $iso_change"
+      if [ -n "$snippet" ]; then log "ポリシーに足しました: $snippet"; fi
+      if [ "$need_iso" = 1 ]; then log "ポリシーを変えました: $iso_change"; fi
       ;;
     412) finish "$EXIT_ERROR" "ポリシーを書く：その間にほかで書き換えられました（もう一度流してください）" ;;
     401) api_fail "ポリシーを書く" ;;
@@ -282,6 +304,7 @@ ensure_magicdns() {
 # HTTPS 証明書。PATCH /settings の httpsEnabled（スコープ networking_settings）。
 # tailnet で初めて有効にするときは、証明書の公開台帳（CT ログ）に名前が載ることへの同意が要り、API では断られることがある。
 # そのときは参加のあとの確かめ（CertDomains）で分かるので、ここでは止めない
+HTTPS_PATCH_STATUS=""
 ensure_https_setting() {
   local local_check=${1:-1}
   # もう参加していて証明書の名前があれば、有効になっている（GET /settings は httpsEnabled を返さないことがある）
@@ -301,6 +324,7 @@ ensure_https_setting() {
   api_tmp
   printf '{"httpsEnabled":true}' >"$API_TMP/settings.json"
   api PATCH /tailnet/-/settings "$API_TMP/settings.json"
+  HTTPS_PATCH_STATUS=$API_STATUS
   if [ "$API_STATUS" = 200 ]; then
     out HTTPS_SETTING "enabled"
   else
@@ -926,7 +950,7 @@ parse_duration() {
 }
 
 cmd_mint_key() {
-  local tag=$DEFAULT_TAG out_file="" expiry="24h" mode=funnel for_host="" policy_edit=1 isolate=1
+  local tag=$DEFAULT_TAG out_file="" expiry="24h" mode=funnel for_host="" policy_edit=1 isolate=1 https_check=1
   local token_file="" oauth_id="${TS_OAUTH_CLIENT_ID:-}" oauth_file=""
   while [ $# -gt 0 ]; do
     if parse_common_arg "$@"; then shift "$SHIFT_N"; continue; fi
@@ -938,6 +962,7 @@ cmd_mint_key() {
       --hostname) for_host=${2:-}; shift 2 || finish "$EXIT_USAGE" "--hostname には名前" ;;
       --no-policy-edit) policy_edit=0; shift ;;
       --no-isolate) isolate=0; shift ;;
+      --skip-https-check) https_check=0; shift ;;
       --api-token-file) token_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--api-token-file にはファイル" ;;
       --oauth-client-id) oauth_id=${2:-}; shift 2 || finish "$EXIT_USAGE" "--oauth-client-id には ID" ;;
       --oauth-secret-file) oauth_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--oauth-secret-file にはファイル" ;;
@@ -975,12 +1000,35 @@ cmd_mint_key() {
   local need_funnel=0
   [ "$mode" = funnel ] && need_funnel=1
   ensure_policy "$tag" "$need_funnel" "$policy_edit" "$isolate"
+  # 鯖どうしが見えなくなっていない tailnet には配らない（受け取った人の鯖から、配る人の機器に届いてしまう）。
+  # わざと配るなら --no-isolate をはっきり付ける
+  if [ "$isolate" = 1 ]; then
+    case "$(_out_value ISOLATION)" in
+      ok | updated) ;;
+      *)
+        out NEXT_ACTION "fix_policy_isolation"
+        finish "$EXIT_NEEDS_HUMAN" "鯖どうしを見えなくするルールが効いているか確かめられません（ISOLATION=$(_out_value ISOLATION)）。鍵は作っていません。Docs/Tailscale.md 7 章を見てポリシーを直すか、承知のうえで --no-isolate を付けてください"
+        ;;
+    esac
+  fi
   ensure_magicdns
-  ensure_https_setting 0
-  if [ "$(_out_value HTTPS_SETTING)" = api_refused ]; then
-    out NEXT_ACTION "enable_https_in_admin_console"
-    out NEXT_ACTION_URL "$TS_ADMIN_DNS_URL"
-    finish "$EXIT_NEEDS_HUMAN" "この tailnet では HTTPS 証明書が有効か分かりません（API で有効にできませんでした）。NEXT_ACTION_URL で「Enable HTTPS」を押してから、もう一度流してください（鍵はまだ作っていません）"
+  if [ "$https_check" = 0 ]; then
+    out HTTPS_SETTING "not_checked"
+  else
+    ensure_https_setting 0
+    if [ "$(_out_value HTTPS_SETTING)" = api_refused ]; then
+      out NEXT_ACTION_URL "$TS_ADMIN_DNS_URL"
+      case "$HTTPS_PATCH_STATUS" in
+        401 | 403)
+          out NEXT_ACTION "check_api_scope_or_skip_https_check"
+          finish "$EXIT_CREDENTIAL" "HTTPS 証明書の設定を API で見られません（HTTP $HTTPS_PATCH_STATUS。OAuth なら networking_settings のスコープが要ります）。管理画面で有効なのを確かめたなら --skip-https-check を付けてください（受け取った人の setup が証明書を確かめます）。鍵はまだ作っていません"
+          ;;
+        *)
+          out NEXT_ACTION "enable_https_in_admin_console"
+          finish "$EXIT_NEEDS_HUMAN" "この tailnet では HTTPS 証明書が有効か分かりません（API で有効にできませんでした）。NEXT_ACTION_URL で「Enable HTTPS」を押してからもう一度流すか、有効なのを確かめたなら --skip-https-check を付けてください（鍵はまだ作っていません）"
+          ;;
+      esac
+    fi
   fi
   # 使い捨て・承認済み・タグつき・期限つき。受け取った人のアカウントは要らない
   api_tmp
@@ -1043,12 +1091,14 @@ _out_value() {
 # remove-device：tailnet から機器を 1 台消す（ID を指定したものだけ。配った鯖をやめたとき）
 # ---------------------------------------------------------------------------
 cmd_remove_device() {
-  local yes=0 node_id="" token_file="" oauth_id="${TS_OAUTH_CLIENT_ID:-}" oauth_file=""
+  local yes=0 force=0 tag=$DEFAULT_TAG node_id="" token_file="" oauth_id="${TS_OAUTH_CLIENT_ID:-}" oauth_file=""
   while [ $# -gt 0 ]; do
     if parse_common_arg "$@"; then shift "$SHIFT_N"; continue; fi
     case "$1" in
       --node-id) node_id=${2:-}; shift 2 || finish "$EXIT_USAGE" "--node-id には ID" ;;
       --yes | -y) yes=1; shift ;;
+      --force) force=1; shift ;;
+      --tag) tag=${2:-}; shift 2 || finish "$EXIT_USAGE" "--tag には tag:名前" ;;
       --api-token-file) token_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--api-token-file にはファイル" ;;
       --oauth-client-id) oauth_id=${2:-}; shift 2 || finish "$EXIT_USAGE" "--oauth-client-id には ID" ;;
       --oauth-secret-file) oauth_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--oauth-secret-file にはファイル" ;;
@@ -1056,6 +1106,7 @@ cmd_remove_device() {
       *) finish "$EXIT_USAGE" "知らない引数です: $1" ;;
     esac
   done
+  validate_tag "$tag" || finish "$EXIT_USAGE" "--tag の形が違います: $tag"
   case "$node_id" in '' | *[!A-Za-z0-9]*) finish "$EXIT_USAGE" "--node-id には機器の ID（英数字。cleanup の NODE_ID）" ;; esac
   [ "$yes" -eq 1 ] || [ "$DRY_RUN" -eq 1 ] || finish "$EXIT_USAGE" "tailnet から機器 $node_id を消します。よければ --yes を付けてください"
   need_cmd jq "JSON を読むのに使います"
@@ -1068,6 +1119,30 @@ cmd_remove_device() {
     finish "$EXIT_OK"
   fi
   api_login
+  # 打ち間違いで自分の PC などを消さないよう、先に見て、配った鯖のタグがあるものだけを消す
+  api GET "/device/$node_id"
+  case "$API_STATUS" in
+    200) ;;
+    404)
+      out DEVICE_NOT_FOUND "$node_id"
+      out RESULT "ok"
+      log "機器 $node_id は tailnet にありません（もう消えている）"
+      finish "$EXIT_OK"
+      ;;
+    *) api_fail "機器を見る" ;;
+  esac
+  local dev_name dev_tags
+  dev_name=$(printf '%s' "$API_BODY" | jq -r '.name // .hostname // empty' 2>/dev/null || true)
+  dev_tags=$(printf '%s' "$API_BODY" | jq -r '(.tags // []) | join(",")' 2>/dev/null || true)
+  out DEVICE_NAME "$dev_name"
+  out DEVICE_TAGS "$dev_tags"
+  case ",$dev_tags," in
+    *",$tag,"*) ;;
+    *)
+      [ "$force" -eq 1 ] ||
+        finish "$EXIT_USAGE" "機器 $node_id（$dev_name）には $tag がありません。配った鯖ではないかもしれないので消しません（本当に消すなら --force）"
+      ;;
+  esac
   delete_device "$node_id"
   out DEVICE_DELETED "$node_id"
   out RESULT "ok"

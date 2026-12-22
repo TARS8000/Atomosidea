@@ -87,6 +87,7 @@ elif [ "$rc" -ne 0 ]; then
 fi
 
 remember_node
+check_name_taken "$(config_get HOSTNAME)"
 dns=$(ts_dns_name)
 ip=$(ts_ipv4)
 out DNS_NAME "$dns"

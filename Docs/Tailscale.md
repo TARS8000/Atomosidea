@@ -19,7 +19,7 @@ Atomosidea を Tailscale で外へ出すためのスクリプトです。管理�
 | ホストへの影響 | 無い。コンテナとボリュームだけ。ホストにもう tailscale がある鯖（deskmini など）でもぶつからない | ホストの tailscale の設定（serve・funnel・タグ・ログイン）を書き換える。ホストを別の用途で tailnet に入れているとぶつかる |
 | 入れ方 | Docker だけ（README の前提と同じ）。Mac / Linux / Docker Desktop で同じ | OS ごとに入れ方・権限（root）が違う |
 | 起動・停止 | compose と一緒。`restart: unless-stopped` | 別に systemd などで管理 |
-| 守り | read_only・ケーパビリティなし・ユーザー空間のネットワーク（TUN 不要）。サイドカーの隣にいるのは frontend だけ（専用のネットワーク `tailscale-net`）。tailnet から届くのは serve.json で出したポートだけ | ホストの全部のポートが tailnet から見える（ACL 次第） |
+| 守り | read_only・ケーパビリティなし・ユーザー空間のネットワーク（TUN 不要）。サイドカーの隣にいるのは frontend だけ（専用のネットワーク `tailscale-net`、internal。外へ出るのはサイドカーだけの `tailscale-egress` から）。tailnet から届くのは serve.json で出したポートだけ | ホストの全部のポートが tailnet から見える（ACL 次第） |
 | 鍵 | ボリューム `tailscale_state` | ホストの `/var/lib/tailscale` |
 | 弱いところ | tailnet にもう 1 台増える。ユーザー空間のネットワークなので UDP は出せない | — |
 
@@ -142,8 +142,10 @@ EXIT_CODE=0
 
 - `tailscale/compose.tailscale.yml`（サイドカー。`docker-compose.yml` に重ねる）。サイドカーの起動は `run.sh` を使ってください
   （ホスト名・タグなどの値を環境変数で渡すため。`COMPOSE_FILE` に足しても値が渡りません）。
-- `docker-compose.yml`：frontend を `tailscale-net`（名前は固定しない）にも入れる。Tailscale を使わない鯖では frontend しかいない空のネットワークです
-  （この変更のあと最初の `docker compose up -d` で frontend が作り直されます）。
+- `docker-compose.yml`：frontend を `tailscale-net`（名前は固定しない、**internal**）にも入れる。Tailscale を使わない鯖では frontend しかいない空のネットワークです
+  （この変更のあと最初の `docker compose up -d` で frontend が作り直されます）。internal なので、frontend の既定の経路（外への出口）は
+  今までどおり `atmosidea-network` のまま変わりません（internal でないネットワークが 2 つあると、Docker がネットワークの名前の順で出口を選ぶことがあるため）。
+  サイドカーが外（Tailscale の制御サーバー・DERP）へ出るのは、サイドカーだけがいる `tailscale-egress`（`compose.tailscale.yml`、名前は固定しない）。
 - `tailscale/state/`（`.gitignore` 済み、700）：`serve.json`（公開のしかた）、`authkey`（参加の間だけ。644、ディレクトリが 700）、`config.env`（選んだ mode・ホスト名・タグ・前の APP_URL・参加したノードの ID と DNS 名）、`backups/`（ポリシーの控え）。
 - `.env` の **`APP_URL` だけ**を `https://<DNS 名>` に書き換える（前の値は `config.env` の `PREV_APP_URL`。`cleanup` で戻す。`--no-env` で書き換えない）。
   ほかのキー・秘密値には触れず、ファイルの持ち主・権限もそのまま。
@@ -190,12 +192,12 @@ EXIT_CODE=0
 付けないので、コンテナのパケットが送信元のプライベート IP のまま出ていき、返ってこない。サイドカーはログインの URL も出せず、
 `EXIT_CODE=6`（時間切れ）になる。
 
-直し方（ホストの設定なので、ホストの持ち主が判断する）：`tailscale-net` のサブネットを決め、そこだけ外向きの NAT を足す。
+直し方（ホストの設定なので、ホストの持ち主が判断する）：`tailscale-egress` のサブネットを決め、そこだけ外向きの NAT を足す。
 
 ```yaml
 # override（--compose-file で重ねる）
 networks:
-  tailscale-net:
+  tailscale-egress:
     ipam:
       config:
         - subnet: 10.250.99.0/24
@@ -247,9 +249,14 @@ tailscale/setup.sh mint-key --api-token-file ~/ts-api-token --out ~/handoff/alic
 - 鍵は**タグ `tag:atomosidea` つき・承認済み・使い捨て・期限つき**。`--out` のファイル（600、上書きしない）にだけ書き、画面・標準出力には出しません。
 - 受け取った人への手順を `--out` のファイル名 + `.txt` に書きます（鍵は入っていない）。鍵のファイルと一緒に、安全な方法で渡してください。
 - 作る前に、ポリシー（タグの持ち主、Funnel の nodeAttr、鯖どうしを見えなくする変更）・MagicDNS・HTTPS を確かめ、足りなければ足します（控えと If-Match は apply と同じ）。
-  HTTPS が有効にできなければ鍵を作らずに `EXIT_CODE=5`。
+  HTTPS が有効にできなければ鍵を作らずに `EXIT_CODE=5`。API で設定を見られない（OAuth で `networking_settings` のスコープが無いなど、HTTP 401・403）ときは `EXIT_CODE=4`。
+  管理画面で有効なのを確かめたなら `--skip-https-check` で飛ばせます（受け取った人の setup が証明書を確かめます）。
+- **鯖どうしが見えなくなっていない tailnet には鍵を作りません**：`ISOLATION` が `ok`・`updated` でない（`unknown`・`partial`）なら `EXIT_CODE=5`
+  （`NEXT_ACTION=fix_policy_isolation`）。承知のうえで配るなら `--no-isolate` をはっきり付けます（結果は `ISOLATION=skipped`）。
 - 結果：`KEY_FILE`・`KEY_ID`・`KEY_EXPIRES`・`HANDOFF_FILE`。使われなかった鍵は期限で無効になります。
 - 配った鯖をやめるとき（受け取った人から `NODE_ID` を聞いたら）：`tailscale/setup.sh remove-device --node-id <ID> --yes --api-token-file ~/ts-api-token`。
+  先に機器を見て、`tag:atomosidea`（`--tag` で変える）が無ければ消しません（打ち間違いで自分の PC などを消さないため。本当に消すなら `--force`）。
+  結果に `DEVICE_NAME`・`DEVICE_TAGS` を出します。もう無ければ `DEVICE_NOT_FOUND`。
 
 ### 受け取った人
 
@@ -273,14 +280,49 @@ rm ~/atomosidea-ts-authkey                  # 参加したら要らない（も�
 配る人の tailnet に、ほかの人の鯖が入ります。鯖が乗っ取られても、配る人の機器やほかの鯖に届かないよう、
 apply・mint-key は既定でポリシーをこう変えます（`--no-isolate` で変えない）：
 
-- 許可のルール（`acls` の `accept` と `grants`）の `src` にある `"*"` を、`autogroup:member`（tailnet のメンバーの機器）と、
-  `tagOwners` にあるほかのタグに置き換えます。`dst` はそのまま。
+- 許可のルール（`acls` の `accept` と `grants`）の送り元にある `"*"` を、`autogroup:member`（tailnet のメンバーの機器）と、
+  `tagOwners` にあるほかのタグに置き換えます。送り元は今の書き方の `src` と、古い書き方の `users`（`ports` と組）の両方を見ます。行き先はそのまま。
+- **あとで足したタグ**：`"*"` が無くなるので、あとで `tagOwners` に足したタグ（例 `tag:nas`）の機器からは、そのままではどこにも届きません。
+  apply か mint-key をもう一度流すと、前に置き換えた形のルール（送り元が `autogroup:member` とタグだけ、行き先が全部）に、足りないタグを足します。
+  ただし、置き換えたときにほかのタグが 1 つも無かったルール（送り元が `autogroup:member` だけ）は、人が書いたルールと見分けられないので足しません。
+  そのときは自分で送り元に足してください。
 - これで **`tag:atomosidea` の機器から出る通信は、どのルールにも当たらなくなります**（鯖どうし、鯖から配る人の PC など、どちらも届かない）。
   返りの通信は届くので、配る人（メンバー）から鯖への serve・管理はこれまでどおり。Funnel はインターネットからの入口なので、ルールに関係なく公開されます。
 - **何が変わるか**：Tailscale の既定のポリシーは「全員から全部へ」（`src: ["*"]`）です。これが「メンバーの機器とほかのタグの機器から全部へ」になります。
   届かなくなるのは、`src "*"` に頼っていたもののうち、メンバーでもほかのタグでもないものです：`tag:atomosidea` の機器（ねらいどおり）、
-  ほかの tailnet から共有で入っている人など。必要なら、その人・機器を `src` に足したルールを自分で書いてください。
+  ほかの tailnet から共有で入っている人、subnet router の先の LAN の機器（site-to-site でつないだ先から来る通信）、外部のユーザーなど。
+  必要なら、その人・機器を `src` に足したルールを自分で書いてください。
 - 人が書いた `src` に `tag:atomosidea` か `autogroup:tagged` があるルールは触りません（`ISOLATION=partial`・`ISOLATION_TAG_RULES` で知らせる）。
   `src` に IP の範囲（`100.64.0.0/10` など）があるルールも、タグの機器を含むことがあるので、自分で見直してください。
-- ポリシーに `acls`・`grants` がどちらも無いときは、何も変えません（`ISOLATION=unknown`）。
+- ポリシーに `acls`・`grants` がどちらも無いときは、何も変えません（`ISOLATION=unknown`。mint-key は鍵を作らない）。
 - 書き換えの前に HuJSON を `tailscale/state/backups/` に控え、`If-Match` で書きます。戻すときはその控えを管理画面の Access controls に貼ります。
+
+**見えなくしても、受け取った人に見えるもの・できること**
+
+- 鯖（タグの機器）にも、そこへ届くメンバーの機器はピアとして配られます。サイドカーの `tailscale status` で、配る人の機器の名前・OS・
+  Tailscale の IP、ログイン名が見えることがあります（どこまで見えるかは実機で確かめる。下の「マージ後に実機で確かめること」）。
+- 受け取った人は、配る人の tailnet の名前（`*.tailXXXX.ts.net`）の下に、Funnel で好きな中身を出せます。悪用されたときは配る人の tailnet の名前で出るので、
+  信頼できる人にだけ配り、やめるときは `remove-device` で消してください。
+- Aurora-Link の `--aurora-tcp` で鯖どうしを tailnet でつなぐ使い方は、タグからタグへの通信なので届きません（5 章「Aurora-Link」）。
+
+## 8. マージ後に実機で確かめること
+
+使い捨ての tailnet で、一度だけ見ます（コードと偽の docker・curl では決められないもの）。
+
+1. **ポリシーの変更**：既定のポリシー（`grants` の `src: ["*"]`）に apply をかける。
+   - API が受け付けるか。
+   - メンバーの機器どうし、メンバーからタグへの serve、Funnel（tailnet の外から）が、これまでどおり届くか。
+   - サイドカー（`tag:atomosidea`）から、メンバーの機器・ほかの `tag:atomosidea` に届かないか（サイドカーの中で `tailscale ping`・`tailscale nc`）。
+   - Tailscale SSH がメンバーから使えるか。
+2. **`acls`・`grants` が無いポリシー**の意味（全部許すか、全部断るか）。今は `ISOLATION=unknown` として mint-key が鍵を作らない。
+3. **古い書き方（`users`・`ports`）のポリシー**を、API が JSON でどう返すか（`src` に直して返すか、そのままか）。どちらでも直す作りにしてある。
+4. **受け取った人に見えるもの**：配った鍵で入ったサイドカーで、`tailscale status --json` の Peer・User に、配る人の機器・ログイン名がどこまで出るか。
+5. **frontend の既定の経路**：変更のあと `docker exec atmosidea-frontend ip route`。既定のゲートウェイが `atmosidea-network` のままか
+   （`tailscale-net` は internal にしたので変わらないはず）。
+6. **アドレスの枠**：`docker network ls | wc -l` と `daemon.json` の `default-address-pools`。本番・atmtest などのプロジェクトごとに
+   `tailscale-net`（全員）と `tailscale-egress`（Tailscale を使う鯖だけ）が増えても、枠が残るか（足りないと `docker compose up -d` が
+   「non-overlapping IPv4 address pool」で失敗する）。
+7. **mint-key の HTTPS の確かめ**：API トークンと、スコープを絞った OAuth クライアントの両方で、HTTPS が有効な tailnet で止まらないか
+   （止まるなら `--skip-https-check`）。
+8. **同じ名前の 2 台目**：`NAME_TAKEN=1` と `-1` の名前になるか。`remove-device --node-id`（stable な nodeId）で消せるか。
+9. **タグつきの auth key での参加**：`--tag` なしで参加したノードに、鍵のタグが付くか。Funnel の nodeAttr が効くか。

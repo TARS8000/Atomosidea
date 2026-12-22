@@ -1484,9 +1484,10 @@ networks:
     name: frontend-web-net
     internal: true
   # Tailscale のサイドカーと nginx（frontend）だけ（tailscale/compose.tailscale.yml）。名前は固定しない（プロジェクトごとに別）。
-  # サイドカーが Tailscale の制御サーバーへ出るので internal にはしない
+  # internal にして、frontend の既定の経路（外への出口）が変わらないようにする。サイドカーが外へ出るのは別の tailscale-egress
   tailscale-net:
     driver: bridge
+    internal: true
 
 volumes:
   sfsp_temp_scan:
