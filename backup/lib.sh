@@ -14,6 +14,31 @@ env_setting() {
   printf '%s\n' "$v"
 }
 
+# Windows の Git Bash（MSYS・MinGW）や Cygwin で動いているか。Linux・Mac では偽
+is_windows_sh() {
+  case "$(uname -s 2>/dev/null)" in MINGW* | MSYS* | CYGWIN*) return 0 ;; *) return 1 ;; esac
+}
+
+# compose のファイルの並びの区切りの既定（docker compose と同じく、Windows は ;。C:\ の : とぶつかるため）
+default_path_separator() {
+  if is_windows_sh; then echo ';'; else echo ':'; fi
+}
+
+# 引数のディレクトリが、ここ（今のディレクトリ）か。compose のラベルの working_dir と比べるのに使う。
+# Linux・Mac では pwd か pwd -P と同じ文字列のときだけ。Windows の Git Bash では pwd が /c/... の形になり、
+# ラベル（C:\...）と合わないので、pwd -W（無ければ cygpath -m）の C:/... と、区切り（\ と /）・大文字小文字を
+# そろえて比べる
+is_here() {
+  if [ "$1" = "$(pwd)" ] || [ "$1" = "$(pwd -P)" ]; then return 0; fi
+  is_windows_sh || return 1
+  w=$(pwd -W 2>/dev/null || cygpath -m "$(pwd)" 2>/dev/null) || return 1
+  [ -n "$w" ] || return 1
+  [ "$(win_path_key "$1")" = "$(win_path_key "$w")" ]
+}
+win_path_key() {
+  printf '%s\n' "$1" | tr '\\' '/' | tr 'A-Z' 'a-z' | sed 's:/*$::'
+}
+
 # この環境の DB のサービス（project_elsewhere などは、これらのコンテナだけを見る）
 DB_SERVICES="auth-db app-db profile-db team-db"
 
@@ -29,7 +54,7 @@ DB_SERVICES="auth-db app-db profile-db team-db"
 # BACKUP_BASE_FILES（backup/compose.yml を足す前）と BACKUP_FILES_FROM（label か guess）も入れる。
 use_backup_compose() {
   sep=${COMPOSE_PATH_SEPARATOR:-$(env_setting COMPOSE_PATH_SEPARATOR)}
-  [ -n "$sep" ] || sep=:
+  [ -n "$sep" ] || sep=$(default_path_separator)
   files=${COMPOSE_FILE:-$(env_setting COMPOSE_FILE)}
   if [ -z "$files" ]; then
     for f in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
@@ -63,7 +88,7 @@ running_config_files() { # 推した並び 区切り
   p=$(project_name "$1" "$2")
   for c in $(docker ps -q --filter "label=com.docker.compose.project=$p" --filter "label=com.docker.compose.service=auth-db" 2>/dev/null); do
     wd=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$c" 2>/dev/null)
-    [ "$wd" = "$(pwd)" ] || [ "$wd" = "$(pwd -P)" ] || continue
+    is_here "$wd" || continue
     docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$c" 2>/dev/null | tr ',' "$2"
     return 0
   done
@@ -86,7 +111,7 @@ find_db_ips() {
 # この環境の compose のプロジェクト名（docker compose 自身に聞く。読めなければ、環境変数・.env・ディレクトリ名）。
 # 引数は compose のファイルの並びと区切り（省けば BACKUP_BASE_FILES。backup/compose.yml は入れない）
 project_name() {
-  n=$(COMPOSE_FILE=${1:-${BACKUP_BASE_FILES:-docker-compose.yml}} COMPOSE_PATH_SEPARATOR=${2:-${COMPOSE_PATH_SEPARATOR:-:}} \
+  n=$(COMPOSE_FILE=${1:-${BACKUP_BASE_FILES:-docker-compose.yml}} COMPOSE_PATH_SEPARATOR=${2:-${COMPOSE_PATH_SEPARATOR:-$(default_path_separator)}} \
     docker compose config 2>/dev/null | sed -n 's/^name: //p' | head -n 1)
   [ -n "$n" ] || n=${COMPOSE_PROJECT_NAME:-$(env_setting COMPOSE_PROJECT_NAME)}
   [ -n "$n" ] || n=$(basename "$(pwd)")
@@ -98,12 +123,12 @@ project_name() {
 # 見るのは DB のサービスのコンテナだけ（監視の mon-* のように、同じ .env の名前で別のディレクトリから起こす
 # ものがあるため。別の環境の DB には、tool.sh の IP の確かめでもつながらない）
 project_elsewhere() {
-  here=$(pwd)
-  here_p=$(pwd -P)
   for svc in $DB_SERVICES; do
     docker ps -a --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.service=$svc" \
       --format '{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null
-  done | sort -u | grep -v -x -e "$here" -e "$here_p" -e '' || true
+  done | sort -u | while IFS= read -r wd; do
+    [ -z "$wd" ] || is_here "$wd" || printf '%s\n' "$wd"
+  done
 }
 
 # このプロジェクトの DB のコンテナ（止まっているものも）

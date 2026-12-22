@@ -4,6 +4,7 @@ rem   call backup\lib.bat COMPOSE   COMPOSE_FILE = this site's compose files (+ 
 rem   call backup\lib.bat DB_IPS    BACKUP_DB_IPS = IPs of this site's DB containers (backup/tool.sh connects only to these)
 rem   call backup\lib.bat PROJECT   L_PROJECT = compose project name, L_ELSEWHERE = a folder where another site's DB
 rem                                 uses it, L_CONTAINERS / L_VOLUMES = this project's DB containers / volumes
+rem   call backup\lib.bat RUNNING SVC  L_RUNNING = 1 if this site's service SVC is running (else not defined)
 rem The caller must use "setlocal EnableDelayedExpansion" and run in the top folder of the site.
 goto %~1
 
@@ -81,6 +82,16 @@ if "!L_PROJECT!"=="" (
     set "L_PROJECT=!L_VALUE!"
 )
 if "!L_PROJECT!"=="" for %%i in ("%CD%") do set "L_PROJECT=%%~nxi"
+exit /b 0
+
+:RUNNING
+rem docker compose prints LF-only lines, and "findstr /x" (and "$") does not match a line without CR, so it never
+rem found a running service. "for /f" splits on LF (and drops a CR), so compare each name here instead.
+rem Like "docker compose ps" everywhere, this uses COMPOSE_FILE / COMPOSE_PROJECT_NAME from the environment or .env.
+set "L_RUNNING="
+for /f "delims=" %%s in ('docker compose ps --status running --services 2^>nul') do (
+    if "%%s"=="%~2" set "L_RUNNING=1"
+)
 exit /b 0
 
 :DB_IPS

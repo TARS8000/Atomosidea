@@ -20,7 +20,7 @@ die() {
   exit 1
 }
 
-# env_setting・use_backup_compose・find_db_ips
+# env_setting・use_backup_compose・find_db_ips・is_windows_sh
 . ./backup/lib.sh
 
 scope=keys
@@ -52,9 +52,19 @@ command -v docker >/dev/null 2>&1 || die "docker が見つかりません。"
 dir=$(cd "$dir" && pwd)
 pass=$(cd "$(dirname "$pass")" && pwd)/$(basename "$pass")
 
-# 合言葉のファイルは本人だけが読める（600 か 400）
+# 合言葉のファイルは本人だけが読める（600 か 400）。
+# Windows の Git Bash では、NTFS の権限は 600 の形に出ない（chmod しても 644 などのまま）ので、知らせるだけにする
 mode=$(stat -c %a "$pass" 2>/dev/null || stat -f %Lp "$pass")
-case "$mode" in 600 | 400) ;; *) die "合言葉のファイルは chmod 600 にしてください（今は $mode）。" ;; esac
+case "$mode" in
+  600 | 400) ;;
+  *)
+    if is_windows_sh; then
+      echo "backup: 注意：合言葉のファイルの権限は Windows では確かめられません。自分のユーザーのフォルダーなど、ほかの人が読めない場所に置いてください。" >&2
+    else
+      die "合言葉のファイルは chmod 600 にしてください（今は $mode）。"
+    fi
+    ;;
+esac
 case "$pass" in "$dir"/*) die "合言葉のファイルを、バックアップと同じ場所に置かないでください。" ;; esac
 
 # 同じディスクは不可（機械ごと壊れたら一緒に無くなる）。止めはせず、強く知らせる

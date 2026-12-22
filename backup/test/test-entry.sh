@@ -64,6 +64,33 @@ rm -f .env
   ok "override を選ぶ順" || ng "override を選ぶ順（$(files)）"
 : >compose.yaml
 [ "$(files)" = "compose.yaml:compose.override.yaml:backup/compose.yml" ] && ok "base を選ぶ順" || ng "base を選ぶ順（$(files)）"
+# Linux では、ここかどうかは文字列そのままで比べる（大文字小文字・区切りをそろえない）
+is_here "$(pwd)" && ok "is_here：pwd と同じ" || ng "is_here：pwd と同じ"
+! is_here "$(pwd | tr 'a-z' 'A-Z')" && ! is_here "$(pwd)x" && ! is_here 'C:\x' && ok "is_here：Linux では違う文字列は別" ||
+  ng "is_here：Linux では違う文字列は別"
+# Windows の Git Bash のふり（uname・pwd・docker を差し替える）：pwd は /c/... の形、ラベルは C:\... の形
+(
+  uname() { echo MINGW64_NT-10.0-19045; }
+  pwd() { if [ "${1:-}" = -W ]; then echo "C:/Users/Me/Site"; else echo "/c/Users/Me/Site"; fi; }
+  docker() {
+    case "$*" in
+      "ps -q "*auth-db*) echo c1 ;;
+      *project.working_dir*" c1") printf '%s\n' 'c:\users\me\site\' ;;
+      *project.config_files*" c1") printf '%s\n' 'C:\Users\Me\Site\docker-compose.yml,C:\Users\Me\Site\x.override.yml' ;;
+      "compose config") echo "name: site" ;;
+      "ps -a "*service=auth-db*) printf '%s\n' 'C:\Users\Me\Site' 'C:\Users\Me\Other' ;;
+      "ps -a "*) : ;;
+    esac
+  }
+  [ "$(default_path_separator)" = ";" ] && ok "Windows：区切りの既定は ;" || ng "Windows：区切りの既定は ;"
+  is_here 'C:\Users\me\site\' && ok "Windows：C:\\... と /c/... を同じ場所と見る" || ng "Windows：C:\\... と /c/... を同じ場所と見る"
+  ! is_here 'C:\Users\Me\Other' && ok "Windows：別の場所は別" || ng "Windows：別の場所は別"
+  [ "$(project_elsewhere site)" = 'C:\Users\Me\Other' ] && ok "Windows：project_elsewhere は別の場所だけ出す" ||
+    ng "Windows：project_elsewhere は別の場所だけ出す（$(project_elsewhere site)）"
+  [ "$(files)" = 'C:\Users\Me\Site\docker-compose.yml;C:\Users\Me\Site\x.override.yml;backup/compose.yml' ] &&
+    ok "Windows：動いている auth-db のラベルを ; でつなぐ" || ng "Windows：動いている auth-db のラベルを ; でつなぐ（$(files)）"
+  exit "$fails"
+) || fails=$?
 cd "$repo"
 # 読み方が違うと、下で本体の名前のネットワーク（同じ機械のほかの環境）につないでしまうので、ここで止める
 [ "$fails" -eq 0 ] || { echo "lib.sh の試験が通らないので、ここでやめます。"; exit 1; }

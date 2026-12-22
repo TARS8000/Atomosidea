@@ -97,8 +97,8 @@ set "BACKUP_OUT_DIR=%B_DIR%"
 set "BACKUP_OUT_MODE=rw"
 set "BACKUP_PASSPHRASE_FILE=%B_PASS%"
 
-docker compose ps --status running --services 2>nul | findstr /x "auth-db" >nul
-if errorlevel 1 (
+call backup\lib.bat RUNNING auth-db
+if not defined L_RUNNING (
     echo [ERROR] auth-db is not running. Start the site first: docker compose up -d
     exit /b 1
 )
