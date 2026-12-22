@@ -439,6 +439,13 @@ func applyHomeCerts(ctx context.Context, tx pgx.Tx, x uuid.UUID, lNode string, l
 				reject(p, "blocked")
 				continue
 			}
+			// L が ok でない（外した・切られた）なら、外した組そのもの（left_hid ＝ この対の hid）でしか相手を覚えない。
+			// 外したホームが別の相手と組んで、入口を作り直すのを防ぐ（付録 A.3。PR #47 見直し M-1）
+			// （同じ相手と組み直したときは T3-7 で戻すので、相手がまだ X に無いときだけ）
+			if l := lRow(); !qExists && l != nil && l.State != "ok" && (l.LeftHid == nil || *l.LeftHid != p.hid) {
+				reject(p, "left home")
+				continue
+			}
 			if p.cls != clsVerified { // T3-3
 				if !qExists {
 					if err := upsertPendingHome(ctx, tx, x, p, lNode, lSub); err != nil {
@@ -591,6 +598,21 @@ func applyHomeCertsTo(ctx context.Context, x uuid.UUID, lNode string, lSub uuid.
 		return err
 	} else if !ok || l.UserID != x {
 		return errHomeRetry
+	} else if l.State == "cut" {
+		return nil // T1-2 をロックのあとで見直す：切られた L の名では何も当てはめない（PR #47 見直し L-1）
+	}
+	// T1-1 も見直す：止まったアカウントには当てはめない
+	var (
+		provider     sql.NullString
+		accountState string
+		status       sql.NullString
+	)
+	if err := tx.QueryRow(ctx, `SELECT u.provider, COALESCE(a.home_state, 'ok'), u.status FROM users u
+		LEFT JOIN auth_aurora_accounts a ON a.user_id = u.id WHERE u.id = $1`, x).Scan(&provider, &accountState, &status); err != nil {
+		return err
+	}
+	if st, _, _ := accountRefusal(provider, accountState, status.String); st != 0 {
+		return nil
 	}
 	res, err := applyHomeCerts(ctx, tx, x, lNode, lSub, set, lp)
 	if err != nil {
@@ -691,7 +713,7 @@ func decideByPair(ctx context.Context, v bReq, a auroraAssertion, lSub uuid.UUID
 	}
 	// T2-8：L を X に足す
 	tag, err := tx.Exec(ctx, `INSERT INTO auth_aurora_account_homes (home_node_id, home_user_id, user_id, home_name, state, display, kid, hid, hid_eff,
-		added_by, added_via, last_login_at) VALUES ($1, $2, $3, $4, 'ok', FALSE, $5, $6, $7, 'cert', $8, now()) ON CONFLICT DO NOTHING`,
+		added_by, added_via) VALUES ($1, $2, $3, $4, 'ok', FALSE, $5, $6, $7, 'cert', $8) ON CONFLICT DO NOTHING`,
 		v.Home, lSub, x, cleanDisplayText(v.HomeName, 64), dp.l.c.Kid, dp.hid, dp.eff, dp.qNode())
 	if err != nil {
 		return u, true, err
@@ -713,10 +735,16 @@ func decideByPair(ctx context.Context, v bReq, a auroraAssertion, lSub uuid.UUID
 	if err != nil {
 		return u, true, err
 	}
-	res.added = append([]string{nameOr(cleanDisplayText(v.HomeName, 64), v.Home)}, res.added...)
 	var lState string
 	if err := tx.QueryRow(ctx, "SELECT state FROM auth_aurora_account_homes WHERE home_node_id = $1 AND home_user_id = $2", v.Home, lSub).Scan(&lState); err != nil {
 		return u, true, err
+	}
+	if lState == "ok" {
+		// 入れたときだけ「入れるようになりました」の帯と最後に入った日（外す証明で断った L には出さない。PR #47 見直し M-2・L-3）
+		res.added = append([]string{nameOr(cleanDisplayText(v.HomeName, 64), v.Home)}, res.added...)
+		if _, err := tx.Exec(ctx, "UPDATE auth_aurora_account_homes SET last_login_at = now() WHERE home_node_id = $1 AND home_user_id = $2", v.Home, lSub); err != nil {
+			return u, true, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return u, true, err

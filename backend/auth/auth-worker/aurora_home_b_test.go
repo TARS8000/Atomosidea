@@ -442,6 +442,27 @@ func TestHomeBLeaveScenes(t *testing.T) {
 	refusedLogin(t, "i", err, http.StatusForbidden, "外されています")
 	h.rowIs("i: A left", a2, x2, "left")
 	h.rowIs("i: C ok", c2, x2, "ok")
+	// i2：鯖B は X を鯖C だけで知っている。外した鯖A の人が、対と鯖A の外す証明を添えて鯖A から入る（T2-8 で足して T4 で left）→ 403。
+	// 断った L には「入れるようになりました」の帯も最後に入った日も付けない（PR #47 見直し M-2・L-3）
+	{
+		a, c := h.person(h.a), h.person(h.c)
+		xc := h.first(c)
+		if w := callAs(accountHomesSeenHandler, xc, uuid.Nil, nil); w.Code != http.StatusNoContent {
+			t.Fatal(w.Code)
+		}
+		_, err := h.loginW(a, h.pair(a, c, h1, h.at(1)), []string{h.leave(a, h1, h.at(2))})
+		refusedLogin(t, "i2", err, http.StatusForbidden, "外されています")
+		h.rowIs("i2: A left", a, xc, "left")
+		out := map[string]any{}
+		accountHomeNotices(h.ctx, xc, out)
+		if out["home_linked"] != nil {
+			t.Fatalf("i2: notice %v", out)
+		}
+		if n := scalar[int](t, h.ctx, "SELECT count(*) FROM auth_aurora_account_homes WHERE home_node_id = $1 AND home_user_id = $2 AND last_login_at IS NOT NULL",
+			a.s.node, a.sub); n != 0 {
+			t.Fatal("i2: last_login_at")
+		}
+	}
 
 	// i'：i と同じだが、鯖B に taro の行が 1 つも無い → 403。Y を作らない（C の行もできない）
 	a3, c3 := h.person(h.a), h.person(h.c)
@@ -505,6 +526,23 @@ func TestHomeBLeaveScenes(t *testing.T) {
 	_, err = h.loginW(a9, h.pair(a9, d9, h2, h.at(3)))
 	refusedLogin(t, "N4-L2", err, http.StatusForbidden, "外されています")
 	h.rowIs("N4-L2: A still left", a9, x9, "left")
+	h.rowIs("N4-L2: D not added", d9, x9, "") // PR #47 見直し M-1：外したホームの新しい相手は足さない
+	if _, err := h.loginW(d9, h.pair(d9, a9, h2, h.at(3))); err == nil {
+		if r, ok := h.row(d9); ok && r.UserID == x9 {
+			t.Fatal("N4-L2: D entered X")
+		}
+	}
+	// 場面 2：X は鯖A（left）だけを知っている。鯖A↔鯖D の対 → D を足さず、A も戻らない
+	a9b, d9b := h.person(h.a), h.person(h.d)
+	x9b := h.first(a9b)
+	h.set(a9b, "state = 'left', left_hid = $3, left_at = to_timestamp($4)", h1, h.at(2))
+	_, err = h.loginW(a9b, h.pair(a9b, d9b, h2, h.at(3)))
+	refusedLogin(t, "N4-L2 only A", err, http.StatusForbidden, "外れています")
+	h.rowIs("N4-L2 only A: A left", a9b, x9b, "left")
+	h.rowIs("N4-L2 only A: D", d9b, x9b, "")
+	if n := scalar[int](t, h.ctx, "SELECT count(*) FROM auth_aurora_account_home_pending WHERE user_id = $1", x9b); n != 0 {
+		t.Fatalf("N4-L2 only A: pending %d", n)
+	}
 
 	// n：鯖B の管理者が left の鯖A を [戻す]（hid を消し hid_eff ＝ 戻した時刻）。そのあと鯖C から前の組 h1 の外すが届く → A は ok のまま
 	a10, c10 := h.person(h.a), h.person(h.c)
@@ -795,5 +833,32 @@ func TestHomeBNotices(t *testing.T) {
 	w := callAs(accountHomesHandler, x, sid, nil)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"current":true`) || strings.Count(w.Body.String(), `"state":"ok"`) != 2 {
 		t.Fatalf("account-homes: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// PR #47 見直し L-1：T1-1・T1-2 はロックのあとでも見直す。L が切られた・アカウントが止まったなら、当てはめで何も足さない。
+func TestHomeBApplyRecheckAfterLock(t *testing.T) {
+	h := newHBEnv(t)
+	lp, err := auroraLoginPeers(h.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"cut", "blocked account"} {
+		a, d := h.person(h.a), h.person(h.d)
+		x := h.first(a)
+		set, err := readHomeCerts(h.ctx, lp.Self, a.s.node, a.sub, h.pair(a, d, uuid.New(), h.at(1)), time.Now())
+		if err != nil || set == nil {
+			t.Fatalf("%s: read %v", kind, err)
+		}
+		// 読んだあと・ロックの前に、管理者が L を切った／アカウントを止めた
+		if kind == "cut" {
+			h.set(a, "state = 'cut', cut_at = now()")
+		} else if _, err := dbAuth.Exec(h.ctx, "UPDATE users SET status = 'banned' WHERE id = $1", x); err != nil {
+			t.Fatal(err)
+		}
+		if err := applyHomeCertsTo(h.ctx, x, a.s.node, a.sub, set); err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		h.rowIs(kind+": D not added", d, x, "")
 	}
 }
