@@ -40,7 +40,7 @@ const AuroraLoginApprovePage = () => {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmWord, setConfirmWord] = useState('');
-  const [result, setResult] = useState<{ state: 'approved' | 'denied' | 'scheduled'; name: string; at?: number } | null>(null);
+  const [result, setResult] = useState<{ state: 'approved' | 'denied' | 'scheduled'; name: string; at?: number; addHome?: boolean } | null>(null);
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) navigate('/login', { replace: true });
@@ -56,7 +56,10 @@ const AuroraLoginApprovePage = () => {
 
   if (!isAuthenticated || !user) return null;
   const isMove = found?.purpose === 'move';
-  const word = found?.confirm_word || '引っ越す';
+  // ホームを増やす要求（Docs/AuroraLoginMultiHome.md 3.7）。引っ越しと同じく赤い注意・必ず確かめ直し・打ち込み
+  const isAddHome = found?.purpose === 'add_home';
+  const heavy = isMove || isAddHome;
+  const word = found?.confirm_word || (isAddHome ? '増やす' : '引っ越す');
 
   const lookup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -82,13 +85,14 @@ const AuroraLoginApprovePage = () => {
         decision,
         password: decision === 'allow' && found.reauth_required ? password : undefined,
         mfa_code: decision === 'allow' && found.reauth_required && needMfa ? mfaCode : undefined,
-        confirm: decision === 'allow' && isMove ? confirmWord : undefined,
+        confirm: decision === 'allow' && heavy ? confirmWord : undefined,
       });
       if (r.state === 'scheduled') invalidateMoveNotices();
       setResult({
         state: r.state === 'approved' ? 'approved' : r.state === 'scheduled' ? 'scheduled' : 'denied',
         name: found.name,
         at: r.effective_at,
+        addHome: isAddHome,
       });
     } catch (err) {
       setError(loginErrorText(err, decision === 'allow' ? '許可できませんでした。' : '拒否できませんでした。'));
@@ -126,7 +130,12 @@ const AuroraLoginApprovePage = () => {
   } else if (result) {
     body = (
       <Stack spacing={2}>
-        {result.state === 'scheduled' ? (
+        {result.state === 'scheduled' && result.addHome ? (
+          <Alert severity="warning">
+            「{result.name || 'ほかの鯖'}」をホームに足す予約をしました。{result.at ? `${moveTimeText(result.at)} に決まります。` : ''}
+            それまでは、<Link component={RouterLink} to="/settings/security">セキュリティ設定</Link> の「ホーム」で取り消せます。
+          </Alert>
+        ) : result.state === 'scheduled' ? (
           <Alert severity="warning">
             「{result.name || 'ほかの鯖'}」への引っ越しを予約しました。{result.at ? `${moveTimeText(result.at)} に決まります。` : ''}
             それまでは、<Link component={RouterLink} to="/settings/security">セキュリティ設定</Link> の「引っ越し」で取り消せます。
@@ -175,8 +184,12 @@ const AuroraLoginApprovePage = () => {
     body = (
       <Stack spacing={2}>
         <Box>
-          <Typography variant="body2" color={isMove ? 'error' : 'text.secondary'} fontWeight={isMove ? 700 : undefined}>
-            {isMove ? '引っ越し先の鯖（このアカウントの引っ越しの要求です）' : 'ログインしようとしている鯖'}
+          <Typography variant="body2" color={heavy ? 'error' : 'text.secondary'} fontWeight={heavy ? 700 : undefined}>
+            {isMove
+              ? '引っ越し先の鯖（このアカウントの引っ越しの要求です）'
+              : isAddHome
+                ? 'ホームに足す鯖（このアカウントのホームを増やす要求です）'
+                : 'ログインしようとしている鯖'}
           </Typography>
           <Typography variant="h5" component="p" sx={{ wordBreak: 'break-word', mt: 0.5 }}>
             {found.name || '(名前なし)'}
@@ -185,8 +198,8 @@ const AuroraLoginApprovePage = () => {
             {found.node_id_display}
           </Typography>
           <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-            {agoText(found.requested_at)}始まった{isMove ? '引っ越しの要求' : 'ログイン'}です
-            {!isMove && found.already_granted && '（この鯖には前にも許可しています）'}
+            {agoText(found.requested_at)}始まった{isMove ? '引っ越しの要求' : isAddHome ? 'ホームを増やす要求' : 'ログイン'}です
+            {!heavy && found.already_granted && '（この鯖には前にも許可しています）'}
           </Typography>
         </Box>
         {isMove ? (
@@ -204,16 +217,40 @@ const AuroraLoginApprovePage = () => {
               <li>この鯖のアカウントと作品は、この鯖に残ります（引っ越しでは運ばれません）。</li>
             </Box>
           </Alert>
+        ) : isAddHome ? (
+          <Alert severity="error">
+            <Typography variant="subtitle2" component="p" fontWeight={700} gutterBottom>
+              「{found.name || 'ほかの鯖'}」を、このアカウントのもう 1 つのホームにします
+            </Typography>
+            <Box component="ul" sx={{ m: 0, pl: 2.5, '& li': { mb: 0.5 } }}>
+              <li>
+                「{found.name || 'ほかの鯖'}」のアカウントに入れる人は、ほかの鯖のあなたのアカウントにも入れるようになります。
+                あなたが自分で「{found.name || 'ほかの鯖'}」にアカウントを作り、そこで始めたときだけ進めてください。人に頼まれたコードなら拒否してください。
+              </li>
+              <li>
+                {Math.round((found.delay_hours ?? 72) / 24)} 日後に決まります。それまでは、この鯖でも「{found.name || 'ほかの鯖'}」でも取り消せます。
+                決まったあと「{found.name || 'ほかの鯖'}」を外せるのは、その鯖だけです（困ったときは、各鯖の管理者に外してもらいます）。
+              </li>
+              <li>「{found.name || 'ほかの鯖'}」の管理者を信じられるときだけ進めてください。ホームは 2 つまでです。</li>
+              <li>この鯖のアカウントと作品は、そのまま残ります。この鯖からも、今までどおり入れます。</li>
+            </Box>
+          </Alert>
         ) : (
           <Alert severity="warning">
             あなたが今、自分でこの鯖にログインしようとしているときだけ許可してください。人に頼まれたコードなら、拒否してください。
             許可すると、その鯖にあなたの表示名で入れます（管理者の権限は渡りません）。
           </Alert>
         )}
-        {isMove && found.grants && found.grants.length > 0 && (
+        {!heavy && found.old_version && (
+          <Alert severity="warning">
+            「{found.name || 'この鯖'}」は古い版のため、ここから入ると、「{found.old_version.partner_name}」から入っているアカウントとは別のアカウントになります。
+            できれば「{found.old_version.partner_name}」から入ってください。
+          </Alert>
+        )}
+        {heavy && found.grants && found.grants.length > 0 && (
           <Box>
             <Typography variant="body2" fontWeight={700}>
-              今ログインを許可している鯖（決まると、これらの鯖のログインは切れます）
+              {isAddHome ? '今ログインを許可している鯖' : '今ログインを許可している鯖（決まると、これらの鯖のログインは切れます）'}
             </Typography>
             <Box component="ul" sx={{ m: 0, mt: 0.5, pl: 2.5 }}>
               {found.grants.map((g) => (
@@ -228,7 +265,9 @@ const AuroraLoginApprovePage = () => {
               ))}
             </Box>
             <Typography variant="body2" color="text.secondary">
-              引っ越し先がこれらの鯖とつながっているかは、引っ越し先の画面で確かめてください。つながっていない鯖には、つながるまで入れません。
+              {isAddHome
+                ? `「${found.name || 'ほかの鯖'}」がこれらの鯖とつながっているかは、「${found.name || 'ほかの鯖'}」の画面で確かめてください。つながっていない鯖には、この鯖から入ります。`
+                : '引っ越し先がこれらの鯖とつながっているかは、引っ越し先の画面で確かめてください。つながっていない鯖には、つながるまで入れません。'}
             </Typography>
           </Box>
         )}
@@ -264,7 +303,7 @@ const AuroraLoginApprovePage = () => {
             )}
           </Box>
         )}
-        {isMove && (
+        {heavy && (
           <TextField
             fullWidth
             label={`「${word}」と打つ`}
@@ -283,15 +322,15 @@ const AuroraLoginApprovePage = () => {
           </Button>
           <Button
             variant="contained"
-            color={isMove ? 'error' : 'primary'}
+            color={heavy ? 'error' : 'primary'}
             onClick={() => decide('allow')}
             disabled={
               busy ||
               (found.reauth_required && user.provider === 'local' && (!password || (needMfa && !mfaCode))) ||
-              (isMove && confirmWord.trim() !== word)
+              (heavy && confirmWord.trim() !== word)
             }
           >
-            {busy ? <CircularProgress size={22} color="inherit" /> : isMove ? '引っ越す' : '許可する'}
+            {busy ? <CircularProgress size={22} color="inherit" /> : isMove ? '引っ越す' : isAddHome ? '増やす' : '許可する'}
           </Button>
         </Stack>
       </Stack>
@@ -301,7 +340,7 @@ const AuroraLoginApprovePage = () => {
   return (
     <Container maxWidth="sm" sx={{ py: { xs: 2, sm: 4 } }}>
       <Typography variant="h4" component="h1" gutterBottom>
-        {isMove ? '引っ越しの確かめ' : 'ほかの鯖へのログインを許可'}
+        {isMove ? '引っ越しの確かめ' : isAddHome ? 'ホームを増やす確かめ' : 'ほかの鯖へのログインを許可'}
       </Typography>
       <Paper sx={{ p: { xs: 2, sm: 3 } }}>
         {body}

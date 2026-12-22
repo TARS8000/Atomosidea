@@ -74,6 +74,7 @@ import { BackupState, backupApi } from '../api/backup';
 import { BackupAlerts, BackupStatusLine, backupSummary } from '../components/BackupNotice';
 import {
   AuroraAdminMove,
+  AuroraAdminHomeLink,
   AuroraHomeWatch,
   AuroraLinkedAccount,
   AuroraLoginEvent,
@@ -1934,8 +1935,22 @@ const CANCELLED_BY: Record<string, string> = {
   self: '本人',
   admin: '管理者',
   password: 'パスワードの変更など',
+  temp_password: '仮パスワード',
+  mfa: '二段階認証を有効にした',
+  logout_others: 'ほかの端末をログアウト',
+  peer: '相手の鯖で取り消された',
   deleted: 'アカウントを消した',
   system: '条件を満たさなくなった',
+};
+
+/** ホームを増やす予約と組の状態（Docs/AuroraLoginMultiHome.md 3.6）。 */
+const HOME_LINK_STATE: Record<string, { label: string; color: 'default' | 'success' | 'warning' | 'error' }> = {
+  requested: { label: '許可待ち', color: 'default' },
+  waiting: { label: '予約中', color: 'warning' },
+  done: { label: '組ができた', color: 'success' },
+  cancelled: { label: '取り消した', color: 'default' },
+  failed: { label: '届かず終わった', color: 'error' },
+  denied: { label: '拒否された', color: 'default' },
 };
 
 /** 引っ越し先の 1 行（「引っ越し先：鯖C（ノード ID）」。Docs/AuroraLoginMove.md 7.1） */
@@ -2456,7 +2471,8 @@ type LoginConfirm =
   | { kind: 'suspend' | 'resume' | 'delete'; account: AuroraLinkedAccount }
   | { kind: 'block' | 'unblock'; node: string }
   | { kind: 'accept'; key: AuroraPeerKey }
-  | { kind: 'cancelMove'; move: AuroraAdminMove };
+  | { kind: 'cancelMove'; move: AuroraAdminMove }
+  | { kind: 'cancelHomeLink'; link: AuroraAdminHomeLink };
 
 const SubHeading = ({ children, action }: { children: ReactNode; action?: ReactNode }) => (
   <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={2} sx={{ mb: 1 }}>
@@ -2488,6 +2504,7 @@ const LoginSharingSection = ({
   const [keys, setKeys] = useState<AuroraPeerKey[]>([]);
   const [events, setEvents] = useState<AuroraLoginEvent[]>([]);
   const [moves, setMoves] = useState<AuroraAdminMove[]>([]);
+  const [homeLinks, setHomeLinks] = useState<AuroraAdminHomeLink[]>([]);
   const [error, setError] = useState('');
   const [backup, setBackup] = useState<BackupState | null>(null);
   const [confirm, setConfirm] = useState<LoginConfirm | null>(null);
@@ -2518,6 +2535,12 @@ const LoginSharingSection = ({
       setMoves((await auroraLoginAdminApi.moves()).moves);
     } catch {
       setMoves([]);
+    }
+    // ホームを増やす予約と組（Docs/AuroraLoginMultiHome.md 3.6。読めなくても、ほかは出す）
+    try {
+      setHomeLinks((await auroraLoginAdminApi.homeLinks()).links);
+    } catch {
+      setHomeLinks([]);
     }
     // バックアップの記録（読めなくても、ほかは出す）
     try {
@@ -2583,6 +2606,10 @@ const LoginSharingSection = ({
           await auroraLoginAdminApi.cancelMove(confirm.move.id);
           notify('success', `「${confirm.move.username}」の引っ越しの予約を取り消しました。`);
           break;
+        case 'cancelHomeLink':
+          await auroraLoginAdminApi.cancelHomeLink(confirm.link.id);
+          notify('success', `「${confirm.link.username}」のホームを増やす予約を取り消しました。`);
+          break;
       }
       setConfirm(null);
       load();
@@ -2610,6 +2637,8 @@ const LoginSharingSection = ({
         return '新しいログインの鍵を認めますか？';
       case 'cancelMove':
         return '引っ越しの予約を取り消しますか？';
+      case 'cancelHomeLink':
+        return 'ホームを増やす予約を取り消しますか？';
     }
   })();
 
@@ -2926,6 +2955,66 @@ const LoginSharingSection = ({
       )}
 
       <Divider sx={{ my: 2 }} />
+      <SubHeading>ホームを増やす予約と組（{homeLinks.filter((l) => l.state === 'waiting').length} 件が予約中）</SubHeading>
+      {homeLinks.length === 0 ? (
+        <Typography variant="body2" color="text.secondary">
+          まだありません。この鯖の人が、ほかの鯖とホームの組を作ろうとすると出ます。
+        </Typography>
+      ) : (
+        <Stack spacing={1} divider={<Divider flexItem />}>
+          {homeLinks.map((l) => (
+            <Stack key={l.id} direction="row" spacing={1} alignItems="flex-start" justifyContent="space-between">
+              <Box sx={{ minWidth: 0 }}>
+                <Typography variant="body2" sx={{ wordBreak: 'break-word' }}>
+                  {l.username || '(消したアカウント)'} ＋ {l.peer_name || '(名前なし)'}
+                  <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 1 }}>
+                    {l.role === 'approver' ? 'この鯖で許可' : 'この鯖で始めた'}
+                  </Typography>
+                </Typography>
+                <Typography variant="caption" color="text.secondary" display="block" sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
+                  {l.peer_node_id_display}
+                </Typography>
+                <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap sx={{ mt: 0.5 }}>
+                  <Chip size="small" variant="outlined" color={HOME_LINK_STATE[l.state]?.color ?? 'default'} label={HOME_LINK_STATE[l.state]?.label ?? l.state} />
+                  <Typography variant="caption" color="text.secondary">
+                    {l.state === 'done' ? `決まった日 ${formatUnixTime(l.done_at ?? 0)}` : l.effective_at ? `決まる日 ${formatUnixTime(l.effective_at)}` : `要求 ${formatUnixTime(l.requested_at)}`}
+                  </Typography>
+                </Stack>
+                {l.state === 'cancelled' && l.cancelled_by && (
+                  <Typography variant="caption" color="text.secondary" display="block">
+                    {CANCELLED_BY[l.cancelled_by] ?? l.cancelled_by}
+                  </Typography>
+                )}
+                {l.state === 'waiting' && !l.acked && (
+                  <Typography variant="caption" color="warning.main" display="block">
+                    相手がまだ予約を受け取っていない（受け取らないまま決まる日になると取り消す）
+                  </Typography>
+                )}
+                {l.state === 'done' && !l.paired_at && (
+                  <Typography variant="caption" color="text.secondary" display="block">
+                    相手の証明を待っている
+                  </Typography>
+                )}
+              </Box>
+              {l.state === 'waiting' && (
+                <Button
+                  size="small"
+                  color="warning"
+                  sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  onClick={() => {
+                    setConfirmError('');
+                    setConfirm({ kind: 'cancelHomeLink', link: l });
+                  }}
+                >
+                  取り消す
+                </Button>
+              )}
+            </Stack>
+          ))}
+        </Stack>
+      )}
+
+      <Divider sx={{ my: 2 }} />
       <SubHeading>
         記録
         <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 1 }}>
@@ -3005,11 +3094,17 @@ const LoginSharingSection = ({
               ? '止める'
               : confirm?.kind === 'accept'
                 ? '認める'
-                : confirm?.kind === 'cancelMove'
+                : confirm?.kind === 'cancelMove' || confirm?.kind === 'cancelHomeLink'
                   ? '取り消す'
                   : '戻す'
         }
-        color={confirm?.kind === 'delete' ? 'error' : confirm?.kind === 'suspend' || confirm?.kind === 'block' || confirm?.kind === 'accept' || confirm?.kind === 'cancelMove' ? 'warning' : 'primary'}
+        color={
+          confirm?.kind === 'delete'
+            ? 'error'
+            : confirm?.kind === 'suspend' || confirm?.kind === 'block' || confirm?.kind === 'accept' || confirm?.kind === 'cancelMove' || confirm?.kind === 'cancelHomeLink'
+              ? 'warning'
+              : 'primary'
+        }
         typeWord={
           confirm?.kind === 'delete'
             ? 'DELETE'
@@ -3056,6 +3151,17 @@ const LoginSharingSection = ({
             </Typography>
             <Typography variant="body2">
               本人から「自分は引っ越しを始めていない」と連絡を受けたときに取り消します。取り消すと、引っ越しは決まらず、何も残りません。
+              本人には、パスワードを変えるよう伝えてください。
+            </Typography>
+          </Stack>
+        )}
+        {confirm && confirm.kind === 'cancelHomeLink' && (
+          <Stack spacing={1.5}>
+            <Typography sx={{ wordBreak: 'break-word' }}>
+              「{confirm.link.username}」＋「{confirm.link.peer_name || confirm.link.peer_node_id_display}」
+            </Typography>
+            <Typography variant="body2">
+              本人から「自分はホームを増やそうとしていない」と連絡を受けたときに取り消します。取り消すと組はできず、相手の鯖にも伝わります。
               本人には、パスワードを変えるよう伝えてください。
             </Typography>
           </Stack>

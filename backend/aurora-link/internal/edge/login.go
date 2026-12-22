@@ -433,7 +433,9 @@ func (n *Node) handleLoginRelay(w http.ResponseWriter, r *http.Request, rest str
 		writeError(w, http.StatusServiceUnavailable, "busy")
 		return
 	}
-	status, clean, err := n.loginToPeer(r.Context(), peer, route, r.Method, body)
+	// 応答の上限は、送る時の相手の名乗りで決める（要求のあいだに隔離・名乗りが変わっても、送った版の答えとして読む。PR #45 再見直し L2-2）
+	limit := protocol.LoginRespLimit(n.remoteLoginMove(node), n.remoteLoginMultiHome(node))
+	status, clean, err := n.loginToPeer(r.Context(), peer, route, r.Method, body, limit)
 	if err != nil {
 		var bad *badLoginResponse
 		if errors.As(err, &bad) {
@@ -455,7 +457,8 @@ func (e *badLoginResponse) Error() string { return e.msg }
 
 // loginToPeer は相手の /aurora/v1/login/... に依頼を送り、検査した応答（状態・本文）を返す。
 // 相手の 503 は busy（点数にしない）、ほかの決まりにない状態は peer error（点数にしない）として誤りにする。
-func (n *Node) loginToPeer(ctx context.Context, p store.Peer, route protocol.LoginRoute, method string, body []byte) (int, []byte, error) {
+// limit は相手の名乗りに応じた応答の上限（protocol.LoginRespLimit）。
+func (n *Node) loginToPeer(ctx context.Context, p store.Peer, route protocol.LoginRoute, method string, body []byte, limit int) (int, []byte, error) {
 	c, err := n.clientFor(p)
 	if err != nil {
 		return 0, nil, err
@@ -487,12 +490,13 @@ func (n *Node) loginToPeer(ctx context.Context, p store.Peer, route protocol.Log
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return http.StatusServiceUnavailable, []byte(`{"error":"busy"}`), nil
 	}
-	// 相手の名乗りに応じた上限（login_multihome を名乗らない相手は 8 KiB、login_move も名乗らない相手は 4 KiB までしか返さない。PR #45 見直し L-2）
-	if limit := protocol.LoginRespLimit(n.remoteLoginMove(p.NodeID), n.remoteLoginMultiHome(p.NodeID)); len(data) > limit {
-		return 0, nil, &badLoginResponse{msg: "protocol: login response too large for the peer's version"}
-	}
 	if !protocol.LoginStatusOK(resp.StatusCode) {
 		return http.StatusBadGateway, []byte(`{"error":"peer_error"}`), nil
+	}
+	// 相手の名乗りに応じた上限（login_multihome を名乗らない相手は 8 KiB、login_move も名乗らない相手は 4 KiB までしか返さない。PR #45 見直し L-2）。
+	// 決まりにない状態（点数にしない）を先に除いてから見る（PR #45 再見直し L2-1）
+	if len(data) > limit {
+		return 0, nil, &badLoginResponse{msg: "protocol: login response too large for the peer's version"}
 	}
 	clean, err := protocol.CleanLoginResponse(route, method, resp.StatusCode, data)
 	if err != nil {

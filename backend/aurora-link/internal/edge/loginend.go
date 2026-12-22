@@ -68,7 +68,7 @@ tries:
 			}
 		}
 		c, cancel := context.WithTimeout(ctx, loginEndTimeout)
-		status, _, err := n.loginToPeer(c, p, route, http.MethodDelete, nil)
+		status, _, err := n.loginToPeer(c, p, route, http.MethodDelete, nil, protocol.MaxLoginRespBytes)
 		cancel()
 		switch {
 		case err != nil:

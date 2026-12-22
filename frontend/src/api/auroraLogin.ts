@@ -34,12 +34,70 @@ export interface AuroraApproveLookup {
   requested_at: number;
   already_granted: boolean;
   reauth_required: boolean;
-  /** 'move' なら引っ越しの要求（Docs/AuroraLoginMove.md 4.5）。無ければふつうのログイン */
-  purpose?: 'login' | 'move';
+  /** 'move' なら引っ越しの要求（Docs/AuroraLoginMove.md 4.5）、'add_home' ならホームを増やす要求（Docs/AuroraLoginMultiHome.md 3.7）。無ければふつうのログイン */
+  purpose?: 'login' | 'move' | 'add_home';
   /** 引っ越し：今許可している鯖（引っ越しが決まるとログインが切れる） */
   grants?: { node_id_display: string; name: string; same_as_destination: boolean }[];
   delay_hours?: number;
   confirm_word?: string;
+  /** ふつうのログイン：組に入っている人が、古い版の鯖を許可しようとしている（別のアカウントになる。3.6） */
+  old_version?: { partner_name: string };
+}
+
+/** ホームを増やす（Docs/AuroraLoginMultiHome.md 3 章）。この鯖の組の行（鯖A は approver、鯖C は starter） */
+export interface AuroraHomeLink {
+  id: number;
+  role: 'approver' | 'starter';
+  state: 'requested' | 'expired' | 'waiting' | 'done' | 'cancelled' | 'failed' | 'denied';
+  peer_name: string;
+  peer_node_id_display: string;
+  requested_at: number;
+  effective_at?: number;
+  /** 相手が予約を受け取った（鯖A。受け取らないまま決まる時刻になると取り消す） */
+  acked: boolean;
+  /** 両方の証明がそろった */
+  paired?: boolean;
+  done_at?: number;
+  cancelled_at?: number;
+  cancelled_by?: string;
+  last_ok_at?: number;
+  /** 相手の答え（not_found は相手に組の記録が無い） */
+  peer_state: string;
+  /** 相手のアカウント（gone 消された・revoked 止められた） */
+  peer_account: string;
+  /** 本人が相手の鯖で許可している鯖と、この鯖とのつながり */
+  peers: AuroraMovePeer[];
+}
+
+export interface AuroraHomeLinkStatus {
+  enabled: boolean;
+  delay_hours: number;
+  sources: AuroraHome[];
+  unavailable?: boolean;
+  link?: AuroraHomeLink;
+  /** 終わった要求・予約（7 日以内） */
+  last?: AuroraHomeLink;
+  can_start?: boolean;
+  start_problem?: string;
+}
+
+/** 管理者：この鯖の増やす予約と組 */
+export interface AuroraAdminHomeLink {
+  id: number;
+  user_id: string;
+  username: string;
+  role: 'approver' | 'starter';
+  peer_name: string;
+  peer_node_id_display: string;
+  requested_at: number;
+  effective_at: number | null;
+  state: string;
+  cancelled_at: number | null;
+  cancelled_by: string;
+  done_at: number | null;
+  paired_at: number | null;
+  acked: boolean;
+  peer_state: string;
 }
 
 /** 引っ越し（Docs/AuroraLoginMove.md 4 章）。out はこの鯖からの、in はこの鯖への引っ越し */
@@ -130,6 +188,10 @@ export interface AuroraMoveNotices {
   choice?: { count: number };
   /** ホーム鯖が閉じる予定（6.4 の 3。鯖B） */
   home_closing?: { home_name: string; at: number };
+  /** この鯖のアカウントに、ホームを足す予約がある（鯖A・鯖C。Docs/AuroraLoginMultiHome.md 3.7） */
+  adding_home?: { peer_name: string; effective_at: number; acked: boolean };
+  /** ホームが加わった（1 回だけ） */
+  home_added?: { peer_name: string };
 }
 
 /** 選ぶ画面のアカウント 1 つ */
@@ -348,6 +410,18 @@ export const auroraLoginApi = {
     await axios.post('/api/auth/aurora/relinked/seen');
   },
 
+  // ホームを増やす（Docs/AuroraLoginMultiHome.md 3 章）
+  homeLinkStatus: async (): Promise<AuroraHomeLinkStatus> => (await axios.get('/api/auth/aurora/home-link')).data,
+  homeLinkStart: async (body: { from: string; password?: string; mfa_code?: string }): Promise<AuroraMoveStart> =>
+    (await axios.post('/api/auth/aurora/home-link/start', body)).data,
+  homeLinkPoll: async (): Promise<{ state: string }> => (await axios.post('/api/auth/aurora/home-link/poll')).data,
+  homeLinkCancel: async (): Promise<void> => {
+    await axios.post('/api/auth/aurora/home-link/cancel');
+  },
+  homeLinkSeen: async (): Promise<void> => {
+    await axios.post('/api/auth/aurora/home-link/seen');
+  },
+
   // 同じ人のアカウントが 2 つ以上あるとき（4.9 の 4）
   choice: async (): Promise<{ current: AuroraChoiceAccount; others: AuroraChoiceAccount[] }> =>
     (await axios.get('/api/auth/aurora/choice')).data,
@@ -384,6 +458,8 @@ export const auroraLoginAdminApi = {
   acceptKey: async (node: string, kid: string) => axios.post(`/api/auth/admin/aurora/keys/${encodeURIComponent(node)}/accept`, { kid }),
   moves: async (): Promise<{ moves: AuroraAdminMove[]; delay_hours: number }> => (await axios.get('/api/auth/admin/aurora/moves')).data,
   cancelMove: async (id: string) => axios.post(`/api/auth/admin/aurora/moves/${encodeURIComponent(id)}/cancel`),
+  homeLinks: async (): Promise<{ links: AuroraAdminHomeLink[]; delay_hours: number }> => (await axios.get('/api/auth/admin/aurora/home-links')).data,
+  cancelHomeLink: async (id: number) => axios.post(`/api/auth/admin/aurora/home-links/${id}/cancel`),
   audit: async (limit = 100): Promise<{ events: AuroraLoginEvent[] }> =>
     (await axios.get('/api/auth/admin/aurora/audit', { params: { limit } })).data,
   // 閉鎖の予告（6.4）と、入れなくなったときの連絡先
@@ -451,6 +527,12 @@ export const LOGIN_EVENT_LABELS: Record<string, string> = {
   site_closing_set: '閉じる予定を入れた',
   site_closing_withdrawn: '閉じる予定を取り下げた',
   site_contact_set: '入れなくなったときの連絡先を変えた',
+  home_add_started: 'ホームを増やす要求を送った',
+  home_add_requested: 'ホームを増やす予約をした',
+  home_add_cancelled: 'ホームを増やす予約を取り消した',
+  home_add_failed: 'ホームを増やせなかった（相手に届かない）',
+  home_added: 'ホームが加わった（組ができた）',
+  home_rejected: '相手のホームの証明を断った',
 };
 
 /** 日時（引っ越しの帯・画面）。 */

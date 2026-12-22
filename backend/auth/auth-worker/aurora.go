@@ -327,6 +327,8 @@ type loginPeer struct {
 	RemoteLogin   bool   `json:"remote_login"`
 	// RemoteLoginMove は相手が引っ越しの形を知っているか（Docs/AuroraLoginMove.md 6.6）
 	RemoteLoginMove bool `json:"remote_login_move"`
+	// RemoteLoginMultiHome は相手がホームを増やす形を知っているか（Docs/AuroraLoginMultiHome.md 7.7。edge は login_move と一緒のときだけ真にする）
+	RemoteLoginMultiHome bool `json:"remote_login_multihome"`
 }
 
 // heldLoginPeer は、ログイン共有をオンにしているが edge がいま隔離している相手（by は auto か admin）。
@@ -408,6 +410,8 @@ func startAuroraPeerServer() {
 	mux.HandleFunc("GET /aurora/v1/peer/login/grants/{gid}", peerHandler(peerGrantStatus))
 	// 引っ越しの証明の受け取り（Docs/AuroraLoginMove.md 4.6。鯖A の役目）
 	mux.HandleFunc("GET /aurora/v1/peer/login/moves/{mid}", peerHandler(peerMoveStatus))
+	// ホームの組の相手の状態と証明（Docs/AuroraLoginMultiHome.md 3.6。鯖A・鯖C の役目）
+	mux.HandleFunc("GET /aurora/v1/peer/login/homes/{hid}", peerHandler(peerHomeStatus))
 	// 相手（ホーム鯖）がつながりを切る前の知らせ・この鯖が相手を外したとき（5.1）。鯖B の役目なので、署名の鍵は要らない
 	mux.HandleFunc("DELETE /aurora/v1/peer/login/sessions", peerHandlerAny(peerEndSessions))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -496,6 +500,7 @@ type aReq struct {
 	State     string   `json:"state"` // pending | approved | denied | scheduled（引っ越しの予約）
 	Assertion string   `json:"assertion,omitempty"`
 	Moves     []string `json:"moves,omitempty"` // approved のとき、この人が受け取った引っ越し証明の鎖（Docs/AuroraLoginMove.md 4.7）
+	Homes     []string `json:"homes,omitempty"` // approved のとき、この人の組のホームの証明（Docs/AuroraLoginMultiHome.md 3.6。login_multihome の相手だけ）
 	Created   int64    `json:"created"`
 	Exp       int64    `json:"exp"`
 	// 引っ越しの要求（Docs/AuroraLoginMove.md 4.3）：Purpose は "move"、ToSub は引っ越し先（鯖C）の users.id
@@ -503,12 +508,16 @@ type aReq struct {
 	ToSub   string `json:"to_sub,omitempty"`
 	// 予約したあと（scheduled）：引っ越しの ID・決まる時刻・本人が許可していた鯖
 	Mid   string          `json:"mid,omitempty"`
+	Hid   string          `json:"hid,omitempty"` // ホームを増やす予約のときは mid の代わりに組の ID（Docs/AuroraLoginMultiHome.md 3.6）
 	At    int64           `json:"at,omitempty"`
 	Peers []movePeerEntry `json:"peers,omitempty"`
 }
 
 // isMove は引っ越しの要求か。
 func (v aReq) isMove() bool { return v.Purpose == "move" }
+
+// isAddHome はホームを増やす要求か（Docs/AuroraLoginMultiHome.md 3.3）。
+func (v aReq) isAddHome() bool { return v.Purpose == "add_home" }
 
 func aReqKey(peer, rid string) string { return "aurora_login_a:req:" + peer + ":" + rid }
 func aCodeKey(hash string) string     { return "aurora_login_a:code:" + hash }
@@ -548,7 +557,8 @@ func peerCreateRequest(w http.ResponseWriter, r *http.Request, peer string) {
 		peerJSON(w, http.StatusBadRequest, gin.H{"error": "bad_request"})
 		return
 	}
-	// 引っ越しの要求（Docs/AuroraLoginMove.md 4.3）：to_sub は move のときだけ・必ず
+	// 引っ越しの要求（Docs/AuroraLoginMove.md 4.3）・ホームを増やす要求（Docs/AuroraLoginMultiHome.md 3.3）：to_sub はそのときだけ・必ず。
+	// add_home は login_multihome を名乗った相手からしか来ない（edge が 403 にする）
 	switch req.Purpose {
 	case "", "login":
 		req.Purpose = ""
@@ -556,7 +566,7 @@ func peerCreateRequest(w http.ResponseWriter, r *http.Request, peer string) {
 			peerJSON(w, http.StatusBadRequest, gin.H{"error": "bad_request"})
 			return
 		}
-	case "move":
+	case "move", "add_home":
 		if !uuidRe.MatchString(req.ToSub) {
 			peerJSON(w, http.StatusBadRequest, gin.H{"error": "bad_request"})
 			return
@@ -664,6 +674,10 @@ func peerGetRequest(w http.ResponseWriter, r *http.Request, peer string) {
 			// 引っ越し証明の鎖（edge は、login_move を名乗らない相手には落として渡す。6.6）
 			resp["moves"] = v.Moves
 		}
+		if len(v.Homes) > 0 {
+			// ホームの証明（edge は、login_multihome を名乗らない相手には落として渡す。Docs/AuroraLoginMultiHome.md 7.7）
+			resp["homes"] = v.Homes
+		}
 		peerJSON(w, http.StatusOK, resp)
 	case "scheduled":
 		// 引っ越しの予約（秘密ではないので、鯖C が受け取りそこねても期限まで何度でも返す。4.6）
@@ -672,7 +686,13 @@ func peerGetRequest(w http.ResponseWriter, r *http.Request, peer string) {
 		if peers == nil {
 			peers = []movePeerEntry{}
 		}
-		peerJSON(w, http.StatusOK, gin.H{"state": "scheduled", "mid": v.Mid, "at": v.At, "peers": peers})
+		resp := gin.H{"state": "scheduled", "at": v.At, "peers": peers}
+		if v.Hid != "" {
+			resp["hid"] = v.Hid // ホームを増やす予約（Docs/AuroraLoginMultiHome.md 3.6）
+		} else {
+			resp["mid"] = v.Mid
+		}
+		peerJSON(w, http.StatusOK, resp)
 	case "denied":
 		redisClient.Del(ctx, aReqKey(peer, rid))
 		dropAReq(ctx, v)
@@ -752,6 +772,9 @@ func peerGrantStatus(w http.ResponseWriter, r *http.Request, peer string) {
 	if moving != nil {
 		// 予約中の引っ越しの知らせ（4.5 の鯖B の帯）
 		resp["moving"] = moving
+	} else if adding := grantHomeInfo(ctx, userID); adding != nil {
+		// 増やす予約の知らせ（Docs/AuroraLoginMultiHome.md 3.6。edge は、login_multihome を名乗らない相手には落として渡す）
+		resp["adding_home"] = adding
 	}
 	at, err := grantClosingAt(ctx)
 	if err != nil {
@@ -938,6 +961,10 @@ func approveLookupHandler(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if t.req.isAddHome() {
+		addHomeLookupView(c, userID, t)
+		return
+	}
 	if t.req.isMove() {
 		// 引っ越しの確かめ（Docs/AuroraLoginMove.md 4.5）：予約できるか・今許可している鯖（引っ越しが決まると、そこへのログインは切れる）
 		st, err := loadMoveOut(c.Request.Context(), dbAuth, userID)
@@ -977,17 +1004,27 @@ func approveLookupHandler(c *gin.Context) {
 		})
 		return
 	}
+	// 組に入っている人が古い版の鯖B を許可するとき（Docs/AuroraLoginMultiHome.md 3.6・11 章の 10）
+	block, warn, partner := oldPeerCheck(c.Request.Context(), userID, t.peer)
+	if block {
+		c.JSON(http.StatusForbidden, gin.H{"error": oldPeerBlockText(partner), "old_version": true})
+		return
+	}
 	var granted bool
 	_ = dbAuth.QueryRow(c.Request.Context(), "SELECT EXISTS (SELECT 1 FROM auth_aurora_grants WHERE user_id = $1 AND peer_node_id = $2 AND revoked_at IS NULL)",
 		userID, t.req.Peer).Scan(&granted)
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"node_id":         t.peer.NodeID,
 		"node_id_display": t.peer.NodeIDDisplay,
 		"name":            t.peer.Name,
 		"requested_at":    t.req.Created,
 		"already_granted": granted,
 		"reauth_required": needsReauth(c, userID),
-	})
+	}
+	if warn {
+		resp["old_version"] = gin.H{"partner_name": partner}
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // approveHandler: POST /api/auth/aurora/approve {code, decision, password?, mfa_code?}
@@ -1016,12 +1053,20 @@ func approveHandler(c *gin.Context) {
 			return
 		}
 		redisClient.Del(ctx, aCodeKey(t.req.CodeHash))
-		auroraAudit(ctx, "denied", t.req.Peer, &userID, map[bool]string{true: "move"}[t.req.isMove()])
+		auroraAudit(ctx, "denied", t.req.Peer, &userID, t.req.Purpose)
 		c.JSON(http.StatusOK, gin.H{"state": "denied"})
 		return
 	}
 	if t.req.isMove() {
 		approveMove(c, userID, t, req.Password, req.MFACode, req.Confirm)
+		return
+	}
+	if t.req.isAddHome() {
+		approveAddHome(c, userID, t, req.Password, req.MFACode, req.Confirm)
+		return
+	}
+	if block, _, partner := oldPeerCheck(ctx, userID, t.peer); block {
+		c.JSON(http.StatusForbidden, gin.H{"error": oldPeerBlockText(partner), "old_version": true})
 		return
 	}
 	if needsReauth(c, userID) && !reauthenticate(c, userID, req.Password, req.MFACode) {
@@ -1082,6 +1127,10 @@ func grantAndApprove(ctx context.Context, userID uuid.UUID, displayName string, 
 	req.State, req.Assertion = "approved", tok
 	// この人が引っ越してきた人なら、受け取った証明の鎖を添える（鯖B が付け替える。Docs/AuroraLoginMove.md 4.7）
 	req.Moves = userMoveChain(ctx, userID)
+	// 組に入っている人なら、ホームの証明を添える（login_multihome を名乗る鯖B だけ。Docs/AuroraLoginMultiHome.md 3.6）
+	if t.peer.RemoteLoginMultiHome && t.peer.RemoteLoginMove {
+		req.Homes = userHomeCerts(ctx, userID)
+	}
 	if err := saveAReq(ctx, req); err != nil {
 		return uuid.Nil, err
 	}
@@ -1205,6 +1254,8 @@ func revokeAuroraGrants(ctx context.Context, userID uuid.UUID, reason string) {
 	}
 	// 予約中の引っ越しも取り消す（Docs/AuroraLoginMove.md 4.5。アカウントを盗まれたときのため）
 	cancelMoves(ctx, "user_id = $1", cancelReasonOf(reason), userID)
+	// ホームを増やす要求・予約も取り消す（Docs/AuroraLoginMultiHome.md 3.6）
+	cancelHomeLinks(ctx, "user_id = $1", cancelReasonOf(reason), userID)
 }
 
 // formatNodeID はノード ID を画面の形（4 文字ずつ）にする。

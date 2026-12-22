@@ -262,6 +262,18 @@ sequenceDiagram
    相手が `cancelled` と答えたら（自分が署名する直前に、相手で取り消された）、自分も `cancelled` にして `my_cert` を捨てる（`cancelled_by = 'peer'`。24 時間の間隔には数えない）。自分の証明は相手の証明がそろうまで添えないので、どこにも出ていない（2 回目 S-1）。
 4. 両方そろったら「組ができた」。鯖B へのログインのとき、証明を添え始める（下）。
 
+**H3 の実装**（鯖A・鯖C の中の動き）
+
+- **鯖C は鯖A の証明を受け取ってから署名する**。鯖C の証明の `to_sub` は鯖A の `users.id` で、鯖C はそれを鯖A の証明（`sub`）で初めて知るため（予約の応答と `homes/{hid}` に鯖A の `sub` は無い）。
+  決まる時刻を過ぎたら、鯖A は鯖C に聞いて（`waiting` なら）署名し、鯖C は鯖A に聞いて `done` の証明を控えた鍵で確かめてから署名する。鯖A がまだ `waiting` なら 1 分あとに聞き直す。
+  鯖A は署名したあと、決まってから 1 日は 5 分ごと、そのあとは 1 時間ごとに鯖C の証明を聞く。「署名する前に相手に聞く」「届かなければ 1 時間ずつ延ばす・30 日で `failed`」「署名したあと相手が `cancelled` なら自分も取り消して `my_cert` を捨てる」は上のとおり。
+- **鯖C も自分の待ち時間を守る**（PR #46 見直し M-1）：鯖A の予約の決まる時刻が「鯖C で始めた時刻（`requested_at`）＋鯖C の待ち時間（`AURORA_MOVE_DELAY_HOURS`）」より 5 分を超えて早ければ、鯖C は受け取らない（行は `cancelled`（`system`）、記録 `home_rejected`）。鯖A の予約は受け取られないので、決まる時刻に取り消される。悪い鯖A や待ち時間を短くした鯖A でも、鯖C の人の 3 日の待ちは縮まない。あわせて、鯖C は要求の期限＋1 分を過ぎて鯖A が `scheduled`・`denied` 以外を答えたら `expired` にし、期限＋1 時間を過ぎたら鯖A に聞かずに `expired` にする（予約の受け取りは期限＋1 時間まで。悪い鯖A が `pending` と答え続け、あとで `scheduled` を返しても受け取らない。本人が帯を見られる時間は少なくとも約 71 時間。PR #46 再見直し N-1）。
+- **鯖A は証明を一度でも鯖C に渡したら `failed` にしない**（PR #46 見直し L-1）。`homes/{hid}` で `done` と証明を返したときに `cert_given_at` を書き、30 日の `failed` はそれが空のときだけにする。片向きの障害（鯖C から鯖A へは届き、逆は届かない）で、鯖C だけが組になって鯖A が `failed` になる食い違いを防ぐ。渡したあとは、届くまで 1 時間ごとに聞き続ける。
+- 相手の証明を確かめるときは、その鯖の今の控えた鍵（`auth_aurora_peer_keys`。変わった鍵は使わない）で、`hid`・`to`（この鯖）・`to_kid`（この鯖の鍵）・`to_sub`（この人）・`eff`（予約の決まる時刻）・`act = add` を見る。鯖A は `sub` も見る（予約のときの `to_sub`）。合わなければ受け取らず、記録 `home_rejected`。
+- 古い版の鯖B の扱い（11 章の 10）は、ふつうのログインの承認画面（`approve/lookup`・`approve`）で行う：組ができていて、鯖B が `login_multihome` を名乗らないとき、相手に届けば `homes/{hid}` の `peers` を聞き直し（控えも書き直す）、届かなければ控えで決める。相手が許可を出していれば 403、出していなければ注意（`old_version`）。
+- 鯖A・鯖C の画面の口は `/api/auth/aurora/home-link`（状態）・`/start`・`/poll`・`/cancel`・`/seen`（`/api/auth/aurora/homes` は鯖B のログインのホームの一覧に使っているため）。管理者は `/api/auth/admin/aurora/home-links`（一覧）と `/:id/cancel`。
+- 取り消しの「だれが」は、引っ越しと同じ値（`self`・`admin`・`password`・`temp_password`・`mfa`・`logout_others`・`peer`・`system`）。24 時間の間隔に数えないのは `peer` と `system`。
+
 **ログインの許可のとき（今の `approve`。鯖A でも鯖C でも同じ）**
 
 - 本人が組に入っていて（`done` で両方の証明がある）、鯖B が `login_multihome` を名乗るとき、poll の応答に `homes: [自分の証明, 相手の証明]` を入れる。
@@ -452,7 +464,7 @@ L の行が `left` でも T3 で `ok` に戻ることがある：T3 は対の**�
 | M-0b | **L の行が無く、元の行（鎖に出る `(iss, sub)` で、鯖B に行があるもの。署名を確かめる前の値で見る）が 1 つ以上あるときに、鎖のうち元の行の `iss` から後ろの証明（付け替えに効く証明。同じ `(iss, sub)` が鎖に 2 回出るときは、PR #36 の `verifyMoveChain` と同じく**後ろの出方から**。11 回目 L-1）の `iss`・`to` に、鯖B がまとめて止めた鯖が 1 つでもある**（**署名を確かめる前の値で見る。鎖が通らなくても見る**（PR #38 のコードと同じ。止めた鯖の管理者がわざと通らない鎖を添えても、付け替えも新しいアカウントも起きないように。2026-12-21）。元のホームでも、そのあとの途中の鯖でも。**元の行より前の鯖は、付け替えに効かないので見ない**。10 回目 M-1。元の行が 2 つ以上なら、いちばん前の元の行から後ろ） | **403。付け替えない・新しいアカウントも作らない**（オーナーの決定 2026-12-21。前の M-7 と M-8 の逃げ道をここにまとめた。止めた鯖の署名で入口を作らない。4.2.2）。文は、本当に開く道だけを出す（10 回目 M-1。救済の決まりは変えない）：<br>① X に、元の行のほかに**本当に入れる** `ok` の行がある（まとめて止めていない・`home_note` が `gone`・`revoked` でない・そのホームが届いている（7.4 の数え方で 7 日たっていない）。11 回目 S-2）→「引っ越しの途中に、この鯖で止めている鯖があります。引っ越しでは入れません。もう 1 つのホームから入ってください」<br>①b ①でなく、7.4 で入口に数える待ちの行（鯖B の相手に置かれ、ぶつからず `kid` が合い、そこから入れば本当に X に入れる。組の相手のホーム・待ちのホームを止めていない。12 回目 M-1）がある →「… 待ちのホーム（鯖C）から入ってください」（そこから入れば T2・T3 で足される。11 回目 L-2）<br>② ①・①b でなく、止めた鯖が元の行のホーム（`iss`）で、元の行が 1 つ →（元の行の `home_note` が `moved` でもよい。**止めたホームが出した `moved` は救済で数えない**。7.4。オーナーの決定 2026-12-21）「… 止めた日から 7 日たつと、救済を頼めます（7.4）」（入口はその止めたホームだけなので、救済の 7 日が止めた時刻から数えられる）<br>③ それ以外（止めた鯖が元の行より後ろの途中の鯖だけ・元の行が 2 つ以上）→「… この鯖の管理者に連絡してください」（元の行が 2 つ以上は第四段の選ぶ画面の場面で、5.6 の通し直しの M-3 で断られるので、手の付け替えにはならない。PR #39 見直し S-1）（元のホームは止めていないので届いているか、止めていない元のホームの `moved` があるので、救済は開かない）。元の行のアカウントが止まったアカウント（M-5）なら、M-5 の文を先に出す（どちらも 403・作らない。PR #38 と同じ）。どれも記録 `move_blocked`（L・元の行・止めた鯖・①〜③のどれか・鎖とその `mid`・**鎖の署名が全部通ったか（`verified`）**。11 回目 S-1・PR #39 見直し M-1）を残し、管理画面の 5.6 の一覧に出す。[手で付け替える] を使えるのは ③ で、`verified` で、元の行が 1 つのものだけ（5.6）。403 にする判断は確かめる前の値のまま（PR #38 と同じ、安全な側） |
 | M-1 | 鎖が通らない（形・署名。鍵の違いで確かめられないときは、元のアカウントがあれば 409。PR #36 と同じ）、または付け替えを戻した（`undone_at` のある）`mid` を含む（AuroraLoginMove.md 6.5。8 回目 S-1） | 引っ越しの証明は無いものとして、T0 の「付け替えた元」の行から続ける（409 のときは止まる） |
 | M-2 | 元の行（鎖の引っ越し元の `(iss, sub)` の、ホームの表の行。待ちの行は見ない）が無い | 付け替えず、T0 の「付け替えた元」の行から続ける |
-| M-3 | 元の行が 2 つ以上ある（別々のアカウントでも、同じアカウントでも） | 付け替えない（同じアカウントに 2 つでも、起きにくいので付け替えない。7 回目 L-2）。**H1 の実装**：M4 で替えた形（[AuroraLoginMove.md](AuroraLoginMove.md) 4.8 の表・4.11）に合わせる：元の行のどれかが M-5 に当たる（アカウントが止まった・救済した・選ばなかった・消した・管理者）か、M-6 に当たる（`left`・`cut`）なら 403・作らない。どれにも当たらなければ、今のホームのアカウントを新しく作って入り、選ぶ画面へ（選べるのは元の行が `ok` のアカウントと新しいアカウント。PR #44 見直し L-3）。前の「403・作らない」（PR #36）は M4 で選ぶ画面に替わっていた |
+| M-3 | 元の行が 2 つ以上ある（別々のアカウントでも、同じアカウントでも） | 付け替えない（同じアカウントに 2 つでも、起きにくいので付け替えない。7 回目 L-2）。**H1 の実装**：M4 で替えた形（[AuroraLoginMove.md](AuroraLoginMove.md) 4.8 の表・4.11）に合わせる：元の行のどれかが M-5 に当たる（アカウントが止まった・救済した・選ばなかった・消した・管理者）か、M-6 に当たる（`left`・`cut`）なら 403・作らない。どれにも当たらなければ、今のホームのアカウントを新しく作って入り、選ぶ画面へ（選べるのは元の行が `ok` のアカウントと新しいアカウント。PR #44 見直し L-3）。前の「403・作らない」（PR #36）は M4 で選ぶ画面に替わっていた。**H3 の実装**（PR #44 再見直し N-1・N-2、まとめ役の確認 2026-12-22）：**同じアカウントに元の行が 2 つ以上**あれば、403「引っ越し元のホームが 2 つあるため、自動ではつなぎ替えられません。この鯖の管理者に、アカウントのつなぎ替えを頼んでください」・付け替えない・新しいアカウントも作らない（作ると割れて戻せない）。L の行がある（M-4）ときと選ぶ画面を通すとき（5.6 の通し直しでなく、選ぶ画面の確かめ直し）も、そのアカウントは候補に出さない・選ばせない。候補はアカウントごとに 1 つ |
 | M-5 | 元の行のアカウント X が止まったアカウント | 403。作らない |
 | M-6 | 元の行が `left`・`cut` | 403「このホームは、このアカウントから外されています」。作らない（見直し M-3） |
 | M-8 | それ以外（元の行が `ok`。鎖に止めた鯖は無い） | 付け替える：元の行だけ `(鯖A, a)` を `(鯖D, d)` に替え、`hid` を消し、`hid_eff` を今にする。`relinks` に from ＝ 元の行を入れ、**L が前の `relinks` の from だった行には `returned_at` を入れる**（戻る引っ越し。8 回目 M-1）。そのあと T1 へ |
@@ -731,7 +743,7 @@ M-0b の③（止めた鯖が元の行より後ろの途中の鯖だけ・元の
 **H2 の実装**（edge・protocol）
 
 - `login_multihome` は `login_move` と一緒に名乗ったときだけ信じる。core の `GET /internal/v1/login/peers` の相手ごとに `remote_login_multihome`。
-- `GET login/homes/{hid}` の応答の形：`{"state","at"?,"cert"?,"left_cert"?,"peers"?,"account"?}`。`state` は `waiting`（`at` が要る）・`done`（`cert` ＝ 答えた鯖の足す証明が要る）・`left`（`left_cert` ＝ 答えた鯖の外す証明が要る。`cert` もあってよい）・`cancelled`・`ended`（`cert` があってよい）・`failed`。
+- `GET login/homes/{hid}` の応答の形：`{"state","at"?,"cert"?,"left_cert"?,"peers"?,"account"?}`。`state` は `waiting`（`at` が要る）・`done`（`cert` ＝ 答えた鯖の足す証明が要る）・`left`（`left_cert` ＝ 答えた鯖の外す証明が要る。`cert` もあってよい）・`cancelled`・`ended`（`cert` があってよい）・`failed`。**H3 の実装**（PR #46 見直し L-3）：`peers` は `waiting`・`done` のときだけ返す（取り消した・終わった組の相手に、許可している鯖を見せない）。
   `peers` は本人が答えた鯖で許可している鯖（3.6・3.7）、`account` は答えた鯖のアカウントが消された `gone`・止められた `revoked`（5.4）。証明は 1 つ 1 KiB まで・頭 `aurorahome1.`。組の相手かどうか（404）は auth-service が見る。
 - 予約の応答は `mid`（引っ越し）か `hid`（増やす）のどちらか 1 つ（予約でなければどちらも無い）。`homes` は `approved` のときだけ。`adding_home` は有効な許可にだけで、`moving` とは同時に持てない（7.5）。
 - 許可の確かめの `left` は `hid`（外した組）を持てる（4.2.3・付録 A.4。無くてもよい。`left` のほかには付けない）。名乗らない相手へは `hid` も落として `revoked`。
@@ -749,7 +761,7 @@ M-0b の③（止めた鯖が元の行より後ろの途中の鯖だけ・元の
 
 | テーブル | 列 | 内容 |
 |---|---|---|
-| `auth_aurora_home_links` | `hid UUID`、`user_id UUID`、`role`（`approver`・`starter`）、`peer_node_id`、`peer_name`、`peer_user_id UUID`、`peer_kid`、`peer_pub BYTEA`、`rid`・`request_exp`（鯖C が始めたとき）、`requested_at`、`effective_at`、`acked_at`（鯖C が予約を受け取った。3.6）、`state`（`requested`・`waiting`・`done`・`cancelled`・`left`・`peer_left`・`ended`・`failed`）、`cancelled_at`、`cancelled_by`（`self`・`admin`・`password`・`peer`・`system`）、`my_cert`、`peer_cert`、`left_cert`（どちらかの外す証明）、`peers_snapshot JSONB`、`peers_at`、`last_try_at`、`done_at`、`left_at`。主キー `(user_id, hid)` | 組の片方。`requested`・`waiting`・`done` は 1 人 1 つ（部分 UNIQUE。**ホームは 2 つまで**）。`peer_left`・`ended` は数えず、すぐ前の 1 組ぶんの証明を添え続ける（5.1・6.2）。決まったあとも消さない（相手が受け取りそこねても、あとで受け取れるように） |
+| `auth_aurora_home_links`（**H3 の実装**：主キーは `id BIGSERIAL`。鯖C の `requested` の行には `hid` がまだ無いため、`hid` は空を許し、`(hid, peer_node_id)` を UNIQUE にした。状態に `expired`・`denied`（鯖C の要求が終わった）を足した。列に `peer_state`（相手の最後の答え。`not_found` は相手に組の記録が無い。6.2）・`peer_account`（相手の `account`）・`last_ok_at`（相手に最後に届いた時刻）・`sign_after`（署名を延ばした先）・`paired_at`（両方の証明がそろった時刻）・`notice_shown`（「加わりました」を閉じた）・`cert_given_at`（鯖A の証明を相手に渡した時刻）を足した） | `hid UUID`、`user_id UUID`、`role`（`approver`・`starter`）、`peer_node_id`、`peer_name`、`peer_user_id UUID`、`peer_kid`、`peer_pub BYTEA`、`rid`・`request_exp`（鯖C が始めたとき）、`requested_at`、`effective_at`、`acked_at`（鯖C が予約を受け取った。3.6）、`state`（`requested`・`waiting`・`done`・`cancelled`・`left`・`peer_left`・`ended`・`failed`）、`cancelled_at`、`cancelled_by`（`self`・`admin`・`password`・`peer`・`system`）、`my_cert`、`peer_cert`、`left_cert`（どちらかの外す証明）、`peers_snapshot JSONB`、`peers_at`、`last_try_at`、`done_at`、`left_at`。主キー `(user_id, hid)` | 組の片方。`requested`・`waiting`・`done` は 1 人 1 つ（部分 UNIQUE。**ホームは 2 つまで**）。`peer_left`・`ended` は数えず、すぐ前の 1 組ぶんの証明を添え続ける（5.1・6.2）。決まったあとも消さない（相手が受け取りそこねても、あとで受け取れるように） |
 
 **鯖B**
 
@@ -760,7 +772,7 @@ M-0b の③（止めた鯖が元の行より後ろの途中の鯖だけ・元の
 | `auth_aurora_account_home_seen` | `user_id`、`cert_hash`（証明の SHA-256）、`at`。主キー `(user_id, cert_hash)` | 読んだ証明（4.2。同じものを毎回確かめない）。アカウントを消すときに消す |
 | `auth_aurora_account_home_notices` | `user_id PK`、`adding_to_name`、`adding_at`、`updated_at` | ホームが知らせてきた増やす予約（帯のため）。`auth_aurora_account_moves` と同じ作り |
 
-- `auth_aurora_audit` に足す種類：`home_add_requested`・`home_add_cancelled`・`home_added`・`home_left`（鯖A・鯖C）、`home_linked`・`home_rejected`・`home_cut`・`home_restored`（鯖B）。
+- `auth_aurora_audit` に足す種類：`home_add_requested`・`home_add_cancelled`・`home_added`・`home_left`（鯖A・鯖C。**H3 の実装**で `home_add_started`（鯖C が要求を送った）・`home_add_failed`（30 日届かなかった）・`home_rejected`（相手の証明を断った）も足した）、`home_linked`・`home_rejected`・`home_cut`・`home_restored`（鯖B）。
 - **Redis**：足すものは無い（要求は今の `aurora_login_a:*`・`aurora_login_b:*` に `purpose` を足して使う）。
 - **設定**：足さない（待ち時間は `AURORA_MOVE_DELAY_HOURS` を使う。上限の 2 つは決まりとして固定）。
 
