@@ -192,6 +192,46 @@ export interface AuroraMoveNotices {
   adding_home?: { peer_name: string; effective_at: number; acked: boolean };
   /** ホームが加わった（1 回だけ） */
   home_added?: { peer_name: string };
+  /** ほかの鯖のアカウント：ホーム（home_name）で、to_name をホームに足す予約がある（鯖B。3.7） */
+  home_adding?: { home_name: string; to_name: string; at: number };
+  /** ほかの鯖のアカウント：このアカウントに、ホームが足された（1 回だけ。鯖B） */
+  home_linked?: { name: string };
+}
+
+/** 止めた鯖を含む引っ越しで断った記録（Docs/AuroraLoginMultiHome.md 5.6） */
+export interface AuroraMoveBlock {
+  id: number;
+  at: number;
+  first_at: number;
+  to_name: string;
+  to_node_id_display: string;
+  to_display: string;
+  blocked: string[];
+  /** 1・1b・2・3（M-0b の①〜③）、5（元のアカウントがもともと入れない） */
+  kind: string;
+  kind_text: string;
+  verified: boolean;
+  sources: number;
+  can_relink: boolean;
+  mid: string;
+  account_id?: string;
+  account_username?: string;
+  from_name?: string;
+  from_node_id_display?: string;
+  relinked_at?: number;
+  relink_note?: string;
+}
+
+/** ほかの鯖のアカウント（鯖B）のホーム 1 つ（Docs/AuroraLoginMultiHome.md 3.7） */
+export interface AuroraMyHome {
+  name: string;
+  node_id_display: string;
+  state: 'ok' | 'left' | 'cut';
+  note: string;
+  display: boolean;
+  current: boolean;
+  added_at: number;
+  last_login_at?: number;
 }
 
 /** 選ぶ画面のアカウント 1 つ */
@@ -268,6 +308,18 @@ export interface AuroraLinkedAccount {
   choice_pending?: boolean;
   /** 入口のホーム（ホームの表の行。表示のホームが先。Docs/AuroraLoginMultiHome.md 4.1） */
   homes?: AuroraAccountHome[];
+  /** まだ入ってきていないホーム（待ちの行）。counted は救済の入口に数えるか */
+  pending_homes?: {
+    node_id: string;
+    node_id_display: string;
+    name: string;
+    user_id: string;
+    added_at: number;
+    added_via: string;
+    added_via_display: string;
+    counted: boolean;
+    rescue_ready?: boolean;
+  }[];
   /** 救済を断ったホーム（ホームが 2 つ以上のとき） */
   rescue_problem_home?: string;
   /** 入口が全部外れている（救済は、いちばん遅く外した日から数える） */
@@ -421,6 +473,11 @@ export const auroraLoginApi = {
   homeLinkSeen: async (): Promise<void> => {
     await axios.post('/api/auth/aurora/home-link/seen');
   },
+  myHomes: async (): Promise<{ homes: AuroraMyHome[]; pending: { name: string; node_id_display: string; added_at: number }[] }> =>
+    (await axios.get('/api/auth/aurora/account-homes')).data,
+  myHomesSeen: async (): Promise<void> => {
+    await axios.post('/api/auth/aurora/account-homes/seen');
+  },
 
   // 同じ人のアカウントが 2 つ以上あるとき（4.9 の 4）
   choice: async (): Promise<{ current: AuroraChoiceAccount; others: AuroraChoiceAccount[] }> =>
@@ -459,6 +516,9 @@ export const auroraLoginAdminApi = {
   moves: async (): Promise<{ moves: AuroraAdminMove[]; delay_hours: number }> => (await axios.get('/api/auth/admin/aurora/moves')).data,
   cancelMove: async (id: string) => axios.post(`/api/auth/admin/aurora/moves/${encodeURIComponent(id)}/cancel`),
   homeLinks: async (): Promise<{ links: AuroraAdminHomeLink[]; delay_hours: number }> => (await axios.get('/api/auth/admin/aurora/home-links')).data,
+  moveBlocks: async (): Promise<{ blocks: AuroraMoveBlock[] }> => (await axios.get('/api/auth/admin/aurora/move-blocks')).data,
+  relinkMoveBlock: async (id: number, body: { note: string; confirm: string; admin_password: string; admin_code: string }) =>
+    axios.post(`/api/auth/admin/aurora/move-blocks/${id}/relink`, body),
   cancelHomeLink: async (id: number) => axios.post(`/api/auth/admin/aurora/home-links/${id}/cancel`),
   audit: async (limit = 100): Promise<{ events: AuroraLoginEvent[] }> =>
     (await axios.get('/api/auth/admin/aurora/audit', { params: { limit } })).data,
@@ -533,6 +593,11 @@ export const LOGIN_EVENT_LABELS: Record<string, string> = {
   home_add_failed: 'ホームを増やせなかった（相手に届かない）',
   home_added: 'ホームが加わった（組ができた）',
   home_rejected: '相手のホームの証明を断った',
+  home_linked: 'アカウントにホームを足した',
+  move_blocked: '止めた鯖を含む引っ越しを断った',
+  relinked_by_admin: '管理者が手で付け替えた',
+  relink_by_admin_refused: '手の付け替えを、確かめ直しで断った',
+  home_left: 'ホームが外れた（外す証明）',
 };
 
 /** 日時（引っ越しの帯・画面）。 */

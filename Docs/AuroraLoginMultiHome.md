@@ -1,6 +1,6 @@
 # 共通ログイン：ホームを増やす（どちらからでも入れる）
 
-> **2026-12-22：H1（鯖B のホームの表）・H2（protocol・edge）を作った**（12 章。実装に合わせた小さな書き直しは「H1 の実装」「H2 の実装」と書いた）。H3〜H5 はこれから。
+> **2026-12-22：H1（鯖B のホームの表）・H2（protocol・edge）・H3（鯖A・鯖C で増やす）・H4（鯖B の足す）を作った**（12 章。実装に合わせた小さな書き直しは「H1 の実装」〜「H4 の実装」と書いた）。H5 はこれから。
 > **2026-12-21 時点：設計だけ（コードは無い）。** オーナーは 11 章の「決めること」12 項目を推奨案のまま認めた（2026-12-21）。
 > 見直し（PR #37）の M-1〜M-3・S-1〜S-7・L-2・L-4 を直した（本文に「見直し M-1」などと書いた）。L-1・L-3 は 14 章（あとで）。見直しの直しは 12 項目を変えない（まとめ役の確認、2026-12-21）。
 > 2 回目の見直しの N-M1〜N-M3・S-1・S-2・L-1・L-2 も直した（本文に「2 回目 N-M1」などと書いた）。
@@ -477,6 +477,18 @@ L の行が `left` でも T3 で `ok` に戻ることがある：T3 は対の**�
 - 付け替えたあとの行は `hid` が無いので、前の組の外す証明は T4-3（`eff` ≦ `hid_eff`）で効かない。
 - 元の行は、鎖の引っ越し元（控えた鍵で確かめたもの。後ろから見て同じ `(iss, sub)` は 1 回だけ、今のホームと同じものは除く。PR #36 の `verifyMoveChain`）のうち、**行があるもの**。A→C→A の鎖なら元は `(鯖C, c)` だけ。付け替えた元（行が無い）は元にならない。
 
+**H4 の実装**（4.2 の表を作ったときに決めた細かいこと）：
+
+- 証明の読み方：`homes` は 5 つまで（多ければ前から 5 つ）。同じ文字列は 1 つにまとめる。同じ `hid` の足す証明 2 つでも `eff` が違えば「悪い」。`iss` か `to` がこの鯖自身の証明も「悪い」。読まない証明（形が違う・L の対でない・ほかの人の外す）は、数だけ記録 `home_rejected` に残す。
+- T4（外す証明の当てはめ）も H4 で入れた（表は 1 つなので）。外す証明を作る側・許可の確かめの `left` は H5。`left` にした行の外した時刻（`left_at`）は、外す証明の `eff`（T3-7 の「対の `eff` ＞ 外した時刻」を同じ時計で比べるため）。
+- T2-8 のあと、残りの証明で L 自身の外す（T4-2）が当たったときは、L の行を `left` のまま残して 403（T2-1 と違い、X はもとからあるアカウントなので戻さない）。
+- 同時の操作（4.2.5）：行の入れ違い（主キー）と、Postgres のデッドロック・直列化の失敗も「読み直して 1 回だけやり直す」にした。T2-8 は X を取ったあとで L の行ができていないかを見直す（できていれば T1 へ）。
+- T2-4 の文は「この鯖の管理者が「鯖A」のログインの鍵を確かめるまでお待ちください」（確かめられないほうの鯖の名前）。
+- 待ちの行は `hid_eff`・`via_user_id`（組の相手の `users.id`）・`updated_at` も持つ（7.4 で組の相手の行を正しく引くため）。同じ待ちの行は、新しい `eff` の対でだけ書き直す。
+- 鯖B の帯（3.7）：許可の確かめの答えの `adding_home` を `auth_aurora_account_home_notices` に、知らせてきたホームの名前と一緒に覚える（取り下げは、知らせてきたホームの答えだけで）。足したときは「鯖C からも入れるようになりました」を 1 回。API は `GET /api/auth/aurora/account-homes`（セキュリティ設定の「ホーム」）と `POST /api/auth/aurora/account-homes/seen`。
+- M-0b の文（①・①b・②・③）は、`move_blocked` の記録の種類と同じ。① の「本当に入れる」は、止めていない・`gone`・`revoked` でない・救済の 7 日に当たっていない行。①b は 7.4 で数える待ちの行。② ③ からは「ほかのホームがあれば」を外した（本当に開く道だけ）。
+- 5.6 の記録は `auth_aurora_move_blocks`（同じ L・同じ元の行の、まだ付け替えていない記録は書き直す）。API は `GET /api/auth/admin/aurora/move-blocks` と `POST …/move-blocks/{id}/relink`（`note`・`confirm`＝付け替え先の名前・管理者のパスワード）。通し直しで断ったときは記録 `relink_by_admin_refused`。
+
 ### 4.3 場面ごと（表のどこに当たるか）
 
 X は本人 taro の鯖B のアカウント。h1・h2 は組の `hid`。L はログインしてきた人。読む順は `eff` の古い順（4.2.2）。
@@ -768,11 +780,12 @@ M-0b の③（止めた鯖が元の行より後ろの途中の鯖だけ・元の
 | テーブル | 列 | 内容 |
 |---|---|---|
 | `auth_aurora_account_homes` | 主キー `(home_node_id, home_user_id)`、`user_id`、`home_name`、`state`（`ok`・`left`・`cut`）、`home_note`（`gone`・`revoked`・`moved`、無し）、`display BOOL`（1 人 1 つ。部分 UNIQUE）、`kid`、`hid`、`hid_eff`、`left_hid`、`added_by`（`first`・`cert`・`admin`）、`added_via`（足したときの今のホームのノード ID）、`added_at`、`last_login_at`、`left_at`、`cut_at`、`cut_by`、`cut_note` | 1 つのアカウントの入口のホーム（4.1）。`auth_aurora_accounts` の行は 1 つずつ写す |
-| `auth_aurora_account_home_pending` | 主キー `(user_id, home_node_id, home_user_id)`、`hid`、`kid`、`certs TEXT[]`、`added_via`、`added_at` | 片方の署名しか確かめられていないホーム（4.2）。ログインに使わず、ぶつけない |
+| `auth_aurora_account_home_pending` | 主キー `(user_id, home_node_id, home_user_id)`、`hid`、`kid`、`certs TEXT[]`、`added_via`、`added_at`（**H4 の実装**：`hid_eff`・`via_user_id`・`updated_at` も） | 片方の署名しか確かめられていないホーム（4.2）。ログインに使わず、ぶつけない |
 | `auth_aurora_account_home_seen` | `user_id`、`cert_hash`（証明の SHA-256）、`at`。主キー `(user_id, cert_hash)` | 読んだ証明（4.2。同じものを毎回確かめない）。アカウントを消すときに消す |
-| `auth_aurora_account_home_notices` | `user_id PK`、`adding_to_name`、`adding_at`、`updated_at` | ホームが知らせてきた増やす予約（帯のため）。`auth_aurora_account_moves` と同じ作り |
+| `auth_aurora_account_home_notices` | `user_id PK`、`adding_to_name`、`adding_at`、`updated_at`（**H4 の実装**：`adding_from`・`adding_from_name`（知らせてきたホーム）・`added_name`・`added_at`（足した帯を 1 回）も） | ホームが知らせてきた増やす予約（帯のため）。`auth_aurora_account_moves` と同じ作り |
+| `auth_aurora_move_blocks`（**H4 の実装**） | `id`、`at`・`first_at`、L（`l_node`・`l_sub`・`l_name`・`l_display`）、元の行（`src_user_id`・`src_node`・`src_sub`・`n_srcs`）、`blocked TEXT[]`、`kind`（1・1b・2・3・5）、`certs TEXT[]`（鎖）、`mid`、`verified`、`relinked_at`・`relinked_by`・`relink_note` | 止めた鯖を含む引っ越しで断った記録（5.6） |
 
-- `auth_aurora_audit` に足す種類：`home_add_requested`・`home_add_cancelled`・`home_added`・`home_left`（鯖A・鯖C。**H3 の実装**で `home_add_started`（鯖C が要求を送った）・`home_add_failed`（30 日届かなかった）・`home_rejected`（相手の証明を断った）も足した）、`home_linked`・`home_rejected`・`home_cut`・`home_restored`（鯖B）。
+- `auth_aurora_audit` に足す種類：`home_add_requested`・`home_add_cancelled`・`home_added`・`home_left`（鯖A・鯖C。**H3 の実装**で `home_add_started`（鯖C が要求を送った）・`home_add_failed`（30 日届かなかった）・`home_rejected`（相手の証明を断った）も足した）、`home_linked`・`home_rejected`・`home_cut`・`home_restored`（鯖B。**H4 の実装**で `home_left`（外す証明で外れた）・`move_blocked`・`relinked_by_admin`・`relink_by_admin_refused` も足した）。
 - **Redis**：足すものは無い（要求は今の `aurora_login_a:*`・`aurora_login_b:*` に `purpose` を足して使う）。
 - **設定**：足さない（待ち時間は `AURORA_MOVE_DELAY_HOURS` を使う。上限の 2 つは決まりとして固定）。
 

@@ -1370,6 +1370,8 @@ func moveNotices(ctx context.Context, userID uuid.UUID, provider string) gin.H {
 			ORDER BY at DESC LIMIT 1`, userID).Scan(&id, &from, &to); err == nil {
 			out["relinked"] = gin.H{"id": id, "from_name": from, "to_name": to}
 		}
+		// ホームを増やす（Docs/AuroraLoginMultiHome.md 3.7 の鯖B の帯）
+		accountHomeNotices(ctx, userID, out)
 		return out
 	}
 	if !aurora.homeCapable() {

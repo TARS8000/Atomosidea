@@ -692,6 +692,10 @@ func deleteAuthExtras(ctx context.Context, userID uuid.UUID) error {
 		"DELETE FROM auth_aurora_account_moves WHERE user_id = $1",
 		// 選ぶ画面の待ち（M4）。選んだ結果・止めた記録は残す（管理者が戻すときに、消したことが分かるように）
 		"DELETE FROM auth_aurora_choices WHERE user_id = $1",
+		// ホームを増やす（鯖B）：待ちの行・読んだ証明・帯（Docs/AuroraLoginMultiHome.md 8 章）。ホームの行は残す（作り直さないため）
+		"DELETE FROM auth_aurora_account_home_pending WHERE user_id = $1",
+		"DELETE FROM auth_aurora_account_home_seen WHERE user_id = $1",
+		"DELETE FROM auth_aurora_account_home_notices WHERE user_id = $1",
 	} {
 		if _, err := dbAuth.Exec(ctx, q, userID); err != nil {
 			return err

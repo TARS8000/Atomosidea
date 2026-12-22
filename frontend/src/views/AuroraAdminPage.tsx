@@ -75,6 +75,7 @@ import { BackupAlerts, BackupStatusLine, backupSummary } from '../components/Bac
 import {
   AuroraAdminMove,
   AuroraAdminHomeLink,
+  AuroraMoveBlock,
   AuroraHomeWatch,
   AuroraLinkedAccount,
   AuroraLoginEvent,
@@ -1990,7 +1991,8 @@ const HOME_ROW_STATE: Record<string, string> = {
 /** アカウントのホーム（ホームが 2 つ以上・外したホームがあるときは全部。Docs/AuroraLoginMultiHome.md 3.7 の鯖B の管理画面）。 */
 const AccountHomes = ({ account: a, homeName }: { account: AuroraLinkedAccount; homeName: (id: string, fallback?: string) => string }) => {
   const rows = a.homes ?? [];
-  if (rows.length <= 1 && (rows[0]?.state ?? 'ok') === 'ok') {
+  const pending = a.pending_homes ?? [];
+  if (rows.length <= 1 && (rows[0]?.state ?? 'ok') === 'ok' && pending.length === 0) {
     return <>{homeName(a.home_node_id, a.home_name)}</>;
   }
   return (
@@ -2005,6 +2007,19 @@ const AccountHomes = ({ account: a, homeName }: { account: AuroraLinkedAccount; 
         >
           {homeName(h.node_id, h.name)}
           {HOME_ROW_STATE[h.state] && `（${HOME_ROW_STATE[h.state]}）`}
+          {h.added_by === 'cert' && h.added_via && (
+            <Typography component="span" variant="caption" color="text.secondary" display="block">
+              {homeName(h.added_via)} の証明で足した
+            </Typography>
+          )}
+        </Typography>
+      ))}
+      {pending.map((p) => (
+        <Typography key={`p:${p.node_id}:${p.user_id}`} variant="body2" display="block" color="text.secondary" sx={{ wordBreak: 'break-word' }}>
+          {homeName(p.node_id, p.name)}（待ち。まだ入ってきていない）
+          <Typography component="span" variant="caption" color="text.secondary" display="block">
+            {homeName(p.added_via)} の証明で知った{p.counted ? '・救済の入口に数える' : ''}
+          </Typography>
         </Typography>
       ))}
     </>
@@ -2227,6 +2242,106 @@ const RevertDialog = ({
           )}
         </Stack>
       )}
+    </ConfirmDialog>
+  );
+};
+
+/**
+ * 止めた鯖を含む引っ越しを、手で付け替える（Docs/AuroraLoginMultiHome.md 5.6）。理由のメモ・管理者のパスワード・付け替え先の名前の打ち込み。
+ * 付け替える直前に、サーバーが表 M を通し直す（鎖の署名・戻した引っ越し・止めた鯖が増えていないか）。
+ */
+const MoveBlockRelinkDialog = ({
+  block: b,
+  isLocalAdmin,
+  onClose,
+  onDone,
+}: {
+  block: AuroraMoveBlock;
+  isLocalAdmin: boolean;
+  onClose: () => void;
+  onDone: () => void;
+}) => {
+  const [note, setNote] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminCode, setAdminCode] = useState('');
+  const [needCode, setNeedCode] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const submit = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await auroraLoginAdminApi.relinkMoveBlock(b.id, { note, confirm: b.to_name, admin_password: adminPassword, admin_code: adminCode });
+      onDone();
+      onClose();
+    } catch (err) {
+      const data = (err as { response?: { data?: { mfa_required?: boolean } } }).response?.data;
+      if (data?.mfa_required) setNeedCode(true);
+      setError(loginErrorText(err));
+    } finally {
+      setAdminPassword('');
+      setAdminCode('');
+      setBusy(false);
+    }
+  };
+  return (
+    <ConfirmDialog
+      open
+      title="手で付け替える"
+      confirmLabel="付け替える"
+      color="warning"
+      busy={busy}
+      error={error}
+      disabled={note.trim() === '' || (isLocalAdmin && adminPassword === '')}
+      typeWord={b.to_name}
+      onConfirm={submit}
+      onClose={onClose}
+    >
+      <Typography variant="body2" sx={{ mb: 1 }}>
+        「{b.account_username || '(名前なし)'}」を、元のホーム（{b.from_name || '—'}）から「{b.to_name}」のアカウントに付け替えます。
+        作品・チームはそのままで、元のホームから入ったセッションは切れます。あとで「付け替えを戻す」で戻せます。
+      </Typography>
+      <Alert severity="warning" sx={{ mb: 1 }}>
+        本人だと確かめてから使ってください。確かめに使えるのは、止めていない元のホームの管理者の答え・本人だけが知ること（この鯖の作品や下書きの中身）・
+        前から知っている本人の連絡先などです。止めている鯖（{b.blocked.join('・') || '—'}）の管理者の言うことや、その鯖が出した証明は使わないでください。
+        付け替え先の鯖の言うことだけでも付け替えないでください。
+      </Alert>
+      <Stack spacing={1.5} sx={{ mt: 1 }}>
+        <TextField
+          label="本人をどう確かめたか（メモ）"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          size="small"
+          fullWidth
+          required
+          multiline
+          minRows={2}
+          inputProps={{ maxLength: 500 }}
+        />
+        {isLocalAdmin && (
+          <TextField
+            label="あなた（管理者）のパスワード"
+            type="password"
+            value={adminPassword}
+            onChange={(e) => setAdminPassword(e.target.value)}
+            size="small"
+            fullWidth
+            required
+            autoComplete="current-password"
+          />
+        )}
+        {isLocalAdmin && needCode && (
+          <TextField
+            label="あなたの 6 桁のコード または 予備コード"
+            value={adminCode}
+            onChange={(e) => setAdminCode(e.target.value)}
+            size="small"
+            fullWidth
+            required
+            autoComplete="one-time-code"
+          />
+        )}
+      </Stack>
     </ConfirmDialog>
   );
 };
@@ -2505,6 +2620,8 @@ const LoginSharingSection = ({
   const [events, setEvents] = useState<AuroraLoginEvent[]>([]);
   const [moves, setMoves] = useState<AuroraAdminMove[]>([]);
   const [homeLinks, setHomeLinks] = useState<AuroraAdminHomeLink[]>([]);
+  const [moveBlocks, setMoveBlocks] = useState<AuroraMoveBlock[]>([]);
+  const [relinkTarget, setRelinkTarget] = useState<AuroraMoveBlock | null>(null);
   const [error, setError] = useState('');
   const [backup, setBackup] = useState<BackupState | null>(null);
   const [confirm, setConfirm] = useState<LoginConfirm | null>(null);
@@ -2541,6 +2658,12 @@ const LoginSharingSection = ({
       setHomeLinks((await auroraLoginAdminApi.homeLinks()).links);
     } catch {
       setHomeLinks([]);
+    }
+    // 止めた鯖を含む引っ越しで断った記録（Docs/AuroraLoginMultiHome.md 5.6。読めなくても、ほかは出す）
+    try {
+      setMoveBlocks((await auroraLoginAdminApi.moveBlocks()).blocks);
+    } catch {
+      setMoveBlocks([]);
     }
     // バックアップの記録（読めなくても、ほかは出す）
     try {
@@ -3015,6 +3138,47 @@ const LoginSharingSection = ({
       )}
 
       <Divider sx={{ my: 2 }} />
+      <SubHeading>止めた鯖を含む引っ越し（{moveBlocks.filter((b) => b.can_relink).length} 件が手で付け替えられる）</SubHeading>
+      {moveBlocks.length === 0 ? (
+        <Typography variant="body2" color="text.secondary">
+          まだありません。まとめて止めた鯖を通る引っ越しで、この鯖のアカウントへの付け替えを断ると出ます。
+        </Typography>
+      ) : (
+        <Stack spacing={1} divider={<Divider flexItem />}>
+          {moveBlocks.map((b) => (
+            <Stack key={b.id} direction="row" spacing={1} alignItems="flex-start" justifyContent="space-between">
+              <Box sx={{ minWidth: 0 }}>
+                <Typography variant="body2" sx={{ wordBreak: 'break-word' }}>
+                  {b.account_username || (b.sources > 1 ? `${b.sources} つのアカウント` : '(アカウントなし)')} → {b.to_name}
+                  {b.from_name && (
+                    <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 1 }}>
+                      元のホーム {b.from_name}
+                    </Typography>
+                  )}
+                </Typography>
+                <Typography variant="caption" color="text.secondary" display="block" sx={{ wordBreak: 'break-word' }}>
+                  {formatUnixTime(b.at)}・止めている鯖：{b.blocked.join('・') || '—'}
+                </Typography>
+                <Typography variant="caption" color={b.can_relink ? 'text.primary' : 'text.secondary'} display="block" sx={{ wordBreak: 'break-word' }}>
+                  {b.kind_text}
+                </Typography>
+                {b.relinked_at && (
+                  <Typography variant="caption" color="success.main" display="block" sx={{ wordBreak: 'break-word' }}>
+                    {formatUnixTime(b.relinked_at)} に手で付け替えた（メモ：{b.relink_note}）
+                  </Typography>
+                )}
+              </Box>
+              {b.can_relink && (
+                <Button size="small" color="warning" sx={{ whiteSpace: 'nowrap', flexShrink: 0 }} onClick={() => setRelinkTarget(b)}>
+                  手で付け替える
+                </Button>
+              )}
+            </Stack>
+          ))}
+        </Stack>
+      )}
+
+      <Divider sx={{ my: 2 }} />
       <SubHeading>
         記録
         <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 1 }}>
@@ -3053,6 +3217,18 @@ const LoginSharingSection = ({
         </TableContainer>
       )}
 
+      {relinkTarget && (
+        <MoveBlockRelinkDialog
+          key={relinkTarget.id}
+          block={relinkTarget}
+          isLocalAdmin={isLocalAdmin}
+          onClose={() => setRelinkTarget(null)}
+          onDone={() => {
+            notify('success', '付け替えました。本人は付け替え先の鯖から入れます。');
+            load();
+          }}
+        />
+      )}
       {revertTarget && (
         <RevertDialog
           key={`${revertTarget.kind}-${revertTarget.account.id}`}

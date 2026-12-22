@@ -344,9 +344,10 @@ func rescueAccountProblem(provider string, isAdmin bool, status, homeState strin
 
 // homeRescue は救済の条件で見た、入口のホーム 1 つ（Docs/AuroraLoginMultiHome.md 7.4）。
 type homeRescue struct {
-	Row   accountHome
-	Watch homeWatch
-	Code  string // 空なら、そのホームは 7 日届いていない（救済の条件に当たる）
+	Row     accountHome
+	Watch   homeWatch
+	Code    string // 空なら、そのホームは 7 日届いていない（救済の条件に当たる）
+	Pending bool   // 待ちの行（まだ入ってきていない。そこから入れば本当に X に入れるものだけ数える。7.4・付録 A.8）
 }
 
 // rescueEval はアカウント 1 つの救済の条件（7.4）：入口になっているホーム全部に 7 日以上届いていないときだけ救済できる。
@@ -372,6 +373,25 @@ func evalAccountRescue(ctx context.Context, q rowsQuerier, userID uuid.UUID, pro
 		return e, err
 	}
 	ent := entrances(rows)
+	// 待ちの行のうち、入口に数えるもの（7.4・付録 A.8。H4）
+	pend, err := countedPendingHomes(ctx, q, userID, rows)
+	if err != nil {
+		return e, err
+	}
+	pendingRefuses := func() error {
+		for _, p := range pend {
+			w, err := watchOf(p.Node)
+			if err != nil {
+				return err
+			}
+			hr := homeRescue{Row: accountHome{Node: p.Node, Sub: p.Sub, UserID: userID, Name: p.Name, State: "pending"}, Watch: w, Code: w.problem(now), Pending: true}
+			e.Homes = append(e.Homes, hr)
+			if hr.Code != "" && e.Code == "" {
+				e.Code, e.Watch, e.Name = hr.Code, w, p.Name+"（待ち。まだ入ってきていない）"
+			}
+		}
+		return nil
+	}
 	if len(ent) == 0 {
 		// 入口が 0：すぐには開かず、いちばん遅く外した時刻から 7 日（見直し S-1）。見回りが止まっているあいだは断る
 		e.None = true
@@ -387,7 +407,10 @@ func evalAccountRescue(ctx context.Context, q rowsQuerier, userID uuid.UUID, pro
 		case !w.ready(now):
 			e.Code = "no_entrance_recent"
 		}
-		return e, nil
+		if e.Code == "" {
+			err = pendingRefuses()
+		}
+		return e, err
 	}
 	for _, r := range ent {
 		w, err := watchOf(r.Node)
@@ -408,10 +431,48 @@ func evalAccountRescue(ctx context.Context, q rowsQuerier, userID uuid.UUID, pro
 			}
 		}
 	}
+	if err := pendingRefuses(); err != nil {
+		return e, err
+	}
 	if e.Code == "" && len(e.Homes) > 0 {
 		e.Watch = e.Homes[0].Watch
 	}
 	return e, nil
+}
+
+// countedPending は救済の入口に数える待ちの行。
+type countedPending struct {
+	pendingHome
+	Name string
+}
+
+// countedPendingHomes は待ちの行のうち、救済の入口に数えるもの（pendingCounts）。ログイン共有の相手の一覧が読めなければ、
+// 置かれているかが分からないので、ほかの条件に当たるものを全部数える（切り替えないほうに倒す）。
+func countedPendingHomes(ctx context.Context, q rowsQuerier, userID uuid.UUID, rows []accountHome) ([]countedPending, error) {
+	pend, err := loadPendingHomes(ctx, q, userID)
+	if err != nil || len(pend) == 0 {
+		return nil, err
+	}
+	sq, ok := q.(singleRowQuerier)
+	if !ok {
+		sq = dbAuth
+	}
+	lp, lpErr := auroraLoginPeers(ctx)
+	var out []countedPending
+	for _, p := range pend {
+		look := lp
+		if lpErr != nil {
+			look = loginPeers{Peers: []loginPeer{{NodeID: p.Node}}}
+		}
+		yes, err := pendingCounts(ctx, sq, look, userID, rows, p)
+		if err != nil {
+			return nil, err
+		}
+		if yes {
+			out = append(out, countedPending{pendingHome: p, Name: nameOr(peerNameIn(lp, p.Node), formatNodeID(p.Node))})
+		}
+	}
+	return out, nil
 }
 
 // text は断りの文（ホームが 2 つ以上なら、どのホームで断ったかを頭に出す）。

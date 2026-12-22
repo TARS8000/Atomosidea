@@ -83,6 +83,12 @@ func ensureHomesSchema(ctx context.Context) error {
 	if _, err := dbAuth.Exec(ctx, homesSchemaSQL); err != nil {
 		return err
 	}
+	if _, err := dbAuth.Exec(ctx, homeBSchemaSQL); err != nil {
+		return err
+	}
+	if _, err := dbAuth.Exec(ctx, moveBlocksSchemaSQL); err != nil {
+		return err
+	}
 	_, err := dbAuth.Exec(ctx, syncAccountHomesSQL)
 	return err
 }

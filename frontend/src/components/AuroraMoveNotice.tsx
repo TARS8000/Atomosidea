@@ -14,6 +14,8 @@ import { AuroraMoveNotices, auroraLoginApi, closingDateText, moveTimeText } from
  *  - home_closing：ほかの鯖のアカウントで、ホーム鯖が閉じる予定（鯖B。6.4 の 3）
  *  - adding_home：この鯖のアカウントに、ホームを足す予約がある（鯖A・鯖C。Docs/AuroraLoginMultiHome.md 3.7）
  *  - home_added：ホームが加わったことを 1 回だけ知らせる（鯖A・鯖C）
+ *  - home_adding：ほかの鯖のアカウントで、ホームがほかの鯖を足す予約をしている（鯖B）
+ *  - home_linked：ほかの鯖のアカウントに、ホームが足されたことを 1 回だけ知らせる（鯖B）
  */
 
 // 読み込みは数秒に 1 回まで（画面を移るたびに API を呼ばない）
@@ -75,6 +77,11 @@ export const AuroraMoveBanner = () => {
     invalidateMoveNotices();
     auroraLoginApi.homeLinkSeen().catch(() => undefined);
   };
+  const dismissHomeLinked = () => {
+    setN({ ...n, home_linked: undefined });
+    invalidateMoveNotices();
+    auroraLoginApi.myHomesSeen().catch(() => undefined);
+  };
   const onSettings = pathname === '/settings/security';
   return (
     <>
@@ -133,6 +140,29 @@ export const AuroraMoveBanner = () => {
           <Alert severity="warning">
             ホーム鯖で、「{n.home_moving.to_name || 'ほかの鯖'}」への引っ越しが予約されています（{moveTimeText(n.home_moving.at)} に決まります）。
             心当たりがなければ、ホーム鯖で取り消してください。
+          </Alert>
+        </Container>
+      )}
+      {n.home_adding && (
+        <Container sx={{ mb: 2 }}>
+          <Alert severity="warning">
+            ホーム（{n.home_adding.home_name || 'ほかの鯖'}）で、「{n.home_adding.to_name || 'ほかの鯖'}」をホームに足す予約があります（
+            {moveTimeText(n.home_adding.at)} に決まります）。心当たりがなければ、「{n.home_adding.home_name || 'ホームの鯖'}」か「
+            {n.home_adding.to_name || '足す鯖'}」で取り消してください。
+          </Alert>
+        </Container>
+      )}
+      {n.home_linked && (
+        <Container sx={{ mb: 2 }}>
+          <Alert
+            severity="info"
+            action={
+              <Button color="inherit" size="small" onClick={dismissHomeLinked}>
+                閉じる
+              </Button>
+            }
+          >
+            このアカウントは、「{n.home_linked.name || 'ほかの鯖'}」からも入れるようになりました。
           </Alert>
         </Container>
       )}
