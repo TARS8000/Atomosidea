@@ -24,6 +24,7 @@ import { useAuth } from '../context/AuthContext';
 import { setMustChangePassword } from '../api/session';
 import { AuroraGrant, auroraLoginApi, loginErrorText } from '../api/auroraLogin';
 import { AuroraMoveSection } from '../components/AuroraMoveSection';
+import { AuroraHomeLinkSection } from '../components/AuroraHomeLinkSection';
 
 /**
  * セキュリティ設定（auth-worker の account.go / mfa.go / session.go）。
@@ -676,6 +677,7 @@ const SecuritySettingsPage = () => {
           )}
           {!force && <SessionsSection sessions={sessions} reload={load} />}
           {!force && user?.auroraCanApprove && <AuroraGrantsSection />}
+          {!force && user?.auroraCanApprove && <AuroraHomeLinkSection />}
           {!force && user?.auroraCanApprove && <AuroraMoveSection />}
           {!force && user?.isAdmin && <AdminTempPasswordSection isLocal={isLocal} mfaEnabled={status.enabled} />}
         </Stack>

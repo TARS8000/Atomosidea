@@ -262,6 +262,16 @@ sequenceDiagram
    相手が `cancelled` と答えたら（自分が署名する直前に、相手で取り消された）、自分も `cancelled` にして `my_cert` を捨てる（`cancelled_by = 'peer'`。24 時間の間隔には数えない）。自分の証明は相手の証明がそろうまで添えないので、どこにも出ていない（2 回目 S-1）。
 4. 両方そろったら「組ができた」。鯖B へのログインのとき、証明を添え始める（下）。
 
+**H3 の実装**（鯖A・鯖C の中の動き）
+
+- **鯖C は鯖A の証明を受け取ってから署名する**。鯖C の証明の `to_sub` は鯖A の `users.id` で、鯖C はそれを鯖A の証明（`sub`）で初めて知るため（予約の応答と `homes/{hid}` に鯖A の `sub` は無い）。
+  決まる時刻を過ぎたら、鯖A は鯖C に聞いて（`waiting` なら）署名し、鯖C は鯖A に聞いて `done` の証明を控えた鍵で確かめてから署名する。鯖A がまだ `waiting` なら 1 分あとに聞き直す。
+  鯖A は署名したあと、決まってから 1 日は 5 分ごと、そのあとは 1 時間ごとに鯖C の証明を聞く。「署名する前に相手に聞く」「届かなければ 1 時間ずつ延ばす・30 日で `failed`」「署名したあと相手が `cancelled` なら自分も取り消して `my_cert` を捨てる」は上のとおり。
+- 相手の証明を確かめるときは、その鯖の今の控えた鍵（`auth_aurora_peer_keys`。変わった鍵は使わない）で、`hid`・`to`（この鯖）・`to_kid`（この鯖の鍵）・`to_sub`（この人）・`eff`（予約の決まる時刻）・`act = add` を見る。鯖A は `sub` も見る（予約のときの `to_sub`）。合わなければ受け取らず、記録 `home_rejected`。
+- 古い版の鯖B の扱い（11 章の 10）は、ふつうのログインの承認画面（`approve/lookup`・`approve`）で行う：組ができていて、鯖B が `login_multihome` を名乗らないとき、相手に届けば `homes/{hid}` の `peers` を聞き直し（控えも書き直す）、届かなければ控えで決める。相手が許可を出していれば 403、出していなければ注意（`old_version`）。
+- 鯖A・鯖C の画面の口は `/api/auth/aurora/home-link`（状態）・`/start`・`/poll`・`/cancel`・`/seen`（`/api/auth/aurora/homes` は鯖B のログインのホームの一覧に使っているため）。管理者は `/api/auth/admin/aurora/home-links`（一覧）と `/:id/cancel`。
+- 取り消しの「だれが」は、引っ越しと同じ値（`self`・`admin`・`password`・`temp_password`・`mfa`・`logout_others`・`peer`・`system`）。24 時間の間隔に数えないのは `peer` と `system`。
+
 **ログインの許可のとき（今の `approve`。鯖A でも鯖C でも同じ）**
 
 - 本人が組に入っていて（`done` で両方の証明がある）、鯖B が `login_multihome` を名乗るとき、poll の応答に `homes: [自分の証明, 相手の証明]` を入れる。
@@ -749,7 +759,7 @@ M-0b の③（止めた鯖が元の行より後ろの途中の鯖だけ・元の
 
 | テーブル | 列 | 内容 |
 |---|---|---|
-| `auth_aurora_home_links` | `hid UUID`、`user_id UUID`、`role`（`approver`・`starter`）、`peer_node_id`、`peer_name`、`peer_user_id UUID`、`peer_kid`、`peer_pub BYTEA`、`rid`・`request_exp`（鯖C が始めたとき）、`requested_at`、`effective_at`、`acked_at`（鯖C が予約を受け取った。3.6）、`state`（`requested`・`waiting`・`done`・`cancelled`・`left`・`peer_left`・`ended`・`failed`）、`cancelled_at`、`cancelled_by`（`self`・`admin`・`password`・`peer`・`system`）、`my_cert`、`peer_cert`、`left_cert`（どちらかの外す証明）、`peers_snapshot JSONB`、`peers_at`、`last_try_at`、`done_at`、`left_at`。主キー `(user_id, hid)` | 組の片方。`requested`・`waiting`・`done` は 1 人 1 つ（部分 UNIQUE。**ホームは 2 つまで**）。`peer_left`・`ended` は数えず、すぐ前の 1 組ぶんの証明を添え続ける（5.1・6.2）。決まったあとも消さない（相手が受け取りそこねても、あとで受け取れるように） |
+| `auth_aurora_home_links`（**H3 の実装**：主キーは `id BIGSERIAL`。鯖C の `requested` の行には `hid` がまだ無いため、`hid` は空を許し、`(hid, peer_node_id)` を UNIQUE にした。状態に `expired`・`denied`（鯖C の要求が終わった）を足した。列に `peer_state`（相手の最後の答え。`not_found` は相手に組の記録が無い。6.2）・`peer_account`（相手の `account`）・`last_ok_at`（相手に最後に届いた時刻）・`sign_after`（署名を延ばした先）・`paired_at`（両方の証明がそろった時刻）・`notice_shown`（「加わりました」を閉じた）を足した） | `hid UUID`、`user_id UUID`、`role`（`approver`・`starter`）、`peer_node_id`、`peer_name`、`peer_user_id UUID`、`peer_kid`、`peer_pub BYTEA`、`rid`・`request_exp`（鯖C が始めたとき）、`requested_at`、`effective_at`、`acked_at`（鯖C が予約を受け取った。3.6）、`state`（`requested`・`waiting`・`done`・`cancelled`・`left`・`peer_left`・`ended`・`failed`）、`cancelled_at`、`cancelled_by`（`self`・`admin`・`password`・`peer`・`system`）、`my_cert`、`peer_cert`、`left_cert`（どちらかの外す証明）、`peers_snapshot JSONB`、`peers_at`、`last_try_at`、`done_at`、`left_at`。主キー `(user_id, hid)` | 組の片方。`requested`・`waiting`・`done` は 1 人 1 つ（部分 UNIQUE。**ホームは 2 つまで**）。`peer_left`・`ended` は数えず、すぐ前の 1 組ぶんの証明を添え続ける（5.1・6.2）。決まったあとも消さない（相手が受け取りそこねても、あとで受け取れるように） |
 
 **鯖B**
 
@@ -760,7 +770,7 @@ M-0b の③（止めた鯖が元の行より後ろの途中の鯖だけ・元の
 | `auth_aurora_account_home_seen` | `user_id`、`cert_hash`（証明の SHA-256）、`at`。主キー `(user_id, cert_hash)` | 読んだ証明（4.2。同じものを毎回確かめない）。アカウントを消すときに消す |
 | `auth_aurora_account_home_notices` | `user_id PK`、`adding_to_name`、`adding_at`、`updated_at` | ホームが知らせてきた増やす予約（帯のため）。`auth_aurora_account_moves` と同じ作り |
 
-- `auth_aurora_audit` に足す種類：`home_add_requested`・`home_add_cancelled`・`home_added`・`home_left`（鯖A・鯖C）、`home_linked`・`home_rejected`・`home_cut`・`home_restored`（鯖B）。
+- `auth_aurora_audit` に足す種類：`home_add_requested`・`home_add_cancelled`・`home_added`・`home_left`（鯖A・鯖C。**H3 の実装**で `home_add_started`（鯖C が要求を送った）・`home_add_failed`（30 日届かなかった）・`home_rejected`（相手の証明を断った）も足した）、`home_linked`・`home_rejected`・`home_cut`・`home_restored`（鯖B）。
 - **Redis**：足すものは無い（要求は今の `aurora_login_a:*`・`aurora_login_b:*` に `purpose` を足して使う）。
 - **設定**：足さない（待ち時間は `AURORA_MOVE_DELAY_HOURS` を使う。上限の 2 つは決まりとして固定）。
 

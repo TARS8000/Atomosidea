@@ -531,10 +531,16 @@ func setPassword(ctx context.Context, userID uuid.UUID, hash string, mustChange 
 	if err != nil {
 		return err
 	}
+	// ホームを増やす要求・予約も同じトランザクションで（Docs/AuroraLoginMultiHome.md 3.6）
+	cancelledLinks, err := cancelHomeLinksIn(ctx, tx, "user_id = $1", by, userID)
+	if err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 	auditMoveCancels(ctx, cancelled, by)
+	auditHomeLinkCancels(ctx, cancelledLinks, by)
 	return nil
 }
 

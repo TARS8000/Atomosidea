@@ -102,6 +102,9 @@ func ensureAuthSchema(ctx context.Context) error {
 	if _, err := dbAuth.Exec(ctx, choiceSchemaSQL); err != nil {
 		return err
 	}
+	if _, err := dbAuth.Exec(ctx, homeLinkSchemaSQL); err != nil {
+		return err
+	}
 	if err := ensureHomesSchema(ctx); err != nil {
 		return err
 	}

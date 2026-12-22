@@ -12,6 +12,8 @@ import { AuroraMoveNotices, auroraLoginApi, closingDateText, moveTimeText } from
  *  - relinked：引っ越しで付け替えたことを 1 回だけ知らせる（鯖B。閉じたら出さない）
  *  - choice：同じ人のアカウントが 2 つ以上あり、選んでほしい（鯖B。4.9 の 4）。ログインのあと 1 回だけ選ぶ画面へ連れていく
  *  - home_closing：ほかの鯖のアカウントで、ホーム鯖が閉じる予定（鯖B。6.4 の 3）
+ *  - adding_home：この鯖のアカウントに、ホームを足す予約がある（鯖A・鯖C。Docs/AuroraLoginMultiHome.md 3.7）
+ *  - home_added：ホームが加わったことを 1 回だけ知らせる（鯖A・鯖C）
  */
 
 // 読み込みは数秒に 1 回まで（画面を移るたびに API を呼ばない）
@@ -68,9 +70,46 @@ export const AuroraMoveBanner = () => {
     invalidateMoveNotices();
     auroraLoginApi.relinkedSeen().catch(() => undefined);
   };
+  const dismissHomeAdded = () => {
+    setN({ ...n, home_added: undefined });
+    invalidateMoveNotices();
+    auroraLoginApi.homeLinkSeen().catch(() => undefined);
+  };
   const onSettings = pathname === '/settings/security';
   return (
     <>
+      {n.adding_home && (
+        <Container sx={{ mb: 2 }}>
+          <Alert severity="warning">
+            <AlertTitle sx={{ mb: 0.5 }}>ホームを増やす予約があります</AlertTitle>
+            「{n.adding_home.peer_name || 'ほかの鯖'}」をホームに足す予約があります（{moveTimeText(n.adding_home.effective_at)} に決まります）。
+            {!n.adding_home.acked && '（相手の鯖がまだ予約を受け取っていません。受け取らないまま決まる時刻になると、取り消されます。）'}
+            心当たりがなければ取り消して、パスワードを変えてください。
+            {!onSettings && (
+              <>
+                {' '}
+                <Link component={RouterLink} to="/settings/security">
+                  取り消す
+                </Link>
+              </>
+            )}
+          </Alert>
+        </Container>
+      )}
+      {n.home_added && (
+        <Container sx={{ mb: 2 }}>
+          <Alert
+            severity="success"
+            action={
+              <Button color="inherit" size="small" onClick={dismissHomeAdded}>
+                閉じる
+              </Button>
+            }
+          >
+            「{n.home_added.peer_name || 'ほかの鯖'}」がホームに加わりました。ほかの鯖のこのアカウントに、どちらの鯖からでも入れます。
+          </Alert>
+        </Container>
+      )}
       {n.moving_out && (
         <Container sx={{ mb: 2 }}>
           <Alert severity="error">
