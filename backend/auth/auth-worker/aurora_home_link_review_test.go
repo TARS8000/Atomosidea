@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
 )
 
 // 見直し #46 の M-1：鯖A の決まる時刻が「始めた時刻＋鯖C の待ち時間」より早ければ、鯖C は受け取らず、署名もしない。
@@ -160,5 +159,35 @@ func TestHomeLinkPeersOnlyWhileLinked(t *testing.T) {
 	}
 	if r := ask(); r["state"] != "cancelled" || r["peers"] != nil {
 		t.Fatalf("cancelled: %v", r)
+	}
+}
+
+// 再見直し #46 の N-1：期限＋1 分を過ぎて鯖A が pending と答えたら expired。期限＋1 時間を過ぎたら聞かずに expired
+// （悪い鯖A が pending と答え続け、3 日後に scheduled を返しても受け取らない）。
+func TestHomeLinkPendingAfterExpiry(t *testing.T) {
+	e := newHomeEnv(t)
+	e.start() // 鯖A の要求（Redis）はまだ生きているので、鯖A は pending と答える
+	if _, err := dbAuth.Exec(e.ctx, "UPDATE auth_aurora_home_links SET request_exp = now() - interval '2 minutes' WHERE user_id = $1", e.xc); err != nil {
+		t.Fatal(err)
+	}
+	if lc := e.step(e.c, e.xc); lc.State != "expired" {
+		t.Fatalf("pending after the expiry: %s", lc.State)
+	}
+	// 期限＋1 時間を過ぎた要求は、鯖A に聞かない（あとで許可されても受け取らない）
+	code := e.start()
+	if w := e.approve(code, map[string]string{"confirm": "増やす", "password": "temp-password-1"}); w.Code != 200 {
+		t.Fatalf("approve: %d %s", w.Code, w.Body)
+	}
+	if _, err := dbAuth.Exec(e.ctx, "UPDATE auth_aurora_home_links SET request_exp = now() - interval '61 minutes' WHERE user_id = $1 AND state = 'requested'", e.xc); err != nil {
+		t.Fatal(err)
+	}
+	if lc := e.step(e.c, e.xc); lc.State != "expired" || lc.Hid != nil {
+		t.Fatalf("scheduled after an hour: %+v", lc)
+	}
+	// まだ期限内なら pending のまま
+	e.as(e.a)
+	e.start()
+	if lc := e.step(e.c, e.xc); lc.State != "requested" {
+		t.Fatalf("within the expiry: %s", lc.State)
 	}
 }

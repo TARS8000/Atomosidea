@@ -571,16 +571,18 @@ func pollHomeRequest(ctx context.Context, l *homeLink) string {
 	}
 	// 期限を過ぎても鯖A に聞いてから expired にする（引っ越しの見直し M-2 と同じ）。鯖A に 1 時間届かなければあきらめる
 	// （そのとき予約ができていても、鯖C が受け取らないかぎり鯖A は決めない）
-	late := time.Now().After(l.RequestExp.Add(time.Hour))
+	// 期限＋1 時間を過ぎたら、鯖A に聞かずに expired（その後の scheduled は受け取らない。本人が帯を見られる時間を約 71 時間より短くしない）。
+	// 期限＋1 分を過ぎて、鯖A が scheduled・denied 以外を答えたら expired（まともな鯖A は期限のあとに pending を返さない。PR #46 再見直し N-1）
+	if time.Now().After(l.RequestExp.Add(time.Hour)) {
+		return expired()
+	}
+	pastExp := time.Now().After(l.RequestExp.Add(time.Minute))
 	st, data, err := auroraCore(ctx, http.MethodGet, l.PeerNode+"/requests/"+l.RID.String(), nil)
 	if err != nil || st == http.StatusServiceUnavailable || st == http.StatusBadGateway {
-		if late {
-			return expired()
-		}
-		return "pending"
+		return "pending" // 届かない：期限＋1 時間まで聞き直す
 	}
 	if st == http.StatusNotFound || st == http.StatusGone {
-		if time.Now().Before(l.RequestExp.Add(time.Minute)) {
+		if !pastExp {
 			return "pending"
 		}
 		return expired()
@@ -589,7 +591,7 @@ func pollHomeRequest(ctx context.Context, l *homeLink) string {
 		return expired()
 	}
 	if st != http.StatusOK {
-		return "pending"
+		return "pending" // 429・500 などは、期限＋1 時間まで聞き直す
 	}
 	var resp struct {
 		State string          `json:"state"`
@@ -598,6 +600,9 @@ func pollHomeRequest(ctx context.Context, l *homeLink) string {
 		Peers []movePeerEntry `json:"peers"`
 	}
 	if json.Unmarshal(data, &resp) != nil {
+		if pastExp {
+			return expired()
+		}
 		return "pending"
 	}
 	switch resp.State {
@@ -607,10 +612,16 @@ func pollHomeRequest(ctx context.Context, l *homeLink) string {
 		return "denied"
 	case "scheduled":
 	default:
+		if pastExp {
+			return expired()
+		}
 		return "pending"
 	}
 	hid, err := uuid.Parse(resp.Hid)
 	if err != nil || !uuidRe.MatchString(resp.Hid) || resp.At <= 0 {
+		if pastExp {
+			return expired()
+		}
 		return "pending"
 	}
 	// 鯖C も自分の待ち時間を守る：決まる時刻が「始めた時刻＋この鯖の待ち時間」より前なら受け取らない（数分のずれは許す。3.6）
