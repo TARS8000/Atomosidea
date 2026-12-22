@@ -446,7 +446,11 @@ func TestLoginRelayResponseLimitByVersion(t *testing.T) {
 	mid9k := `{"state":"approved","assertion":"` + strings.Repeat("a", protocol.MaxAssertionLen) + `","moves":["` + strings.Join([]string{mc, mc, mc, mc}, `","`) + `"],"homes":["` + hc + `"]}`
 	// いちばん大きい正しい形（ホームの証明 5 つ。約 13.3 KiB）
 	max13k := strings.Replace(mid9k, `"homes":["`+hc+`"]`, `"homes":["`+strings.Join([]string{hc, hc, hc, hc, hc}, `","`)+`"]`, 1)
-	over := `{"state":"approved","assertion":"a","x":"` + strings.Repeat("z", protocol.MaxLoginRespBytes) + `"}`
+	// 正しい形のまま 16 KiB を超える（JSON の空白で伸ばす。大きさの検査だけで弾くことを確かめる。PR #45 再見直し L2-3）
+	over := max13k[:len(max13k)-1] + strings.Repeat(" ", protocol.MaxLoginRespBytes-len(max13k)+2) + "}"
+	if _, err := protocol.CleanLoginResponse(protocol.LoginRoute{Kind: protocol.LoginRequest, ID: loginRID}, "GET", 200, []byte(max13k+strings.Repeat(" ", 100))); err != nil {
+		t.Fatalf("padded valid response: %v", err)
+	}
 	if len(mid9k) <= protocol.MaxLoginRespBytesV2 || len(max13k) > protocol.MaxLoginRespBytes || len(over) <= protocol.MaxLoginRespBytes {
 		t.Fatalf("sizes %d %d %d", len(mid9k), len(max13k), len(over))
 	}
@@ -485,6 +489,37 @@ func TestLoginRelayResponseLimitByVersion(t *testing.T) {
 	if ks := scored(b, mid); len(ks) != 1 {
 		t.Fatalf("over 16 KiB events: %v", ks)
 	}
+	tooLarge := func() int {
+		n := 0
+		for _, e := range b.fmon.Events(100) {
+			if e.NodeID == mid && strings.Contains(e.Detail, "too large for the peer's version") {
+				n++
+			}
+		}
+		return n
+	}
+	if tooLarge() != 1 {
+		t.Fatal("over 16 KiB should be scored as too large (not as a bad shape)")
+	}
+	// 決まりにない状態（500）は、大きくても点数にしない（PR #45 再見直し L2-1）
+	m.set(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(500)
+		fmt.Fprint(w, strings.Repeat("e", 6000))
+	})
+	hb(false, false)
+	if r, _ := b.call("GET", "/internal/v1/login/"+mid+"/requests/"+loginRID, "", testKey); r.StatusCode != 502 {
+		t.Fatalf("big 500: %d", r.StatusCode)
+	}
+	if ks := scored(b, mid); len(ks) != 1 {
+		t.Fatalf("big 500 scored: %v", ks)
+	}
+	m.set(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		body := resp
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
 	// login_move だけの相手は 8 KiB まで
 	hb(true, false)
 	if st := get(`{"state":"approved","assertion":"a","moves":["` + mc + `"]}`); st != 200 {
@@ -493,12 +528,15 @@ func TestLoginRelayResponseLimitByVersion(t *testing.T) {
 	if st := get(mid9k); st != 502 {
 		t.Fatalf("move-only over 8 KiB: %d", st)
 	}
+	if tooLarge() != 2 {
+		t.Fatalf("move-only over 8 KiB should be scored as too large for the version")
+	}
 	// 古い版は 4 KiB まで
 	hb(false, false)
 	if st := get(`{"state":"approved","assertion":"` + strings.Repeat("a", protocol.MaxAssertionLen) + `","moves":["` + mc + `","` + mc + `"]}`); st != 502 {
 		t.Fatalf("old over 4 KiB: %d", st)
 	}
-	if ks := scored(b, mid); len(ks) != 3 {
-		t.Fatalf("events: %v", ks)
+	if ks := scored(b, mid); len(ks) != 3 || tooLarge() != 3 {
+		t.Fatalf("events: %v %d", ks, tooLarge())
 	}
 }
