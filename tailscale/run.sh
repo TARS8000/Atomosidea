@@ -39,6 +39,7 @@ done
 need_cmd jq "JSON を読むのに使います（例 sudo apt install jq）"
 check_docker
 check_env_file
+validate_proxy_target || finish "$EXIT_USAGE" "ATOMOSIDEA_TS_PROXY_TARGET の形が違います（http://host:port）"
 
 if [ "$(config_get JOINED)" != 1 ] && [ "$DRY_RUN" -eq 0 ]; then
   out NEXT_ACTION "run_setup"
@@ -117,7 +118,7 @@ fi
 
 # 4) サイドカーから frontend に届くか（届くまで待つ）
 deadline=$(($(date +%s) + TIMEOUT))
-until compose exec -T tailscale wget -q -O /dev/null -T 5 http://frontend:80/ >/dev/null 2>&1; do
+until compose exec -T tailscale wget -q -O /dev/null -T 5 "$PROXY_TARGET/" >/dev/null 2>&1; do
   if [ "$(date +%s)" -ge "$deadline" ]; then
     out FRONTEND_REACHABLE "no"
     finish "$EXIT_TIMEOUT" "サイドカーから frontend（nginx）に届きません（docker compose ps で frontend を見てください）"

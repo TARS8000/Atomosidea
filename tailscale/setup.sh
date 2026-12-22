@@ -337,6 +337,7 @@ cmd_apply() {
   [ "$have_api" -eq 1 ] && need_cmd curl "Tailscale API を呼ぶのに使います"
   check_docker
   check_env_file
+  validate_proxy_target || finish "$EXIT_USAGE" "ATOMOSIDEA_TS_PROXY_TARGET の形が違います（http://host:port）"
 
   out MODE "$mode"
   out HOSTNAME "$hostname"
@@ -499,7 +500,7 @@ cmd_status() {
   else
     out PUBLIC "off"
   fi
-  if compose exec -T tailscale wget -q -O /dev/null -T 5 http://frontend:80/ >/dev/null 2>&1; then
+  if compose exec -T tailscale wget -q -O /dev/null -T 5 "$PROXY_TARGET/" >/dev/null 2>&1; then
     out FRONTEND_REACHABLE "yes"
   else
     out FRONTEND_REACHABLE "no"

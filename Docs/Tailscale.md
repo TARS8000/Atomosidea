@@ -172,6 +172,11 @@ networks:
 sudo iptables -t nat -A POSTROUTING -s 10.250.99.0/24 -o wlp3s0 -j MASQUERADE
 ```
 
+ホストの設定を変えたくないなら、サイドカーだけ `network_mode: host` にする override を重ね、frontend を `127.0.0.1:<ポート>` に出して、
+`ATOMOSIDEA_TS_PROXY_TARGET=http://127.0.0.1:<ポート>` を付けて setup.sh・run.sh を流す（serve.json の送り先と、届くかの確かめに使う）。
+このときサイドカーの `TS_TAILSCALED_EXTRA_ARGS=--port=0`（ホストの tailscaled の UDP 41641 とぶつけない）、`TS_LOCAL_ADDR_PORT` は空いているポートにし、
+`hostname:` は外す（host ネットワークでは付けられない）。tailscaled はユーザー空間なので、ホストの経路・DNS・ほかの tailscale には触れない。
+
 ずっと使うなら、ホストの起動スクリプト（deskmini なら `/usr/local/sbin/tars-net.sh` のような所）に同じ 1 行を入れる。
 
 ## 6. 実機で試す手順（オーナーの了承のうえで）

@@ -36,6 +36,9 @@ DOCKER=${DOCKER:-docker}
 DEFAULT_HOSTNAME="atomosidea-web"
 DEFAULT_TAG="tag:atomosidea"
 DEFAULT_MODE="funnel"
+# サイドカーが送る先（ふつうは frontend の nginx）。サイドカーを network_mode: host で動かすホストなどでは
+# ATOMOSIDEA_TS_PROXY_TARGET=http://127.0.0.1:<ポート> のように変える（http:// と host:port だけ）
+PROXY_TARGET=${ATOMOSIDEA_TS_PROXY_TARGET:-http://frontend:80}
 
 OUTPUT_FORMAT=kv   # kv | json
 DRY_RUN=0
@@ -200,6 +203,10 @@ validate_hostname() {
   return 0
 }
 
+validate_proxy_target() {
+  printf '%s' "$PROXY_TARGET" | grep -Eq '^http://[A-Za-z0-9.-]+:[0-9]{1,5}$'
+}
+
 validate_tag() {
   printf '%s' "$1" | grep -Eq '^tag:[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?$'
 }
@@ -303,8 +310,8 @@ write_serve_config() {
     fi
     # ${TS_CERT_DOMAIN} はサイドカー（containerboot）が自分の名前に置き換える
     # shellcheck disable=SC2016
-    printf '{"TCP":{%s},"Web":{"${TS_CERT_DOMAIN}:443":{"Handlers":{"/":{"Proxy":"http://frontend:80"}}}},"AllowFunnel":{"${TS_CERT_DOMAIN}:443":%s}}\n' \
-      "$tcp" "$funnel" >"$SERVE_DIR/serve.json.tmp"
+    printf '{"TCP":{%s},"Web":{"${TS_CERT_DOMAIN}:443":{"Handlers":{"/":{"Proxy":"%s"}}}},"AllowFunnel":{"${TS_CERT_DOMAIN}:443":%s}}\n' \
+      "$tcp" "$PROXY_TARGET" "$funnel" >"$SERVE_DIR/serve.json.tmp"
   fi
   chmod 644 "$SERVE_DIR/serve.json.tmp"
   mv "$SERVE_DIR/serve.json.tmp" "$SERVE_DIR/serve.json"
