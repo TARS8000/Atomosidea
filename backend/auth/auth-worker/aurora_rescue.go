@@ -115,7 +115,7 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 		{`UPDATE auth_aurora_home_status SET quarantined_at = NULL, quarantine_since = NULL, released_at = now()
 			WHERE quarantined_at IS NOT NULL AND NOT (node_id = ANY($1))`, []any{held}},
 		{`INSERT INTO auth_aurora_home_status AS h (node_id, removed_at)
-			SELECT DISTINCT home_node_id, now() FROM auth_aurora_accounts WHERE NOT (home_node_id = ANY($1)) AND home_node_id NOT LIKE 'superseded:%'
+			SELECT DISTINCT home_node_id, now() FROM auth_aurora_account_homes WHERE NOT (home_node_id = ANY($1))
 			ON CONFLICT (node_id) DO UPDATE SET removed_at = now() WHERE h.removed_at IS NULL`, []any{seen}},
 		// 見回りの成功。前の成功から watchGap より長くあいていたら（初めても）、戻った時刻を書く
 		{`UPDATE auth_aurora_watch SET resumed_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < now() - $1::interval
@@ -342,6 +342,87 @@ func rescueAccountProblem(provider string, isAdmin bool, status, homeState strin
 	return ""
 }
 
+// homeRescue は救済の条件で見た、入口のホーム 1 つ（Docs/AuroraLoginMultiHome.md 7.4）。
+type homeRescue struct {
+	Row   accountHome
+	Watch homeWatch
+	Code  string // 空なら、そのホームは 7 日届いていない（救済の条件に当たる）
+}
+
+// rescueEval はアカウント 1 つの救済の条件（7.4）：入口になっているホーム全部に 7 日以上届いていないときだけ救済できる。
+type rescueEval struct {
+	Code  string    // 空なら救済できる
+	Watch homeWatch // 文に使うホームの時刻（断ったホーム。入口が 0 なら外した時刻から数えたもの）
+	Name  string    // 断ったホームの名前（ホームが 2 つ以上のとき、文の頭に出す）
+	Homes []homeRescue
+	None  bool // 入口が 0（両方が外した・管理者が外した）
+}
+
+// evalAccountRescue は救済の条件を見る。watchOf はホームの時刻（一覧では同じホームを何度も読まないように覚える）、
+// movedState は引っ越した行（home_note = moved）を救済でどう見るか（moveTargets.rescueState）。
+func evalAccountRescue(ctx context.Context, q rowsQuerier, userID uuid.UUID, provider string, isAdmin bool, status, accountState string, now time.Time,
+	watchOf func(string) (homeWatch, error), movedState func() string) (rescueEval, error) {
+	var e rescueEval
+	if code := rescueAccountProblem(provider, isAdmin, status, accountState); code != "" {
+		e.Code = code
+		return e, nil
+	}
+	rows, err := loadAccountHomes(ctx, q, userID, false)
+	if err != nil {
+		return e, err
+	}
+	ent := entrances(rows)
+	if len(ent) == 0 {
+		// 入口が 0：すぐには開かず、いちばん遅く外した時刻から 7 日（見直し S-1）。見回りが止まっているあいだは断る
+		e.None = true
+		w, err := watchOf("")
+		if err != nil {
+			return e, err
+		}
+		w.ClockFrom = rescueClockFrom(w.Started, lastRemovedAt(rows), w.Resumed)
+		e.Watch = w
+		switch {
+		case w.watchStale(now):
+			e.Code = "watch_stale"
+		case !w.ready(now):
+			e.Code = "no_entrance_recent"
+		}
+		return e, nil
+	}
+	for _, r := range ent {
+		w, err := watchOf(r.Node)
+		if err != nil {
+			return e, err
+		}
+		hr := homeRescue{Row: r, Watch: w}
+		if r.Note == "moved" && w.movedRescueState("moved", movedState) == "moved" {
+			hr.Code = "moved"
+		} else {
+			hr.Code = w.problem(now)
+		}
+		e.Homes = append(e.Homes, hr)
+		if hr.Code != "" && e.Code == "" {
+			e.Code, e.Watch = hr.Code, w
+			if len(ent) > 1 {
+				e.Name = r.Name
+			}
+		}
+	}
+	if e.Code == "" && len(e.Homes) > 0 {
+		e.Watch = e.Homes[0].Watch
+	}
+	return e, nil
+}
+
+// text は断りの文（ホームが 2 つ以上なら、どのホームで断ったかを頭に出す）。
+func (e rescueEval) text() string {
+	t := rescueProblemText(e.Code, e.Watch)
+	if e.Name != "" {
+		return "ホーム「" + e.Name + "」：" + t + "（入口になっているホームの全部に届かないときだけ切り替えられます）"
+	}
+	return t
+}
+
 // rescueProblemText は理由の記号を管理者に見せる文にする。
 func rescueProblemText(code string, h homeWatch) string {
 	switch code {
@@ -371,6 +452,9 @@ func rescueProblemText(code string, h homeWatch) string {
 		return fmt.Sprintf("この鯖の Aurora-Link が、ホーム鯖を自動で隔離しています（%s から・%s）。自動の隔離のあいだは救済できず、日数も数えません。"+
 			"隔離が解けた時刻か、管理者がつながりを消した・止めた時刻から %d 日を数えます。",
 			h.quarantineShownAt().In(jst).Format("2006-01-02 15:04"), quarantineKindText(h.QuarantineKind), int(rescueWait()/(24*time.Hour)))
+	case "no_entrance_recent":
+		return fmt.Sprintf("このアカウントの入口のホームは、この鯖では全部外れています。いちばん遅く外してから %d 日たっていないので、まだ切り替えられません。%s 以降に切り替えられます"+
+			"（本人が外したのを取り消したいときは、管理画面の［戻す］を使えます）。", int(rescueWait()/(24*time.Hour)), h.readyAt().In(jst).Format("2006-01-02 15:04"))
 	case "home_recent":
 		if h.Blocked != nil {
 			// 止めているホーム鯖：止めた鯖を通る引っ越しは断るので（4.8）、「引っ越しを使えます」とは言わない
@@ -465,27 +549,36 @@ func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash
 		provider, status, homeState, providerID string
 		username                                *string
 		isAdmin                                 bool
-		homeUser                                uuid.UUID
 	)
-	err = tx.QueryRow(ctx, `SELECT u.provider, COALESCE(u.is_admin, FALSE), u.status, u.username, COALESCE(u.provider_id, ''), a.home_node_id, a.home_user_id, a.home_state
+	err = tx.QueryRow(ctx, `SELECT u.provider, COALESCE(u.is_admin, FALSE), u.status, u.username, COALESCE(u.provider_id, ''), a.home_state
 		FROM auth_aurora_accounts a JOIN users u ON u.id = a.user_id WHERE a.user_id = $1 FOR UPDATE OF u, a`, userID).
-		Scan(&provider, &isAdmin, &status, &username, &providerID, &r.homeNode, &homeUser, &homeState)
+		Scan(&provider, &isAdmin, &status, &username, &providerID, &homeState)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, &rescueRefusal{http.StatusNotFound, "見つかりません。"}
 	}
 	if err != nil {
 		return r, err
 	}
-	h, err := loadHomeWatch(ctx, tx, r.homeNode)
+	// ホームの行も取る（ログイン・外す・付け替えと同時でも、見た行のまま切り替える）
+	if _, err := tx.Exec(ctx, "SELECT 1 FROM auth_aurora_account_homes WHERE user_id = $1 FOR UPDATE", userID); err != nil {
+		return r, err
+	}
+	ev, err := evalAccountRescue(ctx, tx, userID, provider, isAdmin, status, homeState, now,
+		func(n string) (homeWatch, error) { return loadHomeWatch(ctx, tx, n) },
+		func() string { return targets.rescueState("moved", movedToOf(ctx, tx, userID)) })
 	if err != nil {
 		return r, err
 	}
-	homeState = h.movedRescueState(homeState, func() string { return targets.rescueState(homeState, movedToOf(ctx, tx, userID)) })
-	if code := rescueAccountProblem(provider, isAdmin, status, homeState); code != "" {
-		return r, &rescueRefusal{http.StatusForbidden, rescueProblemText(code, h)}
+	if ev.Code != "" {
+		return r, &rescueRefusal{http.StatusForbidden, ev.text()}
 	}
-	if code := h.problem(now); code != "" {
-		return r, &rescueRefusal{http.StatusForbidden, rescueProblemText(code, h)}
+	disp, ok, err := displayHomeOf(ctx, tx, userID)
+	if err != nil {
+		return r, err
+	}
+	var homeUser uuid.UUID
+	if ok {
+		r.homeNode, homeUser = disp.Node, disp.Sub
 	}
 	if username != nil {
 		r.oldUsername = *username
@@ -514,7 +607,7 @@ func rescueAccount(ctx context.Context, userID, adminID uuid.UUID, loginID, hash
 		ON CONFLICT (user_id) DO UPDATE SET must_change = TRUE, changed_at = now()`, userID); err != nil {
 		return r, err
 	}
-	// ひもづきの行は消さない：UNIQUE(home_node_id, home_user_id) が残るので、鯖A が戻っても同じ人の新しいアカウントは作られない
+	// ホームの行は消さない：主キー (home_node_id, home_user_id) が残るので、鯖A・鯖C が戻っても同じ人の新しいアカウントは作られない（T1-1）
 	if _, err := tx.Exec(ctx, "UPDATE auth_aurora_accounts SET home_state = 'rescued' WHERE user_id = $1", userID); err != nil {
 		return r, err
 	}
@@ -592,13 +685,13 @@ func adminAuroraRescueHandler(c *gin.Context) {
 	}
 	// 先に条件を見る（満たさなければ、管理者のパスワードを打たせる前に断る）
 	var (
-		provider, status, homeState, home string
-		username                          *string
-		isAdmin                           bool
+		provider, status, homeState string
+		username                    *string
+		isAdmin                     bool
 	)
-	if err := dbAuth.QueryRow(ctx, `SELECT u.provider, COALESCE(u.is_admin, FALSE), u.status, u.username, a.home_node_id, a.home_state
+	if err := dbAuth.QueryRow(ctx, `SELECT u.provider, COALESCE(u.is_admin, FALSE), u.status, u.username, a.home_state
 		FROM auth_aurora_accounts a JOIN users u ON u.id = a.user_id WHERE a.user_id = $1`, id).
-		Scan(&provider, &isAdmin, &status, &username, &home, &homeState); err != nil {
+		Scan(&provider, &isAdmin, &status, &username, &homeState); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "見つかりません。"})
 			return
@@ -606,18 +699,15 @@ func adminAuroraRescueHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 		return
 	}
-	h, err := loadHomeWatch(ctx, dbAuth, home)
+	ev, err := evalAccountRescue(ctx, dbAuth, id, provider, isAdmin, status, homeState, time.Now(),
+		func(n string) (homeWatch, error) { return loadHomeWatch(ctx, dbAuth, n) },
+		func() string { return loadMoveTargets(ctx).rescueState("moved", movedToOf(ctx, dbAuth, id)) })
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 		return
 	}
-	homeState = h.movedRescueState(homeState, func() string { return loadMoveTargets(ctx).rescueState(homeState, movedToOf(ctx, dbAuth, id)) })
-	if code := rescueAccountProblem(provider, isAdmin, status, homeState); code != "" {
-		c.JSON(http.StatusForbidden, gin.H{"error": rescueProblemText(code, h)})
-		return
-	}
-	if code := h.problem(time.Now()); code != "" {
-		c.JSON(http.StatusForbidden, gin.H{"error": rescueProblemText(code, h)})
+	if ev.Code != "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": ev.text()})
 		return
 	}
 	if username == nil || strings.TrimSpace(req.ConfirmName) != *username {

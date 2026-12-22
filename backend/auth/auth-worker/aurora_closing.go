@@ -369,8 +369,10 @@ func recordHomeClosing(ctx context.Context, home string, at int64) {
 func homeClosingNotice(ctx context.Context, userID uuid.UUID) gin.H {
 	var name string
 	var at *time.Time
-	err := dbAuth.QueryRow(ctx, `SELECT a.home_name, s.closing_at FROM auth_aurora_accounts a
-		JOIN auth_aurora_home_status s ON s.node_id = a.home_node_id WHERE a.user_id = $1 AND s.closing_at IS NOT NULL`, userID).Scan(&name, &at)
+	// 入口のホーム（ok）のうち、閉じる日を知らせてきたもの（表示のホームを先に。Docs/AuroraLoginMultiHome.md 4.1）
+	err := dbAuth.QueryRow(ctx, `SELECT h.home_name, s.closing_at FROM auth_aurora_account_homes h
+		JOIN auth_aurora_home_status s ON s.node_id = h.home_node_id WHERE h.user_id = $1 AND h.state = 'ok' AND s.closing_at IS NOT NULL
+		ORDER BY h.display DESC, s.closing_at LIMIT 1`, userID).Scan(&name, &at)
 	if err != nil || at == nil {
 		return nil
 	}

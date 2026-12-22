@@ -1,5 +1,6 @@
 # 共通ログイン：ホームを増やす（どちらからでも入れる）
 
+> **2026-12-22：H1（鯖B のホームの表）を作った**（12 章。実装に合わせた小さな書き直しは「H1 の実装」と書いた）。H2〜H5 はこれから。
 > **2026-12-21 時点：設計だけ（コードは無い）。** オーナーは 11 章の「決めること」12 項目を推奨案のまま認めた（2026-12-21）。
 > 見直し（PR #37）の M-1〜M-3・S-1〜S-7・L-2・L-4 を直した（本文に「見直し M-1」などと書いた）。L-1・L-3 は 14 章（あとで）。見直しの直しは 12 項目を変えない（まとめ役の確認、2026-12-21）。
 > 2 回目の見直しの N-M1〜N-M3・S-1・S-2・L-1・L-2 も直した（本文に「2 回目 N-M1」などと書いた）。
@@ -303,12 +304,14 @@ sequenceDiagram
 | 表・列 | 今 | 増やしたあと |
 |---|---|---|
 | `users.provider_id`・`email` | ホームの印 `<鯖A>:<UUID>` | **そのまま**（最初のホームの印。検索には使わなくなる。`UNIQUE` を空けるためにも書き換えない） |
-| `auth_aurora_accounts` | アカウントとホームの組（1 対 1） | アカウントごとの状態だけ（`rescued`・`superseded`）。`home_node_id`・`home_user_id`・`home_name` は**最初のホームのまま凍らせ**、読み書きに使わない（引っ越しの付け替えも、ここではなくホームの表を替える）。こうすると、表示のホームを替えるときに `UNIQUE(home_node_id, home_user_id)` が、第四段で `superseded` にした別のアカウントの行とぶつからない（見直し S-5） |
+| `auth_aurora_accounts` | アカウントとホームの組（1 対 1） | アカウントごとの状態だけ（`rescued`・`superseded`）。`home_node_id`・`home_user_id`・`home_name` は**最初のホームのまま凍らせ**、読み書きに使わない（引っ越しの付け替えも、ここではなくホームの表を替える）。こうすると、表示のホームを替えるときに `UNIQUE(home_node_id, home_user_id)` が、第四段で `superseded` にした別のアカウントの行とぶつからない（見直し S-5）。**H1 の実装**：凍らせた列どうしでもぶつかりうる（付け替えたあと、その元のホームの人が別に入ってくるなど）ので、`UNIQUE(home_node_id, home_user_id)` は外した（同じホームの同じ人は、ホームの表の主キーで 1 つ）。`home_state` の `gone`・`revoked`・`moved` は、写すときにホームの行の `home_note` に移し、アカウントは `ok` にする |
 | **`auth_aurora_account_homes`**（新しい） | — | **入口になるホーム 1 つにつき 1 行**。主キー `(home_node_id, home_user_id)`、`user_id`、`state`（`ok`・`left`・`cut`。4.2.1）、`home_note`（`gone`・`revoked`・`moved`。ホームの答え。情報だけ）、`display`（表示のホーム。1 人 1 つ）、`kid`、`hid`・`hid_eff`（今の組とその `eff`）、`left_hid`（外したときの組）、`added_via`（どのホームの証明で足したか）、`added_at`、`last_login_at`。**同じホームの同じ人は、鯖B の中で 1 つのアカウントにしか付かない** |
 | **`auth_aurora_account_home_pending`**（新しい） | — | **まだ使えない「待ち」のホーム**（片方の署名しか確かめられていない。4.2）。主キー `(user_id, home_node_id, home_user_id)`、`hid`、`kid`、`certs`、`added_at`。**ログインには使わず、ほかのアカウントともぶつけない**（先取りさせない） |
 | `auth_aurora_sessions.home_node_id` | セッションのホーム | そのまま（**どのホームから入ったか**。取り消し・隔離はこれで分ける。5.4） |
 
 - 入れるとき：`auth_aurora_accounts` の全部の行を、`auth_aurora_account_homes` に 1 行ずつ写す（`display = TRUE`。`INSERT … SELECT … ON CONFLICT DO NOTHING`。起動のたびに流しても同じ）。
+  **H1 の実装**：写すのは、ホームの行が 1 つも無いアカウントだけ（付け替えたあとに起動し直しても、凍らせた最初のホームをまた写さないため）。
+  第四段で止めたアカウント（`superseded`）は、ホームの行を全部 `auth_aurora_supersedes.homes`（JSONB。足した列）に移して消し、戻すときに入れ直す（ホームが 2 つでも）。
   ただし第四段で止めたアカウント（`superseded`）の行は、ホームを印（`home_node_id` が `superseded:<id>`）にしてあるので写さない（入口ではないため。元のホームは `auth_aurora_supersedes` にある。AuroraLoginMove.md 4.11）。
 - ログインの証明が来たら、`(iss, sub)` を **`auth_aurora_account_homes` で**引き、4.2 の表で決める。
 - 今の `home_state`（アカウントに 1 つ）のうち、ホームの答えで変わるもの（`gone`・`revoked`・`moved`）は、ホームの行の `home_note` に移す（状態は `ok` のまま。4.2.1）。`rescued`・`superseded` はアカウントのもの。
@@ -603,7 +606,7 @@ X は本人 taro の鯖B のアカウント。h1・h2 は組の `hid`。L はロ
 ### 5.5 付け替えを戻す（鯖B の管理者。AuroraLoginMove.md 6.5 のホームの表の版。8 回目 S-1）
 
 - 管理画面で、アカウントのホームの行ごとに、付け替えの記録（`relinks` の行で `undone_at`・`returned_at` の無いもの）を出す。戻すのは**行を 1 つ選んで**（ホームが 2 つで、A→D と C→E の 2 行があるときも、どちらか 1 つ）。「最後の行」では選ばない。
-- 選んだ行の to（`(鯖D, d)`）の行が、そのアカウントにまだあるときだけ戻せる。to の行が無い（そのあとさらに付け替えた）なら、新しいほうから順に戻す。from（`(鯖A, a)`）の行が鯖B のどこかにもうあるなら戻さない（アカウントがぶつかる）。
+- 選んだ行の to（`(鯖D, d)`）の行が、そのアカウントにまだあるときだけ戻せる（**H1 の実装**：管理者の API `undo-relink` に `relink_id` を足した。無ければいちばん新しい付け替え）。to の行が無い（そのあとさらに付け替えた）なら、新しいほうから順に戻す。from（`(鯖A, a)`）の行が鯖B のどこかにもうあるなら戻さない（アカウントがぶつかる）。
 - to の行を from に替える。状態（`ok`・`left`・`cut`）は to の行のものを引き継ぐ。`hid` を消し、`hid_eff` を戻した時刻にする（前の組の外す証明・許可の確かめの `left` で外れないように。N4-S2 と同じ）。行を替えるだけなので入口の数は変わらない（2 つまでの決まりは崩れない）。
 - 表示のホームが to の行なら、表示のホームも from に戻す。`users.provider_id`・`email`・`username` は、表示のホームが戻るときだけ戻す。
 - 戻す行の to が、前の `relinks` の from で `returned_at` が入っている行だったら（戻る引っ越しを戻すとき。A→C→A の C→A を戻す）、**その行の `returned_at` を消す**（to は行が無くなり、また「付け替えた元」に当たるように。9 回目 S-1）。

@@ -102,6 +102,9 @@ func ensureAuthSchema(ctx context.Context) error {
 	if _, err := dbAuth.Exec(ctx, choiceSchemaSQL); err != nil {
 		return err
 	}
+	if err := ensureHomesSchema(ctx); err != nil {
+		return err
+	}
 	if _, err := dbAuth.Exec(ctx, closingSchemaSQL); err != nil {
 		return err
 	}
@@ -191,8 +194,10 @@ type sessionUser struct {
 	Username  string
 	IsAdmin   bool
 	CreatedAt time.Time
-	// Home・GrantID は共通ログイン（aurora_b.go）で入ったときだけ。JWT に home を入れ、isAdmin は必ず false にする
+	// Home・HomeSub・GrantID は共通ログイン（aurora_b.go）で入ったときだけ。JWT に home を入れ、isAdmin は必ず false にする。
+	// HomeSub はどのホームの行から入ったか（ホームの表。Docs/AuroraLoginMultiHome.md 4.1）
 	Home    string
+	HomeSub uuid.UUID
 	GrantID uuid.UUID
 }
 
@@ -285,6 +290,9 @@ func revokeSessions(ctx context.Context, where string, args ...any) (int, error)
 // errAuroraAccountSwitched は、共通ログインのセッションを作ろうとしたとき、アカウントがもうほかの鯖のアカウントでなかった（救済した）。
 var errAuroraAccountSwitched = errors.New("aurora account was switched to a local account")
 
+// errAuroraHomeRemoved は、入ってきたホームの行が、セッションを作る前に外された・付け替えられた。
+var errAuroraHomeRemoved = errors.New("aurora home was removed from the account")
+
 func issueTokens(c *gin.Context, u sessionUser) (string, uuid.UUID, error) {
 	ctx := c.Request.Context()
 	sid, err := uuid.NewRandom()
@@ -328,6 +336,7 @@ func issueTokens(c *gin.Context, u sessionUser) (string, uuid.UUID, error) {
 	if u.Home != "" {
 		// 救済（Docs/AuroraLoginMove.md 7 章）と重なったとき：アカウントがまだほかの鯖のアカウントのままかを、行を FOR SHARE で読んで確かめる。
 		// 救済が先に COMMIT していれば断る。こちらが先なら、救済は行のロックを待ってから、このセッションも消す
+		// 入ってきたホームの行も、まだ入口（ok）かを同じく FOR SHARE で読む（管理者が外す・本人が外すと同時のとき。Docs/AuroraLoginMultiHome.md 4.2.5）
 		var one int
 		err := tx.QueryRow(ctx, `SELECT 1 FROM users u JOIN auth_aurora_accounts a ON a.user_id = u.id
 			WHERE u.id = $1 AND u.provider = 'aurora' AND a.home_state NOT IN ('rescued', 'superseded') FOR SHARE OF u, a`, u.ID).Scan(&one)
@@ -336,6 +345,15 @@ func issueTokens(c *gin.Context, u sessionUser) (string, uuid.UUID, error) {
 		}
 		if err != nil {
 			return "", uuid.Nil, fmt.Errorf("check aurora account: %w", err)
+		}
+		var state string
+		err = tx.QueryRow(ctx, `SELECT state FROM auth_aurora_account_homes WHERE user_id = $1 AND home_node_id = $2 AND home_user_id = $3 FOR SHARE`,
+			u.ID, u.Home, u.HomeSub).Scan(&state)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && state != "ok") {
+			return "", uuid.Nil, errAuroraHomeRemoved
+		}
+		if err != nil {
+			return "", uuid.Nil, fmt.Errorf("check aurora home: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO auth_aurora_sessions (session_id, user_id, home_node_id, grant_id) VALUES ($1, $2, $3, $4)`,
 			sid, u.ID, u.Home, u.GrantID); err != nil {

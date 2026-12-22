@@ -161,6 +161,7 @@ func newAuroraAccount(t *testing.T, ctx context.Context, home, name string) resc
 		VALUES ($1, $2, $3, 'A', now() - interval '30 days')`, f.userID, home, f.homeUser); err != nil {
 		t.Fatal(err)
 	}
+	syncTestHomes(t, ctx)
 	return f
 }
 
@@ -463,7 +464,7 @@ func TestRescueFlow(t *testing.T) {
 	}
 	var state string
 	var n int
-	if err := superPool.QueryRow(ctx, "SELECT home_state FROM auth_aurora_accounts WHERE user_id = $1", f.userID).Scan(&state); err != nil || state != "rescued" {
+	if err := superPool.QueryRow(ctx, "SELECT home_state FROM test_acct_home WHERE user_id = $1", f.userID).Scan(&state); err != nil || state != "rescued" {
 		t.Fatalf("home_state: %q %v", state, err)
 	}
 	if err := superPool.QueryRow(ctx, "SELECT count(*) FROM auth_sessions WHERE user_id = $1", f.userID).Scan(&n); err != nil || n != 0 {

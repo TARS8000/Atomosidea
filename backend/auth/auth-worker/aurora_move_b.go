@@ -117,12 +117,8 @@ func blockedMoveRefusal(blocked []string, src relinkCandidate) string {
 	if st, msg, _ := src.refusal(); st != 0 {
 		return msg
 	}
-	// 元のホームを止めているので、moved は数えない（救済の movedRescueState と同じ。オーナーの決定 2026-12-21）
-	state := src.HomeState
-	if state == "moved" {
-		state = "ok"
-	}
-	if slices.Contains(blocked, src.HomeNode) && rescueAccountProblem(src.Provider.String, src.IsAdmin.Bool, src.Status.String, state) == "" {
+	// 元のホームを止めているので、行の moved は数えない（救済の movedRescueState と同じ。オーナーの決定 2026-12-21）
+	if slices.Contains(blocked, src.HomeNode) && rescueAccountProblem(src.Provider.String, src.IsAdmin.Bool, src.Status.String, src.HomeState) == "" {
 		return blockedMoveRescueMsg()
 	}
 	return blockedMoveMsg
@@ -210,27 +206,41 @@ func chainLocalAccounts(ctx context.Context, moves []string) ([]relinkCandidate,
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	rows, err := dbAuth.Query(ctx, `SELECT a.user_id, a.home_node_id, a.home_user_id, a.home_name, a.home_state,
-		  u.provider, u.status, u.is_admin, u.username, u.created_at
-		FROM auth_aurora_accounts a LEFT JOIN users u ON u.id = a.user_id
-		WHERE (a.home_node_id || ':' || a.home_user_id::text) = ANY($1) ORDER BY a.user_id`, keys)
+	return queryRelinkCandidates(ctx, dbAuth, keys, "")
+}
+
+// relinkCandidateSelect はホームの行とアカウント・users を合わせて読む（付け替えの元・選ぶ画面）。
+const relinkCandidateSelect = `SELECT h.user_id, h.home_node_id, h.home_user_id, h.home_name, COALESCE(a.home_state, 'ok'), h.state, h.home_note, h.display,
+	  u.provider, u.status, u.is_admin, u.username, u.created_at
+	FROM auth_aurora_account_homes h LEFT JOIN auth_aurora_accounts a ON a.user_id = h.user_id LEFT JOIN users u ON u.id = h.user_id `
+
+func scanRelinkCandidate(r pgx.Row) (relinkCandidate, error) {
+	var c relinkCandidate
+	err := r.Scan(&c.UserID, &c.HomeNode, &c.HomeSub, &c.HomeName, &c.HomeState, &c.RowState, &c.Note, &c.Display,
+		&c.Provider, &c.Status, &c.IsAdmin, &c.Username, &c.Created)
+	return c, err
+}
+
+// queryRelinkCandidates は keys（"ノード ID:users.id"）のホームの行（鯖B のどのアカウントでも）。
+func queryRelinkCandidates(ctx context.Context, q rowsQuerier, keys []string, suffix string) ([]relinkCandidate, error) {
+	rows, err := q.Query(ctx, relinkCandidateSelect+`WHERE (h.home_node_id || ':' || h.home_user_id::text) = ANY($1) ORDER BY h.user_id, h.home_node_id`+suffix, keys)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (relinkCandidate, error) {
-		var c relinkCandidate
-		err := r.Scan(&c.UserID, &c.HomeNode, &c.HomeSub, &c.HomeName, &c.HomeState, &c.Provider, &c.Status, &c.IsAdmin, &c.Username, &c.Created)
-		return c, err
-	})
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (relinkCandidate, error) { return scanRelinkCandidate(r) })
 }
 
-// relinkCandidate は付け替えの元になりうるアカウント（引っ越し元の (ノード ID, users.id) にひもづいたもの）。
+// relinkCandidate は付け替えの元になりうるアカウント（引っ越し元の (ノード ID, users.id) のホームの行と、そのアカウント）。
+// HomeState はアカウントの状態（ok・rescued・superseded）、RowState・Note はホームの行の状態と答え（Docs/AuroraLoginMultiHome.md 4.2.1）。
 type relinkCandidate struct {
 	UserID    uuid.UUID
 	HomeNode  string
 	HomeSub   uuid.UUID
 	HomeName  string
 	HomeState string
+	RowState  string
+	Note      string
+	Display   bool
 	Provider  sql.NullString
 	Status    sql.NullString
 	IsAdmin   sql.NullBool
@@ -266,32 +276,17 @@ func relinkFromChain(ctx context.Context, v bReq, a auroraAssertion, chain *move
 	for _, s := range chain.Sources {
 		keys = append(keys, s[0]+":"+s[1])
 	}
-	rows, err := dbAuth.Query(ctx, `SELECT a.user_id, a.home_node_id, a.home_user_id, a.home_name, a.home_state,
-		  u.provider, u.status, u.is_admin, u.username, u.created_at
-		FROM auth_aurora_accounts a LEFT JOIN users u ON u.id = a.user_id
-		WHERE (a.home_node_id || ':' || a.home_user_id::text) = ANY($1)`, keys)
+	// 元の行（鎖の引っ越し元の (iss, sub) の、ホームの表の行。待ちの行は見ない。表 M の M-2）
+	found, err := queryRelinkCandidates(ctx, dbAuth, keys, "")
 	if err != nil {
 		return sessionUser{}, false, err
 	}
-	var found []relinkCandidate
-	for rows.Next() {
-		var c relinkCandidate
-		if err := rows.Scan(&c.UserID, &c.HomeNode, &c.HomeSub, &c.HomeName, &c.HomeState, &c.Provider, &c.Status, &c.IsAdmin, &c.Username, &c.Created); err != nil {
-			rows.Close()
-			return sessionUser{}, false, err
-		}
-		found = append(found, c)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return sessionUser{}, false, err
-	}
 	if len(found) == 0 {
-		return sessionUser{}, false, nil // 付け替えるものが無い
+		return sessionUser{}, false, nil // 付け替えるものが無い（M-2）
 	}
 	homeSub, _ := uuid.Parse(a.Sub)
 	var current uuid.UUID
-	err = dbAuth.QueryRow(ctx, "SELECT user_id FROM auth_aurora_accounts WHERE home_node_id = $1 AND home_user_id = $2", v.Home, homeSub).Scan(&current)
+	err = dbAuth.QueryRow(ctx, "SELECT user_id FROM auth_aurora_account_homes WHERE home_node_id = $1 AND home_user_id = $2", v.Home, homeSub).Scan(&current)
 	if err == nil {
 		// 今のホーム鯖のアカウントもある（同じ人のアカウントが 2 つ。4.9 の 4）：自動では付け替えない。
 		// 今のホーム鯖のアカウントでふつうに入り、入ったあとで本人に選ばせる（M4）
@@ -323,6 +318,12 @@ func relinkFromChain(ctx context.Context, v bReq, a auroraAssertion, chain *move
 		auroraAudit(ctx, "login_refused", v.Home, &src.UserID, why)
 		return sessionUser{}, true, &assertionRefusal{st, msg}
 	}
+	// M-6：元の行が外れている（本人が外した・鯖B の管理者が外した）。付け替えず、作らない（Docs/AuroraLoginMultiHome.md 7.5。見直し M-3）
+	if src.RowState != "ok" {
+		auroraAudit(ctx, "move_rejected", v.Home, &src.UserID, "old home row is "+src.RowState)
+		auroraAudit(ctx, "login_refused", v.Home, &src.UserID, "old home row is "+src.RowState)
+		return sessionUser{}, true, &assertionRefusal{http.StatusForbidden, "このホームは、このアカウントから外されています。"}
+	}
 	u, err := relinkAccount(ctx, v, a, src, *chain)
 	if err != nil {
 		return sessionUser{}, true, err
@@ -348,36 +349,54 @@ func relinkAccount(ctx context.Context, v bReq, a auroraAssertion, src relinkCan
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared($1)", homeBlocksLock); err != nil {
 		return sessionUser{}, err
 	}
-	// 行を取り直して、もう一度確かめる（救済・止める・ほかのログインの付け替えと同時でも 1 回だけ）
-	var cur relinkCandidate
-	err = tx.QueryRow(ctx, `SELECT a.user_id, a.home_node_id, a.home_user_id, a.home_name, a.home_state,
-		  u.provider, u.status, u.is_admin, u.username, u.created_at
-		FROM auth_aurora_accounts a JOIN users u ON u.id = a.user_id WHERE a.user_id = $1 FOR UPDATE OF a, u`, src.UserID).
-		Scan(&cur.UserID, &cur.HomeNode, &cur.HomeSub, &cur.HomeName, &cur.HomeState, &cur.Provider, &cur.Status, &cur.IsAdmin, &cur.Username, &cur.Created)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return sessionUser{}, &assertionRefusal{http.StatusConflict, "アカウントが同時に変わりました。もう一度お試しください。"}
-	}
-	if err != nil {
+	// 行を取り直して、もう一度確かめる（救済・止める・ほかのログインの付け替えと同時でも 1 回だけ）。
+	// 先にアカウント（auth_aurora_accounts と users）、次にホームの行の順にロックを取る（issueTokens と同じ順）
+	if _, err := lockAccounts(ctx, tx, []uuid.UUID{src.UserID}); err != nil {
 		return sessionUser{}, err
 	}
-	if cur.HomeNode == v.Home && cur.HomeSub == homeSub && (cur.HomeNode != src.HomeNode || cur.HomeSub != src.HomeSub) {
+	conflict := &assertionRefusal{http.StatusConflict, "アカウントが同時に変わりました。もう一度お試しください。"}
+	if done, ok, err := loadHomeRow(ctx, tx, v.Home, homeSub, true); err != nil {
+		return sessionUser{}, err
+	} else if ok {
 		// 同じ証明の、同時のもう 1 本のログインが先に付け替えた：付け替えは済んでいるので、そのアカウントでふつうに入る
 		// （409 にしない。TestRelink の「同時に 2 本」がまれに落ちていた）
+		if done.UserID != src.UserID {
+			return sessionUser{}, conflict
+		}
+		cur, err := scanRelinkCandidate(tx.QueryRow(ctx, relinkCandidateSelect+"WHERE h.home_node_id = $1 AND h.home_user_id = $2", v.Home, homeSub))
+		if err != nil {
+			return sessionUser{}, err
+		}
 		if st, msg, _ := cur.refusal(); st != 0 {
 			return sessionUser{}, &assertionRefusal{st, msg}
+		}
+		if cur.RowState != "ok" {
+			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このホームは、このアカウントから外されています。"}
 		}
 		var created time.Time
 		if cur.Created != nil {
 			created = *cur.Created
 		}
-		return sessionUser{ID: cur.UserID, Username: cur.Username.String, CreatedAt: created, Home: v.Home, GrantID: gid}, nil
+		return sessionUser{ID: cur.UserID, Username: cur.Username.String, CreatedAt: created, Home: v.Home, HomeSub: homeSub, GrantID: gid}, nil
 	}
-	if cur.HomeNode != src.HomeNode || cur.HomeSub != src.HomeSub {
-		return sessionUser{}, &assertionRefusal{http.StatusConflict, "アカウントが同時に変わりました。もう一度お試しください。"}
+	cur, err := scanRelinkCandidate(tx.QueryRow(ctx, relinkCandidateSelect+"WHERE h.home_node_id = $1 AND h.home_user_id = $2 FOR UPDATE OF h",
+		src.HomeNode, src.HomeSub))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return sessionUser{}, conflict
+	}
+	if err != nil {
+		return sessionUser{}, err
+	}
+	if cur.UserID != src.UserID {
+		return sessionUser{}, conflict
 	}
 	if st, msg, why := cur.refusal(); st != 0 {
 		auroraAudit(ctx, "move_rejected", v.Home, &cur.UserID, "old account: "+why)
 		return sessionUser{}, &assertionRefusal{st, msg}
+	}
+	if cur.RowState != "ok" {
+		auroraAudit(ctx, "move_rejected", v.Home, &cur.UserID, "old home row is "+cur.RowState)
+		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このホームは、このアカウントから外されています。"}
 	}
 	// 止めているかを、ここでもう一度見る（鎖を確かめたあとに止めた・同時に止めた。ロックは始めに取ってある）
 	blocked, err := blockedHomes(ctx, tx, append([]string{v.Home}, moveNodesFrom(chain.hops, cur.HomeNode, cur.HomeSub.String())...))
@@ -393,6 +412,10 @@ func relinkAccount(ctx context.Context, v bReq, a auroraAssertion, src relinkCan
 	if err != nil {
 		return sessionUser{}, err
 	}
+	if !cur.Display {
+		// 表示のホームでない行を付け替えた：表示名は変えない（4.5・7.5）
+		name = cur.Username.String
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return sessionUser{}, err
 	}
@@ -402,7 +425,9 @@ func relinkAccount(ctx context.Context, v bReq, a auroraAssertion, src relinkCan
 	for _, r := range revoked {
 		blocklistSession(bg, r.id, r.jti, r.exp)
 	}
-	syncRelinkProfile(bg, cur.UserID, name)
+	if cur.Display {
+		syncRelinkProfile(bg, cur.UserID, name)
+	}
 	userID := cur.UserID
 	auroraAudit(bg, "relinked", v.Home, &userID, fmt.Sprintf("from %s:%s (%s) to %s, move %s", cur.HomeNode, cur.HomeSub, cur.Username.String, v.Home, mid))
 	log.Printf("INFO: aurora: relinked account %s from %s to %s (move %s)", cur.UserID, cur.HomeNode, v.Home, mid)
@@ -410,46 +435,64 @@ func relinkAccount(ctx context.Context, v bReq, a auroraAssertion, src relinkCan
 	if cur.Created != nil {
 		created = *cur.Created
 	}
-	return sessionUser{ID: cur.UserID, Username: name, CreatedAt: created, Home: v.Home, GrantID: gid}, nil
+	return sessionUser{ID: cur.UserID, Username: name, CreatedAt: created, Home: v.Home, HomeSub: homeSub, GrantID: gid}, nil
 }
 
-// applyRelink はトランザクションの中で cur（行を FOR UPDATE で取り、確かめたもの）を (home, homeSub) に付け替える（4.8）。
+// applyRelink はトランザクションの中で cur（アカウントとホームの行を FOR UPDATE で取り、確かめたもの）を (home, homeSub) に付け替える
+// （表 M の M-8。Docs/AuroraLoginMultiHome.md 4.2.6・7.5）。付け替えるのは元のホームの行だけで、もう片方のホームの行とそのセッションは残す。
+// 行の hid を消し、hid_eff を今にする（前の組の外す証明で外れないように）。表示のホームの行なら users の provider_id・email・username も替える。
+// L が前の付け替えの元だった（戻る引っ越し。A → C → A）なら、その記録に returned_at を入れる。
 // 付け替えの記録の id と、消したセッション（コミットのあとでブロックリストに入れる）を返す。選ぶ画面（aurora_choice.go）でも使う。
 func applyRelink(ctx context.Context, tx pgx.Tx, cur relinkCandidate, home string, homeSub uuid.UUID, homeName, name string, mid uuid.UUID) ([]revokedSession, int64, error) {
 	conflict := &assertionRefusal{http.StatusConflict, "アカウントが同時に変わりました。もう一度お試しください。"}
-	newPID, err := auroraProviderID(home, homeSub.String())
-	if err != nil {
+	if cur.Display {
+		newPID, err := auroraProviderID(home, homeSub.String())
+		if err != nil {
+			return nil, 0, err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE users SET provider_id = $2, email = $2, username = $3
+			WHERE id = $1 AND provider = 'aurora' AND is_admin = FALSE`, cur.UserID, newPID, name)
+		if err != nil {
+			// 今のホーム鯖のアカウントが同時に作られた（UNIQUE）など：付け替えない
+			return nil, 0, conflict
+		}
+		if tag.RowsAffected() != 1 {
+			return nil, 0, conflict
+		}
+	}
+	tag, err := tx.Exec(ctx, `UPDATE auth_aurora_account_homes SET home_node_id = $3, home_user_id = $4, home_name = $5, home_note = '',
+		  hid = NULL, hid_eff = extract(epoch FROM now())::bigint, kid = '', last_login_at = now()
+		WHERE home_node_id = $1 AND home_user_id = $2 AND user_id = $6`, cur.HomeNode, cur.HomeSub, home, homeSub, cleanDisplayText(homeName, 64), cur.UserID)
+	if err != nil || tag.RowsAffected() != 1 {
+		// 今のホーム鯖の行が同時に作られた（主キー）など：付け替えない
+		return nil, 0, conflict
+	}
+	if _, err := tx.Exec(ctx, "UPDATE auth_aurora_accounts SET last_login_at = now() WHERE user_id = $1", cur.UserID); err != nil {
 		return nil, 0, err
-	}
-	tag, err := tx.Exec(ctx, `UPDATE users SET provider_id = $2, email = $2, username = $3
-		WHERE id = $1 AND provider = 'aurora' AND is_admin = FALSE`, cur.UserID, newPID, name)
-	if err != nil {
-		// 今のホーム鯖のアカウントが同時に作られた（UNIQUE）など：付け替えない
-		return nil, 0, conflict
-	}
-	if tag.RowsAffected() != 1 {
-		return nil, 0, conflict
-	}
-	if _, err := tx.Exec(ctx, `UPDATE auth_aurora_accounts SET home_node_id = $2, home_user_id = $3, home_name = $4, home_state = 'ok', last_login_at = now()
-		WHERE user_id = $1`, cur.UserID, home, homeSub, cleanDisplayText(homeName, 64)); err != nil {
-		return nil, 0, conflict
 	}
 	if _, err := tx.Exec(ctx, "DELETE FROM auth_aurora_account_moves WHERE user_id = $1", cur.UserID); err != nil {
 		return nil, 0, err
 	}
+	// 戻る引っ越し：L が前の付け替えの元だった記録を閉じる（それを戻すと、また開く。5.5）
+	if _, err := tx.Exec(ctx, `UPDATE auth_aurora_relinks SET returned_at = now() WHERE from_node_id = $1 AND from_user_id = $2
+		AND undone_at IS NULL AND returned_at IS NULL`, home, homeSub); err != nil {
+		return nil, 0, err
+	}
 	var relinkID int64
 	err = tx.QueryRow(ctx, `INSERT INTO auth_aurora_relinks (user_id, mid, from_node_id, from_user_id, from_name, to_node_id, to_user_id, to_name,
-		  old_username, new_username) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (mid, user_id) DO NOTHING RETURNING id`,
-		cur.UserID, mid, cur.HomeNode, cur.HomeSub, cur.HomeName, home, homeSub, cleanDisplayText(homeName, 64), cur.Username.String, name).Scan(&relinkID)
+		  old_username, new_username, profile_synced) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (mid, user_id) DO NOTHING RETURNING id`,
+		cur.UserID, mid, cur.HomeNode, cur.HomeSub, cur.HomeName, home, homeSub, cleanDisplayText(homeName, 64), cur.Username.String,
+		map[bool]string{true: name, false: cur.Username.String}[cur.Display], !cur.Display).Scan(&relinkID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, 0, err
 	}
-	// 引っ越し元の許可で入っていたセッションは全部消す（新しいセッションは今のホーム鯖の許可で作る）
-	revoked, err := deleteSessions(ctx, tx, "user_id = $1", cur.UserID)
+	// 引っ越し元のホームの許可で入っていたセッションだけを消す（新しいセッションは今のホーム鯖の許可で作る。もう片方のホームのセッションは残す）
+	revoked, err := deleteSessions(ctx, tx, "user_id = $1 AND id IN (SELECT session_id FROM auth_aurora_sessions WHERE user_id = $1 AND home_node_id = $2)",
+		cur.UserID, cur.HomeNode)
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := tx.Exec(ctx, "DELETE FROM auth_aurora_sessions WHERE user_id = $1", cur.UserID); err != nil {
+	if _, err := tx.Exec(ctx, "DELETE FROM auth_aurora_sessions WHERE user_id = $1 AND home_node_id = $2", cur.UserID, cur.HomeNode); err != nil {
 		return nil, 0, err
 	}
 	return revoked, relinkID, nil

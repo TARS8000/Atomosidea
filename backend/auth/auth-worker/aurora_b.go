@@ -460,6 +460,11 @@ func pollHandler(c *gin.Context) {
 		fail(http.StatusForbidden, "このアカウントは、この鯖のふつうのアカウントに切り替えました。ユーザー名とパスワードで入ってください。")
 		return
 	}
+	if errors.Is(err, errAuroraHomeRemoved) {
+		auroraAudit(ctx, "login_refused", v.Home, &u.ID, "home removed while logging in")
+		fail(http.StatusForbidden, "このホームは、このアカウントから外されています。")
+		return
+	}
 	if err != nil {
 		log.Printf("ERROR: aurora issue session for %s: %v", u.ID, err)
 		fail(http.StatusInternalServerError, "ログインの処理に失敗しました。")
@@ -516,22 +521,22 @@ func acceptAssertion(ctx context.Context, v bReq, rid, tok string) (auroraAssert
 }
 
 // findOrCreateAuroraAccount はひもづいたアカウントを探すか作る（is_admin は必ず FALSE）。
-// chain（確かめた引っ越し証明の鎖）があれば、先に引っ越し元のアカウントの付け替えを試す（Docs/AuroraLoginMove.md 4.8）。
+// ログインの証明の (iss, sub) を L として、ホームの表（auth_aurora_account_homes）で引く（Docs/AuroraLoginMultiHome.md 4.2）。
+// chain（確かめた引っ越し証明の鎖）があれば、先に引っ越し元のアカウントの付け替えを試す（表 M。Docs/AuroraLoginMove.md 4.8）。
 func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, chain *moveChainResult) (sessionUser, error) {
 	homeUser, _ := uuid.Parse(a.Sub)
-	gid, _ := uuid.Parse(a.Gid)
-	// まとめて止めているか：今のホーム鯖（鯖C）
+	// まとめて止めているか：今のホーム鯖（鯖C）。T0・M-0
 	if blocked, err := homeBlocked(ctx, v.Home); err != nil {
 		return sessionUser{}, err
 	} else if blocked {
 		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "この鯖では、その鯖からのログインを止めています。"}
 	}
-	// 鯖B にある元の行のホームから後ろの証明に止めた鯖があれば（checkMoveChain が Blocked にする）、付け替えず、新しいアカウントも作らない
-	// （元のホームでも途中の鯖でも、鎖が通らなくても。4.8。オーナーの決定 2026-12-21）。
-	// ただし今のホーム鯖のアカウントがもうある人（前に引っ越しを終えた人。鯖C は毎回古い鎖を添える）は、ふつうに入る
+	// M-4：L の行がもうある人（前に引っ越しを終えた人。鯖C は毎回古い鎖を添える）は、鎖を使わずに T1 へ。
+	// M-0b：L の行が無く、鯖B にある元の行のホームから後ろの証明に止めた鯖があれば（checkMoveChain が Blocked にする）、
+	// 付け替えず、新しいアカウントも作らない（元のホームでも途中の鯖でも、鎖が通らなくても。オーナーの決定 2026-12-21）
 	if chain != nil && (chain.Blocked || chain.blockErr != nil) {
 		var exists bool
-		if err := dbAuth.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM auth_aurora_accounts WHERE home_node_id = $1 AND home_user_id = $2)",
+		if err := dbAuth.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM auth_aurora_account_homes WHERE home_node_id = $1 AND home_user_id = $2)",
 			v.Home, homeUser).Scan(&exists); err != nil {
 			return sessionUser{}, err
 		}
@@ -550,133 +555,177 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 			return u, err
 		}
 	}
-	var (
-		userID    uuid.UUID
-		username  sql.NullString
-		status    sql.NullString
-		provider  sql.NullString
-		homeState string
-		linkedAt  *time.Time
-	)
-	// ひもづきの行（auth_aurora_accounts）があれば、users の行が無くても・ふつうのアカウントに切り替えてあっても、新しく作らない
-	err := dbAuth.QueryRow(ctx, `SELECT a.user_id, a.home_state, u.username, u.status, u.provider, u.created_at
-		FROM auth_aurora_accounts a LEFT JOIN users u ON u.id = a.user_id
-		WHERE a.home_node_id = $1 AND a.home_user_id = $2`, v.Home, homeUser).Scan(&userID, &homeState, &username, &status, &provider, &linkedAt)
-	if err == nil {
-		switch {
-		case !provider.Valid:
-			// users の行が無い（救済したあと本人が消した、など）
-			auroraAudit(ctx, "login_refused", v.Home, &userID, "account deleted")
-			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では消されています。"}
-		case homeState == "superseded":
-			// 同じ人のもう 1 つのアカウントを選んだ（Docs/AuroraLoginMove.md 4.9 の 4）
-			auroraAudit(ctx, "login_refused", v.Home, &userID, "account superseded")
-			return sessionUser{}, &assertionRefusal{http.StatusForbidden, supersededMsg}
-		case homeState == "rescued" || provider.String != "aurora":
-			// 救済したアカウント（Docs/AuroraLoginMove.md 7.5）：鯖A が戻っても、鯖A の証明では入れない
-			auroraAudit(ctx, "login_refused", v.Home, &userID, "account rescued")
-			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖のふつうのアカウントに切り替えました。ユーザー名とパスワードで入ってください。"}
-		case status.String == "deleted_data":
-			auroraAudit(ctx, "login_refused", v.Home, &userID, "account deleted")
-			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では消されています。"}
-		case !isLoginAllowedStatus(status.String):
-			auroraAudit(ctx, "login_refused", v.Home, &userID, "account suspended")
-			return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では止められています。"}
+	// 同時に同じ人の初めてのログインが来たとき（行が先に入った）は、読み直して 1 回だけやり直す（4.2.5）
+	for attempt := 0; ; attempt++ {
+		u, retry, err := findOrCreateOnce(ctx, v, a, chain, homeUser)
+		if retry && attempt == 0 {
+			continue
 		}
-		// ホーム鯖が「無い・止めた・引っ越した」と言っていた状態だけを戻す（ほかの状態は、ここでは変えない。
-		// moved は A → C → A のように同じ鯖へ戻ってきたとき）
-		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_accounts SET last_login_at = now(),
-			home_state = CASE WHEN home_state IN ('gone', 'revoked', 'moved') THEN 'ok' ELSE home_state END WHERE user_id = $1`, userID)
+		if retry {
+			return sessionUser{}, &assertionRefusal{http.StatusConflict, "アカウントが同時に変わりました。もう一度お試しください。"}
+		}
+		return u, err
+	}
+}
+
+// accountRefusal はアカウント全体の状態から、ログインを断る文と記録（T1-1。入れるなら status 0）。
+func accountRefusal(provider sql.NullString, accountState, status string) (int, string, string) {
+	switch {
+	case !provider.Valid:
+		// users の行が無い（救済したあと本人が消した、など）
+		return http.StatusForbidden, "このアカウントは、この鯖では消されています。", "account deleted"
+	case accountState == "superseded":
+		// 同じ人のもう 1 つのアカウントを選んだ（Docs/AuroraLoginMove.md 4.9 の 4）
+		return http.StatusForbidden, supersededMsg, "account superseded"
+	case accountState == "rescued" || provider.String != "aurora":
+		// 救済したアカウント（Docs/AuroraLoginMove.md 7.5）：鯖A が戻っても、鯖A の証明では入れない
+		return http.StatusForbidden, "このアカウントは、この鯖のふつうのアカウントに切り替えました。ユーザー名とパスワードで入ってください。", "account rescued"
+	case status == "deleted_data":
+		return http.StatusForbidden, "このアカウントは、この鯖では消されています。", "account deleted"
+	case !isLoginAllowedStatus(status):
+		return http.StatusForbidden, "このアカウントは、この鯖では止められています。", "account suspended"
+	}
+	return 0, "", ""
+}
+
+// findOrCreateOnce は T0〜T2 を 1 回通す。retry=true は、作ろうとしたら同時のほかのログインが先に行を入れた（読み直す）。
+func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *moveChainResult, homeUser uuid.UUID) (sessionUser, bool, error) {
+	gid, _ := uuid.Parse(a.Gid)
+	var (
+		userID       uuid.UUID
+		username     sql.NullString
+		status       sql.NullString
+		provider     sql.NullString
+		accountState string
+		rowState     string
+		linkedAt     *time.Time
+	)
+	// T1：L の行（ホームの表）があれば、users の行が無くても・ふつうのアカウントに切り替えてあっても、新しく作らない
+	err := dbAuth.QueryRow(ctx, `SELECT h.user_id, h.state, COALESCE(a.home_state, 'ok'), u.username, u.status, u.provider, u.created_at
+		FROM auth_aurora_account_homes h LEFT JOIN auth_aurora_accounts a ON a.user_id = h.user_id LEFT JOIN users u ON u.id = h.user_id
+		WHERE h.home_node_id = $1 AND h.home_user_id = $2`, v.Home, homeUser).Scan(&userID, &rowState, &accountState, &username, &status, &provider, &linkedAt)
+	if err == nil {
+		// T1-1：止まったアカウント
+		if st, msg, why := accountRefusal(provider, accountState, status.String); st != 0 {
+			auroraAudit(ctx, "login_refused", v.Home, &userID, why)
+			return sessionUser{}, false, &assertionRefusal{st, msg}
+		}
+		// T1-2・T1-3：外したホームからは入れない（新しいアカウントも作らない）
+		if rowState != "ok" {
+			var anyOK bool
+			if err := dbAuth.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM auth_aurora_account_homes WHERE user_id = $1 AND state = 'ok')", userID).Scan(&anyOK); err != nil {
+				return sessionUser{}, false, err
+			}
+			auroraAudit(ctx, "login_refused", v.Home, &userID, "home "+rowState)
+			return sessionUser{}, false, &assertionRefusal{http.StatusForbidden, homeRowRefusal(rowState, anyOK)}
+		}
+		// そのホームから入れたので、ホームの答え（無い・止めた・引っ越した）を消す。moved は A → C → A のように同じ鯖へ戻ってきたとき
+		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_account_homes SET last_login_at = now(), home_note = '' WHERE home_node_id = $1 AND home_user_id = $2`, v.Home, homeUser)
+		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_accounts SET last_login_at = now() WHERE user_id = $1`, userID)
 		retryRelinkProfile(ctx, userID)
 		offerChoice(ctx, userID, v, homeUser, chain)
 		var created time.Time
 		if linkedAt != nil {
 			created = *linkedAt
 		}
-		return sessionUser{ID: userID, Username: username.String, CreatedAt: created, Home: v.Home, GrantID: gid}, nil
+		return sessionUser{ID: userID, Username: username.String, CreatedAt: created, Home: v.Home, HomeSub: homeUser, GrantID: gid}, false, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return sessionUser{}, err
+		return sessionUser{}, false, err
 	}
 
-	// 付け替えて別の鯖へ移ったアカウントの、引っ越し元の古い sub の証明（鯖A を控えから戻した・鯖A の管理者が悪い）：
-	// 付け替えたあとは鯖A の言うことは効かない（6.1）。新しいアカウントも作らない（8 章の 13 と同じ考え。見直し S-1、まとめ役の確認 2026-12-21）
+	// T0：付け替えて別の鯖へ移ったアカウントの、引っ越し元の古い sub の証明（鯖A を控えから戻した・鯖A の管理者が悪い）：
+	// 付け替えたあとは鯖A の言うことは効かない（6.1）。新しいアカウントも作らない（行が無いときだけ見る。戻る引っ越しで閉じた記録は見ない）
 	var movedName string
-	err = dbAuth.QueryRow(ctx, `SELECT COALESCE(a.home_name, '') FROM auth_aurora_relinks r JOIN auth_aurora_accounts a ON a.user_id = r.user_id
-		WHERE r.from_node_id = $1 AND r.from_user_id = $2 AND r.undone_at IS NULL ORDER BY r.at DESC LIMIT 1`, v.Home, homeUser).Scan(&movedName)
+	err = dbAuth.QueryRow(ctx, `SELECT COALESCE((SELECT h.home_name FROM auth_aurora_account_homes h WHERE h.user_id = r.user_id ORDER BY h.display DESC LIMIT 1), r.to_name)
+		FROM auth_aurora_relinks r WHERE r.from_node_id = $1 AND r.from_user_id = $2 AND r.undone_at IS NULL AND r.returned_at IS NULL
+		ORDER BY r.at DESC LIMIT 1`, v.Home, homeUser).Scan(&movedName)
 	if err == nil {
 		if movedName == "" {
 			movedName = "ほかの鯖"
 		}
 		auroraAudit(ctx, "login_refused", v.Home, nil, "account moved away (relinked)")
-		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは「" + movedName + "」へ引っ越しました。引っ越し先の鯖から入ってください。"}
+		return sessionUser{}, false, &assertionRefusal{http.StatusForbidden, "このアカウントは「" + movedName + "」へ引っ越しました。引っ越し先の鯖から入ってください。"}
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return sessionUser{}, err
+		return sessionUser{}, false, err
 	}
-	// 選ぶ画面で選ばなかったアカウントの、元のホームの証明（行のホームは印にして空けてある）：新しく作らず 403（見直し M-1）。
+	// 選ぶ画面で選ばなかったアカウントの、元のホームの証明（行は auth_aurora_supersedes に移してある）：新しく作らず 403（見直し M-1）。
 	// 付け替え（relinkFromChain）のあとで見るので、A → C → A のように戻ってきた人は、選んだほうに付け替わる
 	var supID uuid.UUID
-	err = dbAuth.QueryRow(ctx, `SELECT user_id FROM auth_aurora_supersedes WHERE home_node_id = $1 AND home_user_id = $2 AND undone_at IS NULL
+	err = dbAuth.QueryRow(ctx, `SELECT user_id FROM auth_aurora_supersedes WHERE undone_at IS NULL AND (
+		  (home_node_id = $1 AND home_user_id = $2)
+		  OR (homes IS NOT NULL AND homes @> jsonb_build_array(jsonb_build_object('node', $1::text, 'sub', $2::text))))
 		ORDER BY id DESC LIMIT 1`, v.Home, homeUser).Scan(&supID)
 	if err == nil {
 		auroraAudit(ctx, "login_refused", v.Home, &supID, "account superseded")
-		return sessionUser{}, &assertionRefusal{http.StatusForbidden, supersededMsg}
+		return sessionUser{}, false, &assertionRefusal{http.StatusForbidden, supersededMsg}
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return sessionUser{}, err
+		return sessionUser{}, false, err
 	}
 	if chain != nil && chain.Pending {
 		// 鍵の違いで引っ越し証明を確かめられず、引っ越し元のアカウントがこの鯖にある：作らずに待たせる（見直し S-3）
 		auroraAudit(ctx, "login_refused", v.Home, nil, "move certificate waits for the admin to confirm a key")
-		return sessionUser{}, &assertionRefusal{http.StatusConflict, "この鯖の管理者が、引っ越し元の鯖のログインの鍵を確かめるまでお待ちください。"}
+		return sessionUser{}, false, &assertionRefusal{http.StatusConflict, "この鯖の管理者が、引っ越し元の鯖のログインの鍵を確かめるまでお待ちください。"}
 	}
 
-	// 新しく作る：数の上限
+	// T2-1：新しく作る。数の上限（アカウントで数える。ホームの行では数えない）
 	var createdAt time.Time
 	var total int64
 	if err := dbAuth.QueryRow(ctx, "SELECT count(*) FROM auth_aurora_accounts WHERE home_state <> 'rescued'").Scan(&total); err != nil {
-		return sessionUser{}, err
+		return sessionUser{}, false, err
 	}
 	dayKey := "aurora_new_acct:" + v.Home + ":" + time.Now().UTC().Format("2006-01-02")
 	today, err := redisClient.Get(ctx, dayKey).Int64()
 	if err != nil && !errors.Is(err, redis.Nil) {
-		return sessionUser{}, err
+		return sessionUser{}, false, err
 	}
 	if total >= aurora.maxAccts || today >= aurora.newDay {
 		auroraAudit(ctx, "new_account_limit", v.Home, nil, fmt.Sprintf("total %d today %d", total, today))
-		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "この鯖では今、新しいアカウントを作れません。"}
+		return sessionUser{}, false, &assertionRefusal{http.StatusForbidden, "この鯖では今、新しいアカウントを作れません。"}
 	}
 	providerID, err := auroraProviderID(v.Home, a.Sub)
 	if err != nil {
-		return sessionUser{}, err
+		return sessionUser{}, false, err
 	}
 	name := auroraDisplayName(a.Name, v.HomeName)
 	newID, err := uuid.NewV7()
 	if err != nil {
-		return sessionUser{}, err
+		return sessionUser{}, false, err
 	}
 	tx, err := dbAuth.Begin(ctx)
 	if err != nil {
-		return sessionUser{}, err
+		return sessionUser{}, false, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	homeName := cleanDisplayText(v.HomeName, 64)
+	// 先にホームの行を入れる（同じ人の同時の初めてのログインは、ここで片方だけが通る。入らなければ読み直す。4.2.5）
+	tag, err := tx.Exec(ctx, `INSERT INTO auth_aurora_account_homes (home_node_id, home_user_id, user_id, home_name, state, display, added_by, last_login_at)
+		VALUES ($1, $2, $3, $4, 'ok', TRUE, 'first', now()) ON CONFLICT DO NOTHING`, v.Home, homeUser, newID, homeName)
+	if err != nil {
+		return sessionUser{}, false, err
+	}
+	if tag.RowsAffected() != 1 {
+		return sessionUser{}, true, nil
+	}
 	err = tx.QueryRow(ctx, `INSERT INTO users (id, username, email, provider, provider_id, is_admin, status)
 		VALUES ($1, $2, $3, 'aurora', $3, FALSE, 'active') ON CONFLICT DO NOTHING RETURNING created_at`,
 		newID, name, providerID).Scan(&createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// provider_id の行はあるのにひもづきが無い（消したアカウント、または同時に作った）
-		return sessionUser{}, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では使えません。"}
+		// provider_id の行はあるのにひもづきが無い（消したアカウント）
+		return sessionUser{}, false, &assertionRefusal{http.StatusForbidden, "このアカウントは、この鯖では使えません。"}
 	}
 	if err != nil {
-		return sessionUser{}, err
+		return sessionUser{}, false, err
 	}
+	// アカウントの行（状態だけに使う。ホームの列は最初のホームのまま凍らせる。4.1）
 	if _, err := tx.Exec(ctx, `INSERT INTO auth_aurora_accounts (user_id, home_node_id, home_user_id, home_name) VALUES ($1, $2, $3, $4)`,
-		newID, v.Home, homeUser, cleanDisplayText(v.HomeName, 64)); err != nil {
-		return sessionUser{}, err
+		newID, v.Home, homeUser, homeName); err != nil {
+		return sessionUser{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return sessionUser{}, err
+		return sessionUser{}, false, err
 	}
 	if _, err := incrWithTTL(ctx, dayKey, 25*time.Hour); err != nil {
 		log.Printf("WARN: aurora new account count: %v", err)
@@ -686,7 +735,7 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 	}
 	auroraAudit(ctx, "account_created", v.Home, &newID, "")
 	offerChoice(ctx, newID, v, homeUser, chain)
-	return sessionUser{ID: newID, Username: name, CreatedAt: createdAt, Home: v.Home, GrantID: gid}, nil
+	return sessionUser{ID: newID, Username: name, CreatedAt: createdAt, Home: v.Home, HomeSub: homeUser, GrantID: gid}, false, nil
 }
 
 // cancelHandler: POST /api/auth/aurora/cancel（Cookie）
@@ -823,8 +872,12 @@ func endAuroraUser(ctx context.Context, sid uuid.UUID, v auroraVerdict) {
 		}
 		// ホーム鯖でアカウントが無くなった・止められたときだけ、アカウントの状態に残す（許可ひとつの取り消しでは変えない）
 		if state, ok := map[string]string{"home: gone": "gone", "home: disabled": "revoked", "home: admin": "revoked", "home: moved": "moved"}[v.revoke]; ok {
-			// moved は付け替え待ち（本人は引っ越し先から入ると付け替わる。Docs/AuroraLoginMove.md 4.6）。救済したアカウントは変えない
-			_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_accounts SET home_state = $2 WHERE user_id = $1 AND home_state NOT IN ('rescued', 'superseded')", userID, state)
+			// moved は付け替え待ち（本人は引っ越し先から入ると付け替わる。Docs/AuroraLoginMove.md 4.6）。
+			// そのホームの行の home_note に書く（行の状態は ok のまま。ほかのホームの行は変えない。Docs/AuroraLoginMultiHome.md 4.2.1・5.4）
+			if _, err := dbAuth.Exec(ctx, `UPDATE auth_aurora_account_homes SET home_note = $3 WHERE user_id = $1 AND home_node_id = $2`,
+				userID, v.home, state); err != nil {
+				log.Printf("WARN: aurora home note: %v", err)
+			}
 			if state == "moved" {
 				recordHomeMoved(ctx, userID, v.movedTo)
 			}
