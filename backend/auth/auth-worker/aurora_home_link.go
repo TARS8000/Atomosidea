@@ -34,11 +34,10 @@ const (
 	homeConfirmWord = "増やす"
 	// homeCancelCooldown は取り消したあと次の予約をできない時間（3.5。引っ越しと同じ）。
 	homeCancelCooldown = 24 * time.Hour
-	// homeCheckEvery は待ちのあいだ相手に聞く間隔、homeGiveUp は署名・受け取りをあきらめるまで（3.6）。
+	// homeCheckEvery は待ちのあいだ・組のあと相手に聞く間隔（組のあとは、相手が外したか・許可している鯖を知るため。H5）、
+	// homeGiveUp は署名・受け取りをあきらめるまで（3.6）。
 	homeCheckEvery = time.Hour
 	homeGiveUp     = 30 * 24 * time.Hour
-	// homePeersEvery は組のあと、相手の「許可している鯖」を聞き直す間隔（3.6 の古い鯖B の控え）。
-	homePeersEvery = 24 * time.Hour
 	// homeAtSkew は鯖C が鯖A の決まる時刻を確かめるときに許すずれ（3.6）。
 	homeAtSkew = 5 * time.Minute
 )
@@ -335,7 +334,7 @@ func homeLinkStatusHandler(c *gin.Context) {
 		return
 	}
 	// 開いたときにも相手に聞く（10 秒に 1 回まで）：取り消し・決まったか・証明を知る
-	if l != nil && (l.State == "waiting" || (l.State == "done" && !l.paired())) && (l.LastTryAt == nil || now.Sub(*l.LastTryAt) > 10*time.Second) {
+	if l != nil && (l.State == "waiting" || l.State == "done") && (l.LastTryAt == nil || now.Sub(*l.LastTryAt) > homeAskGap) {
 		processHomeLink(ctx, l, now)
 		if l, err = activeHomeLink(ctx, dbAuth, userID); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "読み込めませんでした。"})
@@ -348,9 +347,18 @@ func homeLinkStatusHandler(c *gin.Context) {
 		resp["last"] = homeLinkView(l, lp)
 	} else if l != nil {
 		resp["link"] = homeLinkView(l, lp)
-	} else if last, err := lastHomeLink(ctx, userID); err == nil && last != nil && now.Sub(last.RequestedAt) < 7*24*time.Hour &&
-		(last.State == "cancelled" || last.State == "failed" || last.State == "denied" || last.State == "expired") {
-		resp["last"] = homeLinkView(last, lp)
+		if l.paired() && l.canEnd(now) {
+			resp["link"].(gin.H)["can_end"] = true
+		}
+	} else if last, err := lastHomeLink(ctx, userID); err == nil && last != nil {
+		switch {
+		case last.State == "left" || last.State == "peer_left" || last.State == "ended":
+			// 組が終わった（外した・相手が外した・終えた。H5）：ずっと出す
+			resp["last"] = homeLinkEndedView(ctx, last, lp)
+		case now.Sub(last.RequestedAt) < 7*24*time.Hour &&
+			(last.State == "cancelled" || last.State == "failed" || last.State == "denied" || last.State == "expired"):
+			resp["last"] = homeLinkView(last, lp)
+		}
 	}
 	problem, err := homeAccountProblem(ctx, dbAuth, userID)
 	if err == nil && problem == "" {
@@ -1023,9 +1031,9 @@ func runHomeLinks(ctx context.Context) {
 		   OR (state = 'waiting' AND (last_try_at IS NULL OR last_try_at < now() - $1::interval))
 		   OR (state = 'done' AND peer_cert = '' AND (last_try_at IS NULL OR last_try_at < now() -
 		         CASE WHEN effective_at > now() - interval '1 day' THEN interval '5 minutes' ELSE $1::interval END))
-		   OR (state = 'done' AND (peers_at IS NULL OR peers_at < now() - $2::interval) AND (last_try_at IS NULL OR last_try_at < now() - $1::interval))
+		   OR (state = 'done' AND (last_try_at IS NULL OR last_try_at < now() - $1::interval))
 		ORDER BY id LIMIT 100`,
-		fmt.Sprintf("%d seconds", int(homeCheckEvery.Seconds())), fmt.Sprintf("%d seconds", int(homePeersEvery.Seconds())))
+		fmt.Sprintf("%d seconds", int(homeCheckEvery.Seconds())))
 	if err != nil {
 		log.Printf("WARN: aurora home links: %v", err)
 		return
@@ -1096,6 +1104,11 @@ func askPeerHome(ctx context.Context, l *homeLink) peerHomeAnswer {
 		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_home_links SET peer_state = 'not_found', last_ok_at = now() WHERE id = $1", l.ID)
 		return a
 	}
+	if a.State == "left" || a.State == "ended" {
+		// 相手が外した・終えた：相手の許可はもう終わっているので、控え（前の組のころ許可していた鯖）は替えない（5.1 の入り直しの勧め）
+		_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_home_links SET peer_state = $2, peer_account = $3, last_ok_at = now() WHERE id = $1`, l.ID, a.State, account)
+		return a
+	}
 	snap, _ := json.Marshal(cleanMovePeers(a.Peers))
 	_, _ = dbAuth.Exec(ctx, `UPDATE auth_aurora_home_links SET peer_state = $2, peer_account = $3, peers_snapshot = $4, peers_at = now(), last_ok_at = now()
 		WHERE id = $1`, l.ID, a.State, account, snap)
@@ -1111,6 +1124,8 @@ func processHomeLink(ctx context.Context, l *homeLink, now time.Time) {
 		if !l.paired() {
 			receivePeerCert(ctx, l, a, now)
 		}
+		// 相手が外した・終えた（H5。5.1・6.2）
+		receivePeerLeave(ctx, l, a)
 		return
 	default:
 		return
@@ -1359,6 +1374,10 @@ func receivePeerCert(ctx context.Context, l *homeLink, a peerHomeAnswer, now tim
 
 // userHomeCerts は、ほかの鯖へのログインの許可に添えるホームの証明：今の組の 2 つと、すぐ前の組（相手が外した・終えた）の 3 つまで。
 func userHomeCerts(ctx context.Context, userID uuid.UUID) []string {
+	// 外した人は、外した組の証明と自分の外す証明を必ず添える（5.1。外したことをまだ知らない鯖B のため）
+	if certs := leaverHomeCerts(ctx, userID); certs != nil {
+		return certs
+	}
 	out := []string{}
 	var my, peer string
 	if err := dbAuth.QueryRow(ctx, `SELECT my_cert, peer_cert FROM auth_aurora_home_links WHERE user_id = $1 AND state = 'done'

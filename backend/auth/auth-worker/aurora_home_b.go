@@ -279,8 +279,9 @@ func readHomeCerts(ctx context.Context, self, lNode string, lSub uuid.UUID, raws
 
 // homeApply は当てはめた結果（コミットのあとにすること）。
 type homeApply struct {
-	revoke []string // そのホームから入ったセッションを消す（T4-2）
-	added  []string // 足したホームの名前（帯）
+	revoke  []string     // そのホームから入ったセッションを消す（T4-2）
+	added   []string     // 足したホームの名前（帯）
+	display *displayMove // 表示のホームを替えた（4.5。H5）
 }
 
 // errHomeRetry は同時のほかのログインが先に行を入れた（読み直して 1 回だけやり直す。4.2.5）。
@@ -546,6 +547,14 @@ func applyHomeCerts(ctx context.Context, tx pgx.Tx, x uuid.UUID, lNode string, l
 			return res, err
 		}
 	}
+	if len(res.revoke) > 0 {
+		// 表示のホームが外れたら、残ったホームに替える（4.5）
+		dm, err := moveDisplayHome(ctx, tx, x)
+		if err != nil {
+			return res, err
+		}
+		res.display = dm
+	}
 	return res, nil
 }
 
@@ -577,6 +586,7 @@ func finishHomeApply(ctx context.Context, x uuid.UUID, res homeApply) {
 	if len(res.added) > 0 {
 		recordHomeAdded(ctx, x, res.added[len(res.added)-1])
 	}
+	auditDisplayMove(ctx, x, res.display)
 }
 
 // applyHomeCertsTo は T1-3 で、L の行があるアカウント X に当てはめる（トランザクションを開いて閉じる）。

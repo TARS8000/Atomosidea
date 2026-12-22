@@ -48,7 +48,7 @@ export interface AuroraApproveLookup {
 export interface AuroraHomeLink {
   id: number;
   role: 'approver' | 'starter';
-  state: 'requested' | 'expired' | 'waiting' | 'done' | 'cancelled' | 'failed' | 'denied';
+  state: 'requested' | 'expired' | 'waiting' | 'done' | 'cancelled' | 'failed' | 'denied' | 'left' | 'peer_left' | 'ended';
   peer_name: string;
   peer_node_id_display: string;
   requested_at: number;
@@ -67,6 +67,37 @@ export interface AuroraHomeLink {
   peer_account: string;
   /** 本人が相手の鯖で許可している鯖と、この鯖とのつながり */
   peers: AuroraMovePeer[];
+  /** 組が終わった時刻（left 外した・peer_left 相手が外した・ended 終えた） */
+  left_at?: number;
+  /** 前の組のころ相手で許可していて、この鯖からまだ入り直していない鯖（peer_left・ended） */
+  reenter?: string[];
+  /** 相手に 30 日届かないので、組を終えられる（Docs/AuroraLoginMultiHome.md 6.2） */
+  can_end?: boolean;
+}
+
+/** [この鯖をホームから外す] の前の確かめ（5.1） */
+export interface AuroraHomeLeaveCheck {
+  peer_name: string;
+  /** 相手に今の状態を聞けた */
+  peer_reached: boolean;
+  /** 相手がもう外している（外せない） */
+  peer_left: boolean;
+  /** 「相手を外す」を頼む鯖（この鯖で許可している鯖） */
+  ask_servers: string[];
+  /** 相手からまだ入っていない鯖 */
+  not_entered: string[];
+}
+
+/** 鯖B の管理者：ある鯖の証明で足したホーム（5.3） */
+export interface AuroraAddedViaHome {
+  account_id: string;
+  username: string;
+  node_id: string;
+  node_id_display: string;
+  name: string;
+  user_id: string;
+  state: string;
+  added_at: number;
 }
 
 export interface AuroraHomeLinkStatus {
@@ -470,6 +501,13 @@ export const auroraLoginApi = {
   homeLinkCancel: async (): Promise<void> => {
     await axios.post('/api/auth/aurora/home-link/cancel');
   },
+  homeLeaveCheck: async (): Promise<AuroraHomeLeaveCheck> => (await axios.get('/api/auth/aurora/home-link/leave')).data,
+  homeLeave: async (body: { password?: string; mfa_code?: string; confirm: string; accept_unreachable: boolean }): Promise<void> => {
+    await axios.post('/api/auth/aurora/home-link/leave', body);
+  },
+  homeEnd: async (body: { password?: string; mfa_code?: string; confirm: string }): Promise<void> => {
+    await axios.post('/api/auth/aurora/home-link/end', body);
+  },
   homeLinkSeen: async (): Promise<void> => {
     await axios.post('/api/auth/aurora/home-link/seen');
   },
@@ -520,6 +558,14 @@ export const auroraLoginAdminApi = {
   relinkMoveBlock: async (id: number, body: { note: string; confirm: string; admin_password: string; admin_code: string }) =>
     axios.post(`/api/auth/admin/aurora/move-blocks/${id}/relink`, body),
   cancelHomeLink: async (id: number) => axios.post(`/api/auth/admin/aurora/home-links/${id}/cancel`),
+  cutHome: async (
+    id: string,
+    body: { node_id: string; user_id: string; also: { node_id: string; user_id: string }[]; note: string; confirm: string; admin_password: string; admin_code: string },
+  ) => axios.post(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}/homes/cut`, body),
+  restoreHome: async (id: string, body: { node_id: string; user_id: string; note: string; admin_password: string; admin_code: string }) =>
+    axios.post(`/api/auth/admin/aurora/accounts/${encodeURIComponent(id)}/homes/restore`, body),
+  addedVia: async (node: string): Promise<{ homes: AuroraAddedViaHome[] }> =>
+    (await axios.get(`/api/auth/admin/aurora/homes/${encodeURIComponent(node)}/added`)).data,
   audit: async (limit = 100): Promise<{ events: AuroraLoginEvent[] }> =>
     (await axios.get('/api/auth/admin/aurora/audit', { params: { limit } })).data,
   // 閉鎖の予告（6.4）と、入れなくなったときの連絡先
@@ -597,7 +643,12 @@ export const LOGIN_EVENT_LABELS: Record<string, string> = {
   move_blocked: '止めた鯖を含む引っ越しを断った',
   relinked_by_admin: '管理者が手で付け替えた',
   relink_by_admin_refused: '手の付け替えを、確かめ直しで断った',
-  home_left: 'ホームが外れた（外す証明）',
+  home_left: 'ホームが外れた（外した・相手が外した）',
+  home_ended: 'ホームの組を終えた（相手に届かない）',
+  home_cut: '管理者がホームを外した',
+  home_restored: '管理者がホームを戻した',
+  display_home_changed: '表示のホームを替えた',
+  display_renamed: '表示名を替えた（表示のホームの替え）',
 };
 
 /** 日時（引っ越しの帯・画面）。 */
