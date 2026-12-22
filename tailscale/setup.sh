@@ -153,6 +153,14 @@ def is_ours: (.src | type) == "array" and ((.src | index(marker)) != null);
 def known_src: if type == "string" then (test("^(autogroup:member|group:[A-Za-z0-9._-]+|[^@ ]+@[^@ ]+)$") or startswith("tag:")) else false end;
 def others($tag): [(.tagOwners // {}) | keys[] | select(. != $tag and . != marker)];
 def our_src($tag): (["autogroup:member", marker] + others($tag)) | unique;
+# このタグの機器が自分に付け直せるタグ（tagOwners で、このタグが持ち主のタグ。持ち主の持ち主…もたどる）
+def claimable($tag): (.tagOwners // {}) as $to
+  | def step: . as $s | ($s + [$to | to_entries[] | select((.value | type) == "array" and any(.value[]; . as $o | any($s[]; . == $o))) | .key]) | unique;
+    [$tag] | until((step | length) == length; step) | map(select(. != $tag));
+def owner_unknown($tag): (.tagOwners // {}) | to_entries[]
+  | if (.value | type) != "array" then "tagOwners[\(.key)]: 持ち主の形が違う"
+    elif any(.value[]; . == "autogroup:tagged") then "tagOwners[\(.key)]: autogroup:tagged（タグの機器ならどれでも付けられる）"
+    else empty end;
 def funnel_ok($tag): [.nodeAttrs[]? | select((.attr // []) | index("funnel")) | (.target // [])[]] | any(. == $tag or . == "*");
 def report($tag): others($tag) as $o | accept_rules as $rs | {
   has_keys: (has("acls") or has("grants")),
@@ -162,7 +170,9 @@ def report($tag): others($tag) as $o | accept_rules as $rs | {
   unknown: [$rs[] | select(.r | is_default | not) | . as $e |
     if ($e.r | has("users")) then "\($e.w): 古い書き方（users）"
     elif ($e.r.src | type) != "array" then "\($e.w): 送り元（src）が無いか形が違う"
-    else ($e.r.src[] | select(known_src | not) | "\($e.w): \(tostring)") end],
+    else ($e.r.src[] | select(known_src | not) | "\($e.w): \(tostring)") end]
+    + [claimable($tag)[] | "tagOwners[\(.)]: \($tag) の機器が自分に付けられる"]
+    + [owner_unknown($tag)],
   our_src: our_src($tag)
 };
 def isolate($tag): our_src($tag) as $s

@@ -1376,6 +1376,9 @@ services:
     networks:
       - aurora-edge-net # 外の鯖とのトンネル（ポートを公開する）
       - aurora-internal # aurora-core だけ
+      # Tailscale のサイドカー（--aurora-tcp のとき）とだけ。internal なので既定の経路は aurora-edge-net のまま。
+      # ここで入れておくと、素の docker compose up -d でも外れない（作り直されず、トンネルが切れない）
+      - tailscale-aurora
 
   aurora-core:
     <<: *aurora-hardening
@@ -1486,6 +1489,11 @@ networks:
   # Tailscale のサイドカーと nginx（frontend）だけ（tailscale/compose.tailscale.yml）。名前は固定しない（プロジェクトごとに別）。
   # internal にして、frontend の既定の経路（外への出口）が変わらないようにする。サイドカーが外へ出るのは別の tailscale-egress
   tailscale-net:
+    driver: bridge
+    internal: true
+  # Tailscale のサイドカーと aurora-edge だけ（tailscale/compose.tailscale-aurora.yml。--aurora-tcp のとき）。名前は固定しない。
+  # aurora-edge は COMPOSE_PROFILES=aurora のときだけ動くので、そのときだけ作られる
+  tailscale-aurora:
     driver: bridge
     internal: true
 

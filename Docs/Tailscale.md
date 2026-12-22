@@ -114,6 +114,7 @@ tailscale/setup.sh cleanup --yes     # サイドカー・ノードの鍵・状�
   `--delete-device` 無しでログアウトもできなかったとき（タグつきのノードなど）は `DEVICE_LEFT_IN_TAILNET=1` と `NODE_ID` を出すので、
   API の秘密値を持つ人が `setup.sh remove-device --node-id <ID> --yes` で消してください。
   `APP_URL` は、setup・run が書いた値のままのときだけ戻します（人が書き換えていたら触らず、警告だけ）。
+  ネットワーク（`tailscale-egress` など）は compose のものなので、cleanup では消さず、`docker compose down` まで残ります（害は無い）。
 - `.env` を書き換えるときは、先に `tailscale/state/env.bak`（600）へ控え、書き換えが済んだら控えを消します（失敗したときだけ残り、cleanup が知らせます）。
 
 `--dry-run` は何も変えず（API も docker も呼ばず）、することを標準エラーに出します。`--help` で全部のオプション。
@@ -178,7 +179,9 @@ EXIT_CODE=0
 - 鯖どうしのトンネルは WireGuard（UDP 51820 か TCP 7443）。**Funnel では運べません**（Funnel は TLS の SNI で振り分けるので、
   WireGuard の TCP は通らない。UDP は serve にも無い）。インターネットの相手とは今までどおり `AURORA_PUBLIC_ENDPOINTS` とポートの公開でつなぐ。
 - **同じ tailnet（か、このノードを共有した tailnet）の相手**には、`--aurora-tcp` で TCP 7443 を tailnet の中だけに出せる
-  （サイドカーと aurora-edge だけの internal のネットワーク `tailscale-aurora` を作り、`7443 → aurora-edge:7443`。aurora-edge は 1 回作り直される）。結果の `AURORA_PUBLIC_ENDPOINT_SUGGESTION=tcp://100.x.y.z:7443` を
+  （サイドカーと aurora-edge だけの internal のネットワーク `tailscale-aurora` で `7443 → aurora-edge:7443`）。`tailscale-aurora` の宣言と aurora-edge の参加は
+  `docker-compose.yml` にあるので、素の `docker compose up -d` でも aurora-edge は作り直されず、トンネルは切れません（この版のあと最初の起動で 1 回だけ作り直される）。
+  Tailscale を使わない鯖でも、aurora を使うなら、aurora-edge だけがいる internal な bridge が 1 つ増えます（既定の経路・公開しているポートは変わらない）。結果の `AURORA_PUBLIC_ENDPOINT_SUGGESTION=tcp://100.x.y.z:7443` を
   `.env` の `AURORA_PUBLIC_ENDPOINTS` に足す（自動では書かない）。この経路では相手が全部サイドカーの IP に見える（edge の接続元ごとの上限も同じ）。
   サイドカーを `aurora-edge-net`（ポートを公開する、internal でない）には入れません。入れると、サイドカーの外への出口が `tailscale-egress` と
   `aurora-edge-net` のどちらになるかが Docker 次第になり、NAT をサブネットごとに足すホストで外へ出られなくなることがあるためです。
@@ -319,8 +322,14 @@ apply・mint-key は既定でポリシーをこう変えます（`--no-isolate` 
   `autogroup:member`、`group:…`、ユーザー（`…@…`）、`tag:…`。つまり、`"*"`（既定のルールと完全に一致しないもの）、IP・CIDR（`100.64.0.0/10` など。
   タグの機器の IP も入りうる）、`hosts` で付けた名前、`ipset:…`、`autogroup:member` 以外の `autogroup:…`（`autogroup:tagged`・`autogroup:danger-all` など）、
   古い書き方の `users`（`ports` と組）。ポリシーに `acls`・`grants` がどちらも無いときも `unknown`。判断できなかったものは `ISOLATION_UNKNOWN` に出します。
+- `tagOwners` で、`tag:atomosidea` がほかのタグの持ち主になっている（持ち主の持ち主…もたどる）、持ち主に `autogroup:tagged` がある、
+  持ち主の形が違う、のどれかでも `unknown`。鯖が `--advertise-tags` でそのタグを自分に付け直すと、全部に届く送り元に入れるおそれがあるため。
 - 人が書いたルールの送り元に `tag:atomosidea` があれば `ISOLATION=partial`（`ISOLATION_TAG_RULES`）。これも触らず、mint-key は止まる。
 - 人が書いた狭いルール（例 `{"src":["autogroup:member","tag:trusted"],"dst":["*:*"]}`）には、あとで足したタグも足しません。
+- 気をつけること：
+  - 目印のタグ `tag:atomosidea-rule` を自分のルールに使わない（この仕組みのルールと見なされ、タグが足される）。
+  - あとで `tagOwners` からタグを消すときは、目印つきのルールの送り元からも消す（残っていると Tailscale がポリシーの保存を断る。この仕組みは消えたタグを取り除かない）。
+  - 配るタグは 1 つにする（`--tag` で 2 つ目のタグを使うと、1 つ目のときに置き換えたルールの送り元に 2 つ目が入っていて、2 つ目の mint-key は partial で止まる）。
 - 書き換えの前に HuJSON を `tailscale/state/backups/` に控え、`If-Match` で書きます。戻すときはその控えを管理画面の Access controls に貼ります。
 
 **見えなくしても、受け取った人に見えるもの・できること**
@@ -357,3 +366,6 @@ apply・mint-key は既定でポリシーをこう変えます（`--no-isolate` 
 10. **目印のタグ**：どの機器にも付いていない `tag:atomosidea-rule` を送り元に置いたルールを、API が受け付けるか。
 11. **前の版の `tailscale-net`**：internal でない `tailscale-net` を作った環境（ff14fcf を流した環境）では、compose がネットワークの設定の違いで止まることがある。
     そのときは `docker compose down`（か、frontend を止めてから `docker network rm <プロジェクト>_tailscale-net`）のあと `docker compose up -d`。
+12. **タグの付け直し**：タグつきのノードが、自分のタグが持ち主になっているタグを、`--advertise-tags` で自分に付け直せるか（`tagOwners` を `unknown` にしている理由）。
+13. **aurora-edge の作り直し**：aurora を使う鯖（atmtest・本番）で、この版のあと最初の `docker compose up -d` で aurora-edge が 1 回だけ作り直され、
+    そのあと素の compose と `run.sh --aurora-tcp` を行き来しても作り直されないか（`docker inspect` の作られた時刻）。
