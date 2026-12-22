@@ -192,7 +192,7 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 				hv["cut_note"] = r.CutNote
 			}
 			for _, x := range ev.Homes {
-				if x.Row.Node == r.Node && x.Row.Sub == r.Sub {
+				if !x.Pending && x.Row.Node == r.Node && x.Row.Sub == r.Sub {
 					hv["rescue_ready"] = x.Code == ""
 				}
 			}
@@ -202,6 +202,22 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 			}
 		}
 		a.h["homes"] = homesView
+		// 待ちの行（まだ入ってきていない。Docs/AuroraLoginMultiHome.md 3.7・7.4）。救済の入口に数えるかも
+		if pend, err := loadPendingHomes(ctx, dbAuth, id); err == nil && len(pend) > 0 {
+			pv := make([]gin.H, 0, len(pend))
+			for _, p := range pend {
+				x := gin.H{"node_id": p.Node, "node_id_display": formatNodeID(p.Node), "name": homeNameOf(ctx, p.Node), "user_id": p.Sub.String(),
+					"added_at": p.AddedAt.Unix(), "added_via": p.AddedVia, "added_via_display": formatNodeID(p.AddedVia), "counted": false}
+				for _, h := range ev.Homes {
+					if h.Pending && h.Row.Node == p.Node && h.Row.Sub == p.Sub {
+						x["counted"] = true
+						x["rescue_ready"] = h.Code == ""
+					}
+				}
+				pv = append(pv, x)
+			}
+			a.h["pending_homes"] = pv
+		}
 		if a.state == "moved" || a.h["home_state"] == "moved" {
 			if targets == nil {
 				t := loadMoveTargets(ctx)

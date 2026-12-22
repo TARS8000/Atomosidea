@@ -144,6 +144,7 @@ type moveChainResult struct {
 	Blocked    bool
 	blockedMsg string
 	blockErr   error
+	block      *chainBlock // 断りの記録（move_blocked。Docs/AuroraLoginMultiHome.md 5.6）
 	// certs：確かめた鎖そのもの（選ぶ画面で、選ぶときにもう一度確かめる。M4）
 	certs []string
 	// offer：同じ人のアカウントが 2 つ以上あって、本人に選ばせるときの、引っ越し元のアカウント（4.9 の 4。M4）

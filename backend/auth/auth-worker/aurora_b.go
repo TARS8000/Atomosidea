@@ -407,6 +407,7 @@ func pollHandler(c *gin.Context) {
 		State     string   `json:"state"`
 		Assertion string   `json:"assertion"`
 		Moves     []string `json:"moves"` // 引っ越し証明の鎖（Docs/AuroraLoginMove.md 4.4）
+		Homes     []string `json:"homes"` // ホームの証明（Docs/AuroraLoginMultiHome.md 4.2）
 	}
 	if json.Unmarshal(data, &resp) != nil {
 		pending()
@@ -443,7 +444,7 @@ func pollHandler(c *gin.Context) {
 	}
 	// 引っ越し証明の鎖が添えられていれば確かめる（通らなければ記録して、ふつうのログインを続ける。4.4）
 	chain := checkMoveChain(ctx, v.Home, a, resp.Moves)
-	u, err := findOrCreateAuroraAccount(ctx, v, a, chain)
+	u, err := findOrCreateAuroraAccountHomes(ctx, v, a, chain, resp.Homes)
 	if err != nil {
 		var ae *assertionRefusal
 		if errors.As(err, &ae) {
@@ -524,6 +525,12 @@ func acceptAssertion(ctx context.Context, v bReq, rid, tok string) (auroraAssert
 // ログインの証明の (iss, sub) を L として、ホームの表（auth_aurora_account_homes）で引く（Docs/AuroraLoginMultiHome.md 4.2）。
 // chain（確かめた引っ越し証明の鎖）があれば、先に引っ越し元のアカウントの付け替えを試す（表 M。Docs/AuroraLoginMove.md 4.8）。
 func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, chain *moveChainResult) (sessionUser, error) {
+	return findOrCreateAuroraAccountHomes(ctx, v, a, chain, nil)
+}
+
+// findOrCreateAuroraAccountHomes は findOrCreateAuroraAccount に、添えられたホームの証明（homes）を足したもの（4.2・H4）。
+// ホームの証明は、引っ越しの付け替え（表 M）のあとに読む（4.2.6）。
+func findOrCreateAuroraAccountHomes(ctx context.Context, v bReq, a auroraAssertion, chain *moveChainResult, homes []string) (sessionUser, error) {
 	homeUser, _ := uuid.Parse(a.Sub)
 	// まとめて止めているか：今のホーム鯖（鯖C）。T0・M-0
 	if blocked, err := homeBlocked(ctx, v.Home); err != nil {
@@ -547,6 +554,7 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 			return sessionUser{}, chain.blockErr
 		default:
 			auroraAudit(ctx, "login_refused", v.Home, nil, "blocked server in the move chain")
+			recordMoveBlock(ctx, v, a, homeUser, chain.block)
 			return sessionUser{}, &assertionRefusal{http.StatusForbidden, chain.blockedMsg}
 		}
 	}
@@ -555,9 +563,22 @@ func findOrCreateAuroraAccount(ctx context.Context, v bReq, a auroraAssertion, c
 			return u, err
 		}
 	}
+	var set *homeCertSet
+	if len(homes) > 0 {
+		lp, err := auroraLoginPeers(ctx)
+		if err != nil {
+			return sessionUser{}, &assertionRefusal{http.StatusBadGateway, "Aurora-Link に届きません。"}
+		}
+		if set, err = readHomeCerts(ctx, lp.Self, v.Home, homeUser, homes, time.Now()); err != nil {
+			return sessionUser{}, err
+		}
+	}
 	// 同時に同じ人の初めてのログインが来たとき（行が先に入った）は、読み直して 1 回だけやり直す（4.2.5）
 	for attempt := 0; ; attempt++ {
-		u, retry, err := findOrCreateOnce(ctx, v, a, chain, homeUser)
+		u, retry, err := findOrCreateOnce(ctx, v, a, chain, homeUser, set)
+		if isRetryable(err) {
+			retry, err = true, nil
+		}
 		if retry && attempt == 0 {
 			continue
 		}
@@ -589,7 +610,7 @@ func accountRefusal(provider sql.NullString, accountState, status string) (int, 
 }
 
 // findOrCreateOnce は T0〜T2 を 1 回通す。retry=true は、作ろうとしたら同時のほかのログインが先に行を入れた（読み直す）。
-func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *moveChainResult, homeUser uuid.UUID) (sessionUser, bool, error) {
+func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *moveChainResult, homeUser uuid.UUID, set *homeCertSet) (sessionUser, bool, error) {
 	gid, _ := uuid.Parse(a.Gid)
 	var (
 		userID       uuid.UUID
@@ -610,7 +631,22 @@ func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *mov
 			auroraAudit(ctx, "login_refused", v.Home, &userID, why)
 			return sessionUser{}, false, &assertionRefusal{st, msg}
 		}
-		// T1-2・T1-3：外したホームからは入れない（新しいアカウントも作らない）
+		// T1-2：管理者が外したホームからは入れない（何も当てはめない）
+		if rowState == "cut" {
+			auroraAudit(ctx, "login_refused", v.Home, &userID, "home cut")
+			return sessionUser{}, false, &assertionRefusal{http.StatusForbidden, homeRowRefusal("cut", true)}
+		}
+		// T1-3：添えられた証明を X に当てはめてから（left が戻る・ok が外れることがある）、L の行を読み直す
+		if !set.empty() {
+			if err := applyHomeCertsTo(ctx, userID, v.Home, homeUser, set); err != nil {
+				return sessionUser{}, false, err
+			}
+			if err := dbAuth.QueryRow(ctx, "SELECT state FROM auth_aurora_account_homes WHERE home_node_id = $1 AND home_user_id = $2 AND user_id = $3",
+				v.Home, homeUser, userID).Scan(&rowState); err != nil {
+				return sessionUser{}, false, err
+			}
+		}
+		// 外したホームからは入れない（新しいアカウントも作らない）
 		if rowState != "ok" {
 			var anyOK bool
 			if err := dbAuth.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM auth_aurora_account_homes WHERE user_id = $1 AND state = 'ok')", userID).Scan(&anyOK); err != nil {
@@ -671,6 +707,17 @@ func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *mov
 		return sessionUser{}, false, &assertionRefusal{http.StatusConflict, "この鯖の管理者が、引っ越し元の鯖のログインの鍵を確かめるまでお待ちください。"}
 	}
 
+	// T2-2〜T2-8：決める対（もう片方の行が鯖B にある、いちばん古い対）があれば、そのアカウントに L を足す
+	if !set.empty() {
+		u, handled, err := decideByPair(ctx, v, a, homeUser, set)
+		if handled || err != nil {
+			if err == nil {
+				offerChoice(ctx, u.ID, v, homeUser, chain)
+			}
+			return u, false, err
+		}
+	}
+
 	// T2-1：新しく作る。数の上限（アカウントで数える。ホームの行では数えない）
 	var createdAt time.Time
 	var total int64
@@ -725,9 +772,27 @@ func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *mov
 		newID, v.Home, homeUser, homeName); err != nil {
 		return sessionUser{}, false, err
 	}
+	// 添えられた証明を Y に当てはめる。L 自身の外す証明で L が left になったら、Y を作らない（入口 0 のアカウントを残さない。6 回目 S-2）
+	var applied homeApply
+	if !set.empty() {
+		lp, _ := auroraLoginPeers(ctx)
+		if applied, err = applyHomeCerts(ctx, tx, newID, v.Home, homeUser, set, lp); err != nil {
+			return sessionUser{}, false, err
+		}
+		var lState string
+		if err := tx.QueryRow(ctx, "SELECT state FROM auth_aurora_account_homes WHERE home_node_id = $1 AND home_user_id = $2", v.Home, homeUser).Scan(&lState); err != nil {
+			return sessionUser{}, false, err
+		}
+		if lState != "ok" {
+			_ = tx.Rollback(ctx)
+			auroraAudit(ctx, "login_refused", v.Home, nil, "home left (own leave certificate)")
+			return sessionUser{}, false, &assertionRefusal{http.StatusForbidden, removedHomeMsg}
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return sessionUser{}, false, err
 	}
+	finishHomeApply(ctx, newID, applied)
 	if _, err := incrWithTTL(ctx, dayKey, 25*time.Hour); err != nil {
 		log.Printf("WARN: aurora new account count: %v", err)
 	}
@@ -811,6 +876,11 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 					At     int64  `json:"at"`
 				} `json:"moving"`
 				ClosingAt int64 `json:"closing_at"`
+				// ホームを増やす予約の知らせ（Docs/AuroraLoginMultiHome.md 3.7 の鯖B の帯）
+				AddingHome *struct {
+					ToName string `json:"to_name"`
+					At     int64  `json:"at"`
+				} `json:"adding_home"`
 			}
 			if json.Unmarshal(data, &r) != nil {
 				reachable = false
@@ -826,6 +896,11 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 				recordHomeMoving(ctx, userID, r.Moving.ToName, r.Moving.At)
 			} else {
 				recordHomeMoving(ctx, userID, "", 0)
+			}
+			if r.AddingHome != nil {
+				recordHomeAdding(ctx, userID, home, homeNameOf(ctx, home), r.AddingHome.ToName, r.AddingHome.At)
+			} else {
+				recordHomeAdding(ctx, userID, home, "", "", 0)
 			}
 			// ホーム鯖の閉鎖の予告（6.4 の 3。無ければ取り下げ）
 			recordHomeClosing(ctx, home, r.ClosingAt)

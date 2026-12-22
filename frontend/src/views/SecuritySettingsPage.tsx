@@ -25,6 +25,7 @@ import { setMustChangePassword } from '../api/session';
 import { AuroraGrant, auroraLoginApi, loginErrorText } from '../api/auroraLogin';
 import { AuroraMoveSection } from '../components/AuroraMoveSection';
 import { AuroraHomeLinkSection } from '../components/AuroraHomeLinkSection';
+import { AuroraMyHomesSection } from '../components/AuroraMyHomesSection';
 
 /**
  * セキュリティ設定（auth-worker の account.go / mfa.go / session.go）。
@@ -670,11 +671,7 @@ const SecuritySettingsPage = () => {
               Google でログインしているので、パスワードと二段階認証は Google アカウントの設定で管理してください。
             </Typography>
           )}
-          {status.provider === 'aurora' && (
-            <Typography variant="body2" color="text.secondary">
-              このアカウントは「{user?.home?.name || 'ほかの鯖'}」のアカウントで入っています。パスワードと二段階認証は、その鯖で変えてください。
-            </Typography>
-          )}
+          {status.provider === 'aurora' && <AuroraMyHomesSection fallbackName={user?.home?.name || 'ほかの鯖'} />}
           {!force && <SessionsSection sessions={sessions} reload={load} />}
           {!force && user?.auroraCanApprove && <AuroraGrantsSection />}
           {!force && user?.auroraCanApprove && <AuroraHomeLinkSection />}
