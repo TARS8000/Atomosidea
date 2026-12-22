@@ -181,3 +181,51 @@ func TestLoginMoveShapes(t *testing.T) {
 		}
 	}
 }
+
+// 閉鎖の予告（Docs/AuroraLoginMove.md 6.4）：closing_at は有効な許可にだけ。login_close を名乗らない相手・古い版には落とす。
+func TestLoginCloseShapes(t *testing.T) {
+	mid := "0f0e0d0c-0b0a-4908-8706-050403020100"
+	grant, _ := ParseLoginPath("login/grants/" + mid)
+	req, _ := ParseLoginPath("login/requests/" + mid)
+	for body, ok := range map[string]bool{
+		`{"active":true,"closing_at":1800000000}`:                                 true,
+		`{"active":true,"moving":{"to_name":"C","at":5},"closing_at":1800000000}`: true,
+		`{"active":false,"reason":"revoked","closing_at":1800000000}`:             false, // 無効な許可には付けない
+		`{"active":true,"closing_at":-1}`:                                         false,
+		`{"active":true,"closing_at":253402300800}`:                               false, // 上限を超える
+		`{"active":true,"closing_at":"2027-02-01"}`:                               false,
+	} {
+		if _, err := CleanLoginResponse(grant, "GET", 200, []byte(body)); (err == nil) != ok {
+			t.Fatalf("%s: %v", body, err)
+		}
+	}
+	// 許可の確かめのほかの応答には closing_at を付けられない
+	if _, err := CleanLoginResponse(req, "GET", 200, []byte(`{"state":"pending","closing_at":1}`)); err == nil {
+		t.Fatal("closing_at on request accepted")
+	}
+	for _, c := range []struct {
+		body, drop, old string
+	}{
+		{`{"active":true,"closing_at":1800000000}`, `{"active":true}`, `{"active":true}`},
+		{`{"active":true,"moving":{"to_name":"C","at":5},"closing_at":1800000000}`, `{"active":true,"moving":{"to_name":"C","at":5}}`, `{"active":true}`},
+		{`{"active":true}`, `{"active":true}`, `{"active":true}`},
+	} {
+		clean, err := CleanLoginResponse(grant, "GET", 200, []byte(c.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := DropLoginClose(grant, "GET", 200, clean)
+		if err != nil || string(got) != c.drop {
+			t.Fatalf("drop %s: %s %v", c.body, got, err)
+		}
+		got, err = DowngradeLoginResponse(grant, "GET", 200, clean)
+		if err != nil || string(got) != c.old {
+			t.Fatalf("downgrade %s: %s %v", c.body, got, err)
+		}
+	}
+	// 許可の確かめでない応答・200 でない応答はそのまま
+	body := []byte(`{"state":"pending"}`)
+	if got, err := DropLoginClose(req, "GET", 200, body); err != nil || string(got) != string(body) {
+		t.Fatalf("drop request: %s %v", got, err)
+	}
+}

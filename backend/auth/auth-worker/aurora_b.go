@@ -760,6 +760,7 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 					ToName string `json:"to_name"`
 					At     int64  `json:"at"`
 				} `json:"moving"`
+				ClosingAt int64 `json:"closing_at"`
 			}
 			if json.Unmarshal(data, &r) != nil {
 				reachable = false
@@ -776,6 +777,8 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 			} else {
 				recordHomeMoving(ctx, userID, "", 0)
 			}
+			// ホーム鯖の閉鎖の予告（6.4 の 3。無ければ取り下げ）
+			recordHomeClosing(ctx, home, r.ClosingAt)
 			redisClient.Set(ctx, bGrantOKKey(gid.String()), 1, aurora.cacheOK)
 			_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_sessions SET last_check_ok_at = now(), last_check_at = now() WHERE grant_id = $1", gid)
 			return v, nil

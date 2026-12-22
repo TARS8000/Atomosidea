@@ -258,11 +258,13 @@ type MovePeer struct {
 
 // LoginGrantResp は GET login/grants/{gid} の応答。
 // 引っ越しで足した項目：理由 "moved" と MovedTo（引っ越し先のノード ID）、有効なあいだの Moving（予約中の引っ越し。4.5 の鯖B の知らせ）。
+// 閉鎖の予告で足した項目：有効なあいだの ClosingAt（ホーム鯖が閉じる日。Unix 秒。6.4 の 3。login_close を名乗った相手にだけ送る）。
 type LoginGrantResp struct {
-	Active  bool         `json:"active"`
-	Reason  string       `json:"reason,omitempty"`
-	MovedTo string       `json:"moved_to,omitempty"`
-	Moving  *LoginMoving `json:"moving,omitempty"`
+	Active    bool         `json:"active"`
+	Reason    string       `json:"reason,omitempty"`
+	MovedTo   string       `json:"moved_to,omitempty"`
+	Moving    *LoginMoving `json:"moving,omitempty"`
+	ClosingAt int64        `json:"closing_at,omitempty"`
 }
 
 // LoginMoving は予約中の引っ越し（引っ越し先の名前と、決まる時刻）。
@@ -386,6 +388,9 @@ func CleanLoginResponse(r LoginRoute, method string, status int, body []byte) ([
 		if v.Moving != nil && (!v.Active || v.Moving.At <= 0 || len(v.Moving.ToName) > 200 || !utf8.ValidString(v.Moving.ToName)) {
 			return nil, errors.New("protocol: bad login grant moving")
 		}
+		if v.ClosingAt < 0 || v.ClosingAt > maxClosingAt || (v.ClosingAt != 0 && !v.Active) {
+			return nil, errors.New("protocol: bad login grant closing_at")
+		}
 		return json.Marshal(v)
 	case r.Kind == LoginMove && method == "GET":
 		var v LoginMoveResp
@@ -424,19 +429,40 @@ func DowngradeLoginResponse(r LoginRoute, method string, status int, clean []byt
 		if err := json.Unmarshal(clean, &v); err != nil {
 			return nil, err
 		}
-		if v.Reason != "moved" && v.Moving == nil && v.MovedTo == "" {
+		if v.Reason != "moved" && v.Moving == nil && v.MovedTo == "" && v.ClosingAt == 0 {
 			return clean, nil
 		}
 		if v.Reason == "moved" {
 			v.Reason = "revoked"
 		}
-		v.MovedTo, v.Moving = "", nil
+		v.MovedTo, v.Moving, v.ClosingAt = "", nil, 0
 		clean, _ = json.Marshal(v)
 	}
 	if len(clean) > MaxLoginRespBytesV1 {
 		return nil, errors.New("protocol: login response too large for an old peer")
 	}
 	return clean, nil
+}
+
+// maxClosingAt は closing_at の上限（9999-12-31。おかしな値を受けない）。
+const maxClosingAt = 253402300799
+
+// DropLoginClose は、閉鎖の予告を知らない相手（hello・心拍で login_close を名乗らない）に返す前に、
+// 検査済みの許可の確かめの応答から closing_at を落とす（Docs/AuroraLoginMove.md 6.4・6.6。古い版は知らない項目を誤りにするため）。
+// 引っ越しを知らない相手には、このあと DowngradeLoginResponse も通す。
+func DropLoginClose(r LoginRoute, method string, status int, clean []byte) ([]byte, error) {
+	if r.Kind != LoginGrant || method != "GET" || status != 200 {
+		return clean, nil
+	}
+	var v LoginGrantResp
+	if err := json.Unmarshal(clean, &v); err != nil {
+		return nil, err
+	}
+	if v.ClosingAt == 0 {
+		return clean, nil
+	}
+	v.ClosingAt = 0
+	return json.Marshal(v)
 }
 
 // LoginStatusOK は共通ログインで相手から受け取ってよい応答の状態か（ほかは相手の不調として 502）。

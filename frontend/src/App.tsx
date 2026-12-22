@@ -36,6 +36,7 @@ import AuroraChoosePage from './views/AuroraChoosePage';
 import AuroraAppDocumentGuard from './components/AuroraAppDocumentGuard';
 import { BackupBanner } from './components/BackupNotice';
 import { AuroraMoveBanner } from './components/AuroraMoveNotice';
+import { SiteClosingBanner } from './components/SiteNotice';
 import { Box, Container, CssBaseline, ThemeProvider } from '@mui/material';
 import theme from './theme';
 
@@ -49,6 +50,8 @@ function AppShell({ children, bare = false }: { children?: ReactNode; bare?: boo
       <>
         <Header />
         <Box component="main" sx={{ pt: { xs: 7, sm: 8 } }}>
+          {/* この鯖が閉じる予定の帯（Docs/AuroraLoginMove.md 6.4） */}
+          <SiteClosingBanner bare />
           {children}
         </Box>
       </>
@@ -69,6 +72,8 @@ function AppShell({ children, bare = false }: { children?: ReactNode; bare?: boo
       >
         {/* 管理者だけ：バックアップが無い・古いときの帯（Docs/AuroraLoginMove.md 3.6） */}
         <BackupBanner />
+        {/* この鯖が閉じる予定の帯（管理者でない全員。Docs/AuroraLoginMove.md 6.4） */}
+        <SiteClosingBanner />
         {/* 引っ越しの予約・付け替えの知らせ（Docs/AuroraLoginMove.md 4.5・4.8） */}
         <AuroraMoveBanner />
         {children ?? <Outlet />}

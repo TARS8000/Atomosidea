@@ -102,6 +102,9 @@ func ensureAuthSchema(ctx context.Context) error {
 	if _, err := dbAuth.Exec(ctx, choiceSchemaSQL); err != nil {
 		return err
 	}
+	if _, err := dbAuth.Exec(ctx, closingSchemaSQL); err != nil {
+		return err
+	}
 	_, err := dbAuth.Exec(ctx, backupSchemaSQL)
 	return err
 }

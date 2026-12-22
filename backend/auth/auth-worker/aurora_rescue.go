@@ -204,6 +204,9 @@ type homeWatch struct {
 	Resumed         *time.Time // 止まっていた見回りが戻った時刻（鯖B 全体で 1 つ）
 	FailReason      string     // 見回りが失敗している理由（鯖B 全体で 1 つ。成功していれば空）
 	QuarantineSince *time.Time // edge が隔離した時刻（画面に出すだけ）
+	Closing         *time.Time // ホーム鯖が知らせてきた閉じる日（6.4。M5）
+	ClosingSeen     *time.Time // その閉じる日を初めて受け取った時刻
+	ClosingConfirm  *time.Time // その閉じる日を最後に受け取った時刻
 	Started         time.Time
 	ClockFrom       time.Time // 7 日を数え始める時刻（上のうち、いちばん遅いもの）
 }
@@ -242,6 +245,28 @@ func (h homeWatch) problem(now time.Time) string {
 	return ""
 }
 
+// closingLastOK は 7 日を数えるときの「最後に届いた時刻」。ホーム鯖が閉じる日を知らせていて、閉じる日のあと一度も届いていなければ、
+// 「最後に届いた時刻から 7 日」の代わりに「閉じる日」から救済できるよう、閉じる日の 7 日前とみなす
+// （Docs/AuroraLoginMove.md 8 章の 11「閉鎖日を過ぎた」。ほかの数え始め・条件はそのまま。まとめ役の確認 2026-12-21）。
+// 閉じる日を過ぎても届いていれば（鯖A がまだ動いている）、いつもの数え方。
+// 閉じる日を使うのは、その日を閉じる日の 7 日以上前に受け取っていて（近い日・過ぎた日を送ってから消えた鯖A で 7 日を飛ばさない）、
+// しかも閉じる日の前の 7 日のうちにも同じ日を受け取っていた（取り下げ・延期を知らないままの古い日で救済を開かない）ときだけ
+// （M5 の見直し M-1・S-1）。どちらも無ければ、いつもの 7 日。
+func (h homeWatch) closingLastOK() *time.Time {
+	if h.Closing == nil || (h.LastOK != nil && h.LastOK.After(*h.Closing)) {
+		return h.LastOK
+	}
+	edge := h.Closing.Add(-rescueWait())
+	if h.ClosingSeen == nil || h.ClosingSeen.After(edge) || h.ClosingConfirm == nil || h.ClosingConfirm.Before(edge) {
+		return h.LastOK
+	}
+	t := h.Closing.Add(-rescueWait())
+	if h.LastOK != nil && h.LastOK.After(t) {
+		return &t
+	}
+	return h.LastOK
+}
+
 // rescueClockFrom は 7 日を数え始める時刻（いちばん遅いもの。記録を始めた時刻より前にはしない）。
 func rescueClockFrom(started time.Time, times ...*time.Time) time.Time {
 	from := started
@@ -261,10 +286,10 @@ func loadHomeWatch(ctx context.Context, q singleRowQuerier, node string) (homeWa
 	var h homeWatch
 	var kind, fail *string
 	err := q.QueryRow(ctx, `SELECT w.started_at, w.last_seen_at, w.resumed_at, w.fail_reason, s.last_ok_at, s.removed_at, b.blocked_at,
-		s.quarantined_at, s.quarantine_kind, s.released_at, s.quarantine_since FROM auth_aurora_watch w
+		s.quarantined_at, s.quarantine_kind, s.released_at, s.quarantine_since, s.closing_at, s.closing_seen_at, s.closing_confirmed_at FROM auth_aurora_watch w
 		LEFT JOIN auth_aurora_home_status s ON s.node_id = $1
 		LEFT JOIN auth_aurora_home_blocks b ON b.node_id = $1 WHERE w.id = 1`, node).
-		Scan(&h.Started, &h.LastSeen, &h.Resumed, &fail, &h.LastOK, &h.Removed, &h.Blocked, &h.Quarantined, &kind, &h.Released, &h.QuarantineSince)
+		Scan(&h.Started, &h.LastSeen, &h.Resumed, &fail, &h.LastOK, &h.Removed, &h.Blocked, &h.Quarantined, &kind, &h.Released, &h.QuarantineSince, &h.Closing, &h.ClosingSeen, &h.ClosingConfirm)
 	if kind != nil {
 		h.QuarantineKind = *kind
 	}
@@ -280,7 +305,7 @@ func loadHomeWatch(ctx context.Context, q singleRowQuerier, node string) (homeWa
 		return h, err
 	}
 	// 自動の隔離が解けた時刻・止まっていた見回りが戻った時刻も数え始めにする（そのあいだは見えていなかった。オーナー決定 2026-12-21）
-	h.ClockFrom = rescueClockFrom(h.Started, h.LastOK, h.Removed, h.Blocked, h.Released, h.Resumed)
+	h.ClockFrom = rescueClockFrom(h.Started, h.closingLastOK(), h.Removed, h.Blocked, h.Released, h.Resumed)
 	if h.Quarantined != nil && h.Quarantined.After(h.ClockFrom) {
 		h.ClockFrom = *h.Quarantined
 	}
@@ -352,8 +377,12 @@ func rescueProblemText(code string, h homeWatch) string {
 			return fmt.Sprintf("この鯖はホーム鯖をまとめて止めています。止めてから（数え始めが遅れたときはそこから）%d 日たっていないので、まだ切り替えられません。%s 以降に切り替えられます。",
 				int(rescueWait()/(24*time.Hour)), h.readyAt().In(jst).Format("2006-01-02 15:04"))
 		}
-		return fmt.Sprintf("ホーム鯖に届かなくなってから %d 日たっていません。%s 以降に切り替えられます（ホーム鯖が動いているあいだは、本人が引っ越しを使えます）。",
-			int(rescueWait()/(24*time.Hour)), h.readyAt().In(jst).Format("2006-01-02 15:04"))
+		closing := ""
+		if h.Closing != nil {
+			closing = fmt.Sprintf("ホーム鯖は %s に閉じると知らせてきています。閉じる日のあと一度も届かなければ、閉じる日から切り替えられます。", closingDateText(*h.Closing))
+		}
+		return fmt.Sprintf("ホーム鯖に届かなくなってから %d 日たっていません。%s 以降に切り替えられます（ホーム鯖が動いているあいだは、本人が引っ越しを使えます）。%s",
+			int(rescueWait()/(24*time.Hour)), h.readyAt().In(jst).Format("2006-01-02 15:04"), closing)
 	}
 	return "切り替えられません。"
 }

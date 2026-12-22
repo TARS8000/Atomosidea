@@ -25,6 +25,7 @@ import {
   AuroraMoveStart,
   AuroraMoveStatus,
   auroraLoginApi,
+  closingDateText,
   loginErrorText,
   moveTimeText,
 } from '../api/auroraLogin';
@@ -270,6 +271,27 @@ export const AuroraMoveSection = () => {
       <Typography variant="h6" gutterBottom>
         引っ越し
       </Typography>
+
+      {/* この鯖が閉じる予定（Docs/AuroraLoginMove.md 6.4 の 2）：許可している鯖の数と、引っ越しが済んだか */}
+      {st.closing && (
+        <Alert severity={st.closing.move_state === 'done' || st.closing.grants === 0 ? 'info' : 'warning'} sx={{ mb: 2 }}>
+          <AlertTitle sx={{ mb: 0.5 }}>この鯖は {closingDateText(st.closing.at)} に閉じます</AlertTitle>
+          {st.closing.grants > 0 ? (
+            <>あなたは、このアカウントで {st.closing.grants} 個の鯖へのログインを許可しています（上の「ほかの鯖へのログイン」）。</>
+          ) : (
+            <>あなたは、いまどの鯖へのログインも許可していません。</>
+          )}
+          {st.closing.move_state === 'done' && <>引っ越しは済んでいます。</>}
+          {st.closing.move_state === 'waiting' && <>引っ越しを予約しています（閉じる日より前に決まります）。</>}
+          {st.closing.move_state === 'none' && st.closing.grants > 0 && (
+            <>
+              {'まだ引っ越していません。閉じたあとは、それらの鯖にこのアカウントで入れなくなります。' +
+                'ほかの鯖にもアカウントがあるなら、その鯖（引っ越し先）のセキュリティ設定の「引っ越し」で、この鯖を引っ越し元に選んでコードを出し、この鯖で許可してください。'}
+              {st.closing.moves_closed && '（閉じる日が近いので、この鯖はもう新しい引っ越しの予約を受けていません。この鯖の管理者に相談してください。）'}
+            </>
+          )}
+        </Alert>
+      )}
 
       {out?.state === 'waiting' && (
         <Alert severity="error" sx={{ mb: 2 }}>

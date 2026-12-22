@@ -204,6 +204,9 @@ ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS quarantine_kind TEX
 ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS released_at TIMESTAMPTZ;
 -- 画面に出す隔離の始まり（edge が隔離した時刻。数え始めには使わない）
 ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS quarantine_since TIMESTAMPTZ;
+-- 閉じる日（closing_at）を初めて受け取った時刻と、最後に受け取った時刻（救済に閉じる日を使ってよいか。M5 の見直し M-1・S-1）
+ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS closing_seen_at TIMESTAMPTZ;
+ALTER TABLE auth_aurora_home_status ADD COLUMN IF NOT EXISTS closing_confirmed_at TIMESTAMPTZ;
 -- 届いた時刻を記録し始めた時刻（1 行だけ）。記録の無いホーム鯖は、ここから 7 日を数える
 CREATE TABLE IF NOT EXISTS auth_aurora_watch (
     id         SMALLINT PRIMARY KEY CHECK (id = 1),
@@ -745,12 +748,22 @@ func peerGrantStatus(w http.ResponseWriter, r *http.Request, peer string) {
 	if time.Since(lastUsed) > 10*time.Minute {
 		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_grants SET last_used_at = now() WHERE id = $1", gid)
 	}
+	resp := gin.H{"active": true}
 	if moving != nil {
 		// 予約中の引っ越しの知らせ（4.5 の鯖B の帯）
-		peerJSON(w, http.StatusOK, gin.H{"active": true, "moving": moving})
+		resp["moving"] = moving
+	}
+	at, err := grantClosingAt(ctx)
+	if err != nil {
+		// 読めなければ答えない（closing_at の無い答えを、鯖B に「取り下げ」と読ませない。見直し M-1）
+		peerJSON(w, http.StatusServiceUnavailable, gin.H{"error": "busy"})
 		return
 	}
-	peerJSON(w, http.StatusOK, gin.H{"active": true})
+	if at > 0 {
+		// 閉鎖の予告（Docs/AuroraLoginMove.md 6.4 の 3。edge は、login_close を名乗らない相手には落として渡す）
+		resp["closing_at"] = at
+	}
+	peerJSON(w, http.StatusOK, resp)
 }
 
 // ---- 鯖A の利用者向け（ほかの鯖へのログインを許可する） ----
@@ -932,7 +945,17 @@ func approveLookupHandler(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 			return
 		}
-		if msg := moveOutProblem(st); msg != "" {
+		msg := moveOutProblem(st)
+		if msg == "" {
+			// 閉じる日までに決まらない予約は受けない（6.4 の 4）
+			cl, err := loadSiteClosing(c.Request.Context(), dbAuth)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+				return
+			}
+			msg = moveClosingProblem(cl, time.Now())
+		}
+		if msg != "" {
 			c.JSON(http.StatusForbidden, gin.H{"error": msg})
 			return
 		}

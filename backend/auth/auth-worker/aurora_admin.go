@@ -160,6 +160,11 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 		if w.Blocked != nil {
 			e["blocked_at"] = w.Blocked.Unix()
 		}
+		if w.Closing != nil {
+			// ホーム鯖が閉じる予定（6.4 の 3）：付け替え済みの人数（ひもづいたアカウントは画面で、今の人数に足す）
+			e["closing_at"] = w.Closing.Unix()
+			e["closing_relinked"] = homeClosingRelinked(ctx, n)
+		}
 		homesOut = append(homesOut, e)
 	}
 	out := make([]gin.H, 0, len(accts))

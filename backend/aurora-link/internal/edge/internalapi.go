@@ -1121,6 +1121,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		rt.remotePublic = hello.Public
 		rt.remoteLogin = hello.Login
 		rt.remoteLoginMove = hello.LoginMove
+		rt.remoteLoginClose = hello.LoginClose
 		n.mu.Unlock()
 		if hello.Status == protocol.StatusIsolating {
 			n.mon.Log(node, monitor.KindPeerIsolating, "hello status isolating")

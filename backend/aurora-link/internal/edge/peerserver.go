@@ -415,6 +415,8 @@ func (n *Node) serveHello(w http.ResponseWriter, peer store.Peer, snap store.Sta
 		Login:    n.loginShared(snap, peer),
 		// この版は引っ越しの形を知っている（Docs/AuroraLoginMove.md 6.6。版の印なので、だれにでも同じ）
 		LoginMove: true,
+		// 閉鎖の予告（closing_at）も知っている（Docs/AuroraLoginMove.md 6.4）
+		LoginClose: true,
 	})
 }
 

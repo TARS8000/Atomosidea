@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import { setMustChangePassword } from '../api/session';
 import { AuroraStartResult } from '../api/auroraLogin';
 import { AuroraHomePicker, AuroraLoginWait } from '../components/AuroraLoginPanel';
+import { SiteContactNote } from '../components/SiteNotice';
 import {
   Container,
   Button,
@@ -142,6 +143,7 @@ const LoginPage = () => {
             onDone={(data) => finishLogin(data)}
             onBack={() => setAuroraStart(null)}
           />
+          <SiteContactNote />
         </Box>
       </Container>
     );
@@ -245,6 +247,8 @@ const LoginPage = () => {
         </Box>
 
         <AuroraHomePicker onStart={setAuroraStart} />
+        {/* 入れなくなったときの連絡先（この鯖の管理者が設定したとき。Docs/AuroraLoginMove.md 7.2 の 1） */}
+        <SiteContactNote />
       </Box>
     </Container>
   );

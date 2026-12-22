@@ -3,7 +3,7 @@ import { Link as RouterLink, useLocation, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { Alert, AlertTitle, Button, Container, Link } from '@mui/material';
 import { useAuth } from '../context/AuthContext';
-import { AuroraMoveNotices, auroraLoginApi, moveTimeText } from '../api/auroraLogin';
+import { AuroraMoveNotices, auroraLoginApi, closingDateText, moveTimeText } from '../api/auroraLogin';
 
 /**
  * 引っ越しの帯（Docs/AuroraLoginMove.md 4.5・4.8）。どの画面でも上に出る。
@@ -11,6 +11,7 @@ import { AuroraMoveNotices, auroraLoginApi, moveTimeText } from '../api/auroraLo
  *  - home_moving：ほかの鯖のアカウントで、ホーム鯖で引っ越しが予約されている（鯖B）
  *  - relinked：引っ越しで付け替えたことを 1 回だけ知らせる（鯖B。閉じたら出さない）
  *  - choice：同じ人のアカウントが 2 つ以上あり、選んでほしい（鯖B。4.9 の 4）。ログインのあと 1 回だけ選ぶ画面へ連れていく
+ *  - home_closing：ほかの鯖のアカウントで、ホーム鯖が閉じる予定（鯖B。6.4 の 3）
  */
 
 // 読み込みは数秒に 1 回まで（画面を移るたびに API を呼ばない）
@@ -93,6 +94,17 @@ export const AuroraMoveBanner = () => {
           <Alert severity="warning">
             ホーム鯖で、「{n.home_moving.to_name || 'ほかの鯖'}」への引っ越しが予約されています（{moveTimeText(n.home_moving.at)} に決まります）。
             心当たりがなければ、ホーム鯖で取り消してください。
+          </Alert>
+        </Container>
+      )}
+      {n.home_closing && (
+        <Container sx={{ mb: 2 }}>
+          <Alert severity="warning">
+            {`ホーム鯖（${n.home_closing.home_name || 'ほかの鯖'}）は ${closingDateText(n.home_closing.at)} ` +
+              (n.home_closing.at * 1000 <= Date.now()
+                ? 'に閉じる予定でした（まだ動いています）。閉じる前に引っ越してください。閉じたあとは、このアカウントに入れなくなります。'
+                : 'に閉じます。それまでに引っ越さないと、閉じたあと、このアカウントに入れなくなります。') +
+              'ほかの鯖にもアカウントがあるなら、その鯖の「ほかの鯖から引っ越してくる」から引っ越してください。'}
           </Alert>
         </Container>
       )}

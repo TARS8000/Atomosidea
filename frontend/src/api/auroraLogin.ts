@@ -82,6 +82,35 @@ export interface AuroraMoveStatus {
   in?: AuroraMoveIn;
   can_start?: boolean;
   start_problem?: string;
+  /** この鯖が閉じる予定（Docs/AuroraLoginMove.md 6.4 の 2）：許可を出している鯖の数と、引っ越しの状態 */
+  closing?: AuroraClosingSummary;
+}
+
+/** この鯖が閉じる予定のときの、本人の状態（セキュリティ設定） */
+export interface AuroraClosingSummary {
+  at: number;
+  message: string;
+  grants: number;
+  move_state: 'none' | 'waiting' | 'done';
+  /** 閉じる日が近く、新しい引っ越しの予約を受けていない */
+  moves_closed: boolean;
+}
+
+/** GET /api/auth/site-notice（ログインしていなくても読める）：閉鎖の予告と、入れなくなったときの連絡先 */
+export interface SiteNotice {
+  closing?: { at: number; message: string };
+  contact: string;
+}
+
+/** 管理画面の「この鯖を閉じる予定」（6.4 の 1・5・6） */
+export interface SiteClosingAdmin {
+  closing?: { at: number; message: string; set_at: number };
+  moves_closed?: boolean;
+  stats: { moves_done: number; moves_waiting: number; moves_unfetched: number; granted_not_moved: number };
+  min_date: string;
+  recommend_date: string;
+  delay_hours: number;
+  contact: string;
 }
 
 export interface AuroraMoveStart {
@@ -99,6 +128,8 @@ export interface AuroraMoveNotices {
   relinked?: { id: number; from_name: string; to_name: string };
   /** 同じ人のアカウントが 2 つ以上あり、どれを使うか選んでほしい（Docs/AuroraLoginMove.md 4.9 の 4） */
   choice?: { count: number };
+  /** ホーム鯖が閉じる予定（6.4 の 3。鯖B） */
+  home_closing?: { home_name: string; at: number };
 }
 
 /** 選ぶ画面のアカウント 1 つ */
@@ -200,6 +231,10 @@ export interface AuroraHomeWatch {
   quarantine_kind?: string;
   /** 自動の隔離が解けた時刻（ここから数える） */
   released_at?: number;
+  /** ホーム鯖が知らせてきた閉じる日（6.4 の 3） */
+  closing_at?: number;
+  /** そのホーム鯖から付け替え済みの人数 */
+  closing_relinked?: number;
 }
 
 export interface AuroraRescueResult {
@@ -323,7 +358,24 @@ export const auroraLoginAdminApi = {
   cancelMove: async (id: string) => axios.post(`/api/auth/admin/aurora/moves/${encodeURIComponent(id)}/cancel`),
   audit: async (limit = 100): Promise<{ events: AuroraLoginEvent[] }> =>
     (await axios.get('/api/auth/admin/aurora/audit', { params: { limit } })).data,
+  // 閉鎖の予告（6.4）と、入れなくなったときの連絡先
+  closing: async (): Promise<SiteClosingAdmin> => (await axios.get('/api/auth/admin/aurora/closing')).data,
+  setClosing: async (body: { date: string; message: string; confirm: string }): Promise<SiteClosingAdmin> =>
+    (await axios.put('/api/auth/admin/aurora/closing', body)).data,
+  withdrawClosing: async (): Promise<SiteClosingAdmin> => (await axios.delete('/api/auth/admin/aurora/closing')).data,
+  setContact: async (contact: string): Promise<{ contact: string }> => (await axios.put('/api/auth/admin/site/contact', { contact })).data,
 };
+
+/** 閉鎖の予告と連絡先（ログインしていなくても読める）。読めなければ空。 */
+export const loadSiteNotice = async (): Promise<SiteNotice> =>
+  axios
+    .get<SiteNotice>('/api/auth/site-notice')
+    .then((r) => r.data)
+    .catch(() => ({ contact: '' }));
+
+/** 閉じる日（2027/2/1）。 */
+export const closingDateText = (unix: number): string =>
+  new Date(unix * 1000).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'numeric', day: 'numeric' });
 
 /** 記録の種類の日本語（管理画面）。 */
 export const LOGIN_EVENT_LABELS: Record<string, string> = {
@@ -368,6 +420,9 @@ export const LOGIN_EVENT_LABELS: Record<string, string> = {
   superseded: '本人が選ばなかったので止めた',
   relink_undone: '管理者が付け替えを戻した',
   choice_reset: '管理者が選び直させた',
+  site_closing_set: '閉じる予定を入れた',
+  site_closing_withdrawn: '閉じる予定を取り下げた',
+  site_contact_set: '入れなくなったときの連絡先を変えた',
 };
 
 /** 日時（引っ越しの帯・画面）。 */
