@@ -214,7 +214,9 @@ const LinkState = ({ link, busy, onCancel }: { link: AuroraHomeLink; busy: boole
       </Alert>
     );
   }
-  // done
+  if (link.state !== 'done') {
+    return <Alert severity="info">「{peer}」とのホームを増やす要求：{LAST_TEXT[link.state] ?? link.state}</Alert>;
+  }
   return (
     <Stack spacing={1}>
       {link.paired ? (
@@ -225,7 +227,7 @@ const LinkState = ({ link, busy, onCancel }: { link: AuroraHomeLink; busy: boole
         </Alert>
       ) : (
         <Alert severity="info">
-          決まりました。「{peer}」の証明を受け取るのを待っています（届くまで 1 時間ごとに聞きます）。
+          決まりました。「{peer}」の証明を受け取るのを待っています（届くまで、はじめの 1 日は 5 分ごと、そのあとは 1 時間ごとに聞きます）。
         </Alert>
       )}
       {link.peer_state === 'not_found' && (

@@ -267,6 +267,8 @@ sequenceDiagram
 - **鯖C は鯖A の証明を受け取ってから署名する**。鯖C の証明の `to_sub` は鯖A の `users.id` で、鯖C はそれを鯖A の証明（`sub`）で初めて知るため（予約の応答と `homes/{hid}` に鯖A の `sub` は無い）。
   決まる時刻を過ぎたら、鯖A は鯖C に聞いて（`waiting` なら）署名し、鯖C は鯖A に聞いて `done` の証明を控えた鍵で確かめてから署名する。鯖A がまだ `waiting` なら 1 分あとに聞き直す。
   鯖A は署名したあと、決まってから 1 日は 5 分ごと、そのあとは 1 時間ごとに鯖C の証明を聞く。「署名する前に相手に聞く」「届かなければ 1 時間ずつ延ばす・30 日で `failed`」「署名したあと相手が `cancelled` なら自分も取り消して `my_cert` を捨てる」は上のとおり。
+- **鯖C も自分の待ち時間を守る**（PR #46 見直し M-1）：鯖A の予約の決まる時刻が「鯖C で始めた時刻（`requested_at`）＋鯖C の待ち時間（`AURORA_MOVE_DELAY_HOURS`）」より 5 分を超えて早ければ、鯖C は受け取らない（行は `cancelled`（`system`）、記録 `home_rejected`）。鯖A の予約は受け取られないので、決まる時刻に取り消される。悪い鯖A や待ち時間を短くした鯖A でも、鯖C の人の 3 日の待ちは縮まない。
+- **鯖A は証明を一度でも鯖C に渡したら `failed` にしない**（PR #46 見直し L-1）。`homes/{hid}` で `done` と証明を返したときに `cert_given_at` を書き、30 日の `failed` はそれが空のときだけにする。片向きの障害（鯖C から鯖A へは届き、逆は届かない）で、鯖C だけが組になって鯖A が `failed` になる食い違いを防ぐ。渡したあとは、届くまで 1 時間ごとに聞き続ける。
 - 相手の証明を確かめるときは、その鯖の今の控えた鍵（`auth_aurora_peer_keys`。変わった鍵は使わない）で、`hid`・`to`（この鯖）・`to_kid`（この鯖の鍵）・`to_sub`（この人）・`eff`（予約の決まる時刻）・`act = add` を見る。鯖A は `sub` も見る（予約のときの `to_sub`）。合わなければ受け取らず、記録 `home_rejected`。
 - 古い版の鯖B の扱い（11 章の 10）は、ふつうのログインの承認画面（`approve/lookup`・`approve`）で行う：組ができていて、鯖B が `login_multihome` を名乗らないとき、相手に届けば `homes/{hid}` の `peers` を聞き直し（控えも書き直す）、届かなければ控えで決める。相手が許可を出していれば 403、出していなければ注意（`old_version`）。
 - 鯖A・鯖C の画面の口は `/api/auth/aurora/home-link`（状態）・`/start`・`/poll`・`/cancel`・`/seen`（`/api/auth/aurora/homes` は鯖B のログインのホームの一覧に使っているため）。管理者は `/api/auth/admin/aurora/home-links`（一覧）と `/:id/cancel`。
@@ -741,7 +743,7 @@ M-0b の③（止めた鯖が元の行より後ろの途中の鯖だけ・元の
 **H2 の実装**（edge・protocol）
 
 - `login_multihome` は `login_move` と一緒に名乗ったときだけ信じる。core の `GET /internal/v1/login/peers` の相手ごとに `remote_login_multihome`。
-- `GET login/homes/{hid}` の応答の形：`{"state","at"?,"cert"?,"left_cert"?,"peers"?,"account"?}`。`state` は `waiting`（`at` が要る）・`done`（`cert` ＝ 答えた鯖の足す証明が要る）・`left`（`left_cert` ＝ 答えた鯖の外す証明が要る。`cert` もあってよい）・`cancelled`・`ended`（`cert` があってよい）・`failed`。
+- `GET login/homes/{hid}` の応答の形：`{"state","at"?,"cert"?,"left_cert"?,"peers"?,"account"?}`。`state` は `waiting`（`at` が要る）・`done`（`cert` ＝ 答えた鯖の足す証明が要る）・`left`（`left_cert` ＝ 答えた鯖の外す証明が要る。`cert` もあってよい）・`cancelled`・`ended`（`cert` があってよい）・`failed`。**H3 の実装**（PR #46 見直し L-3）：`peers` は `waiting`・`done` のときだけ返す（取り消した・終わった組の相手に、許可している鯖を見せない）。
   `peers` は本人が答えた鯖で許可している鯖（3.6・3.7）、`account` は答えた鯖のアカウントが消された `gone`・止められた `revoked`（5.4）。証明は 1 つ 1 KiB まで・頭 `aurorahome1.`。組の相手かどうか（404）は auth-service が見る。
 - 予約の応答は `mid`（引っ越し）か `hid`（増やす）のどちらか 1 つ（予約でなければどちらも無い）。`homes` は `approved` のときだけ。`adding_home` は有効な許可にだけで、`moving` とは同時に持てない（7.5）。
 - 許可の確かめの `left` は `hid`（外した組）を持てる（4.2.3・付録 A.4。無くてもよい。`left` のほかには付けない）。名乗らない相手へは `hid` も落として `revoked`。
@@ -759,7 +761,7 @@ M-0b の③（止めた鯖が元の行より後ろの途中の鯖だけ・元の
 
 | テーブル | 列 | 内容 |
 |---|---|---|
-| `auth_aurora_home_links`（**H3 の実装**：主キーは `id BIGSERIAL`。鯖C の `requested` の行には `hid` がまだ無いため、`hid` は空を許し、`(hid, peer_node_id)` を UNIQUE にした。状態に `expired`・`denied`（鯖C の要求が終わった）を足した。列に `peer_state`（相手の最後の答え。`not_found` は相手に組の記録が無い。6.2）・`peer_account`（相手の `account`）・`last_ok_at`（相手に最後に届いた時刻）・`sign_after`（署名を延ばした先）・`paired_at`（両方の証明がそろった時刻）・`notice_shown`（「加わりました」を閉じた）を足した） | `hid UUID`、`user_id UUID`、`role`（`approver`・`starter`）、`peer_node_id`、`peer_name`、`peer_user_id UUID`、`peer_kid`、`peer_pub BYTEA`、`rid`・`request_exp`（鯖C が始めたとき）、`requested_at`、`effective_at`、`acked_at`（鯖C が予約を受け取った。3.6）、`state`（`requested`・`waiting`・`done`・`cancelled`・`left`・`peer_left`・`ended`・`failed`）、`cancelled_at`、`cancelled_by`（`self`・`admin`・`password`・`peer`・`system`）、`my_cert`、`peer_cert`、`left_cert`（どちらかの外す証明）、`peers_snapshot JSONB`、`peers_at`、`last_try_at`、`done_at`、`left_at`。主キー `(user_id, hid)` | 組の片方。`requested`・`waiting`・`done` は 1 人 1 つ（部分 UNIQUE。**ホームは 2 つまで**）。`peer_left`・`ended` は数えず、すぐ前の 1 組ぶんの証明を添え続ける（5.1・6.2）。決まったあとも消さない（相手が受け取りそこねても、あとで受け取れるように） |
+| `auth_aurora_home_links`（**H3 の実装**：主キーは `id BIGSERIAL`。鯖C の `requested` の行には `hid` がまだ無いため、`hid` は空を許し、`(hid, peer_node_id)` を UNIQUE にした。状態に `expired`・`denied`（鯖C の要求が終わった）を足した。列に `peer_state`（相手の最後の答え。`not_found` は相手に組の記録が無い。6.2）・`peer_account`（相手の `account`）・`last_ok_at`（相手に最後に届いた時刻）・`sign_after`（署名を延ばした先）・`paired_at`（両方の証明がそろった時刻）・`notice_shown`（「加わりました」を閉じた）・`cert_given_at`（鯖A の証明を相手に渡した時刻）を足した） | `hid UUID`、`user_id UUID`、`role`（`approver`・`starter`）、`peer_node_id`、`peer_name`、`peer_user_id UUID`、`peer_kid`、`peer_pub BYTEA`、`rid`・`request_exp`（鯖C が始めたとき）、`requested_at`、`effective_at`、`acked_at`（鯖C が予約を受け取った。3.6）、`state`（`requested`・`waiting`・`done`・`cancelled`・`left`・`peer_left`・`ended`・`failed`）、`cancelled_at`、`cancelled_by`（`self`・`admin`・`password`・`peer`・`system`）、`my_cert`、`peer_cert`、`left_cert`（どちらかの外す証明）、`peers_snapshot JSONB`、`peers_at`、`last_try_at`、`done_at`、`left_at`。主キー `(user_id, hid)` | 組の片方。`requested`・`waiting`・`done` は 1 人 1 つ（部分 UNIQUE。**ホームは 2 つまで**）。`peer_left`・`ended` は数えず、すぐ前の 1 組ぶんの証明を添え続ける（5.1・6.2）。決まったあとも消さない（相手が受け取りそこねても、あとで受け取れるように） |
 
 **鯖B**
 

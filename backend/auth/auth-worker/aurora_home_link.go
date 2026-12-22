@@ -39,6 +39,8 @@ const (
 	homeGiveUp     = 30 * 24 * time.Hour
 	// homePeersEvery は組のあと、相手の「許可している鯖」を聞き直す間隔（3.6 の古い鯖B の控え）。
 	homePeersEvery = 24 * time.Hour
+	// homeAtSkew は鯖C が鯖A の決まる時刻を確かめるときに許すずれ（3.6）。
+	homeAtSkew = 5 * time.Minute
 )
 
 // homeLinkSchemaSQL は組の表（8 章。H3 の実装：主キーは id。鯖C の requested の行には hid がまだ無いため）。
@@ -74,8 +76,11 @@ CREATE TABLE IF NOT EXISTS auth_aurora_home_links (
     done_at        TIMESTAMPTZ,
     paired_at      TIMESTAMPTZ,
     left_at        TIMESTAMPTZ,
-    notice_shown   BOOLEAN NOT NULL DEFAULT FALSE
+    notice_shown   BOOLEAN NOT NULL DEFAULT FALSE,
+    cert_given_at  TIMESTAMPTZ
 );
+-- 鯖A の証明を相手に渡した時刻（渡したあとは failed にしない。見直し #46 の L-1）
+ALTER TABLE auth_aurora_home_links ADD COLUMN IF NOT EXISTS cert_given_at TIMESTAMPTZ;
 -- 組に入っている（requested・waiting・done）のは 1 人 1 つ（ホームは 2 つまで。11 章の 1）
 CREATE UNIQUE INDEX IF NOT EXISTS auth_aurora_home_links_active_idx ON auth_aurora_home_links (user_id) WHERE state IN ('requested', 'waiting', 'done');
 CREATE UNIQUE INDEX IF NOT EXISTS auth_aurora_home_links_hid_idx ON auth_aurora_home_links (hid, peer_node_id) WHERE hid IS NOT NULL;
@@ -338,7 +343,10 @@ func homeLinkStatusHandler(c *gin.Context) {
 		}
 	}
 	lp, sources, srcErr := homeSources(ctx)
-	if l != nil {
+	if l != nil && l.State == "requested" && !l.requestLive(now) {
+		// 期限の切れた要求は、組の行でなく「前の要求」として出す（見回りが expired にするまでのあいだ）
+		resp["last"] = homeLinkView(l, lp)
+	} else if l != nil {
 		resp["link"] = homeLinkView(l, lp)
 	} else if last, err := lastHomeLink(ctx, userID); err == nil && last != nil && now.Sub(last.RequestedAt) < 7*24*time.Hour &&
 		(last.State == "cancelled" || last.State == "failed" || last.State == "denied" || last.State == "expired") {
@@ -605,6 +613,15 @@ func pollHomeRequest(ctx context.Context, l *homeLink) string {
 	if err != nil || !uuidRe.MatchString(resp.Hid) || resp.At <= 0 {
 		return "pending"
 	}
+	// 鯖C も自分の待ち時間を守る：決まる時刻が「始めた時刻＋この鯖の待ち時間」より前なら受け取らない（数分のずれは許す。3.6）
+	if time.Unix(resp.At, 0).Before(l.RequestedAt.Add(moveDelay - homeAtSkew)) {
+		tag, err := dbAuth.Exec(ctx, `UPDATE auth_aurora_home_links SET state = 'cancelled', cancelled_at = now(), cancelled_by = 'system', my_cert = ''
+			WHERE id = $1 AND state = 'requested'`, l.ID)
+		if err == nil && tag.RowsAffected() == 1 {
+			auroraAudit(ctx, "home_rejected", l.PeerNode, &l.UserID, "pair "+hid.String()+": effective time too early")
+		}
+		return "cancelled"
+	}
 	snap, _ := json.Marshal(cleanMovePeers(resp.Peers))
 	tag, err := dbAuth.Exec(ctx, `UPDATE auth_aurora_home_links SET state = 'waiting', hid = $2, effective_at = $3, peers_snapshot = $4, peers_at = now()
 		WHERE id = $1 AND state = 'requested'`, l.ID, hid, time.Unix(resp.At, 0), snap)
@@ -644,6 +661,10 @@ func homeLinkCancelHandler(c *gin.Context) {
 	}
 	if l == nil {
 		c.Status(http.StatusNoContent)
+		return
+	}
+	if l.State == "done" && !l.paired() {
+		c.JSON(http.StatusConflict, gin.H{"error": "もう決まりました。相手の鯖の署名を待っています。取り消すには、相手の鯖で取り消してもらってください。"})
 		return
 	}
 	if l.State == "done" {
@@ -939,7 +960,14 @@ func peerHomeStatus(w http.ResponseWriter, r *http.Request, peer string) {
 			resp["at"] = eff.Unix()
 		}
 	case state == "done":
-		resp["state"], resp["cert"] = "done", myCert
+		// 証明を渡した印を、failed にするのと競り合わない形で書く（渡したあとは failed にしない）
+		var cert string
+		if err := dbAuth.QueryRow(ctx, `UPDATE auth_aurora_home_links SET cert_given_at = COALESCE(cert_given_at, now())
+			WHERE id = $1 AND state = 'done' AND my_cert <> '' RETURNING my_cert`, id).Scan(&cert); err != nil {
+			peerJSON(w, http.StatusServiceUnavailable, gin.H{"error": "busy"})
+			return
+		}
+		resp["state"], resp["cert"] = "done", cert
 	case state == "left" && leftCert != "":
 		resp["state"], resp["left_cert"] = "left", leftCert
 		if myCert != "" {
@@ -955,9 +983,12 @@ func peerHomeStatus(w http.ResponseWriter, r *http.Request, peer string) {
 	default:
 		resp["state"] = "cancelled"
 	}
-	lp, _ := auroraLoginPeers(ctx)
-	if peers := userGrantPeers(ctx, userID, lp); len(peers) > 0 {
-		resp["peers"] = peers
+	// 許可している鯖は、組に入っているあいだ（waiting・done）だけ返す（取り消した・終わった相手には見せない）
+	if state == "waiting" || state == "done" {
+		lp, _ := auroraLoginPeers(ctx)
+		if peers := userGrantPeers(ctx, userID, lp); len(peers) > 0 {
+			resp["peers"] = peers
+		}
 	}
 	switch {
 	case isAdmin == nil || status == nil || provider == nil || *status == "deleted_data":
@@ -1263,14 +1294,16 @@ func finalizeHomeLink(ctx context.Context, l *homeLink, now time.Time) {
 		auroraAudit(ctx, "home_added", l.PeerNode, &l.UserID, "pair "+l.Hid.String())
 		return
 	}
-	// 鯖A：すぐに一度、鯖C の証明を聞きに行く（鯖C はまだ署名していないことが多い。見回りが 5 分ごとに続ける）
+	// 鯖A：鯖C の証明は見回りが聞きに行く（はじめの 1 日は 5 分ごと、そのあと 1 時間ごと）
 }
 
 // receivePeerCert は署名したあと、相手の証明を受け取る（3.6 の 3）。相手が取り消していたら自分も取り消す（2 回目 S-1）。
 func receivePeerCert(ctx context.Context, l *homeLink, a peerHomeAnswer, now time.Time) {
 	giveUp := func(why string) {
 		if l.EffectiveAt != nil && now.Sub(*l.EffectiveAt) > homeGiveUp {
-			tag, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_home_links SET state = 'failed', my_cert = '' WHERE id = $1 AND state = 'done' AND peer_cert = ''", l.ID)
+			// 証明を一度でも相手に渡していたら failed にしない（相手は組になっているかもしれない。片向きの障害。見直し #46 の L-1）
+			tag, err := dbAuth.Exec(ctx, `UPDATE auth_aurora_home_links SET state = 'failed', my_cert = ''
+				WHERE id = $1 AND state = 'done' AND peer_cert = '' AND cert_given_at IS NULL`, l.ID)
 			if err == nil && tag.RowsAffected() == 1 {
 				auroraAudit(context.WithoutCancel(ctx), "home_add_failed", l.PeerNode, &l.UserID, fmt.Sprintf("link %d: %s for 30 days", l.ID, why))
 			}
