@@ -56,7 +56,26 @@ func testDB(t *testing.T) context.Context {
 	if err := ensureAuthSchema(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// 試験で読むための、アカウントの代表のホーム（表示のホーム。選ばなかったアカウントは印）と状態（アカウントの状態か、行の答え）
+	if _, err := dbAuth.Exec(ctx, `CREATE OR REPLACE VIEW test_acct_home AS
+		SELECT a.user_id,
+		  CASE WHEN a.home_state = 'superseded' THEN 'superseded:' || a.user_id::text ELSE h.home_node_id END AS home_node_id,
+		  CASE WHEN a.home_state = 'superseded' THEN a.user_id ELSE h.home_user_id END AS home_user_id,
+		  CASE WHEN a.home_state <> 'ok' THEN a.home_state WHEN COALESCE(h.home_note, '') <> '' THEN h.home_note ELSE 'ok' END AS home_state,
+		  COALESCE(h.home_name, '') AS home_name, a.last_login_at
+		FROM auth_aurora_accounts a LEFT JOIN LATERAL (SELECT * FROM auth_aurora_account_homes x WHERE x.user_id = a.user_id
+		  ORDER BY x.display DESC, x.added_at LIMIT 1) h ON TRUE`); err != nil {
+		t.Fatal(err)
+	}
 	return ctx
+}
+
+// syncTestHomes は、試験が auth_aurora_accounts に直に入れた行を、ホームの表に写す（入れるときの写しと同じ）。
+func syncTestHomes(t *testing.T, ctx context.Context) {
+	t.Helper()
+	if _, err := dbAuth.Exec(ctx, syncAccountHomesSQL); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // fakeHome はホーム鯖（の core を通した許可の確かめ）の代わり。許可の ID ごとに、返す答えを決める。
@@ -115,6 +134,7 @@ func TestRegrantKeepsNewSession(t *testing.T) {
 	if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_accounts (user_id, home_node_id, home_user_id) VALUES ($1, $2, $3)`, userID, testHome, homeUser); err != nil {
 		t.Fatal(err)
 	}
+	syncTestHomes(t, ctx)
 	newSession := func(gid uuid.UUID) uuid.UUID {
 		sid := uuid.New()
 		now := time.Now()
@@ -136,7 +156,7 @@ func TestRegrantKeepsNewSession(t *testing.T) {
 	}
 	homeState := func() string {
 		var s string
-		if err := dbAuth.QueryRow(ctx, "SELECT home_state FROM auth_aurora_accounts WHERE user_id = $1", userID).Scan(&s); err != nil {
+		if err := dbAuth.QueryRow(ctx, "SELECT home_state FROM test_acct_home WHERE user_id = $1", userID).Scan(&s); err != nil {
 			t.Fatal(err)
 		}
 		return s
@@ -235,6 +255,7 @@ func TestHomeEndSessions(t *testing.T) {
 		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_accounts (user_id, home_node_id, home_user_id) VALUES ($1, $2, $3)`, userID, home, homeUser); err != nil {
 			t.Fatal(err)
 		}
+		syncTestHomes(t, ctx)
 		sid := uuid.New()
 		now := time.Now()
 		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_sessions (id, user_id, token_hash, access_jti, access_expires_at, expires_at, absolute_expires_at, user_agent)

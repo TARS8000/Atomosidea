@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -54,20 +55,25 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "読み込めませんでした。"})
 		return
 	}
-	rows, err := dbAuth.Query(ctx, `SELECT a.user_id, COALESCE(u.username, ''), a.home_node_id, a.home_name, a.created_at, a.last_login_at,
-		a.home_state, COALESCE(u.status, 'deleted_data'), COALESCE(u.provider, ''), COALESCE(u.is_admin, FALSE), a.home_user_id,
+	// アカウントごと（表示のホームを代表に。ホームの行は homes に全部。Docs/AuroraLoginMultiHome.md 3.7・4.1）
+	rows, err := dbAuth.Query(ctx, `SELECT a.user_id, COALESCE(u.username, ''), COALESCE(d.home_node_id, a.home_node_id), COALESCE(d.home_name, a.home_name),
+		a.created_at, a.last_login_at, a.home_state, COALESCE(d.home_note, ''), COALESCE(u.status, 'deleted_data'), COALESCE(u.provider, ''),
+		COALESCE(u.is_admin, FALSE), COALESCE(d.home_user_id, a.home_user_id),
 		r.rescued_at, COALESCE(r.login_id, ''), COALESCE(r.note, ''), COALESCE(r.old_username, ''), COALESCE(ru.username, '')
 		FROM auth_aurora_accounts a LEFT JOIN users u ON u.id = a.user_id
+		LEFT JOIN LATERAL (SELECT home_node_id, home_user_id, home_name, home_note FROM auth_aurora_account_homes
+		  WHERE user_id = a.user_id ORDER BY display DESC, added_at, home_node_id LIMIT 1) d ON TRUE
 		LEFT JOIN auth_aurora_rescues r ON r.user_id = a.user_id LEFT JOIN users ru ON ru.id = r.admin_id
-		WHERE ($1 = '' OR a.home_node_id = $1) ORDER BY a.last_login_at DESC LIMIT 500`, home)
+		WHERE ($1 = '' OR EXISTS (SELECT 1 FROM auth_aurora_account_homes x WHERE x.user_id = a.user_id AND x.home_node_id = $1))
+		ORDER BY a.last_login_at DESC LIMIT 500`, home)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "読み込めませんでした。"})
 		return
 	}
 	defer rows.Close()
 	type acct struct {
+		id       uuid.UUID
 		h        gin.H
-		node     string
 		provider string
 		isAdmin  bool
 		status   string
@@ -76,27 +82,33 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 	accts := []acct{}
 	for rows.Next() {
 		var (
-			id, homeUser                      uuid.UUID
-			name, node, homeName              string
-			created, last                     time.Time
-			homeState, userStatus, provider   string
-			isAdmin                           bool
-			rescuedAt                         *time.Time
-			loginID, note, oldName, rescuedBy string
+			id, homeUser                       uuid.UUID
+			name, node, homeName               string
+			created, last                      time.Time
+			accState, note, userStatus         string
+			provider                           string
+			isAdmin                            bool
+			rescuedAt                          *time.Time
+			loginID, rnote, oldName, rescuedBy string
 		)
-		if err := rows.Scan(&id, &name, &node, &homeName, &created, &last, &homeState, &userStatus, &provider, &isAdmin, &homeUser,
-			&rescuedAt, &loginID, &note, &oldName, &rescuedBy); err != nil {
+		if err := rows.Scan(&id, &name, &node, &homeName, &created, &last, &accState, &note, &userStatus, &provider, &isAdmin, &homeUser,
+			&rescuedAt, &loginID, &rnote, &oldName, &rescuedBy); err != nil {
 			break
 		}
-		if o, ok := ci.origHome[id]; ok && isSupersededMark(node) {
-			// 止めた Y の行のホームは印なので、元のホームを出す（M4）
+		if o, ok := ci.origHome[id]; ok && (isSupersededMark(node) || accState == "superseded") {
+			// 止めたアカウントのホームの行は auth_aurora_supersedes に移してあるので、元のホームを出す（M4）
 			node, homeName = o[0], o[2]
 			homeUser, _ = uuid.Parse(o[1])
+		}
+		// 前の画面との互換：home_state はアカウントの状態（rescued・superseded）か、表示のホームの答え（gone・revoked・moved）
+		homeState := accState
+		if homeState == "ok" && note != "" {
+			homeState = note
 		}
 		h := gin.H{"id": id.String(), "username": name, "home_node_id": node, "home_node_id_display": formatNodeID(node),
 			"home_name": homeName, "created_at": created.Unix(), "last_login_at": last.Unix(), "home_state": homeState, "status": userStatus,
 			"home_user_id": homeUser.String()}
-		if r, ok := ci.relink[id]; ok && homeState != "superseded" && provider == "aurora" {
+		if r, ok := ci.relink[id]; ok && accState != "superseded" && provider == "aurora" {
 			h["relink"] = r
 		}
 		if s, ok := ci.superseded[id]; ok {
@@ -109,30 +121,108 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 			h["choice_pending"] = true
 		}
 		if rescuedAt != nil {
-			h["rescue"] = gin.H{"at": rescuedAt.Unix(), "login_id": loginID, "note": note, "old_username": oldName, "by": rescuedBy}
+			h["rescue"] = gin.H{"at": rescuedAt.Unix(), "login_id": loginID, "note": rnote, "old_username": oldName, "by": rescuedBy}
 		}
-		accts = append(accts, acct{h: h, node: node, provider: provider, isAdmin: isAdmin, status: userStatus, state: homeState})
+		accts = append(accts, acct{id: id, h: h, provider: provider, isAdmin: isAdmin, status: userStatus, state: accState})
 	}
 	rows.Close()
 
 	// ホーム鯖ごとの「最後に届いた時刻」と、救済できるようになる時刻（Docs/AuroraLoginMove.md 7.1）
 	now := time.Now()
 	watch := map[string]homeWatch{}
-	homesOut := []gin.H{}
+	watchOf := func(n string) (homeWatch, error) {
+		if w, ok := watch[n]; ok {
+			return w, nil
+		}
+		w, err := loadHomeWatch(ctx, dbAuth, n)
+		if err == nil {
+			watch[n] = w
+		}
+		return w, err
+	}
+	var targets *moveTargets
+	out := make([]gin.H, 0, len(accts))
 	nodes := []string{}
 	for _, a := range accts {
-		if _, ok := watch[a.node]; !ok {
-			watch[a.node] = homeWatch{}
-			nodes = append(nodes, a.node)
-		}
-	}
-	for _, n := range nodes {
-		w, err := loadHomeWatch(ctx, dbAuth, n)
+		id := a.id
+		ev, err := evalAccountRescue(ctx, dbAuth, id, a.provider, a.isAdmin, a.status, a.state, now, watchOf, func() string {
+			if targets == nil {
+				t := loadMoveTargets(ctx)
+				targets = &t
+			}
+			return targets.rescueState("moved", movedToOf(ctx, dbAuth, id))
+		})
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "読み込めませんでした。"})
 			return
 		}
-		watch[n] = w
+		a.h["rescue_ok"] = ev.Code == ""
+		if ev.Code != "" {
+			a.h["rescue_problem"] = ev.Code
+			if ev.Name != "" {
+				a.h["rescue_problem_home"] = ev.Name
+			}
+		}
+		if ev.None {
+			a.h["no_entrance"] = true
+			a.h["rescue_ready_at"] = ev.Watch.readyAt().Unix()
+		}
+		// ホームの行（入口・外したもの）。救済の見かた（届いているか）も行ごとに
+		hs, err := loadAccountHomes(ctx, dbAuth, id, false)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "読み込めませんでした。"})
+			return
+		}
+		homesView := make([]gin.H, 0, len(hs))
+		for _, r := range hs {
+			hv := gin.H{"node_id": r.Node, "node_id_display": formatNodeID(r.Node), "name": r.Name, "user_id": r.Sub.String(),
+				"state": r.State, "note": r.Note, "display": r.Display, "added_by": r.AddedBy, "added_at": r.AddedAt.Unix()}
+			if r.AddedVia != "" {
+				hv["added_via"] = r.AddedVia
+				hv["added_via_display"] = formatNodeID(r.AddedVia)
+			}
+			if r.LastAt != nil {
+				hv["last_login_at"] = r.LastAt.Unix()
+			}
+			if r.LeftAt != nil {
+				hv["left_at"] = r.LeftAt.Unix()
+			}
+			if r.CutAt != nil {
+				hv["cut_at"] = r.CutAt.Unix()
+				hv["cut_note"] = r.CutNote
+			}
+			for _, x := range ev.Homes {
+				if x.Row.Node == r.Node && x.Row.Sub == r.Sub {
+					hv["rescue_ready"] = x.Code == ""
+				}
+			}
+			homesView = append(homesView, hv)
+			if r.State == "ok" && !slices.Contains(nodes, r.Node) {
+				nodes = append(nodes, r.Node)
+			}
+		}
+		a.h["homes"] = homesView
+		if a.state == "moved" || a.h["home_state"] == "moved" {
+			if targets == nil {
+				t := loadMoveTargets(ctx)
+				targets = &t
+			}
+			if v := targets.movedToView(movedToOf(ctx, dbAuth, id)); v != nil {
+				a.h["moved_to"] = v
+			}
+		}
+		if _, ok := a.h["home_node_id"].(string); ok && !slices.Contains(nodes, a.h["home_node_id"].(string)) && a.state != "superseded" {
+			nodes = append(nodes, a.h["home_node_id"].(string))
+		}
+		out = append(out, a.h)
+	}
+	homesOut := []gin.H{}
+	for _, n := range nodes {
+		w, err := watchOf(n)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "読み込めませんでした。"})
+			return
+		}
 		e := gin.H{"node_id": n, "watch_started_at": w.Started.Unix(), "rescue_ready": w.problem(now) == "", "rescue_ready_at": w.readyAt().Unix(),
 			"watch_stale": w.watchStale(now), "auto_quarantined": w.autoQuarantined()}
 		if w.LastSeen != nil {
@@ -167,33 +257,6 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 		}
 		homesOut = append(homesOut, e)
 	}
-	out := make([]gin.H, 0, len(accts))
-	var targets *moveTargets
-	for _, a := range accts {
-		state := a.state
-		if state == "moved" {
-			// 引っ越した人：引っ越し先と、救済できるか（Docs/AuroraLoginMove.md 7.1）
-			if targets == nil {
-				t := loadMoveTargets(ctx)
-				targets = &t
-			}
-			id, _ := uuid.Parse(a.h["id"].(string))
-			to := movedToOf(ctx, dbAuth, id)
-			if v := targets.movedToView(to); v != nil {
-				a.h["moved_to"] = v
-			}
-			state = watch[a.node].movedRescueState(state, func() string { return targets.rescueState(state, to) })
-		}
-		code := rescueAccountProblem(a.provider, a.isAdmin, a.status, state)
-		if code == "" {
-			code = watch[a.node].problem(now)
-		}
-		a.h["rescue_ok"] = code == ""
-		if code != "" {
-			a.h["rescue_problem"] = code
-		}
-		out = append(out, a.h)
-	}
 	var blocked []string
 	if brows, err := dbAuth.Query(ctx, "SELECT node_id FROM auth_aurora_home_blocks ORDER BY blocked_at"); err == nil {
 		for brows.Next() {
@@ -220,7 +283,8 @@ func auroraAccountOf(c *gin.Context) (uuid.UUID, string, string, bool) {
 		return uuid.Nil, "", "", false
 	}
 	var home, state string
-	err = dbAuth.QueryRow(c.Request.Context(), "SELECT home_node_id, home_state FROM auth_aurora_accounts WHERE user_id = $1", id).Scan(&home, &state)
+	err = dbAuth.QueryRow(c.Request.Context(), `SELECT COALESCE((SELECT home_node_id FROM auth_aurora_account_homes h WHERE h.user_id = a.user_id
+		ORDER BY h.display DESC, h.added_at LIMIT 1), ''), a.home_state FROM auth_aurora_accounts a WHERE a.user_id = $1`, id).Scan(&home, &state)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "見つかりません。"})
 		return uuid.Nil, "", "", false
@@ -473,6 +537,8 @@ func adminAuroraAuditHandler(c *gin.Context) {
 
 // auroraHomeOf はひもづいたアカウントのホーム鯖（/me と画面の札に使う）。無ければ空。
 func auroraHomeOf(ctx context.Context, userID uuid.UUID) (node, name string) {
-	_ = dbAuth.QueryRow(ctx, "SELECT home_node_id, home_name FROM auth_aurora_accounts WHERE user_id = $1", userID).Scan(&node, &name)
+	// 表示のホーム（Docs/AuroraLoginMultiHome.md 4.5）
+	_ = dbAuth.QueryRow(ctx, `SELECT home_node_id, home_name FROM auth_aurora_account_homes WHERE user_id = $1
+		ORDER BY display DESC, added_at LIMIT 1`, userID).Scan(&node, &name)
 	return node, name
 }

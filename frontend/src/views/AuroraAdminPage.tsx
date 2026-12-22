@@ -1967,6 +1967,35 @@ const MoveStateInfo = ({ move: m }: { move: AuroraAdminMove }) => (
   </>
 );
 
+const HOME_ROW_STATE: Record<string, string> = {
+  left: '本人が外した',
+  cut: 'この鯖で外した',
+};
+
+/** アカウントのホーム（ホームが 2 つ以上・外したホームがあるときは全部。Docs/AuroraLoginMultiHome.md 3.7 の鯖B の管理画面）。 */
+const AccountHomes = ({ account: a, homeName }: { account: AuroraLinkedAccount; homeName: (id: string, fallback?: string) => string }) => {
+  const rows = a.homes ?? [];
+  if (rows.length <= 1 && (rows[0]?.state ?? 'ok') === 'ok') {
+    return <>{homeName(a.home_node_id, a.home_name)}</>;
+  }
+  return (
+    <>
+      {rows.map((h) => (
+        <Typography
+          key={`${h.node_id}:${h.user_id}`}
+          variant="body2"
+          display="block"
+          color={h.state === 'ok' ? 'text.primary' : 'text.secondary'}
+          sx={{ wordBreak: 'break-word' }}
+        >
+          {homeName(h.node_id, h.name)}
+          {HOME_ROW_STATE[h.state] && `（${HOME_ROW_STATE[h.state]}）`}
+        </Typography>
+      ))}
+    </>
+  );
+};
+
 /** アカウントの状態の札と、ホーム鯖の状態・救済の記録（一覧の「状態」の列。スマホでは表示名の下）。 */
 const AccountStateInfo = ({ account: a }: { account: AuroraLinkedAccount }) => {
   const st = ACCOUNT_STATUS[a.status] ?? { label: a.status, color: 'default' as const };
@@ -2707,12 +2736,17 @@ const LoginSharingSection = ({
                     )}
                     <Box sx={{ display: { xs: 'block', sm: 'none' }, mt: 0.5 }}>
                       <Typography variant="caption" color="text.secondary" display="block">
-                        {homeName(a.home_node_id, a.home_name)}・最後のログイン {formatUnixTime(a.last_login_at)}
+                        {(a.homes ?? []).length > 1
+                          ? (a.homes ?? []).map((h) => homeName(h.node_id, h.name) + (HOME_ROW_STATE[h.state] ? `（${HOME_ROW_STATE[h.state]}）` : '')).join('・')
+                          : homeName(a.home_node_id, a.home_name)}
+                        ・最後のログイン {formatUnixTime(a.last_login_at)}
                       </Typography>
                       <AccountStateInfo account={a} />
                     </Box>
                   </TableCell>
-                  <TableCell sx={{ ...HIDE_XS, wordBreak: 'break-word', minWidth: 120 }}>{homeName(a.home_node_id, a.home_name)}</TableCell>
+                  <TableCell sx={{ ...HIDE_XS, wordBreak: 'break-word', minWidth: 120 }}>
+                    <AccountHomes account={a} homeName={homeName} />
+                  </TableCell>
                   <TableCell sx={{ ...HIDE_XS, whiteSpace: 'nowrap' }}>{formatUnixTime(a.created_at)}</TableCell>
                   <TableCell sx={{ ...HIDE_XS, whiteSpace: 'nowrap' }}>{formatUnixTime(a.last_login_at)}</TableCell>
                   <TableCell sx={{ ...HIDE_XS, minWidth: a.rescue ? 300 : 120 }}>

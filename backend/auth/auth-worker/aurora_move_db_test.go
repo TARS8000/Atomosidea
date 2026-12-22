@@ -735,7 +735,7 @@ func TestRelink(t *testing.T) {
 	if pid != c.node+":"+y || name != "たろう@鯖C" || isAdmin || !created2.Equal(created) {
 		t.Fatalf("users after relink: %s %s %v %v", pid, name, isAdmin, created2)
 	}
-	if h := scalar[string](t, ctx, "SELECT home_node_id || ':' || home_user_id || ':' || home_state FROM auth_aurora_accounts WHERE user_id = $1", f.userID); h != c.node+":"+y+":ok" {
+	if h := scalar[string](t, ctx, "SELECT home_node_id || ':' || home_user_id || ':' || home_state FROM test_acct_home WHERE user_id = $1", f.userID); h != c.node+":"+y+":ok" {
 		t.Fatalf("account after relink: %s", h)
 	}
 	if n := scalar[int](t, ctx, "SELECT count(*) FROM auth_sessions WHERE id = $1", oldSid); n != 0 {
@@ -767,7 +767,7 @@ func TestRelink(t *testing.T) {
 	if err != nil || u.ID != cur.userID {
 		t.Fatalf("both accounts: %+v %v", u, err)
 	}
-	if h := scalar[string](t, ctx, "SELECT home_node_id FROM auth_aurora_accounts WHERE user_id = $1", f2.userID); h != a.node {
+	if h := scalar[string](t, ctx, "SELECT home_node_id FROM test_acct_home WHERE user_id = $1", f2.userID); h != a.node {
 		t.Fatal("the old account was relinked although the new home account exists")
 	}
 
@@ -859,7 +859,7 @@ func TestRelink(t *testing.T) {
 	if err == nil && eu.ID == victim.userID {
 		t.Fatal("the victim's account was taken over")
 	}
-	if h := scalar[string](t, ctx, "SELECT home_node_id || ':' || home_user_id FROM auth_aurora_accounts WHERE user_id = $1", victim.userID); h != a.node+":"+victim.homeUser.String() {
+	if h := scalar[string](t, ctx, "SELECT home_node_id || ':' || home_user_id FROM test_acct_home WHERE user_id = $1", victim.userID); h != a.node+":"+victim.homeUser.String() {
 		t.Fatalf("the victim's account was relinked: %s", h)
 	}
 	if n := scalar[int](t, ctx, "SELECT count(*) FROM auth_aurora_relinks WHERE user_id = $1", victim.userID); n != 0 {
@@ -950,7 +950,7 @@ func TestHomeMovedVerdict(t *testing.T) {
 		t.Fatalf("moved: %+v %v", v, err)
 	}
 	endAuroraUser(ctx, sid, v)
-	if s := scalar[string](t, ctx, "SELECT home_state FROM auth_aurora_accounts WHERE user_id = $1", f.userID); s != "moved" {
+	if s := scalar[string](t, ctx, "SELECT home_state FROM test_acct_home WHERE user_id = $1", f.userID); s != "moved" {
 		t.Fatalf("home_state: %s", s)
 	}
 	if s := scalar[string](t, ctx, "SELECT moved_to FROM auth_aurora_account_moves WHERE user_id = $1", f.userID); s != to {
@@ -983,7 +983,7 @@ func TestRescueMoved(t *testing.T) {
 		core.mu.Unlock()
 		resetPeersCache()
 		f := readyAccount(t, ctx, name+"@A")
-		f.exec("UPDATE auth_aurora_accounts SET home_state = 'moved' WHERE user_id = $1", f.userID)
+		f.exec("UPDATE auth_aurora_account_homes SET home_note = 'moved' WHERE user_id = $1", f.userID)
 		f.exec("INSERT INTO auth_aurora_account_moves (user_id, moved_to) VALUES ($1, $2)", f.userID, to)
 		_, err := rescueAccount(ctx, f.userID, uuid.New(), randomLoginID(t, name), testHash(t), "test", time.Now())
 		return err
@@ -1025,7 +1025,7 @@ func TestRescueMoved(t *testing.T) {
 	}
 	blockedMoved := func(name string, ago time.Duration) rescueFixture {
 		f := readyAccount(t, ctx, name+"@A")
-		f.exec("UPDATE auth_aurora_accounts SET home_state = 'moved' WHERE user_id = $1", f.userID)
+		f.exec("UPDATE auth_aurora_account_homes SET home_note = 'moved' WHERE user_id = $1", f.userID)
 		f.exec("INSERT INTO auth_aurora_account_moves (user_id, moved_to) VALUES ($1, $2)", f.userID, to)
 		f.exec("INSERT INTO auth_aurora_home_blocks (node_id, blocked_at) VALUES ($1, now() - $2::interval)", f.home, fmt.Sprintf("%d seconds", int(ago.Seconds())))
 		return f
@@ -1168,7 +1168,7 @@ func TestRelinkBlockedHome(t *testing.T) {
 	}
 	stillAtA := func(f rescueFixture) {
 		t.Helper()
-		if h := scalar[string](t, ctx, "SELECT home_node_id || ':' || home_user_id FROM auth_aurora_accounts WHERE user_id = $1", f.userID); h != a.node+":"+f.homeUser.String() {
+		if h := scalar[string](t, ctx, "SELECT home_node_id || ':' || home_user_id FROM test_acct_home WHERE user_id = $1", f.userID); h != a.node+":"+f.homeUser.String() {
 			t.Fatalf("relinked although the old home is blocked: %s", h)
 		}
 		if n := scalar[int](t, ctx, "SELECT count(*) FROM auth_aurora_relinks WHERE user_id = $1", f.userID); n != 0 {
@@ -1204,7 +1204,7 @@ func TestRelinkBlockedHome(t *testing.T) {
 	if r := try(f, y); r.err != nil || r.u.ID != f.userID {
 		t.Fatalf("relink after unblock: %+v %v", r.u, r.err)
 	}
-	if h := scalar[string](t, ctx, "SELECT home_node_id FROM auth_aurora_accounts WHERE user_id = $1", f.userID); h != c.node {
+	if h := scalar[string](t, ctx, "SELECT home_node_id FROM test_acct_home WHERE user_id = $1", f.userID); h != c.node {
 		t.Fatalf("not relinked after unblock: %s", h)
 	}
 
@@ -1236,7 +1236,7 @@ func TestRelinkBlockedHome(t *testing.T) {
 	if u, err := findOrCreateAuroraAccount(ctx, v, pas, pchain); err != nil || u.ID != pre.userID {
 		t.Fatalf("relink with a blocked server before the old home: %+v %v", u, err)
 	}
-	if h := scalar[string](t, ctx, "SELECT home_node_id FROM auth_aurora_accounts WHERE user_id = $1", pre.userID); h != c.node {
+	if h := scalar[string](t, ctx, "SELECT home_node_id FROM test_acct_home WHERE user_id = $1", pre.userID); h != c.node {
 		t.Fatalf("not relinked: %s", h)
 	}
 	unblock(x.node)
@@ -1257,7 +1257,7 @@ func TestRelinkBlockedHome(t *testing.T) {
 	// 元の行が引っ越し済み（moved）でも、元のホームを止めているなら救済は開く（止めたホームの moved は数えない。
 	// オーナーの決定 2026-12-21）：救済の文
 	mv := newAuroraAccount(t, ctx, a.node, "はちろう@鯖A")
-	mv.exec("UPDATE auth_aurora_accounts SET home_state = 'moved' WHERE user_id = $1", mv.userID)
+	mv.exec("UPDATE auth_aurora_account_homes SET home_note = 'moved' WHERE user_id = $1", mv.userID)
 	block(a.node)
 	refused403(try(mv, uuid.NewString()))
 	// 止めて 7 日たって救済したあと、引っ越し先から鎖を添えて来る：付け替えず 403「ユーザー名とパスワードで入ってください」
@@ -1420,7 +1420,7 @@ func TestRelinkBlockedHome(t *testing.T) {
 	if u, err := findOrCreateAuroraAccount(ctx, vd, las, lch); err != nil || u.ID != ret.userID {
 		t.Fatalf("A → P → A → D with P blocked: %+v %v", u, err)
 	}
-	if h := scalar[string](t, ctx, "SELECT home_node_id FROM auth_aurora_accounts WHERE user_id = $1", ret.userID); h != d.node {
+	if h := scalar[string](t, ctx, "SELECT home_node_id FROM test_acct_home WHERE user_id = $1", ret.userID); h != d.node {
 		t.Fatalf("not relinked: %s", h)
 	}
 	unblock(p.node)

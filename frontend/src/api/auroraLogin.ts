@@ -204,6 +204,34 @@ export interface AuroraLinkedAccount {
   choice_resettable?: boolean;
   /** 本人がまだ選んでいない */
   choice_pending?: boolean;
+  /** 入口のホーム（ホームの表の行。表示のホームが先。Docs/AuroraLoginMultiHome.md 4.1） */
+  homes?: AuroraAccountHome[];
+  /** 救済を断ったホーム（ホームが 2 つ以上のとき） */
+  rescue_problem_home?: string;
+  /** 入口が全部外れている（救済は、いちばん遅く外した日から数える） */
+  no_entrance?: boolean;
+  rescue_ready_at?: number;
+}
+
+/** アカウントのホーム 1 つ（state：ok 入口・left 本人が外した・cut この鯖の管理者が外した） */
+export interface AuroraAccountHome {
+  node_id: string;
+  node_id_display: string;
+  name: string;
+  user_id: string;
+  state: 'ok' | 'left' | 'cut';
+  /** ホームの答え（gone・revoked・moved） */
+  note: string;
+  display: boolean;
+  added_by: string;
+  added_at: number;
+  added_via?: string;
+  added_via_display?: string;
+  last_login_at?: number;
+  left_at?: number;
+  cut_at?: number;
+  cut_note?: string;
+  rescue_ready?: boolean;
 }
 
 /** ホーム鯖ごとの「最後に届いた時刻」（救済の条件。Docs/AuroraLoginMove.md 7.1） */

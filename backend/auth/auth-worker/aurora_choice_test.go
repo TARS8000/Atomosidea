@@ -79,7 +79,7 @@ func (e *choiceEnv) session(u uuid.UUID, home string) uuid.UUID {
 func (e *choiceEnv) state(u uuid.UUID) string {
 	e.t.Helper()
 	return scalar[string](e.t, e.ctx, `SELECT a.home_node_id || ' ' || a.home_user_id || ' ' || a.home_state || ' ' || u.status || ' ' || u.provider_id
-		FROM auth_aurora_accounts a JOIN users u ON u.id = a.user_id WHERE a.user_id = $1`, u)
+		FROM test_acct_home a JOIN users u ON u.id = a.user_id WHERE a.user_id = $1`, u)
 }
 
 // callAs はセッションつきで handler を呼ぶ（sessionID も入れる）。
