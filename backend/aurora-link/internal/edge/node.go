@@ -172,6 +172,10 @@ type peerRuntime struct {
 	// remoteLoginClose は相手が最後の心拍・hello で「閉鎖の予告の形を知っている」と名乗ったか（Docs/AuroraLoginMove.md 6.4。メモリだけ）。
 	// false の相手には、許可の確かめの応答から closing_at を落とす
 	remoteLoginClose bool
+	// remoteLoginMultiHome は相手が最後の心拍・hello で「ホームを増やすの形を知っている」と名乗ったか
+	// （Docs/AuroraLoginMultiHome.md 7.7。メモリだけ）。false の相手には増やすの項目・口（add_home・login/homes）を送らず、
+	// 応答からホームの証明・増やす予約の知らせを落とし、理由 left を revoked にする
+	remoteLoginMultiHome bool
 	// card は相手の公開カード（確かめたもの。紹介で相手に渡す。メモリだけ）と、その期限（Unix 秒）
 	card    string
 	cardExp int64
@@ -570,6 +574,7 @@ func (n *Node) forgetRemoteShares(nodeID string) {
 	n.mu.Lock()
 	r := n.rtLocked(nodeID)
 	r.remoteApps, r.remoteTeams, r.remoteMusic, r.remoteLogin, r.remoteLoginMove, r.remoteLoginClose = false, false, false, false, false, false
+	r.remoteLoginMultiHome = false
 	// 版も忘れる（次の hello・心拍までは「版を知らない」として、ログインの結果・許可の確かめを 503 にする。
 	// 版だけ残ると、login_move・login_close を名乗らない古い版として項目を落とした答えを返してしまう。M5 の見直し M-1）
 	r.remoteVersion = ""
@@ -607,6 +612,15 @@ func (n *Node) remoteLoginClose(nodeID string) bool {
 	defer n.mu.Unlock()
 	r := n.rt[nodeID]
 	return r != nil && r.remoteLoginClose
+}
+
+// remoteLoginMultiHome は相手が最後の hello・心拍で login_multihome（ホームを増やすの形を知っている）を名乗ったか。
+// login_multihome は login_move を前提にする（login_move を名乗らない相手は、名乗っても知らないものとして扱う。7.7）。
+func (n *Node) remoteLoginMultiHome(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteLoginMove && r.remoteLoginMultiHome
 }
 
 // remoteLogin は相手が最後に「この鯖とのログイン共有をオンにしている」と知らせてきたか。

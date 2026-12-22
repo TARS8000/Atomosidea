@@ -21,9 +21,12 @@ const (
 	LoginPathPrefix = "login/"
 	// MaxLoginBodyBytes は相手から来る本文（ログインの要求）の上限。
 	MaxLoginBodyBytes = 4 << 10
-	// MaxLoginRespBytes は共通ログインの応答（証明を含む）の上限。引っ越しの証明の鎖（4 つ）が入るので 8 KiB
-	// （Docs/AuroraLoginMove.md 6.6。鎖などの新しい項目は login_move を名乗った相手にだけ送るので、古い版の 4 KiB には当たらない）。
-	MaxLoginRespBytes = 8 << 10
+	// MaxLoginRespBytes は共通ログインの応答（証明を含む）の上限。引っ越しの証明の鎖（4 つ、6 KiB まで）と
+	// ホームの証明（5 つ、5 KiB まで）とログインの証明（2 KiB まで）が一緒に入りうるので 16 KiB
+	// （Docs/AuroraLoginMultiHome.md 3.4。ホームの証明は login_multihome を名乗った相手にだけ送るので、それより前の版の 8 KiB には当たらない）。
+	MaxLoginRespBytes = 16 << 10
+	// MaxLoginRespBytesV2 は、引っ越しは知っているがホームを増やすを知らない版の上限（Docs/AuroraLoginMove.md 6.6 の 8 KiB）。
+	MaxLoginRespBytesV2 = 8 << 10
 	// MaxLoginRespBytesV1 は引っ越しを知らない古い版の上限（login_move を名乗らない相手に返す応答はこれに収める）。
 	MaxLoginRespBytesV1 = 4 << 10
 	// MaxLoginRequestTTL は要求の期限（exp）を今からどこまで先にしてよいか。
@@ -37,6 +40,12 @@ const (
 	MaxMovePeers = 24
 	// MoveCertPrefix は引っ越し証明の頭。
 	MoveCertPrefix = "auroramove1."
+	// MaxHomeCertLen はホームの証明（aurorahome1. ...）1 つの長さの上限、MaxHomeCerts はログインの応答に添える数の上限
+	// （今の組の足す 2 つと、すぐ前の組の 3 つ。Docs/AuroraLoginMultiHome.md 3.4）。
+	MaxHomeCertLen = 1024
+	MaxHomeCerts   = 5
+	// HomeCertPrefix はホームの証明の頭。
+	HomeCertPrefix = "aurorahome1."
 )
 
 // UUIDRe は要求・許可の ID（小文字の UUID）。
@@ -65,6 +74,8 @@ const (
 	LoginSessions
 	// LoginMove：GET login/moves/{mid}（引っ越しの証明を受け取る。Docs/AuroraLoginMove.md 4.6。login_move を名乗った相手にだけ送る）
 	LoginMove
+	// LoginHome：GET login/homes/{hid}（ホームの組の相手の状態と証明。Docs/AuroraLoginMultiHome.md 3.6。login_multihome を名乗った相手にだけ送る）
+	LoginHome
 )
 
 func (k LoginKind) String() string {
@@ -81,6 +92,8 @@ func (k LoginKind) String() string {
 		return "login_sessions"
 	case LoginMove:
 		return "login_move"
+	case LoginHome:
+		return "login_home"
 	}
 	return "invalid"
 }
@@ -88,7 +101,7 @@ func (k LoginKind) String() string {
 // LoginRoute は検証済みの共通ログインの口。
 type LoginRoute struct {
 	Kind LoginKind
-	ID   string // LoginRequest の rid・LoginGrant の gid・LoginMove の mid（UUIDRe）
+	ID   string // LoginRequest の rid・LoginGrant の gid・LoginMove の mid・LoginHome の hid（UUIDRe）
 }
 
 // IsLoginPath は "/aurora/v1/" より後ろが共通ログインの口の形か（中身はまだ確かめない）。
@@ -120,6 +133,9 @@ func ParseLoginPath(rest string) (LoginRoute, bool) {
 	if id, ok := strings.CutPrefix(tail, "moves/"); ok && UUIDRe.MatchString(id) {
 		return LoginRoute{Kind: LoginMove, ID: id}, true
 	}
+	if id, ok := strings.CutPrefix(tail, "homes/"); ok && UUIDRe.MatchString(id) {
+		return LoginRoute{Kind: LoginHome, ID: id}, true
+	}
 	return LoginRoute{}, false
 }
 
@@ -138,6 +154,8 @@ func (r LoginRoute) Rest() string {
 		return "login/sessions"
 	case LoginMove:
 		return "login/moves/" + r.ID
+	case LoginHome:
+		return "login/homes/" + r.ID
 	}
 	return ""
 }
@@ -145,7 +163,7 @@ func (r LoginRoute) Rest() string {
 // Allows はその口で使ってよいメソッドか。
 func (r LoginRoute) Allows(method string) bool {
 	switch r.Kind {
-	case LoginKey, LoginGrant, LoginMove:
+	case LoginKey, LoginGrant, LoginMove, LoginHome:
 		return method == "GET"
 	case LoginRequests:
 		return method == "POST"
@@ -173,6 +191,8 @@ func (r LoginRoute) AllowHeader() string {
 // LoginRequestBody は POST login/requests の本文（鯖B → 鯖A）。コードそのものは送らず、ハッシュだけ。
 // Purpose・ToSub は引っ越しの要求（鯖C → 鯖A。Docs/AuroraLoginMove.md 4.3）。相手が login_move を名乗ったときだけ送る
 // （古い版は知らない項目を誤りにして、送り手の点数にするため。6.6）。
+// Purpose "add_home" はホームを増やす要求（鯖C → 鯖A。Docs/AuroraLoginMultiHome.md 3.3。to_sub は鯖C の users.id）。
+// 相手が login_multihome を名乗ったときだけ送る（7.7）。
 type LoginRequestBody struct {
 	V        int    `json:"v"`
 	RID      string `json:"rid"`
@@ -185,13 +205,17 @@ type LoginRequestBody struct {
 // IsMove は引っ越しの要求か。
 func (b LoginRequestBody) IsMove() bool { return b.Purpose == PurposeMove }
 
+// IsAddHome はホームを増やす要求か。
+func (b LoginRequestBody) IsAddHome() bool { return b.Purpose == PurposeAddHome }
+
 // HasMoveFields は引っ越しの新しい項目（purpose・to_sub）を持つか（古い版の相手には送らない）。
 func (b LoginRequestBody) HasMoveFields() bool { return b.Purpose != "" || b.ToSub != "" }
 
 const (
-	// PurposeLogin はふつうのログインの要求（省略と同じ）、PurposeMove は引っ越しの要求。
-	PurposeLogin = "login"
-	PurposeMove  = "move"
+	// PurposeLogin はふつうのログインの要求（省略と同じ）、PurposeMove は引っ越しの要求、PurposeAddHome はホームを増やす要求。
+	PurposeLogin   = "login"
+	PurposeMove    = "move"
+	PurposeAddHome = "add_home"
 )
 
 // DecodeLoginRequest は本文を知らない項目なしで読み、形と期限を確かめる。
@@ -220,7 +244,7 @@ func DecodeLoginRequest(b []byte, now time.Time) (LoginRequestBody, error) {
 		if req.ToSub != "" {
 			return req, errors.New("protocol: login request to_sub without move")
 		}
-	case PurposeMove:
+	case PurposeMove, PurposeAddHome:
 		if !UUIDRe.MatchString(req.ToSub) {
 			return req, errors.New("protocol: login request to_sub")
 		}
@@ -241,11 +265,17 @@ type LoginKeyResp struct {
 // 引っ越し（Docs/AuroraLoginMove.md）で足した項目：
 //   - state "scheduled"・Mid・At・Peers：引っ越しの要求を本人が許可した（予約。At に決まる）。Peers は本人が許可していた鯖（4.9 の 2）
 //   - Moves：approved のとき、ホーム鯖が保管している引っ越し証明の鎖（古い順。4.7）
+//
+// ホームを増やす（Docs/AuroraLoginMultiHome.md）で足した項目（login_multihome を名乗った相手にだけ）：
+//   - state "scheduled"・Hid・At・Peers：増やす要求を本人が許可した（予約。Mid の代わりに Hid。3.6）
+//   - Homes：approved のとき、ホームの証明（今の組の足す 2 つと、すぐ前の組の 3 つまで。3.4・5.1）
 type LoginRequestResp struct {
 	State     string     `json:"state"`
 	Assertion string     `json:"assertion,omitempty"`
 	Moves     []string   `json:"moves,omitempty"`
+	Homes     []string   `json:"homes,omitempty"`
 	Mid       string     `json:"mid,omitempty"`
+	Hid       string     `json:"hid,omitempty"`
 	At        int64      `json:"at,omitempty"`
 	Peers     []MovePeer `json:"peers,omitempty"`
 }
@@ -259,12 +289,15 @@ type MovePeer struct {
 // LoginGrantResp は GET login/grants/{gid} の応答。
 // 引っ越しで足した項目：理由 "moved" と MovedTo（引っ越し先のノード ID）、有効なあいだの Moving（予約中の引っ越し。4.5 の鯖B の知らせ）。
 // 閉鎖の予告で足した項目：有効なあいだの ClosingAt（ホーム鯖が閉じる日。Unix 秒。6.4 の 3。login_close を名乗った相手にだけ送る）。
+// ホームを増やすで足した項目：理由 "left"（本人がこのホームを外した。5.1）と、有効なあいだの AddingHome（増やす予約。3.6）。
+// login_multihome を名乗った相手にだけ送る（7.7）。
 type LoginGrantResp struct {
-	Active    bool         `json:"active"`
-	Reason    string       `json:"reason,omitempty"`
-	MovedTo   string       `json:"moved_to,omitempty"`
-	Moving    *LoginMoving `json:"moving,omitempty"`
-	ClosingAt int64        `json:"closing_at,omitempty"`
+	Active     bool         `json:"active"`
+	Reason     string       `json:"reason,omitempty"`
+	MovedTo    string       `json:"moved_to,omitempty"`
+	Moving     *LoginMoving `json:"moving,omitempty"`
+	AddingHome *LoginMoving `json:"adding_home,omitempty"`
+	ClosingAt  int64        `json:"closing_at,omitempty"`
 }
 
 // LoginMoving は予約中の引っ越し（引っ越し先の名前と、決まる時刻）。
@@ -281,6 +314,23 @@ type LoginMoveResp struct {
 	Chain []string `json:"chain,omitempty"`
 }
 
+// LoginHomeResp は GET login/homes/{hid} の応答（ホームの組の相手に、こちらの組の行の状態を答える。Docs/AuroraLoginMultiHome.md 3.6・5.1）：
+//   - {"state":"waiting","at"}：予約中（at に決まる）
+//   - {"state":"done","cert"}：決まった。cert はこちらの足す証明
+//   - {"state":"left","cert"?,"left_cert"}：本人がこちらのホームを外した。left_cert はこちらの外す証明
+//   - {"state":"cancelled"}・{"state":"ended","cert"?}・{"state":"failed"}：取り消した・終えた・決まらなかった
+//
+// Peers は本人がこちらで許可している鯖（3.6 の承認画面・3.7 の一覧）。Account はこちらのアカウントが消された（gone）・
+// 止められた（revoked）とき（5.4）。組の相手でない鯖からの依頼には、auth-service が 404 を返す。
+type LoginHomeResp struct {
+	State    string     `json:"state"`
+	At       int64      `json:"at,omitempty"`
+	Cert     string     `json:"cert,omitempty"`
+	LeftCert string     `json:"left_cert,omitempty"`
+	Peers    []MovePeer `json:"peers,omitempty"`
+	Account  string     `json:"account,omitempty"`
+}
+
 // LoginError は 200 番台以外の応答（{"error": "<英小文字・_ の短い印>"}）。
 type LoginError struct {
 	Error string `json:"error"`
@@ -292,10 +342,35 @@ var loginErrorRe = regexp.MustCompile(`^[a-z_]{1,40}$`)
 var loginStates = map[string]bool{"pending": true, "approved": true, "denied": true, "scheduled": true}
 
 // loginReasons は許可が無効なときの理由（moved は引っ越した）。
-var loginReasons = map[string]bool{"": true, "revoked": true, "gone": true, "admin": true, "disabled": true, "not_shared": true, "moved": true}
+// left は本人がこのホームを外した（Docs/AuroraLoginMultiHome.md 5.1）。
+var loginReasons = map[string]bool{"": true, "revoked": true, "gone": true, "admin": true, "disabled": true, "not_shared": true, "moved": true, "left": true}
 
 // moveStates は引っ越しの状態。
 var moveStates = map[string]bool{"waiting": true, "done": true, "cancelled": true}
+
+// homeStates はホームの組の行の状態（GET login/homes/{hid} の応答）。
+var homeStates = map[string]bool{"waiting": true, "done": true, "left": true, "cancelled": true, "ended": true, "failed": true}
+
+// homeAccounts はホームの組の応答の、こちらのアカウントの状態（"" はふつう）。
+var homeAccounts = map[string]bool{"": true, "gone": true, "revoked": true}
+
+// validHomeCert はホームの証明 1 つの形（長さ・頭・使える字）だけを確かめる（署名は auth-service が確かめる）。
+func validHomeCert(c string) bool {
+	return len(c) <= MaxHomeCertLen && strings.HasPrefix(c, HomeCertPrefix) && certCharsRe.MatchString(c[len(HomeCertPrefix):])
+}
+
+// validHomeCerts はログインの応答に添えるホームの証明の形（数と 1 つずつの形）。
+func validHomeCerts(certs []string) bool {
+	if len(certs) > MaxHomeCerts {
+		return false
+	}
+	for _, c := range certs {
+		if !validHomeCert(c) {
+			return false
+		}
+	}
+	return true
+}
 
 // validMoveCerts は証明の鎖の形（数・長さ・頭・使える字）だけを確かめる（署名は auth-service が確かめる）。
 func validMoveCerts(certs []string) bool {
@@ -369,8 +444,14 @@ func CleanLoginResponse(r LoginRoute, method string, status int, body []byte) ([
 		if (len(v.Moves) > 0 && v.State != "approved") || !validMoveCerts(v.Moves) {
 			return nil, errors.New("protocol: bad login moves")
 		}
+		if (len(v.Homes) > 0 && v.State != "approved") || !validHomeCerts(v.Homes) {
+			return nil, errors.New("protocol: bad login homes")
+		}
+		// 予約は引っ越し（mid）か、ホームを増やす（hid）のどちらか 1 つ
 		scheduled := v.State == "scheduled"
-		if scheduled != UUIDRe.MatchString(v.Mid) || scheduled != (v.At > 0) || (len(v.Peers) > 0 && !scheduled) || !validMovePeers(v.Peers) {
+		mid, hid := UUIDRe.MatchString(v.Mid), UUIDRe.MatchString(v.Hid)
+		if (v.Mid != "" && !mid) || (v.Hid != "" && !hid) || scheduled != (mid != hid) || scheduled != (v.At > 0) ||
+			(len(v.Peers) > 0 && !scheduled) || !validMovePeers(v.Peers) {
 			return nil, errors.New("protocol: bad login move schedule")
 		}
 		return json.Marshal(v)
@@ -385,8 +466,11 @@ func CleanLoginResponse(r LoginRoute, method string, status int, body []byte) ([
 		if (v.Reason == "moved") != (v.MovedTo != "") || (v.MovedTo != "" && !NodeIDRe.MatchString(v.MovedTo)) {
 			return nil, errors.New("protocol: bad login grant moved_to")
 		}
-		if v.Moving != nil && (!v.Active || v.Moving.At <= 0 || len(v.Moving.ToName) > 200 || !utf8.ValidString(v.Moving.ToName)) {
+		if v.Moving != nil && !validMoving(v.Active, v.Moving) {
 			return nil, errors.New("protocol: bad login grant moving")
+		}
+		if v.AddingHome != nil && !validMoving(v.Active, v.AddingHome) {
+			return nil, errors.New("protocol: bad login grant adding_home")
 		}
 		if v.ClosingAt < 0 || v.ClosingAt > maxClosingAt || (v.ClosingAt != 0 && !v.Active) {
 			return nil, errors.New("protocol: bad login grant closing_at")
@@ -401,8 +485,81 @@ func CleanLoginResponse(r LoginRoute, method string, status int, body []byte) ([
 			return nil, errors.New("protocol: bad login move")
 		}
 		return json.Marshal(v)
+	case r.Kind == LoginHome && method == "GET":
+		var v LoginHomeResp
+		if err := strictDecode(body, &v); err != nil {
+			return nil, err
+		}
+		if !homeStates[v.State] || !homeAccounts[v.Account] || !validMovePeers(v.Peers) {
+			return nil, errors.New("protocol: bad login home")
+		}
+		// at は予約中だけ。こちらの足す証明は決まったあと（done・left・ended）だけで、done には必ず。外す証明は left だけに必ず
+		certOK := v.Cert == "" || validHomeCert(v.Cert)
+		leftOK := v.LeftCert == "" || validHomeCert(v.LeftCert)
+		hasCert := v.State == "done" || v.State == "left" || v.State == "ended"
+		if (v.State == "waiting") != (v.At > 0) || v.At < 0 || !certOK || !leftOK ||
+			(v.State == "done" && v.Cert == "") || (v.Cert != "" && !hasCert) || (v.State == "left") != (v.LeftCert != "") {
+			return nil, errors.New("protocol: bad login home state")
+		}
+		return json.Marshal(v)
 	}
 	return nil, errors.New("protocol: unexpected login response")
+}
+
+// validMoving は予約中の知らせ（moving・adding_home）の形。有効な許可にだけ付く。
+func validMoving(active bool, m *LoginMoving) bool {
+	return active && m.At > 0 && len(m.ToName) <= 200 && utf8.ValidString(m.ToName)
+}
+
+// DropLoginMultiHome は、ホームを増やすを知らない相手（hello・心拍で login_multihome と login_move の両方を名乗らない）に返す前に、
+// 検査済みの応答から新しい項目を落とす（Docs/AuroraLoginMultiHome.md 7.7）：ホームの証明・増やす予約の知らせは落とし、
+// 理由 left は revoked にする。増やす予約（scheduled の hid）は、増やす要求を出した相手（= 新しい版）にしか起きないので、
+// 名乗らない相手に返そうとしたら誤り（返さない）。login/homes はそのまま（名乗らない相手は聞いてこない）。
+// その版の上限（8 KiB）を超えたら誤り（返さない）。
+func DropLoginMultiHome(r LoginRoute, method string, status int, clean []byte) ([]byte, error) {
+	if status < 200 || status >= 300 || status == 204 {
+		return clean, nil
+	}
+	out, err := dropLoginMultiHome(r, method, clean)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > MaxLoginRespBytesV2 {
+		return nil, errors.New("protocol: login response too large for a peer without login_multihome")
+	}
+	return out, nil
+}
+
+func dropLoginMultiHome(r LoginRoute, method string, clean []byte) ([]byte, error) {
+	switch {
+	case (r.Kind == LoginRequests && method == "POST") || (r.Kind == LoginRequest && method == "GET"):
+		var v LoginRequestResp
+		if err := json.Unmarshal(clean, &v); err != nil {
+			return nil, err
+		}
+		if v.Hid != "" {
+			return nil, errors.New("protocol: add_home schedule for an old peer")
+		}
+		if len(v.Homes) == 0 {
+			return clean, nil
+		}
+		v.Homes = nil
+		return json.Marshal(v)
+	case r.Kind == LoginGrant && method == "GET":
+		var v LoginGrantResp
+		if err := json.Unmarshal(clean, &v); err != nil {
+			return nil, err
+		}
+		if v.Reason != "left" && v.AddingHome == nil {
+			return clean, nil
+		}
+		if v.Reason == "left" {
+			v.Reason = "revoked"
+		}
+		v.AddingHome = nil
+		return json.Marshal(v)
+	}
+	return clean, nil
 }
 
 // DowngradeLoginResponse は、引っ越しを知らない古い版の相手（hello・心拍で login_move を名乗らない）に返す前に、

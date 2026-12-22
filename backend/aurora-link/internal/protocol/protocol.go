@@ -365,6 +365,9 @@ type Hello struct {
 	// LoginClose はこの鯖が閉鎖の予告（Docs/AuroraLoginMove.md 6.4。許可の確かめの closing_at）を知っているか。
 	// false の相手には closing_at を送らない
 	LoginClose bool `json:"login_close,omitempty"`
+	// LoginMultiHome はこの鯖がホームを増やす（Docs/AuroraLoginMultiHome.md 7.7）の形を知っているか。
+	// false の相手（と login_move を名乗らない相手）には、ホームを増やすの項目・口を送らない
+	LoginMultiHome bool `json:"login_multihome,omitempty"`
 }
 
 // Video は外に見せてよい動画の項目だけ（投稿者 ID・チーム・ファイル名・処理の詳細は出さない）。
@@ -404,6 +407,8 @@ type Signal struct {
 	LoginMove bool `json:"login_move,omitempty"`
 	// LoginClose は送り手が閉鎖の予告の形を知っているか（心拍。Docs/AuroraLoginMove.md 6.4）
 	LoginClose bool `json:"login_close,omitempty"`
+	// LoginMultiHome は送り手がホームを増やすの形を知っているか（心拍。Docs/AuroraLoginMultiHome.md 7.7）
+	LoginMultiHome bool `json:"login_multihome,omitempty"`
 }
 
 // PublicPeers は GET /aurora/v1/public/peers の応答（4.14.5）。Self は答えた鯖の公開カード、
@@ -590,11 +595,12 @@ func DecodeSignal(body []byte) (Signal, error) {
 		Login      bool            `json:"login"`
 		LoginMove  bool            `json:"login_move"`
 		LoginClose bool            `json:"login_close"`
+		LoginMulti bool            `json:"login_multihome"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return Signal{}, errors.New("protocol: bad json")
 	}
-	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public, Music: raw.Music, Login: raw.Login, LoginMove: raw.LoginMove, LoginClose: raw.LoginClose}
+	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public, Music: raw.Music, Login: raw.Login, LoginMove: raw.LoginMove, LoginClose: raw.LoginClose, LoginMultiHome: raw.LoginMulti}
 	if r := bytes.TrimSpace(raw.Reports); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(r))
 		reps, err := decodeObjects[Report](dec, MaxReports, "reports")
