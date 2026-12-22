@@ -58,7 +58,7 @@ func moveDisplayHome(ctx context.Context, tx pgx.Tx, userID uuid.UUID) (*display
 	if next == nil {
 		return nil, nil
 	}
-	if _, err := tx.Exec(ctx, "UPDATE auth_aurora_account_homes SET display = FALSE WHERE user_id = $1 AND display", userID); err != nil {
+	if _, err := tx.Exec(ctx, "UPDATE auth_aurora_account_homes SET display = FALSE, display_pending = FALSE WHERE user_id = $1 AND display", userID); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE auth_aurora_account_homes SET display = TRUE, display_pending = TRUE WHERE home_node_id = $1 AND home_user_id = $2`,

@@ -3125,7 +3125,7 @@ const LoginSharingSection = ({
                             選び直させる
                           </Button>
                         )}
-                        {a.home_state !== 'rescued' && a.home_state !== 'superseded' && (a.homes ?? []).length > 0 && (
+                        {a.home_state !== 'rescued' && a.home_state !== 'superseded' && (a.homes ?? []).length > 1 && (
                           <Button size="small" sx={{ whiteSpace: 'nowrap' }} onClick={() => setHomeTarget(a)}>
                             ホーム
                           </Button>

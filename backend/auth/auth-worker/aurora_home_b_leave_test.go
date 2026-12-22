@@ -261,6 +261,17 @@ func TestHomeBAdminCutRestore(t *testing.T) {
 		t.Fatalf("restore left: %d %s", st, body)
 	}
 	h.rowIs("D restored", d, x, "ok")
+	// 表示のホーム（鯖C。名前はまだ替えていない）を外すと、表示のホームは鯖D へ。鯖C の「名前を替える」印は消える
+	h.set(c, "display_pending = TRUE")
+	if st, body := h.cut(x, c, nil); st != 204 {
+		t.Fatalf("cut C: %d %s", st, body)
+	}
+	pend := func(r who) string {
+		return scalar[string](t, h.ctx, "SELECT display::text || ' ' || display_pending::text FROM auth_aurora_account_homes WHERE home_node_id = $1 AND home_user_id = $2", r.s.node, r.sub)
+	}
+	if pend(c) != "false false" || pend(d) != "true true" {
+		t.Fatalf("display after cutting C: C %s D %s", pend(c), pend(d))
+	}
 	// 記録
 	for _, k := range []string{"home_cut", "home_restored", "display_home_changed"} {
 		if n := scalar[int](t, h.ctx, "SELECT count(*) FROM auth_aurora_audit WHERE kind = $1 AND user_id = $2", k, x); n == 0 {
