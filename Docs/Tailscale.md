@@ -178,9 +178,11 @@ EXIT_CODE=0
 - 鯖どうしのトンネルは WireGuard（UDP 51820 か TCP 7443）。**Funnel では運べません**（Funnel は TLS の SNI で振り分けるので、
   WireGuard の TCP は通らない。UDP は serve にも無い）。インターネットの相手とは今までどおり `AURORA_PUBLIC_ENDPOINTS` とポートの公開でつなぐ。
 - **同じ tailnet（か、このノードを共有した tailnet）の相手**には、`--aurora-tcp` で TCP 7443 を tailnet の中だけに出せる
-  （サイドカーが `aurora-edge-net` に入り、`7443 → aurora-edge:7443`）。結果の `AURORA_PUBLIC_ENDPOINT_SUGGESTION=tcp://100.x.y.z:7443` を
+  （サイドカーと aurora-edge だけの internal のネットワーク `tailscale-aurora` を作り、`7443 → aurora-edge:7443`。aurora-edge は 1 回作り直される）。結果の `AURORA_PUBLIC_ENDPOINT_SUGGESTION=tcp://100.x.y.z:7443` を
   `.env` の `AURORA_PUBLIC_ENDPOINTS` に足す（自動では書かない）。この経路では相手が全部サイドカーの IP に見える（edge の接続元ごとの上限も同じ）。
-  このときサイドカーは `aurora-edge-net` にも入るので、サイドカーの隣には frontend のほかに aurora-edge の全部のポートがあります（tailnet に出すのは serve.json の 7443 だけ）。
+  サイドカーを `aurora-edge-net`（ポートを公開する、internal でない）には入れません。入れると、サイドカーの外への出口が `tailscale-egress` と
+  `aurora-edge-net` のどちらになるかが Docker 次第になり、NAT をサブネットごとに足すホストで外へ出られなくなることがあるためです。
+  サイドカーの隣には frontend のほかに aurora-edge の全部のポートがあります（tailnet に出すのは serve.json の 7443 だけ）。
   - 鯖どうしを見えなくするルール（7 章）を入れた tailnet では、`tag:atomosidea` の鯖から別の `tag:atomosidea` の鯖の 7443 へは届きません。
     この経路を使えるのは、タグの無い（メンバーの）機器から鯖への向きだけです。
 - `AURORA_APPS_ORIGIN` は今までどおり別のドメインが要る（ts.net はワイルドカードが無いので使えない）。
@@ -212,6 +214,22 @@ sudo iptables -t nat -A POSTROUTING -s 10.250.99.0/24 -o wlp3s0 -j MASQUERADE
 `ATOMOSIDEA_TS_PROXY_TARGET=http://127.0.0.1:<ポート>` を付けて setup.sh・run.sh を流す（serve.json の送り先と、届くかの確かめに使う）。
 このときサイドカーの `TS_TAILSCALED_EXTRA_ARGS=--port=0`（ホストの tailscaled の UDP 41641 とぶつけない）、`TS_LOCAL_ADDR_PORT` は空いているポートにし、
 `hostname:` は外す（host ネットワークでは付けられない）。tailscaled はユーザー空間なので、ホストの経路・DNS・ほかの tailscale には触れない。
+サイドカーは `tailscale-net`・`tailscale-egress` に入っているので、override では **`networks: !reset []`**（Compose 2.24 以上）で消す
+（`network_mode` と `networks` は一緒に使えない）。host ネットワークでは `aurora-edge` の名前が引けないので、この形と `--aurora-tcp` は一緒に使えない。
+
+```yaml
+# 例：tailscale/state/host.override.yml（--compose-file で重ねる。最後に重なるので、ほかの override より後で効く）
+services:
+  tailscale:
+    network_mode: host
+    networks: !reset []
+    hostname: !reset null
+    environment:
+      TS_TAILSCALED_EXTRA_ARGS: --port=0
+      TS_LOCAL_ADDR_PORT: 127.0.0.1:9102
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9102/healthz"]
+```
 
 ずっと使うなら、ホストの起動スクリプト（deskmini なら `/usr/local/sbin/tars-net.sh` のような所）に同じ 1 行を入れる。
 
@@ -251,8 +269,11 @@ tailscale/setup.sh mint-key --api-token-file ~/ts-api-token --out ~/handoff/alic
 - 作る前に、ポリシー（タグの持ち主、Funnel の nodeAttr、鯖どうしを見えなくする変更）・MagicDNS・HTTPS を確かめ、足りなければ足します（控えと If-Match は apply と同じ）。
   HTTPS が有効にできなければ鍵を作らずに `EXIT_CODE=5`。API で設定を見られない（OAuth で `networking_settings` のスコープが無いなど、HTTP 401・403）ときは `EXIT_CODE=4`。
   管理画面で有効なのを確かめたなら `--skip-https-check` で飛ばせます（受け取った人の setup が証明書を確かめます）。
-- **鯖どうしが見えなくなっていない tailnet には鍵を作りません**：`ISOLATION` が `ok`・`updated` でない（`unknown`・`partial`）なら `EXIT_CODE=5`
-  （`NEXT_ACTION=fix_policy_isolation`）。承知のうえで配るなら `--no-isolate` をはっきり付けます（結果は `ISOLATION=skipped`）。
+- **鯖どうしが見えなくなっていると確かめられない tailnet には鍵を作りません**：`ISOLATION` が `ok`・`updated` でない（`unknown`・`partial`）なら `EXIT_CODE=5`
+  （`NEXT_ACTION=review_policy_then_accept_risk`）。判断できなかったものを `ISOLATION_UNKNOWN`（例 `grants[1]: 100.64.0.0/10`）・`ISOLATION_TAG_RULES` に出します。
+  オーナーがそのルールを確かめ、受け取った人の鯖から届いてもよいと判断したときだけ、`--accept-policy-risk` を付けて進めます（結果に `POLICY_RISK_ACCEPTED=1`）。
+  見えなくする仕組みそのものを使わないなら `--no-isolate`（`ISOLATION=skipped`）。
+  止まったときも、タグの持ち主・Funnel の nodeAttr はポリシーに書いたあとのことがあります（結果の `POLICY=updated` で分かる）。
 - 結果：`KEY_FILE`・`KEY_ID`・`KEY_EXPIRES`・`HANDOFF_FILE`。使われなかった鍵は期限で無効になります。
 - 配った鯖をやめるとき（受け取った人から `NODE_ID` を聞いたら）：`tailscale/setup.sh remove-device --node-id <ID> --yes --api-token-file ~/ts-api-token`。
   先に機器を見て、`tag:atomosidea`（`--tag` で変える）が無ければ消しません（打ち間違いで自分の PC などを消さないため。本当に消すなら `--force`）。
@@ -280,21 +301,26 @@ rm ~/atomosidea-ts-authkey                  # 参加したら要らない（も�
 配る人の tailnet に、ほかの人の鯖が入ります。鯖が乗っ取られても、配る人の機器やほかの鯖に届かないよう、
 apply・mint-key は既定でポリシーをこう変えます（`--no-isolate` で変えない）：
 
-- 許可のルール（`acls` の `accept` と `grants`）の送り元にある `"*"` を、`autogroup:member`（tailnet のメンバーの機器）と、
-  `tagOwners` にあるほかのタグに置き換えます。送り元は今の書き方の `src` と、古い書き方の `users`（`ports` と組）の両方を見ます。行き先はそのまま。
-- **あとで足したタグ**：`"*"` が無くなるので、あとで `tagOwners` に足したタグ（例 `tag:nas`）の機器からは、そのままではどこにも届きません。
-  apply か mint-key をもう一度流すと、前に置き換えた形のルール（送り元が `autogroup:member` とタグだけ、行き先が全部）に、足りないタグを足します。
-  ただし、置き換えたときにほかのタグが 1 つも無かったルール（送り元が `autogroup:member` だけ）は、人が書いたルールと見分けられないので足しません。
-  そのときは自分で送り元に足してください。
+方針は「**人が書いたルールには触れない。判断できなければ止める**」です。
+
+- 書き換えるのは次の 2 つだけです。
+  1. Tailscale の既定の「全員から全部へ」のルール（`grants` の `{"src":["*"],"dst":["*"],"ip":["*"]}`、
+     `acls` の `{"action":"accept","src":["*"],"dst":["*:*"]}`。**完全に一致するものだけ**）を、
+     送り元が `autogroup:member`（tailnet のメンバーの機器）・目印のタグ `tag:atomosidea-rule`・`tagOwners` にあるほかのタグのルールに置き換える。行き先はそのまま。
+  2. 目印 `tag:atomosidea-rule` が送り元にあるルール（この仕組みが足したもの）に、あとで `tagOwners` に足したタグ（例 `tag:nas`）を足す。
+     目印のタグは `tagOwners` にだけ置き、どの機器にも付けません（ルールの見分けにだけ使う）。
 - これで **`tag:atomosidea` の機器から出る通信は、どのルールにも当たらなくなります**（鯖どうし、鯖から配る人の PC など、どちらも届かない）。
   返りの通信は届くので、配る人（メンバー）から鯖への serve・管理はこれまでどおり。Funnel はインターネットからの入口なので、ルールに関係なく公開されます。
-- **何が変わるか**：Tailscale の既定のポリシーは「全員から全部へ」（`src: ["*"]`）です。これが「メンバーの機器とほかのタグの機器から全部へ」になります。
+- **何が変わるか**：既定の「全員から全部へ」が「メンバーの機器とほかのタグの機器から全部へ」になります。
   届かなくなるのは、`src "*"` に頼っていたもののうち、メンバーでもほかのタグでもないものです：`tag:atomosidea` の機器（ねらいどおり）、
   ほかの tailnet から共有で入っている人、subnet router の先の LAN の機器（site-to-site でつないだ先から来る通信）、外部のユーザーなど。
-  必要なら、その人・機器を `src` に足したルールを自分で書いてください。
-- 人が書いた `src` に `tag:atomosidea` か `autogroup:tagged` があるルールは触りません（`ISOLATION=partial`・`ISOLATION_TAG_RULES` で知らせる）。
-  `src` に IP の範囲（`100.64.0.0/10` など）があるルールも、タグの機器を含むことがあるので、自分で見直してください。
-- ポリシーに `acls`・`grants` がどちらも無いときは、何も変えません（`ISOLATION=unknown`。mint-key は鍵を作らない）。
+  必要なら、その人・機器を送り元に足したルールを自分で書いてください。
+- **判断できないもの（`ISOLATION=unknown`。何も変えず、mint-key は止まる）**：人が書いた許可のルールの送り元に、次のどれかでないものが 1 つでもあるとき。
+  `autogroup:member`、`group:…`、ユーザー（`…@…`）、`tag:…`。つまり、`"*"`（既定のルールと完全に一致しないもの）、IP・CIDR（`100.64.0.0/10` など。
+  タグの機器の IP も入りうる）、`hosts` で付けた名前、`ipset:…`、`autogroup:member` 以外の `autogroup:…`（`autogroup:tagged`・`autogroup:danger-all` など）、
+  古い書き方の `users`（`ports` と組）。ポリシーに `acls`・`grants` がどちらも無いときも `unknown`。判断できなかったものは `ISOLATION_UNKNOWN` に出します。
+- 人が書いたルールの送り元に `tag:atomosidea` があれば `ISOLATION=partial`（`ISOLATION_TAG_RULES`）。これも触らず、mint-key は止まる。
+- 人が書いた狭いルール（例 `{"src":["autogroup:member","tag:trusted"],"dst":["*:*"]}`）には、あとで足したタグも足しません。
 - 書き換えの前に HuJSON を `tailscale/state/backups/` に控え、`If-Match` で書きます。戻すときはその控えを管理画面の Access controls に貼ります。
 
 **見えなくしても、受け取った人に見えるもの・できること**
@@ -317,7 +343,9 @@ apply・mint-key は既定でポリシーをこう変えます（`--no-isolate` 
 2. **`acls`・`grants` が無いポリシー**の意味（全部許すか、全部断るか）。今は `ISOLATION=unknown` として mint-key が鍵を作らない。
 3. **古い書き方（`users`・`ports`）のポリシー**を、API が JSON でどう返すか（`src` に直して返すか、そのままか）。どちらでも直す作りにしてある。
 4. **受け取った人に見えるもの**：配った鍵で入ったサイドカーで、`tailscale status --json` の Peer・User に、配る人の機器・ログイン名がどこまで出るか。
-5. **frontend の既定の経路**：変更のあと `docker exec atmosidea-frontend ip route`。既定のゲートウェイが `atmosidea-network` のままか
+5. **サイドカー・frontend の既定の経路**：`--aurora-tcp` のときも、サイドカーの外への出口が `tailscale-egress` か（`tailscale-aurora`・`tailscale-net` は internal）。
+   B（host ネットワーク）の override が `networks: !reset []` で通るか。
+   **frontend の既定の経路**：変更のあと `docker exec atmosidea-frontend ip route`。既定のゲートウェイが `atmosidea-network` のままか
    （`tailscale-net` は internal にしたので変わらないはず）。
 6. **アドレスの枠**：`docker network ls | wc -l` と `daemon.json` の `default-address-pools`。本番・atmtest などのプロジェクトごとに
    `tailscale-net`（全員）と `tailscale-egress`（Tailscale を使う鯖だけ）が増えても、枠が残るか（足りないと `docker compose up -d` が
@@ -326,3 +354,6 @@ apply・mint-key は既定でポリシーをこう変えます（`--no-isolate` 
    （止まるなら `--skip-https-check`）。
 8. **同じ名前の 2 台目**：`NAME_TAKEN=1` と `-1` の名前になるか。`remove-device --node-id`（stable な nodeId）で消せるか。
 9. **タグつきの auth key での参加**：`--tag` なしで参加したノードに、鍵のタグが付くか。Funnel の nodeAttr が効くか。
+10. **目印のタグ**：どの機器にも付いていない `tag:atomosidea-rule` を送り元に置いたルールを、API が受け付けるか。
+11. **前の版の `tailscale-net`**：internal でない `tailscale-net` を作った環境（ff14fcf を流した環境）では、compose がネットワークの設定の違いで止まることがある。
+    そのときは `docker compose down`（か、frontend を止めてから `docker network rm <プロジェクト>_tailscale-net`）のあと `docker compose up -d`。

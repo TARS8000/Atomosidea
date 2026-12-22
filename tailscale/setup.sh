@@ -21,7 +21,7 @@
 #                              API・auth key の秘密値が渡されていても使わない（環境変数の TS_API_TOKEN なども）
 #   --no-tag                   タグを付けない（自分の auth key・対話のログインのとき）
 #   --no-policy-edit           tailnet のポリシーを書き換えない（足りなければ POLICY_SNIPPET・POLICY_CHANGE を出して止まる）
-#   --no-isolate               鯖どうしを見えなくする変更（ポリシーの src "*" → autogroup:member とほかのタグ）をしない
+#   --no-isolate               鯖どうしを見えなくする変更（既定の全部許すルールを、目印 tag:atomosidea-rule つきのルールに置き換える）をしない
 #   --no-env                   .env の APP_URL を書き換えない
 #   --aurora-tcp / --no-aurora-tcp   Aurora-Link の TCP 7443 を tailnet の中の相手に出すか（Funnel には出ない）
 #   --rejoin                   参加し直す（ノードの鍵を作り直す）。API の秘密値があれば古い機器を tailnet から消してから。
@@ -40,8 +40,9 @@
 #   --tag tag:NAME             鍵のタグ（既定 tag:atomosidea）
 #   --mode funnel|serve        受け取った人の公開のしかた（funnel ならポリシーに Funnel の nodeAttr を足す）
 #   --hostname NAME            手順の文に入れる名前（鍵が名前を決めるのではない）
-#   --no-policy-edit・--no-isolate   apply と同じ。鯖どうしが見えなくなっていない（ISOLATION が ok・updated でない）なら、
-#                              --no-isolate を付けない限り鍵を作らない
+#   --no-policy-edit・--no-isolate   apply と同じ。鯖どうしが見えなくなっていると確かめられない（ISOLATION が ok・updated でない）なら、
+#                              鍵を作らない（判断できなかったものを ISOLATION_UNKNOWN・ISOLATION_TAG_RULES に出す）
+#   --accept-policy-risk       それを確かめたうえで、ISOLATION が unknown・partial でも鍵を作る
 #   --skip-https-check         HTTPS 証明書の設定を API で確かめない（管理画面で有効なのを確かめたとき。受け取った人の setup が確かめる）
 #
 # remove-device のオプション：--node-id ID、--yes、--tag tag:NAME（既定 tag:atomosidea。このタグが無い機器は消さない）、--force（タグが無くても消す）
@@ -131,42 +132,48 @@ oauth_token() {
 # tailnet の準備（どれも、確かめて足りないときだけ書く＝何度流してもよい）
 # ---------------------------------------------------------------------------
 
-# ポリシーを読む jq の関数
-#   srcs：許可のルールの送り元。今の書き方は src、古い ACL の書き方は users（ports と組）。どちらも見る
-#   funnel_ok：タグに Funnel の nodeAttr があるか
-#   open_rules：送り元に "*"（全員・全機器）がある許可のルールの数（acls の accept と grants）
-#   stale_rules：前にこの仕組みが直した形のルール（送り元が autogroup:member とタグだけ・行き先が全部）で、
-#                あとで足したタグが入っていないものの数（足さないと、そのタグの機器からどこにも届かない）
-#   tag_out_rules：送り元にこのタグか autogroup:tagged がある許可のルールの数（人が書いたものなので触らない）
-#   isolate：送り元の "*" を autogroup:member とほかのタグに置き換え、stale_rules のルールに足りないタグを足す
-#            （このタグの機器から出る通信だけが許されなくなる）
+# ポリシーを読む jq の関数（鯖どうしを見えなくする判定は「分からなければ止める」側に倒す）
+#   marker：この仕組みが足したルールの目印のタグ。どの機器にも付けない（tagOwners にだけ置く）。
+#           送り元にこれがあるルールだけを、この仕組みのものとして書き換える。人が書いたルールには触れない
+#   is_default：Tailscale の既定の「全員から全部へ」のルール（完全に一致するものだけ）。これだけは目印つきのルールに置き換える
+#   report：許可のルール（acls の accept と grants）を 1 つずつ見て分ける
+#     defaults：既定のルール（置き換える）
+#     stale：目印つきのルールで、あとで足したタグが入っていないもの（足す）
+#     tag_out：送り元にこのタグがある人のルール（partial）
+#     unknown：送り元に、この仕組みが確かに判断できないもの（"*"・IP・CIDR・hosts の名前・autogroup:member 以外の autogroup・
+#              ipset・古い書き方の users など）がある人のルール（unknown。何も変えない）
+#     送り元として判断できるのは：autogroup:member、group:…、ユーザー（…@…）、tag:…（タグの機器。このタグ以外）
 # shellcheck disable=SC2016
 POLICY_JQ_DEFS='
-def rules: [(.acls // [] | .[]? | select((.action // "accept") == "accept")), (.grants // [] | .[]?)];
-def srckey: if has("src") then "src" elif has("users") then "users" else "src" end;
-def srcs: (.src // .users // []);
-def has_star: srcs | any(.[]; . == "*");
-def dst_all: ((.dst // .ports // []) | (. == ["*"] or . == ["*:*"]));
-def our_shape($tag): (srcs | index("autogroup:member")) != null
-  and (srcs | all(.[]; . == "autogroup:member" or startswith("tag:")))
-  and (srcs | any(.[]; startswith("tag:")))
-  and (srcs | index($tag)) == null
-  and dst_all;
-def others($tag): [(.tagOwners // {}) | keys[] | select(. != $tag)];
+def marker: "tag:atomosidea-rule";
+def accept_rules: [(.acls // [] | to_entries[] | select((.value.action // "accept") == "accept") | {w: "acls[\(.key)]", r: .value}),
+                   (.grants // [] | to_entries[] | {w: "grants[\(.key)]", r: .value})];
+def is_default: . == {"action":"accept","src":["*"],"dst":["*:*"]} or . == {"src":["*"],"dst":["*"],"ip":["*"]};
+def is_ours: (.src | type) == "array" and ((.src | index(marker)) != null);
+def known_src: if type == "string" then (test("^(autogroup:member|group:[A-Za-z0-9._-]+|[^@ ]+@[^@ ]+)$") or startswith("tag:")) else false end;
+def others($tag): [(.tagOwners // {}) | keys[] | select(. != $tag and . != marker)];
+def our_src($tag): (["autogroup:member", marker] + others($tag)) | unique;
 def funnel_ok($tag): [.nodeAttrs[]? | select((.attr // []) | index("funnel")) | (.target // [])[]] | any(. == $tag or . == "*");
-def open_rules: [rules[] | select(has_star)] | length;
-def stale_rules($tag): others($tag) as $o | [rules[] | select(our_shape($tag) and (($o - srcs) | length > 0))] | length;
-def tag_out_rules($tag): [rules[] | select(srcs | any(.[]; . == $tag or . == "autogroup:tagged"))] | length;
-def has_rule_keys: has("acls") or has("grants");
-def fixsrc($o; $tag): srckey as $k
-  | if has_star then .[$k] = (([srcs[] | select(. != "*")] + ["autogroup:member"] + $o) | unique)
-    elif our_shape($tag) then .[$k] = ((srcs + $o) | unique)
-    else . end;
-def isolate($tag): others($tag) as $o
-  | (if (.acls | type) == "array" then .acls |= map(if (.action // "accept") == "accept" then fixsrc($o; $tag) else . end) else . end)
-  | (if (.grants | type) == "array" then .grants |= map(fixsrc($o; $tag)) else . end);
+def report($tag): others($tag) as $o | accept_rules as $rs | {
+  has_keys: (has("acls") or has("grants")),
+  defaults: [$rs[] | select(.r | is_default) | .w],
+  stale: [$rs[] | select(.r | is_ours) | select(($o - .r.src) | length > 0) | .w],
+  tag_out: [$rs[] | select(((.r.src // .r.users // []) | if type == "array" then index($tag) else null end) != null) | .w],
+  unknown: [$rs[] | select(.r | is_default | not) | . as $e |
+    if ($e.r | has("users")) then "\($e.w): 古い書き方（users）"
+    elif ($e.r.src | type) != "array" then "\($e.w): 送り元（src）が無いか形が違う"
+    else ($e.r.src[] | select(known_src | not) | "\($e.w): \(tostring)") end],
+  our_src: our_src($tag)
+};
+def isolate($tag): our_src($tag) as $s
+  | (if (.acls | type) == "array" then .acls |= map(
+      if is_default then {action: "accept", src: $s, dst: ["*:*"]}
+      elif is_ours then .src = ((.src + $s) | unique) else . end) else . end)
+  | (if (.grants | type) == "array" then .grants |= map(
+      if is_default then {src: $s, dst: ["*"], ip: ["*"]}
+      elif is_ours then .src = ((.src + $s) | unique) else . end) else . end)
+  | .tagOwners = ((.tagOwners // {}) | if has(marker) then . else . + {(marker): ["autogroup:admin"]} end);
 '
-
 
 # ポリシー：タグの持ち主（tagOwners）、Funnel の nodeAttr（funnel モードのとき）、
 # 鯖どうしを見えなくする（ISOLATE=1：tag の機器から、ほかの tag の機器・tailnet のほかの機器へ届かない）
@@ -179,27 +186,39 @@ ensure_policy() {
   api GET /tailnet/-/acl "" "Accept: application/json"
   [ "$API_STATUS" = 200 ] || api_fail "ポリシーを読む"
   local etag=$API_ETAG current=$API_BODY
-  local check
-  check=$(printf '%s' "$current" | jq -r --arg tag "$tag" "$POLICY_JQ_DEFS"'
-    [((.tagOwners // {}) | has($tag)), funnel_ok($tag), open_rules, tag_out_rules($tag), has_rule_keys, stale_rules($tag)]
-    | map(tostring) | join(" ")') ||
+  local rep
+  rep=$(printf '%s' "$current" | jq -c --arg tag "$tag" "$POLICY_JQ_DEFS"'
+    {has_tag: ((.tagOwners // {}) | has($tag)), has_funnel: funnel_ok($tag)} + report($tag)') ||
     finish "$EXIT_ERROR" "ポリシーを読む：応答が JSON ではありません"
-  local has_tag has_funnel open_n tag_out has_keys stale_n
-  read -r has_tag has_funnel open_n tag_out has_keys stale_n <<<"$check"
+  local has_tag has_funnel has_keys n_def n_stale tag_out unknown our_src
+  has_tag=$(jq -r '.has_tag' <<<"$rep")
+  has_funnel=$(jq -r '.has_funnel' <<<"$rep")
+  has_keys=$(jq -r '.has_keys' <<<"$rep")
+  n_def=$(jq -r '.defaults | length' <<<"$rep")
+  n_stale=$(jq -r '.stale | length' <<<"$rep")
+  tag_out=$(jq -r '.tag_out | join(", ")' <<<"$rep")
+  unknown=$(jq -r '.unknown | join("; ")' <<<"$rep")
+  our_src=$(jq -c '.our_src' <<<"$rep")
   local need_iso=0
   if [ "$isolate" = 1 ]; then
     if [ "$has_keys" != true ]; then
       out ISOLATION "unknown"
-      warn "ポリシーに acls・grants がありません。鯖どうしを見えなくするルールは足していません（Docs/Tailscale.md「鯖どうしを見えなくする」）"
-    elif [ "$open_n" -gt 0 ] || [ "$stale_n" -gt 0 ]; then
-      need_iso=1
-    else
-      out ISOLATION "ok"
-    fi
-    if [ "$tag_out" -gt 0 ]; then
+      out ISOLATION_UNKNOWN "acls・grants が無い（Tailscale での意味をこの仕組みは判断しない）"
+    elif [ -n "$unknown" ]; then
+      # 人のルールに、判断できない送り元がある。何も変えない（人のルールには触れない）
+      out ISOLATION "unknown"
+      out ISOLATION_UNKNOWN "$unknown"
+      warn "ポリシーに、この仕組みが判断できない送り元のルールがあります（$unknown）。鯖どうしを見えなくする変更はしていません（Docs/Tailscale.md 7 章）"
+    elif [ -n "$tag_out" ]; then
       out ISOLATION "partial"
       out ISOLATION_TAG_RULES "$tag_out"
-      warn "ポリシーに、$tag か autogroup:tagged から出る通信を許すルールが $tag_out つあります（人が書いたものなので残します。鯖どうしが届くことがあります）"
+      warn "ポリシーに、$tag から出る通信を許す人のルールがあります（$tag_out）。人のルールなので残します"
+    elif [ "$n_def" -gt 0 ] || [ "$n_stale" -gt 0 ]; then
+      need_iso=1
+      out ISOLATION "missing"
+      out ISOLATION_RULES "$((n_def + n_stale))"
+    else
+      out ISOLATION "ok"
     fi
   else
     out ISOLATION "skipped"
@@ -216,11 +235,7 @@ ensure_policy() {
     '(if $t == 1 then {tagOwners: {($tag): ["autogroup:admin"]}} else {} end)
      + (if $f == 1 then {nodeAttrs: [{target: [$tag], attr: ["funnel"]}]} else {} end)')
   [ "$snippet" = "{}" ] && snippet=""
-  local iso_change='acls（accept）・grants の送り元（src、古い書き方なら users）にある "*" を "autogroup:member" と、ほかのタグ（tagOwners の '"$tag"' 以外）に置き換える。前に置き換えたルールには、あとで足したタグを足す'
-  if [ "$need_iso" = 1 ]; then
-    [ "$tag_out" -gt 0 ] || out ISOLATION "missing"
-    out ISOLATION_RULES "$((open_n + stale_n))"
-  fi
+  local iso_change="既定の「全員から全部へ」のルール（src \"*\"）を、送り元 $our_src のルールに置き換える（目印 tag:atomosidea-rule を tagOwners に足す）。目印つきのルールには、あとで足したタグを足す"
   # need_policy_human CODE MESSAGE：足すもの・変えるものを出して止まる
   need_policy_human() {
     out POLICY "${POLICY_STATE:-missing}"
@@ -234,7 +249,7 @@ ensure_policy() {
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
     log "(dry-run) ポリシーに足す: ${snippet:-なし}"
-    [ "$need_iso" = 1 ] && log "(dry-run) ポリシーを変える: $iso_change"
+    if [ "$need_iso" = 1 ]; then log "(dry-run) ポリシーを変える: $iso_change"; fi
     out POLICY "would_update"
     return 0
   fi
@@ -270,9 +285,7 @@ ensure_policy() {
   case "$API_STATUS" in
     200)
       out POLICY "updated"
-      if [ "$need_iso" = 1 ]; then
-        if [ "$tag_out" -gt 0 ]; then out ISOLATION "partial"; else out ISOLATION "updated"; fi
-      fi
+      if [ "$need_iso" = 1 ]; then out ISOLATION "updated"; fi
       if [ -n "$snippet" ]; then log "ポリシーに足しました: $snippet"; fi
       if [ "$need_iso" = 1 ]; then log "ポリシーを変えました: $iso_change"; fi
       ;;
@@ -950,7 +963,7 @@ parse_duration() {
 }
 
 cmd_mint_key() {
-  local tag=$DEFAULT_TAG out_file="" expiry="24h" mode=funnel for_host="" policy_edit=1 isolate=1 https_check=1
+  local tag=$DEFAULT_TAG out_file="" expiry="24h" mode=funnel for_host="" policy_edit=1 isolate=1 https_check=1 accept_risk=0
   local token_file="" oauth_id="${TS_OAUTH_CLIENT_ID:-}" oauth_file=""
   while [ $# -gt 0 ]; do
     if parse_common_arg "$@"; then shift "$SHIFT_N"; continue; fi
@@ -963,6 +976,7 @@ cmd_mint_key() {
       --no-policy-edit) policy_edit=0; shift ;;
       --no-isolate) isolate=0; shift ;;
       --skip-https-check) https_check=0; shift ;;
+      --accept-policy-risk) accept_risk=1; shift ;;
       --api-token-file) token_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--api-token-file にはファイル" ;;
       --oauth-client-id) oauth_id=${2:-}; shift 2 || finish "$EXIT_USAGE" "--oauth-client-id には ID" ;;
       --oauth-secret-file) oauth_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--oauth-secret-file にはファイル" ;;
@@ -1000,14 +1014,24 @@ cmd_mint_key() {
   local need_funnel=0
   [ "$mode" = funnel ] && need_funnel=1
   ensure_policy "$tag" "$need_funnel" "$policy_edit" "$isolate"
-  # 鯖どうしが見えなくなっていない tailnet には配らない（受け取った人の鯖から、配る人の機器に届いてしまう）。
-  # わざと配るなら --no-isolate をはっきり付ける
+  # 鯖どうしが見えなくなっていると確かに言えない tailnet には配らない（受け取った人の鯖から、配る人の機器に届くかもしれない）。
+  # 進めるのは、オーナーが ISOLATION_UNKNOWN・ISOLATION_TAG_RULES を確かめて --accept-policy-risk を付けたときか、--no-isolate のときだけ
   if [ "$isolate" = 1 ]; then
-    case "$(_out_value ISOLATION)" in
+    local iso
+    iso=$(_out_value ISOLATION)
+    case "$iso" in
       ok | updated) ;;
       *)
-        out NEXT_ACTION "fix_policy_isolation"
-        finish "$EXIT_NEEDS_HUMAN" "鯖どうしを見えなくするルールが効いているか確かめられません（ISOLATION=$(_out_value ISOLATION)）。鍵は作っていません。Docs/Tailscale.md 7 章を見てポリシーを直すか、承知のうえで --no-isolate を付けてください"
+        if [ "$accept_risk" -eq 1 ]; then
+          out POLICY_RISK_ACCEPTED 1
+          warn "ISOLATION=$iso ですが、--accept-policy-risk なので鍵を作ります（ISOLATION_UNKNOWN・ISOLATION_TAG_RULES を確かめた前提）"
+        else
+          out NEXT_ACTION "review_policy_then_accept_risk"
+          local changed="" iso_tag_rules
+          iso_tag_rules=$(_out_value ISOLATION_TAG_RULES)
+          [ "$(_out_value POLICY)" = updated ] && changed="ポリシーのタグの持ち主・Funnel の nodeAttr は書き換えました。"
+          finish "$EXIT_NEEDS_HUMAN" "鯖どうしが見えなくなっていると確かめられません（ISOLATION=$iso。判断できなかったもの：$(_out_value ISOLATION_UNKNOWN)${iso_tag_rules:+このタグから出る人のルール $iso_tag_rules}）。鍵は作っていません。${changed}ポリシーを直すか、確かめたうえで --accept-policy-risk を付けてください（Docs/Tailscale.md 7 章）"
+        fi
         ;;
     esac
   fi

@@ -1,10 +1,21 @@
 # Aurora-Link の TCP（7443）を tailnet の中の相手に出すとき（setup.sh / run.sh の --aurora-tcp）だけ重ねる。
 # COMPOSE_PROFILES=aurora で aurora-edge が動いているときに使う。Docs/Tailscale.md「Aurora-Link」
 #
-# サイドカーを aurora-edge-net に入れ、serve.json の TCP 7443 → aurora-edge:7443 を届くようにする。
+# サイドカーと aurora-edge だけの internal のネットワーク tailscale-aurora を作り、serve.json の TCP 7443 → aurora-edge:7443 を届くようにする。
+# サイドカーを aurora-edge-net（ポートを公開する、internal でない）には入れない：入れると、サイドカーの外への出口が
+# tailscale-egress と aurora-edge-net のどちらになるかが Docker 次第になる（NAT をサブネットごとに足すホストで外へ出られなくなる）。
+# internal のネットワークは既定の経路にならないので、サイドカーの出口は tailscale-egress、aurora-edge の出口は aurora-edge-net のまま。
 # Funnel（インターネット）には出さない（Funnel は TLS の SNI で振り分けるので、WireGuard の TCP は通らない）。
 services:
   tailscale:
     networks:
-      - tailscale-net
-      - aurora-edge-net
+      - tailscale-aurora
+  aurora-edge:
+    networks:
+      - tailscale-aurora
+
+networks:
+  # サイドカーと aurora-edge だけ。名前は固定しない
+  tailscale-aurora:
+    driver: bridge
+    internal: true
