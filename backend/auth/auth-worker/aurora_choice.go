@@ -84,11 +84,12 @@ func supersededMark(id uuid.UUID) string { return "superseded:" + id.String() }
 // isSupersededMark はホームの印か（ほんとうのノード ID ではない）。
 func isSupersededMark(node string) bool { return strings.HasPrefix(node, "superseded:") }
 
-// usableCandidates は付け替えの元になりうるアカウントのうち、選ばせてよいもの（救済した・選ばなかった・止めた・消した・管理者でない）。
+// usableCandidates は付け替えの元になりうるアカウントのうち、選ばせてよいもの（救済した・選ばなかった・止めた・消した・管理者でなく、
+// 元の行が外れていない（left・cut でない）。外したホームからの引っ越しでは、そのアカウントを選ばせない。表 M の M-6・PR #44 見直し L-3）。
 func usableCandidates(found []relinkCandidate) []uuid.UUID {
 	var out []uuid.UUID
 	for _, f := range found {
-		if st, _, _ := f.refusal(); st == 0 {
+		if st, _, _ := f.refusal(); st == 0 && f.RowState == "ok" {
 			out = append(out, f.UserID)
 		}
 	}
@@ -678,8 +679,11 @@ func restoreSuperseded(ctx context.Context, tx pgx.Tx, resultID int64) ([]uuid.U
 		tag, err := tx.Exec(ctx, `UPDATE users SET status = $2, provider_id = $3, email = $3
 			WHERE id = $1 AND provider = 'aurora' AND provider_id = $4 AND status <> 'deleted_data' AND is_admin = FALSE`,
 			s.user, s.oldState, s.pid, supersededMark(s.user))
-		if err != nil {
+		if isUniqueViolation(err) {
 			return nil, conflict
+		}
+		if err != nil {
+			return nil, err
 		}
 		if tag.RowsAffected() != 1 {
 			return nil, &assertionRefusal{http.StatusConflict, "止めたアカウントが、そのあと変わっています（消した・救済したなど）。戻せません。"}
@@ -689,8 +693,10 @@ func restoreSuperseded(ctx context.Context, tx pgx.Tx, resultID int64) ([]uuid.U
 			  home_node_id = CASE WHEN home_node_id LIKE 'superseded:%' THEN $2 ELSE home_node_id END,
 			  home_user_id = CASE WHEN home_node_id LIKE 'superseded:%' THEN $3 ELSE home_user_id END,
 			  home_name = CASE WHEN home_node_id LIKE 'superseded:%' THEN $4 ELSE home_name END
-			WHERE user_id = $1 AND home_state = 'superseded'`, s.user, s.node, s.sub, s.name); err != nil {
+			WHERE user_id = $1 AND home_state = 'superseded'`, s.user, s.node, s.sub, s.name); isUniqueViolation(err) {
 			return nil, conflict
+		} else if err != nil {
+			return nil, err
 		}
 		for _, h := range homes {
 			var hid, leftHid *uuid.UUID
@@ -706,8 +712,10 @@ func restoreSuperseded(ctx context.Context, tx pgx.Tx, resultID int64) ([]uuid.U
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO auth_aurora_account_homes (home_node_id, home_user_id, user_id, home_name, state, home_note, display, kid,
 				  hid, hid_eff, left_hid, added_by, added_via) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-				h.Node, h.Sub, s.user, h.Name, h.State, h.Note, h.Display, h.Kid, hid, h.HidEff, leftHid, addedBy, h.AddedVia); err != nil {
+				h.Node, h.Sub, s.user, h.Name, h.State, h.Note, h.Display, h.Kid, hid, h.HidEff, leftHid, addedBy, h.AddedVia); isUniqueViolation(err) {
 				return nil, conflict
+			} else if err != nil {
+				return nil, err
 			}
 		}
 		if _, err := tx.Exec(ctx, "UPDATE auth_aurora_supersedes SET undone_at = now() WHERE id = $1", s.id); err != nil {
@@ -755,6 +763,14 @@ func revertRelink(ctx context.Context, tx pgx.Tx, r relinkRow, drop bool) ([]rev
 	if taken {
 		return nil, false, &assertionRefusal{http.StatusConflict, "引っ越し元のホームの行を、ほかのアカウントが使っています。戻せません。"}
 	}
+	// 書く順は付け替え・初めてのログインと同じく、ホームの行 → users（PR #44 見直し L-4）
+	if _, err := tx.Exec(ctx, `UPDATE auth_aurora_account_homes SET home_node_id = $3, home_user_id = $4, home_name = $5, home_note = '',
+		  hid = NULL, hid_eff = extract(epoch FROM now())::bigint, kid = ''
+		WHERE home_node_id = $1 AND home_user_id = $2 AND user_id = $6`, r.toNode, r.toSub, r.fromNode, r.fromSub, r.fromName, r.user); isUniqueViolation(err) {
+		return nil, false, &assertionRefusal{http.StatusConflict, "引っ越し元のホームの行を、ほかのアカウントが使っています。戻せません。"}
+	} else if err != nil {
+		return nil, false, err
+	}
 	if to.Display {
 		pid, err := auroraProviderID(r.fromNode, r.fromSub.String())
 		if err != nil {
@@ -764,14 +780,11 @@ func revertRelink(ctx context.Context, tx pgx.Tx, r relinkRow, drop bool) ([]rev
 		if name == "" {
 			name = x.Username.String
 		}
-		if _, err := tx.Exec(ctx, "UPDATE users SET provider_id = $2, email = $2, username = $3 WHERE id = $1 AND provider = 'aurora'", r.user, pid, name); err != nil {
+		if _, err := tx.Exec(ctx, "UPDATE users SET provider_id = $2, email = $2, username = $3 WHERE id = $1 AND provider = 'aurora'", r.user, pid, name); isUniqueViolation(err) {
 			return nil, false, &assertionRefusal{http.StatusConflict, "引っ越し元のアカウントの印を、ほかのアカウントが使っています。戻せません。"}
+		} else if err != nil {
+			return nil, false, err
 		}
-	}
-	if _, err := tx.Exec(ctx, `UPDATE auth_aurora_account_homes SET home_node_id = $3, home_user_id = $4, home_name = $5, home_note = '',
-		  hid = NULL, hid_eff = extract(epoch FROM now())::bigint, kid = ''
-		WHERE home_node_id = $1 AND home_user_id = $2 AND user_id = $6`, r.toNode, r.toSub, r.fromNode, r.fromSub, r.fromName, r.user); err != nil {
-		return nil, false, err
 	}
 	// 戻る引っ越しを戻す（A → C → A の C → A）：to が前の付け替えの元で returned_at が入っていたら消す（to はまた「付け替えた元」になる。9 回目 S-1）
 	if _, err := tx.Exec(ctx, `UPDATE auth_aurora_relinks SET returned_at = NULL WHERE from_node_id = $1 AND from_user_id = $2

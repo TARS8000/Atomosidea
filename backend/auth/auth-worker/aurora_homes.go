@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const homesSchemaSQL = `
@@ -47,8 +48,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS auth_aurora_account_homes_display_idx ON auth_
 ALTER TABLE auth_aurora_relinks ADD COLUMN IF NOT EXISTS returned_at TIMESTAMPTZ;
 -- 選ばなかったアカウントのホームの行（全部。戻すときに入れ直す。M4 の行は home_node_id などの 1 つだけ）
 ALTER TABLE auth_aurora_supersedes ADD COLUMN IF NOT EXISTS homes JSONB;
--- ホームの列は凍らせて使わないので、UNIQUE は外す（同じホームの同じ人は、ホームの表の主キーで 1 つ）
-ALTER TABLE auth_aurora_accounts DROP CONSTRAINT IF EXISTS auth_aurora_accounts_home_node_id_home_user_id_key;
+-- ホームの列は凍らせて使わないので、UNIQUE は外す（同じホームの同じ人は、ホームの表の主キーで 1 つ）。
+-- 名前によらず、(home_node_id, home_user_id) の UNIQUE を pg_constraint から探して消す（手で作り直した DB でも。PR #44 見直し L-2）
+DO $$
+DECLARE c RECORD;
+BEGIN
+    FOR c IN
+        SELECT con.conname FROM pg_constraint con
+        WHERE con.conrelid = 'auth_aurora_accounts'::regclass AND con.contype = 'u'
+          AND (SELECT array_agg(att.attname::text ORDER BY att.attname)
+               FROM unnest(con.conkey) k JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = k)
+              = ARRAY['home_node_id', 'home_user_id']
+    LOOP
+        EXECUTE format('ALTER TABLE auth_aurora_accounts DROP CONSTRAINT IF EXISTS %I', c.conname);
+    END LOOP;
+END $$;
 `
 
 // syncAccountHomesSQL は、ホームの行が 1 つも無いアカウントの、最初のホームを写す（入れるとき。起動のたびに流しても同じ）。
@@ -170,6 +184,15 @@ func lastRemovedAt(hs []accountHome) *time.Time {
 	return last
 }
 
+// isUniqueViolation は主キー・UNIQUE に当たったエラーか（同時の操作。409 にしてよいのはこれだけ。PR #44 見直し L-7）。
+func isUniqueViolation(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "23505"
+}
+
+// removedHomeMsg は、外した行（left・cut）のホームから入ろうとした・付け替えようとしたときの断り（T1-3・表 M の M-6）。
+const removedHomeMsg = "このホームは、このアカウントから外されています。"
+
 // homeRowRefusal は、その行から入れないときの断り（4.2.3 の T1-2・T1-3）。入れるなら空。
 func homeRowRefusal(state string, anyEntrance bool) string {
 	switch state {
@@ -179,7 +202,7 @@ func homeRowRefusal(state string, anyEntrance bool) string {
 		if !anyEntrance {
 			return "このアカウントの入口は、この鯖では全部外れています。この鯖の管理者に［戻す］を頼んでください（いちばん遅く外した日から 7 日たつと救済も頼めます）。"
 		}
-		return "このホームは、このアカウントから外されています。"
+		return removedHomeMsg
 	}
 	return ""
 }

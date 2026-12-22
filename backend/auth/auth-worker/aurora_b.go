@@ -462,7 +462,7 @@ func pollHandler(c *gin.Context) {
 	}
 	if errors.Is(err, errAuroraHomeRemoved) {
 		auroraAudit(ctx, "login_refused", v.Home, &u.ID, "home removed while logging in")
-		fail(http.StatusForbidden, "このホームは、このアカウントから外されています。")
+		fail(http.StatusForbidden, removedHomeMsg)
 		return
 	}
 	if err != nil {
@@ -635,9 +635,10 @@ func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *mov
 	}
 
 	// T0：付け替えて別の鯖へ移ったアカウントの、引っ越し元の古い sub の証明（鯖A を控えから戻した・鯖A の管理者が悪い）：
-	// 付け替えたあとは鯖A の言うことは効かない（6.1）。新しいアカウントも作らない（行が無いときだけ見る。戻る引っ越しで閉じた記録は見ない）
+	// 付け替えたあとは鯖A の言うことは効かない（6.1）。新しいアカウントも作らない（行が無いときだけ見る。戻る引っ越しで閉じた記録は見ない）。
+	// 鯖の名前は付け替えの記録の to_name を先に使う（ホームが 2 つのとき、表示のホームの名前は引っ越し先と違う。PR #44 見直し L-6）
 	var movedName string
-	err = dbAuth.QueryRow(ctx, `SELECT COALESCE((SELECT h.home_name FROM auth_aurora_account_homes h WHERE h.user_id = r.user_id ORDER BY h.display DESC LIMIT 1), r.to_name)
+	err = dbAuth.QueryRow(ctx, `SELECT COALESCE(NULLIF(r.to_name, ''), (SELECT h.home_name FROM auth_aurora_account_homes h WHERE h.user_id = r.user_id ORDER BY h.display DESC LIMIT 1), '')
 		FROM auth_aurora_relinks r WHERE r.from_node_id = $1 AND r.from_user_id = $2 AND r.undone_at IS NULL AND r.returned_at IS NULL
 		ORDER BY r.at DESC LIMIT 1`, v.Home, homeUser).Scan(&movedName)
 	if err == nil {
