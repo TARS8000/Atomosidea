@@ -42,6 +42,8 @@ var loginLimits = map[protocol.LoginKind]struct {
 	protocol.LoginSessions: {1, 5},
 	// 引っ越しの証明の受け取り（Docs/AuroraLoginMove.md 6.6）
 	protocol.LoginMove: {1, 10},
+	// ホームの組の相手の状態と証明（Docs/AuroraLoginMultiHome.md 7.7）
+	protocol.LoginHome: {1, 10},
 }
 
 // loginLimiter は口ごとの回数の上限（相手ごと）。
@@ -96,6 +98,7 @@ func (n *Node) serveLogin(w http.ResponseWriter, r *http.Request, peer store.Pee
 		return
 	}
 	var body []byte
+	addHome := false
 	if r.Method == http.MethodPost {
 		if r.ContentLength > protocol.MaxLoginBodyBytes {
 			n.score(id, monitor.KindOversizeReq, "login body too large")
@@ -109,12 +112,13 @@ func (n *Node) serveLogin(w http.ResponseWriter, r *http.Request, peer store.Pee
 			writeError(w, http.StatusRequestEntityTooLarge, "too_large")
 			return
 		}
-		if _, err := protocol.DecodeLoginRequest(b, n.now()); err != nil {
+		req, err := protocol.DecodeLoginRequest(b, n.now())
+		if err != nil {
 			n.score(id, monitor.KindBadSignal, err.Error())
 			writeError(w, http.StatusBadRequest, "bad_request")
 			return
 		}
-		body = b
+		body, addHome = b, req.IsAddHome()
 	} else if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
 		n.score(id, monitor.KindOversizeReq, "body on "+r.Method)
 		w.Header().Set("Connection", "close")
@@ -135,14 +139,29 @@ func (n *Node) serveLogin(w http.ResponseWriter, r *http.Request, peer store.Pee
 	// 応答に引っ越しの項目が入りうる口（要求の結果・許可の確かめ）は、相手の版（login_move）をまだ知らなければ受けない
 	// （起動の直後など。知らないまま古い版として項目を落とすと、新しい版の相手が付け替えずに新しいアカウントを作ってしまう。
 	// 503 は相手が「届かない」として、あとでやり直す。Docs/AuroraLoginMove.md 6.6）
-	if heard, _ := n.remoteLoginState(id); !heard && r.Method == http.MethodGet &&
+	heard, _ := n.remoteLoginState(id)
+	if !heard && r.Method == http.MethodGet &&
 		(route.Kind == protocol.LoginRequest || route.Kind == protocol.LoginGrant) {
 		w.Header().Set("Retry-After", "5")
 		writeError(w, http.StatusServiceUnavailable, "busy")
 		return
 	}
+	// ホームを増やすの要求・口（add_home・login/homes）は、login_multihome を名乗った相手からだけ受ける
+	// （名乗らない相手に予約の答え hid は返せないので、承認しても進まない要求を残さない。点数にはしない。PR #45 見直し L-1）。
+	// 版を知る前は 503（あとでやり直してもらう）
+	if route.Kind == protocol.LoginHome || addHome {
+		if !heard {
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusServiceUnavailable, "busy")
+			return
+		}
+		if !n.remoteLoginMultiHome(id) {
+			writeError(w, http.StatusForbidden, "no_multihome")
+			return
+		}
+	}
 	n.mon.Log(id, monitor.KindInfo, "login: "+r.Method+" "+route.Kind.String())
-	n.loginToCore(w, r, id, route, body, n.remoteLoginMove(id), n.remoteLoginClose(id))
+	n.loginToCore(w, r, id, route, body, n.remoteLoginMove(id), n.remoteLoginClose(id), n.remoteLoginMultiHome(id))
 }
 
 // loginToCore は相手の共通ログインの依頼を core の export（/export/v1/login/...）に取り次ぐ。
@@ -150,7 +169,9 @@ func (n *Node) serveLogin(w http.ResponseWriter, r *http.Request, peer store.Pee
 // 相手が login_move（引っ越しの形を知っている）を名乗っていなければ、応答から引っ越しの項目を落としてから返す
 // （古い版は知らない項目・大きな応答を誤りにして、こちらの点数にするため。Docs/AuroraLoginMove.md 6.6）。
 // login_close（閉鎖の予告の形を知っている）を名乗っていなければ、許可の確かめの応答から closing_at を落とす（6.4）。
-func (n *Node) loginToCore(w http.ResponseWriter, r *http.Request, peerID string, route protocol.LoginRoute, body []byte, peerKnowsMove, peerKnowsClose bool) {
+// login_multihome（ホームを増やすの形を知っている）を名乗っていなければ、ホームの証明・増やす予約の知らせを落とし、
+// 理由 left を revoked にする（Docs/AuroraLoginMultiHome.md 7.7）。
+func (n *Node) loginToCore(w http.ResponseWriter, r *http.Request, peerID string, route protocol.LoginRoute, body []byte, peerKnowsMove, peerKnowsClose, peerKnowsMultiHome bool) {
 	ctx, cancel := context.WithTimeout(r.Context(), loginUpstreamTimeout)
 	defer cancel()
 	u := *n.coreURL
@@ -200,6 +221,13 @@ func (n *Node) loginToCore(w http.ResponseWriter, r *http.Request, peerID string
 		unavailable(w)
 		return
 	}
+	if !peerKnowsMultiHome {
+		if clean, err = protocol.DropLoginMultiHome(route, r.Method, resp.StatusCode, clean); err != nil {
+			n.log.Warn("core login response not for a peer without login_multihome", "kind", route.Kind.String(), "err", err)
+			unavailable(w)
+			return
+		}
+	}
 	if !peerKnowsClose {
 		if clean, err = protocol.DropLoginClose(route, r.Method, resp.StatusCode, clean); err != nil {
 			unavailable(w)
@@ -239,6 +267,8 @@ type loginPeer struct {
 	RemoteLogin   bool   `json:"remote_login"`
 	// RemoteLoginMove は相手が引っ越しの形を知っているか（Docs/AuroraLoginMove.md 6.6）
 	RemoteLoginMove bool `json:"remote_login_move"`
+	// RemoteLoginMultiHome は相手がホームを増やすの形を知っているか（login_move も名乗ったときだけ true。Docs/AuroraLoginMultiHome.md 7.7）
+	RemoteLoginMultiHome bool `json:"remote_login_multihome"`
 }
 
 // heldLoginPeer は、ログイン共有をオンにしているが、いま隔離している相手（Docs/AuroraLoginMove.md 7.1）。
@@ -291,12 +321,13 @@ func (n *Node) handleLoginPeers(w http.ResponseWriter) {
 			continue
 		}
 		out = append(out, loginPeer{
-			NodeID:          p.NodeID,
-			NodeIDDisplay:   identity.FormatNodeID(p.NodeID),
-			Name:            p.Name,
-			Online:          n.peerOnline(snap, p, stats, now),
-			RemoteLogin:     n.remoteLogin(p.NodeID),
-			RemoteLoginMove: n.remoteLoginMove(p.NodeID),
+			NodeID:               p.NodeID,
+			NodeIDDisplay:        identity.FormatNodeID(p.NodeID),
+			Name:                 p.Name,
+			Online:               n.peerOnline(snap, p, stats, now),
+			RemoteLogin:          n.remoteLogin(p.NodeID),
+			RemoteLoginMove:      n.remoteLoginMove(p.NodeID),
+			RemoteLoginMultiHome: n.remoteLoginMultiHome(p.NodeID),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -340,6 +371,8 @@ func (n *Node) handleLoginRelay(w http.ResponseWriter, r *http.Request, rest str
 	var body []byte
 	// 引っ越しの項目・口（purpose・to_sub・login/moves）は、相手が login_move を名乗ったときだけ送る（6.6）
 	needMove := route.Kind == protocol.LoginMove
+	// ホームを増やすの項目・口（purpose add_home・login/homes）は、相手が login_multihome を名乗ったときだけ送る（Docs/AuroraLoginMultiHome.md 7.7）
+	needMultiHome := route.Kind == protocol.LoginHome
 	if r.Method == http.MethodPost {
 		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, protocol.MaxLoginBodyBytes))
 		if err != nil {
@@ -352,6 +385,7 @@ func (n *Node) handleLoginRelay(w http.ResponseWriter, r *http.Request, rest str
 			return
 		}
 		needMove = needMove || req.HasMoveFields()
+		needMultiHome = needMultiHome || req.IsAddHome()
 		body = b
 	}
 	snap := n.st.Snapshot()
@@ -382,6 +416,11 @@ func (n *Node) handleLoginRelay(w http.ResponseWriter, r *http.Request, rest str
 		return
 	case !on:
 		writeError(w, http.StatusForbidden, "remote_off")
+		return
+	}
+	if needMultiHome && !n.remoteLoginMultiHome(node) {
+		// 相手はホームを増やすを知らない版（知らない項目・パスとして、こちらの点数にされる）
+		writeError(w, http.StatusForbidden, "remote_no_multihome")
 		return
 	}
 	if needMove && !n.remoteLoginMove(node) {
@@ -447,6 +486,10 @@ func (n *Node) loginToPeer(ctx context.Context, p store.Peer, route protocol.Log
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return http.StatusServiceUnavailable, []byte(`{"error":"busy"}`), nil
+	}
+	// 相手の名乗りに応じた上限（login_multihome を名乗らない相手は 8 KiB、login_move も名乗らない相手は 4 KiB までしか返さない。PR #45 見直し L-2）
+	if limit := protocol.LoginRespLimit(n.remoteLoginMove(p.NodeID), n.remoteLoginMultiHome(p.NodeID)); len(data) > limit {
+		return 0, nil, &badLoginResponse{msg: "protocol: login response too large for the peer's version"}
 	}
 	if !protocol.LoginStatusOK(resp.StatusCode) {
 		return http.StatusBadGateway, []byte(`{"error":"peer_error"}`), nil

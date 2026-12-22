@@ -417,6 +417,8 @@ func (n *Node) serveHello(w http.ResponseWriter, peer store.Peer, snap store.Sta
 		LoginMove: true,
 		// 閉鎖の予告（closing_at）も知っている（Docs/AuroraLoginMove.md 6.4）
 		LoginClose: true,
+		// ホームを増やす（add_home・homes・login/homes）も知っている（Docs/AuroraLoginMultiHome.md 7.7）
+		LoginMultiHome: true,
 	})
 }
 
