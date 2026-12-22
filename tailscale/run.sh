@@ -3,7 +3,7 @@
 #
 #   tailscale/run.sh [オプション]
 #
-#   --mode funnel|serve   今回の公開のしかた（既定は setup で選んだもの）。funnel＝インターネット、serve＝tailnet の中だけ
+#   --mode funnel|serve   公開のしかた（既定は前回 setup・run で選んだもの。選ぶと覚える）。funnel＝インターネット、serve＝tailnet の中だけ
 #   --build               docker compose up に --build を付ける（コードを変えたあと）
 #   --no-app              Atomosidea 本体は起動せず、サイドカーと公開だけ整える
 #   --no-env              .env の APP_URL を書き換えない（名前が変わっていても）
@@ -12,14 +12,18 @@
 #
 # すること：serve.json を書く → サイドカーを起動して tailnet に入るのを待つ → 名前から APP_URL を合わせる →
 #           docker compose up -d（.env の COMPOSE_PROFILES もそのまま効く。aurora なら Aurora-Link も）→
-#           サイドカーから frontend に届くのを確かめる → URL を出す
+#           サイドカーから frontend に届くのを確かめる → ここで初めて公開する（serve.json）→ URL を出す
+#           途中（HTTPS・nodeAttr・frontend の確かめ）で止まったら、公開の範囲は前のまま（初めてなら閉じたまま）
+# Tailscale を使う間は、本体もこの run.sh で起動する（素の docker compose up -d だと frontend が tailscale-net から外れ、URL が 502 になる）
 # 終了コードは setup.sh と同じ（0 成功、3 setup がまだ、5 人の操作が要る、6 時間切れ…）
 set -euo pipefail
 PROG="tailscale/run"
 # shellcheck source=tailscale/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { print_usage "$0"; }
+set -E
+install_err_trap
 
 mode="" build=0 app=1 write_env=1 aurora=""
 while [ $# -gt 0 ]; do
@@ -49,15 +53,17 @@ fi
 mode=${mode:-$(config_get MODE)}
 mode=${mode:-$DEFAULT_MODE}
 case "$mode" in funnel | serve) ;; *) finish "$EXIT_USAGE" "--mode は funnel か serve です" ;; esac
+# 選んだ mode を覚える（次の run.sh --build で、黙ってインターネットに戻らないように）
+config_set MODE "$mode"
 if [ -n "$aurora" ]; then config_set AURORA_TCP "$aurora"; fi
 aurora=$(config_get AURORA_TCP)
 aurora=${aurora:-0}
 out MODE "$mode"
 out AURORA_TCP "$aurora"
 
-# 1) 公開のしかた → サイドカー
+# 1) サイドカー。公開の範囲は、確かめが全部通るまで前のまま（初めてなら閉じたまま）
 ensure_state_dir
-write_serve_config "$mode" "$aurora"
+[ -f "$SERVE_DIR/serve.json" ] || write_serve_config off "$aurora"
 export ATOMOSIDEA_TS_AUTHKEY_REF=""
 compose up -d --no-deps tailscale >&2 || die "サイドカーを起動できませんでした"
 
@@ -99,8 +105,7 @@ cur=$(env_get APP_URL)
 out APP_URL "$app_url"
 if [ "$cur" != "$app_url" ]; then
   if [ "$write_env" -eq 1 ]; then
-    [ -n "$(config_get PREV_APP_URL)" ] || config_set PREV_APP_URL "${cur:-http://localhost:3001}"
-    env_set APP_URL "$app_url"
+    set_app_url "$app_url"
     out ENV_UPDATED "APP_URL"
     log ".env の APP_URL を $app_url にしました"
   else
@@ -126,6 +131,8 @@ until compose exec -T tailscale wget -q -O /dev/null -T 5 "$PROXY_TARGET/" >/dev
   sleep 3
 done
 out FRONTEND_REACHABLE "yes"
+# 5) ここで公開する
+write_serve_config "$mode" "$aurora"
 config_set EXPOSED 1
 if [ "$mode" = funnel ]; then out PUBLIC "funnel"; else out PUBLIC "tailnet"; fi
 [ "$aurora" = 1 ] && [ -n "$ip" ] && out AURORA_PUBLIC_ENDPOINT_SUGGESTION "tcp://$ip:7443"

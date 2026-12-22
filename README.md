@@ -205,6 +205,8 @@ tailscale/setup.sh --api-token-file ~/ts-api-token   # 準備（何度流して�
 tailscale/run.sh                                      # 起動と公開
 ```
 
+起動はいつも `tailscale/run.sh` から（ふだんの `docker compose up -d` だけだと 502 になります）。Tailscale のあいだは全員が同じ接続元 IP に見えるので、ログインなどの IP ごとの上限はサイト全体で共有されます（1 人が上限まで失敗すると、ほかの人もしばらくログインできない）。
+
 状態・公開をやめる・片付け、ゲーム・静的サイト（サブドメイン）が届かないことなどは [`Docs/Tailscale.md`](Docs/Tailscale.md) を見てください。
 
 ### 7. バックアップを取る（毎日）

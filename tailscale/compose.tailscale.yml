@@ -1,6 +1,8 @@
 # Tailscale のサイドカー（Docs/Tailscale.md）。docker-compose.yml に重ねて使う：
 #   docker compose -f docker-compose.yml -f tailscale/compose.tailscale.yml up -d
 # ふだんは tailscale/run.sh が重ねる。値（ホスト名・タグ）は run.sh / setup.sh が環境変数で渡す。
+# Tailscale を使う間は、本体も run.sh で起動する（この override なしの docker compose up -d を流すと、frontend が
+# tailscale-net から外れて URL が 502 になる。そのときは run.sh をもう一度）。
 #
 # - ホストの tailscale には触れない。サイドカーが自分で tailnet の 1 台になり、Tailscale Serve / Funnel で
 #   https://<ホスト名>.<tailnet>.ts.net/ を frontend（nginx :80）へ送る。
@@ -25,6 +27,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    ipc: none
     tmpfs:
       - /tmp:size=16m,mode=1777
       # containerboot がここに CLI 用のソケットへのリンクを作る（無いと docker exec ... tailscale status が届かない）

@@ -38,6 +38,7 @@ Atomosidea を Tailscale で外へ出すためのスクリプトです。管理�
 
 1. **最初の秘密値**：API アクセストークンか OAuth クライアントは、管理画面でしか作れません。1 回だけ作ります（3 章）。
    秘密値なしで済ませたいなら `--interactive`：サイドカーがログインの URL（`AUTH_URL`）を出すので、それを開いてログインするだけ
+   （このときは秘密値を渡しても全部無視し、API は一度も呼びません）
    （ノードはその人のものになる。tailnet の既定のポリシーに Funnel の nodeAttr（`autogroup:member`）があれば Funnel も使える）。
 2. **HTTPS 証明書を tailnet で初めて有効にする**：証明書の公開台帳（CT ログ）にマシン名と tailnet 名が載ることへの同意が要り、
    API の `httpsEnabled` は、人が一度も有効にしていない tailnet では断られることがあります（Terraform の provider でも同じ報告あり）。
@@ -45,8 +46,12 @@ Atomosidea を Tailscale で外へ出すためのスクリプトです。管理�
    を出して止まります。**その画面の「Enable HTTPS」を一度だけ押し、同じコマンドをもう一度**流してください。2 回目からは要りません。
    （有効かどうかは、参加したノードの `tailscale status --json` の `CertDomains` で確かめるので、API の応答に頼らない。）
 3. **ポリシーのコメント**：API の JSON で書き戻すので、HuJSON のコメントは消えます。書き換える前に
-   `tailscale/state/backups/policy-<日時>.hujson` に控えます。消したくない・GitOps でポリシーを管理しているなら
-   `--no-policy-edit`：足りないものを `POLICY_SNIPPET` に出して止まる（それを自分のポリシーに足す）。
+   `tailscale/state/backups/policy-<日時>.hujson` に控えます。**控えが取れなかったら書き換えません**（`EXIT_CODE=1`）。
+   書き戻しは必ず `If-Match`（読んだときの ETag）つきで、ほかの人の書き換えと競合したら（412）上書きせずに止まります。
+   API が ETag を返さなかったときも書かずに、`POLICY_IF_MATCH=missing` と `POLICY_SNIPPET` を出して止まります。
+   消したくない・GitOps でポリシーを管理しているなら
+   `--no-policy-edit`：足りないものだけを `POLICY_SNIPPET` に出して止まる（それを自分のポリシーに足す）。
+   書き換えを断られた（403 など）ときも同じく `POLICY_SNIPPET` と `EXIT_CODE=5` で止まります。
 
 ## 3. オーナーが用意するもの（1 回だけ）
 
@@ -82,7 +87,7 @@ tailscale/setup.sh --api-token-file ~/ts-api-token            # Funnel（既定�
 tailscale/setup.sh --api-token-file ~/ts-api-token --mode serve # tailnet の中だけ
 
 # 起動と公開（Atomosidea の docker compose up -d とサイドカーをまとめて）
-tailscale/run.sh            # 前回の mode で
+tailscale/run.sh            # 前回の mode で（run.sh --mode で選んだものも覚える）
 tailscale/run.sh --build    # コードを変えたあと
 tailscale/run.sh --mode serve
 
@@ -90,6 +95,16 @@ tailscale/setup.sh status            # 状態
 tailscale/setup.sh unexpose          # 公開をやめる（本体・サイドカーは動いたまま。--down でサイドカーも止める）
 tailscale/setup.sh cleanup --yes     # サイドカー・ノードの鍵・状態を消し、APP_URL を戻す（--delete-device で tailnet からも消す）
 ```
+
+- `setup.sh` は**公開を広げません**。初めてなら公開しないまま（`PUBLIC=off`）で終わり、公開は `run.sh` が本体の起動を確かめてから始めます。
+  もう公開しているときに `setup.sh --mode …` を流すと、その mode に切り替えます。
+- 起動と公開は **`run.sh` から**。ふだんの `docker compose up -d` だけだと、サイドカーの送り先（`frontend`）が別のネットワークにいて 502 になります
+  （`status` が `NEXT_ACTION=run` を出します）。サイドカーを本体のネットワークに入れないのは、tailnet から届くのを frontend だけにするためです。
+- 参加したあとで**ホスト名・タグを変える**ときは `--rejoin` が要ります（無いと `EXIT_CODE=2`）。`--rejoin` は API があれば今のノードを
+  tailnet から消してから参加し直し、無ければログアウトしてから参加し直します（ログアウトに失敗したら止まる。前のノードが残らないように）。
+- `cleanup` は、tailnet のノードを消すのに API が要ります（`--delete-device` と秘密値）。秘密値が足りなければ**何も消さずに** `EXIT_CODE=4`。
+  `--delete-device` 無しでログアウトもできなかったとき（タグつきのノードなど）は `DEVICE_LEFT_IN_TAILNET=1` を出すので、管理画面か API で消してください。
+  `APP_URL` は、setup・run が書いた値のままのときだけ戻します（人が書き換えていたら触らず、警告だけ）。`.env` を書き換える前の控えは `tailscale/state/env.bak`（600）。
 
 `--dry-run` は何も変えず（API も docker も呼ばず）、することを標準エラーに出します。`--help` で全部のオプション。
 
@@ -115,9 +130,8 @@ EXIT_CODE=0
 
 ### 作るもの・変えるもの
 
-- `tailscale/compose.tailscale.yml`（サイドカーと `tailscale-net`。`docker-compose.yml` に重ねる）。`run.sh` 以外から使うなら
-  `docker compose -f docker-compose.yml -f tailscale/compose.tailscale.yml up -d`、か `.env` に
-  `COMPOSE_FILE=docker-compose.yml:tailscale/compose.tailscale.yml` を書くと、ふだんの `docker compose up -d` にも付く。
+- `tailscale/compose.tailscale.yml`（サイドカーと `tailscale-net`。`docker-compose.yml` に重ねる）。起動は `run.sh` を使ってください
+  （ホスト名・タグなどの値を環境変数で渡すため。`COMPOSE_FILE` に足しても値が渡らず、override なしの `docker compose up -d` を流すと frontend が `tailscale-net` から外れて 502 になります）。
 - `tailscale/state/`（`.gitignore` 済み、700）：`serve.json`（公開のしかた）、`authkey`（参加の間だけ。644、ディレクトリが 700）、`config.env`（選んだ mode・ホスト名・タグ・前の APP_URL）、`backups/`（ポリシーの控え）。
 - `.env` の **`APP_URL` だけ**を `https://<DNS 名>` に書き換える（前の値は `config.env` の `PREV_APP_URL`。`cleanup` で戻す。`--no-env` で書き換えない）。
   ほかのキー・秘密値には触れず、ファイルの持ち主・権限もそのまま。
@@ -136,8 +150,10 @@ EXIT_CODE=0
 - **ゲーム・静的サイト**（`<10 文字の ID>.<APP_URL のホスト>`）：`*.ts.net` のワイルドカードは無いので、**Tailscale の名前では届かない**。
   公開するなら、ワイルドカードの DNS を持てる自分のドメイン（Cloudflare など）を前に置く。動画・プロフィール・画面は届く。
   - このため、ホスト名はちょうど 10 文字の英数字だけの名前（例 `atomosidea`）にできない（nginx が利用者のサイトの振り分けに取る）。既定は `atomosidea-web`。
-- **接続元 IP**：nginx からは全員がサイドカーの IP に見える（今の deskmini 経由と同じ）。IP ごとの上限はサイト全体の上限として働く。
-  1 人ずつに分けたいなら、のちに nginx でサイドカーの固定 IP だけを `set_real_ip_from` にし、`X-Forwarded-For` を信じる（別の PR）。
+- **接続元 IP**：nginx からは全員がサイドカーの IP に見える（今の deskmini 経由と同じ）。**IP ごとの上限（ログイン・登録など）は
+  サイト全体の上限として働く**ので、1 人が上限まで失敗すると、ほかの人もしばらくログインできなくなる。
+  1 人ずつに分けるには、nginx でサイドカーの IP だけを `set_real_ip_from` にして `X-Forwarded-For` を信じる必要があるが、
+  serve・Funnel がこのヘッダーを付けるかを実機で確かめられていないので、この PR ではしない（確かめずに信じると、ヘッダーを偽って上限を逃れられる）。別の PR で。
 - **Funnel の制限**：ポートは 443・8443・10000 だけ（ここでは 443）。帯域は Tailscale 側で絞られることがある（大きな動画のアップロードは遅いことがある）。
 
 ### Aurora-Link
@@ -147,6 +163,7 @@ EXIT_CODE=0
 - **同じ tailnet（か、このノードを共有した tailnet）の相手**には、`--aurora-tcp` で TCP 7443 を tailnet の中だけに出せる
   （サイドカーが `aurora-edge-net` に入り、`7443 → aurora-edge:7443`）。結果の `AURORA_PUBLIC_ENDPOINT_SUGGESTION=tcp://100.x.y.z:7443` を
   `.env` の `AURORA_PUBLIC_ENDPOINTS` に足す（自動では書かない）。この経路では相手が全部サイドカーの IP に見える（edge の接続元ごとの上限も同じ）。
+  このときサイドカーは `aurora-edge-net` にも入るので、tailnet からは frontend のほかに aurora-edge の 7443 も届きます（それ以外のポートは serve.json で出さない）。
 - `AURORA_APPS_ORIGIN` は今までどおり別のドメインが要る（ts.net はワイルドカードが無いので使えない）。
 
 ### コンテナから外へ出られないホスト
@@ -194,3 +211,5 @@ sudo iptables -t nat -A POSTROUTING -s 10.250.99.0/24 -o wlp3s0 -j MASQUERADE
 
 同じホストで別の compose（試しの環境）を動かすときは、ネットワーク名が固定なので、名前を変える override を
 `--compose-file` で必ず重ねる（付け忘れると、動いている環境の DB に繋がる）。
+サイドカーの `container_name`（`atmosidea-tailscale`）と `tailscale/state/` は 1 つのチェックアウトで 1 つなので、
+2 つ目の環境は別のチェックアウトで流し、override で `container_name` も変えてください。

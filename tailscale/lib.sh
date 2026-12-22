@@ -79,11 +79,11 @@ emit() {
       expr+="}"
       jq -cn "${args[@]}" "$expr"
     else
-      # jq が無いとき（前提の確認で止まった場合など）。値の " と \ だけ逃がす
+      # jq が無いとき（前提の確認で止まった場合など）。\ と " を逃がし、改行・タブなどの制御文字は空白にする
       printf '{'
       for i in "${!_OUT_KEYS[@]}"; do
         [ "$i" -eq 0 ] || printf ','
-        printf '"%s":"%s"' "${_OUT_KEYS[$i]}" "$(printf '%s' "${_OUT_VALS[$i]}" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' ')"
+        printf '"%s":"%s"' "${_OUT_KEYS[$i]}" "$(printf '%s' "${_OUT_VALS[$i]}" | tr '\000-\037\177' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g')"
       done
       printf '}\n'
     fi
@@ -94,9 +94,13 @@ emit() {
   fi
 }
 
-# finish CODE [ERROR]：結果を出して終わる
+# finish CODE [ERROR]：結果を出して終わる（どの経路でも標準出力に結果を 1 回だけ出す）
+_FINISHED=0
 finish() {
   local code=$1
+  if [ "$_FINISHED" -eq 1 ]; then exit "$code"; fi
+  _FINISHED=1
+  trap - ERR
   shift || true
   if [ $# -gt 0 ] && [ -n "$1" ]; then
     out ERROR "$1"
@@ -108,6 +112,22 @@ finish() {
 }
 
 die() { finish "$EXIT_ERROR" "$*"; }
+
+# set -e で途中の想定外の失敗（mktemp・mv・jq が JSON でないものを読んだ など）でも、結果の約束を守る。
+# 読み込む側で set -E のあとに install_err_trap を呼ぶ。コマンド置換の中で起きたら、親の代入が失敗して親でも出るので、
+# 中では標準出力に出さずに終わる（BASH_SUBSHELL で見分ける）
+_MAIN_SUBSHELL=0
+on_unexpected_error() {
+  local rc=$1 line=$2
+  if [ "$BASH_SUBSHELL" -ne "$_MAIN_SUBSHELL" ]; then
+    exit "$rc"
+  fi
+  finish "$EXIT_ERROR" "想定外の失敗です（$PROG 行 $line、終了コード $rc）"
+}
+install_err_trap() {
+  _MAIN_SUBSHELL=$BASH_SUBSHELL
+  trap 'on_unexpected_error $? $LINENO' ERR
+}
 
 # ---- 前提 ----
 need_cmd() {
@@ -164,26 +184,59 @@ config_set() {
 # env_get KEY：.env の KEY の値（APP_URL など秘密でないキーにだけ使う）
 env_get() {
   [ -f "$ENV_FILE" ] || return 0
-  sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1
+  # APP_URL="…" のように引用符で囲んであっても同じ値として読む
+  sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/"
 }
 
-# env_set KEY VALUE：.env の KEY を書き換える（無ければ足す）。持ち主・権限はそのまま（中身だけ書き換える）
+# env_has KEY：.env に KEY= の行があるか
+env_has() {
+  [ -f "$ENV_FILE" ] && grep -q "^$1=" "$ENV_FILE"
+}
+
+# env_set KEY VALUE：.env の KEY を書き換える（無ければ足す）。VALUE が空で UNSET=1 なら KEY の行を消す。
+# 持ち主・権限を残すため中身だけ書き換える。その前に state/env.bak（600）へ丸ごと控え、
+# 書き換えの途中で失敗したら控えから戻す（.env には秘密値が全部入っているので、切れたまま残さない）
 env_set() {
-  local key=$1 value=$2 tmp
+  local key=$1 value=$2 unset=${3:-0} tmp
   if [ "$DRY_RUN" -eq 1 ]; then
-    log "(dry-run) .env の $key を $value にする"
+    if [ "$unset" = 1 ]; then log "(dry-run) .env の $key の行を消す"; else log "(dry-run) .env の $key を $value にする"; fi
     return 0
   fi
+  ensure_state_dir
+  (umask 077 && cp "$ENV_FILE" "$STATE_DIR/env.bak")
+  chmod 600 "$STATE_DIR/env.bak"
   tmp=$(mktemp "$STATE_DIR/.env.XXXXXX")
   chmod 600 "$tmp"
-  awk -v k="$key" -v v="$value" '
+  awk -v k="$key" -v v="$value" -v u="$unset" '
     BEGIN { done = 0 }
-    index($0, k "=") == 1 { if (!done) { print k "=" v; done = 1 }; next }
+    index($0, k "=") == 1 { if (!done && u != 1) { print k "=" v }; done = 1; next }
     { print }
-    END { if (!done) print k "=" v }
+    END { if (!done && u != 1) print k "=" v }
   ' "$ENV_FILE" >"$tmp"
-  cat "$tmp" >"$ENV_FILE"
+  if ! cat "$tmp" >"$ENV_FILE"; then
+    cat "$STATE_DIR/env.bak" >"$ENV_FILE" || true
+    rm -f "$tmp"
+    finish "$EXIT_ERROR" ".env を書き換えられませんでした（元に戻しました。控え：$STATE_DIR/env.bak）"
+  fi
   rm -f "$tmp"
+}
+
+# APP_URL を Tailscale の URL にする前に、元の値（か、キーが無かったこと）を 1 回だけ覚える
+remember_prev_app_url() {
+  [ -n "$(config_get PREV_APP_URL)" ] && return 0
+  [ "$(config_get PREV_APP_URL_ABSENT)" = 1 ] && return 0
+  if env_has APP_URL; then
+    config_set PREV_APP_URL "$(env_get APP_URL)"
+  else
+    config_set PREV_APP_URL_ABSENT 1
+  fi
+}
+
+# set_app_url URL：.env の APP_URL を URL にし、何を書いたかを覚える（cleanup は、今の値がこれのときだけ戻す）
+set_app_url() {
+  remember_prev_app_url
+  env_set APP_URL "$1"
+  config_set TS_APP_URL "$1"
 }
 
 # ---- 名前の確かめ ----
@@ -217,21 +270,25 @@ file_mode() {
   stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null
 }
 
-# read_secret_file PATH：中身を標準出力へ（前後の空白は落とす）。- は標準入力。
-# グループ・ほかの人が読めるファイルは断る（ssh の鍵と同じ考え）
+# read_secret_file PATH VAR：中身（前後の空白は落とす）を変数 VAR に入れる。- は標準入力。
+# グループ・ほかの人が読めるファイルは断る（ssh の鍵と同じ考え）。
+# $(...) の中で呼ぶと finish がサブシェルで終わって結果が出ないので、必ずこの形で呼ぶ
 read_secret_file() {
-  local path=$1 mode
+  local path=$1 var=$2 mode value
   if [ "$path" = "-" ]; then
-    tr -d ' \t\r\n'
-    return 0
+    value=$(tr -d ' \t\r\n')
+  else
+    [ -f "$path" ] || finish "$EXIT_CREDENTIAL" "秘密値のファイルがありません: $path"
+    mode=$(file_mode "$path")
+    case "$mode" in
+      600 | 400 | 700 | 500) ;;
+      *) finish "$EXIT_CREDENTIAL" "秘密値のファイルの権限が緩すぎます（$mode）: $path（chmod 600 にしてください）" ;;
+    esac
+    [ -r "$path" ] || finish "$EXIT_CREDENTIAL" "秘密値のファイルを読めません: $path"
+    value=$(tr -d ' \t\r\n' <"$path")
   fi
-  [ -f "$path" ] || finish "$EXIT_CREDENTIAL" "秘密値のファイルがありません: $path"
-  mode=$(file_mode "$path")
-  case "$mode" in
-    600 | 400 | 700 | 500) ;;
-    *) finish "$EXIT_CREDENTIAL" "秘密値のファイルの権限が緩すぎます（$mode）: $path（chmod 600 にしてください）" ;;
-  esac
-  tr -d ' \t\r\n' <"$path"
+  [ -n "$value" ] || finish "$EXIT_CREDENTIAL" "秘密値のファイルが空です: $path"
+  printf -v "$var" '%s' "$value"
 }
 
 # ---- docker compose ----
@@ -360,6 +417,16 @@ ts_funnel_attr() {
     else "no" end' 2>/dev/null || printf 'unknown'
 }
 
+# usage：スクリプトの先頭のコメント（2 行目から、コメントでない行の手前まで）を出す
+print_usage() {
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$1"
+}
+
+# project_name：compose のプロジェクト名（ボリューム・ネットワークの名前の頭）
+project_name() {
+  compose config --format json 2>/dev/null | jq -r '.name // empty' 2>/dev/null || true
+}
+
 # 共通の引数（両方のスクリプトで同じ）。読んだら 0、知らなければ 1
 SHIFT_N=0
 parse_common_arg() {
@@ -376,6 +443,7 @@ parse_common_arg() {
       ;;
     --compose-file)
       [ $# -ge 2 ] || finish "$EXIT_USAGE" "--compose-file にはファイルが要ります"
+      [ -f "$2" ] || finish "$EXIT_USAGE" "--compose-file のファイルがありません: $2"
       EXTRA_COMPOSE_FILES+=("$(cd "$(dirname "$2")" && pwd)/$(basename "$2")")
       SHIFT_N=2
       ;;
