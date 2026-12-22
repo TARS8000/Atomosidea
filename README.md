@@ -205,7 +205,9 @@ tailscale/setup.sh --api-token-file ~/ts-api-token   # 準備（何度流して�
 tailscale/run.sh                                      # 起動と公開
 ```
 
-起動はいつも `tailscale/run.sh` から（ふだんの `docker compose up -d` だけだと 502 になります）。Tailscale のあいだは全員が同じ接続元 IP に見えるので、ログインなどの IP ごとの上限はサイト全体で共有されます（1 人が上限まで失敗すると、ほかの人もしばらくログインできない）。
+Tailscale のあいだは全員が同じ接続元 IP に見えるので、ログインなどの IP ごとの上限はサイト全体で共有されます（1 人が上限まで失敗すると、ほかの人もしばらくログインできない）。**Funnel（インターネットに公開）を本番で使う前に、接続元 IP の扱いを直す別の PR が要ります**（[`Docs/Tailscale.md`](Docs/Tailscale.md) 5 章）。
+
+tailnet の持ち主が `tailscale/setup.sh mint-key` で作った鍵を渡せば、ほかの人の鯖も Tailscale のアカウントなしで同じ tailnet に参加・公開できます（同 7 章。鯖どうしは届かないようにポリシーを変えます）。
 
 状態・公開をやめる・片付け、ゲーム・静的サイト（サブドメイン）が届かないことなどは [`Docs/Tailscale.md`](Docs/Tailscale.md) を見てください。
 

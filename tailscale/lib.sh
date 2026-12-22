@@ -195,7 +195,8 @@ env_has() {
 
 # env_set KEY VALUE：.env の KEY を書き換える（無ければ足す）。VALUE が空で UNSET=1 なら KEY の行を消す。
 # 持ち主・権限を残すため中身だけ書き換える。その前に state/env.bak（600）へ丸ごと控え、
-# 書き換えの途中で失敗したら控えから戻す（.env には秘密値が全部入っているので、切れたまま残さない）
+# 書き換えの途中で失敗したら控えから戻す（.env には秘密値が全部入っているので、切れたまま残さない）。
+# 書き換えが済んだら控えは消す（秘密値の古い複製を残さない。失敗したときだけ残る）
 env_set() {
   local key=$1 value=$2 unset=${3:-0} tmp
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -216,17 +217,20 @@ env_set() {
   if ! cat "$tmp" >"$ENV_FILE"; then
     cat "$STATE_DIR/env.bak" >"$ENV_FILE" || true
     rm -f "$tmp"
-    finish "$EXIT_ERROR" ".env を書き換えられませんでした（元に戻しました。控え：$STATE_DIR/env.bak）"
+    finish "$EXIT_ERROR" ".env を書き換えられませんでした（元に戻しました。控え：$STATE_DIR/env.bak。確かめたら消してください）"
   fi
-  rm -f "$tmp"
+  rm -f "$tmp" "$STATE_DIR/env.bak"
 }
 
-# APP_URL を Tailscale の URL にする前に、元の値（か、キーが無かったこと）を 1 回だけ覚える
+# APP_URL を Tailscale の URL にする前に、元の値（か、キーが無かったこと）を 1 回だけ覚える。
+# 元の値が空（APP_URL=）でも覚えたことが分かるよう PREV_APP_URL_SET=1 を付ける
 remember_prev_app_url() {
+  [ "$(config_get PREV_APP_URL_SET)" = 1 ] && return 0
   [ -n "$(config_get PREV_APP_URL)" ] && return 0
   [ "$(config_get PREV_APP_URL_ABSENT)" = 1 ] && return 0
   if env_has APP_URL; then
     config_set PREV_APP_URL "$(env_get APP_URL)"
+    config_set PREV_APP_URL_SET 1
   else
     config_set PREV_APP_URL_ABSENT 1
   fi
@@ -381,6 +385,70 @@ write_serve_config() {
   fi
   chmod 644 "$SERVE_DIR/serve.json.tmp"
   mv "$SERVE_DIR/serve.json.tmp" "$SERVE_DIR/serve.json"
+}
+
+# serve_file_level：今の serve.json が出している範囲（off / tailnet / funnel）。読めなければ広いほうに見る
+serve_file_level() {
+  local f="$SERVE_DIR/serve.json"
+  if [ ! -f "$f" ]; then printf 'off'; return 0; fi
+  jq -r 'if ((.AllowFunnel // {}) | to_entries | any(.value == true)) then "funnel"
+         elif ((.Web // {}) | length > 0) then "tailnet" else "off" end' "$f" 2>/dev/null || printf 'funnel'
+}
+
+# serve_file_aurora：今の serve.json が TCP 7443 を出しているか（1 / 0）。読めなければ 1 に見る
+serve_file_aurora() {
+  local f="$SERVE_DIR/serve.json"
+  if [ ! -f "$f" ]; then printf '0'; return 0; fi
+  jq -r 'if ((.TCP // {}) | has("7443")) then "1" else "0" end' "$f" 2>/dev/null || printf '1'
+}
+
+# out_public：今の serve.json から PUBLIC（off / tailnet / funnel）を結果に入れる（途中で止まったときも出るように）
+out_public() {
+  out PUBLIC "$(serve_file_level)"
+}
+
+# narrow_exposure MODE AURORA：新しい mode・aurora が今より狭いところは、確かめを待たずにすぐ狭める。
+# 広げるのは確かめが通ってから（呼ぶ側が最後に write_serve_config する）。PUBLIC も出す
+narrow_exposure() {
+  local mode=$1 aurora=$2 cur cur_aurora cur_rank new_rank rank tmode taurora
+  cur=$(serve_file_level)
+  cur_aurora=$(serve_file_aurora)
+  case "$cur" in off) cur_rank=0 ;; tailnet) cur_rank=1 ;; *) cur_rank=2 ;; esac
+  case "$mode" in off) new_rank=0 ;; serve) new_rank=1 ;; *) new_rank=2 ;; esac
+  rank=$cur_rank
+  [ "$new_rank" -lt "$rank" ] && rank=$new_rank
+  taurora=$cur_aurora
+  [ "$aurora" = 1 ] || taurora=0
+  if [ "$rank" -ne "$cur_rank" ] || [ "$taurora" != "$cur_aurora" ]; then
+    case "$rank" in 0) tmode=off ;; 1) tmode=serve ;; *) tmode=funnel ;; esac
+    write_serve_config "$tmode" "$taurora"
+    log "公開の範囲を先に狭めました（$cur → $tmode、TCP 7443: $cur_aurora → $taurora）"
+  fi
+  out_public
+}
+
+# remember_node：参加したノードの ID と名前を覚える（機器を消すときは、この ID のものだけを消す）
+remember_node() {
+  local id dns
+  id=$(printf '%s' "$TS_STATE_JSON" | jq -r '.Self.ID // empty' 2>/dev/null || true)
+  dns=$(ts_dns_name 2>/dev/null || true)
+  [ -n "$id" ] && config_set NODE_ID "$id"
+  [ -n "$dns" ] && config_set DNS_NAME "$dns"
+  [ -n "$id" ] && out NODE_ID "$id"
+  return 0
+}
+
+# check_name_taken HOSTNAME：tailnet に同じ名前の機器がすでにあると、Tailscale は -1 などを付けた別の名前にする
+# （ほかの機器を消したり乗っ取ったりはしない）。そうなったら知らせる
+check_name_taken() {
+  local want=$1 dns label
+  dns=$(ts_dns_name)
+  label=${dns%%.*}
+  if [ -n "$label" ] && [ "$label" != "$want" ]; then
+    out NAME_TAKEN 1
+    out REQUESTED_HOSTNAME "$want"
+    warn "tailnet に $want という名前の機器がすでにあるので、この鯖は $label になりました（ほかの機器には触れていません）。名前を変えるなら --hostname と --rejoin"
+  fi
 }
 
 # wait_running：サイドカーが tailnet に入る（BackendState=Running）まで待つ。

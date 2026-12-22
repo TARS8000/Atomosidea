@@ -5,10 +5,13 @@
 #   tailscale/setup.sh status                 今の状態（KEY=VALUE か --json）
 #   tailscale/setup.sh unexpose [--down]      公開をやめる（--down ならサイドカーも止める）
 #   tailscale/setup.sh cleanup --yes          サイドカー・ノードの鍵・この仕組みの状態を消し、APP_URL を戻す
+#   tailscale/setup.sh mint-key --out PATH    ほかの人の鯖に渡す auth key を 1 本作る（配る人が API の秘密値で）
+#   tailscale/setup.sh remove-device --node-id ID --yes   tailnet から機器を 1 台消す（配った鯖をやめたとき）
 #
 # apply のオプション：
 #   --mode funnel|serve        funnel＝インターネットに公開（既定）、serve＝tailnet の中だけ
-#   --hostname NAME            tailnet でのこの鯖の名前（既定 atomosidea-web → https://atomosidea-web.<tailnet>.ts.net）
+#   --hostname NAME            tailnet でのこの鯖の名前（既定 atomosidea-web → https://atomosidea-web.<tailnet>.ts.net）。
+#                              同じ名前の機器がもうあると -1 などが付く（NAME_TAKEN=1。ほかの機器には触れない）
 #   --tag tag:NAME             サイドカーに付けるタグ（既定 tag:atomosidea。--authkey-file・--interactive では既定なし）
 #   --api-token-file PATH      Tailscale の API アクセストークン（tskey-api-…）。環境変数 TS_API_TOKEN でもよい
 #   --oauth-client-id ID       OAuth クライアントの ID（環境変数 TS_OAUTH_CLIENT_ID でもよい）
@@ -17,7 +20,8 @@
 #   --interactive              秘密値を使わず、ログインの URL を出す（AUTH_URL。開いてログインしたら、もう一度 apply）。
 #                              API・auth key の秘密値が渡されていても使わない（環境変数の TS_API_TOKEN なども）
 #   --no-tag                   タグを付けない（自分の auth key・対話のログインのとき）
-#   --no-policy-edit           tailnet のポリシーを書き換えない（足りなければ足すもの POLICY_SNIPPET を出して止まる）
+#   --no-policy-edit           tailnet のポリシーを書き換えない（足りなければ POLICY_SNIPPET・POLICY_CHANGE を出して止まる）
+#   --no-isolate               鯖どうしを見えなくする変更（ポリシーの src "*" → autogroup:member とほかのタグ）をしない
 #   --no-env                   .env の APP_URL を書き換えない
 #   --aurora-tcp / --no-aurora-tcp   Aurora-Link の TCP 7443 を tailnet の中の相手に出すか（Funnel には出ない）
 #   --rejoin                   参加し直す（ノードの鍵を作り直す）。API の秘密値があれば古い機器を tailnet から消してから。
@@ -29,6 +33,14 @@
 #   --delete-device            tailnet からも機器を消す（API の秘密値が要る：--api-token-file など apply と同じ）。
 #                              付けないと、タグつきの機器はオフラインのまま tailnet に残る（DEVICE_LEFT_IN_TAILNET=1）
 #   --keep-env                 .env の APP_URL を戻さない
+#
+# mint-key のオプション（API の秘密値は apply と同じ渡し方）：
+#   --out PATH                 鍵を書くファイル（まだ無い名前。600 で作る）。受け取った人への手順は PATH.txt
+#   --expiry 24h               鍵の期限（既定 24h。30m・7d など、5 分〜90 日）
+#   --tag tag:NAME             鍵のタグ（既定 tag:atomosidea）
+#   --mode funnel|serve        受け取った人の公開のしかた（funnel ならポリシーに Funnel の nodeAttr を足す）
+#   --hostname NAME            手順の文に入れる名前（鍵が名前を決めるのではない）
+#   --no-policy-edit・--no-isolate   apply と同じ
 # 共通：--json（結果を JSON で）、--dry-run（何も変えずに、することを出す）、--timeout 秒、-q、
 #       --compose-file PATH（docker-compose.yml にさらに重ねる。試しの環境でネットワーク名を変えるときなど）
 # PATH に - を書くと標準入力から読む。秘密値のファイルは権限 600（か 400）にしておく。
@@ -78,8 +90,9 @@ api() {
   API_ETAG=$(sed -n 's/^[Ee][Tt][Aa][Gg]: *//p' "$API_TMP/headers" 2>/dev/null | tr -d '\r' | tail -n 1)
 }
 
+# 応答の message（JSON でない応答＝プロキシの HTML などなら空。失敗にしない）
 api_message() {
-  printf '%s' "$API_BODY" | jq -r '.message // empty' 2>/dev/null | head -c 300
+  { printf '%s' "$API_BODY" | jq -r '.message // empty' 2>/dev/null || true; } | head -c 300 || true
 }
 
 # api_fail WHAT：失敗を種類で分けて終わる
@@ -114,9 +127,29 @@ oauth_token() {
 # tailnet の準備（どれも、確かめて足りないときだけ書く＝何度流してもよい）
 # ---------------------------------------------------------------------------
 
-# ポリシー：タグの持ち主（tagOwners）と、Funnel の nodeAttr（funnel モードのとき）
+# ポリシーを読む jq の関数
+#   funnel_ok：タグに Funnel の nodeAttr があるか
+#   open_rules：src に "*"（全員・全機器）がある許可のルールの数（acls の accept と grants）
+#   tag_out_rules：src にこのタグか autogroup:tagged がある許可のルールの数（人が書いたものなので触らない）
+#   isolate：src の "*" を autogroup:member とほかのタグに置き換える（このタグの機器から出る通信だけが許されなくなる）
+# shellcheck disable=SC2016
+POLICY_JQ_DEFS='
+def rules: [(.acls // [] | .[]? | select((.action // "accept") == "accept")), (.grants // [] | .[]?)];
+def has_star: (.src // []) | any(.[]; . == "*");
+def funnel_ok($tag): [.nodeAttrs[]? | select((.attr // []) | index("funnel")) | (.target // [])[]] | any(. == $tag or . == "*");
+def open_rules: [rules[] | select(has_star)] | length;
+def tag_out_rules($tag): [rules[] | select((.src // []) | any(.[]; . == $tag or . == "autogroup:tagged"))] | length;
+def has_rule_keys: has("acls") or has("grants");
+def fixsrc($o): if has_star then .src = (([.src[] | select(. != "*")] + ["autogroup:member"] + $o) | unique) else . end;
+def isolate($tag): ([(.tagOwners // {}) | keys[] | select(. != $tag)]) as $o
+  | (if (.acls | type) == "array" then .acls |= map(if (.action // "accept") == "accept" then fixsrc($o) else . end) else . end)
+  | (if (.grants | type) == "array" then .grants |= map(fixsrc($o)) else . end);
+'
+
+# ポリシー：タグの持ち主（tagOwners）、Funnel の nodeAttr（funnel モードのとき）、
+# 鯖どうしを見えなくする（ISOLATE=1：tag の機器から、ほかの tag の機器・tailnet のほかの機器へ届かない）
 ensure_policy() {
-  local tag=$1 need_funnel=$2 edit=$3
+  local tag=$1 need_funnel=$2 edit=$3 isolate=${4:-1}
   if [ -z "$tag" ]; then
     out POLICY "skipped_no_tag"
     return 0
@@ -125,12 +158,31 @@ ensure_policy() {
   [ "$API_STATUS" = 200 ] || api_fail "ポリシーを読む"
   local etag=$API_ETAG current=$API_BODY
   local check
-  check=$(printf '%s' "$current" | jq -r --arg tag "$tag" '
-    ((.tagOwners // {}) | has($tag)) as $t
-    | ([.nodeAttrs[]? | select((.attr // []) | index("funnel")) | (.target // [])[]] | any(. == $tag or . == "*")) as $f
-    | "\($t) \($f)"')
-  local has_tag=${check% *} has_funnel=${check#* }
-  if [ "$has_tag" = true ] && { [ "$need_funnel" = 0 ] || [ "$has_funnel" = true ]; }; then
+  check=$(printf '%s' "$current" | jq -r --arg tag "$tag" "$POLICY_JQ_DEFS"'
+    [((.tagOwners // {}) | has($tag)), funnel_ok($tag), open_rules, tag_out_rules($tag), has_rule_keys]
+    | map(tostring) | join(" ")') ||
+    finish "$EXIT_ERROR" "ポリシーを読む：応答が JSON ではありません"
+  local has_tag has_funnel open_n tag_out has_keys
+  read -r has_tag has_funnel open_n tag_out has_keys <<<"$check"
+  local need_iso=0
+  if [ "$isolate" = 1 ]; then
+    if [ "$has_keys" != true ]; then
+      out ISOLATION "unknown"
+      warn "ポリシーに acls・grants がありません。鯖どうしを見えなくするルールは足していません（Docs/Tailscale.md「鯖どうしを見えなくする」）"
+    elif [ "$open_n" -gt 0 ]; then
+      need_iso=1
+    else
+      out ISOLATION "ok"
+    fi
+    if [ "$tag_out" -gt 0 ]; then
+      out ISOLATION "partial"
+      out ISOLATION_TAG_RULES "$tag_out"
+      warn "ポリシーに、$tag か autogroup:tagged から出る通信を許すルールが $tag_out つあります（人が書いたものなので残します。鯖どうしが届くことがあります）"
+    fi
+  else
+    out ISOLATION "skipped"
+  fi
+  if [ "$has_tag" = true ] && { [ "$need_funnel" = 0 ] || [ "$has_funnel" = true ]; } && [ "$need_iso" = 0 ]; then
     out POLICY "ok"
     return 0
   fi
@@ -141,31 +193,40 @@ ensure_policy() {
   snippet=$(jq -cn --arg tag "$tag" --argjson t "$add_tag" --argjson f "$add_funnel" \
     '(if $t == 1 then {tagOwners: {($tag): ["autogroup:admin"]}} else {} end)
      + (if $f == 1 then {nodeAttrs: [{target: [$tag], attr: ["funnel"]}]} else {} end)')
-  if [ "$edit" = 0 ]; then
-    out POLICY "missing"
-    out POLICY_SNIPPET "$snippet"
+  [ "$snippet" = "{}" ] && snippet=""
+  local iso_change='acls（accept）・grants の src にある "*" を "autogroup:member" と、ほかのタグ（tagOwners の '"$tag"' 以外）に置き換える'
+  if [ "$need_iso" = 1 ]; then
+    [ "$tag_out" -gt 0 ] || out ISOLATION "missing"
+    out ISOLATION_RULES "$open_n"
+  fi
+  # need_policy_human CODE MESSAGE：足すもの・変えるものを出して止まる
+  need_policy_human() {
+    out POLICY "${POLICY_STATE:-missing}"
+    [ -n "$snippet" ] && out POLICY_SNIPPET "$snippet"
+    [ "$need_iso" = 1 ] && out POLICY_CHANGE "$iso_change"
     out NEXT_ACTION "add_policy_snippet"
-    finish "$EXIT_NEEDS_HUMAN" "tailnet のポリシーに足りないものがあります（POLICY_SNIPPET を足すか、--no-policy-edit を外す）"
+    finish "$1" "$2"
+  }
+  if [ "$edit" = 0 ]; then
+    need_policy_human "$EXIT_NEEDS_HUMAN" "tailnet のポリシーに足りないものがあります（POLICY_SNIPPET を足し、POLICY_CHANGE のとおり変えるか、--no-policy-edit を外す）"
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
-    log "(dry-run) ポリシーに足す: $snippet"
+    log "(dry-run) ポリシーに足す: ${snippet:-なし}"
+    [ "$need_iso" = 1 ] && log "(dry-run) ポリシーを変える: $iso_change"
     out POLICY "would_update"
     return 0
   fi
   # 競合しないよう If-Match で書く。ETag が取れなければ書かない（間にほかで書き換えた分を消さない）
   if [ -z "$etag" ]; then
-    out POLICY "not_updated"
     out POLICY_IF_MATCH "missing"
-    out POLICY_SNIPPET "$snippet"
-    out NEXT_ACTION "add_policy_snippet"
-    finish "$EXIT_ERROR" "ポリシーを書く：応答に ETag が無く、ほかの書き換えと競合しないように書けません（POLICY_SNIPPET を自分で足すか、もう一度流してください）"
+    POLICY_STATE=not_updated need_policy_human "$EXIT_ERROR" "ポリシーを書く：応答に ETag が無く、ほかの書き換えと競合しないように書けません（POLICY_SNIPPET・POLICY_CHANGE を自分で入れるか、もう一度流してください）"
   fi
   # 書き換える前に、今のもの（コメントつきの HuJSON）を控える。API に JSON で書き戻すとコメントは消える。
   # 控えが取れなければ書かない
   api GET /tailnet/-/acl "" "Accept: application/hujson"
   if [ "$API_STATUS" != 200 ] || [ -z "$API_BODY" ]; then
     out POLICY "not_updated"
-    out POLICY_SNIPPET "$snippet"
+    [ -n "$snippet" ] && out POLICY_SNIPPET "$snippet"
     api_fail "ポリシーの控えを取る（控えが無いまま書き換えないので止めました）"
   fi
   ensure_state_dir
@@ -177,23 +238,28 @@ ensure_policy() {
   out POLICY_BACKUP "$backup"
   log "今のポリシーを控えました: $backup（コメントは書き戻しで消えます。要るならこれから戻す）"
   local newfile="$API_TMP/policy.json"
-  printf '%s' "$current" | jq --arg tag "$tag" --argjson f "$need_funnel" '
+  printf '%s' "$current" | jq --arg tag "$tag" --argjson f "$need_funnel" --argjson iso "$need_iso" "$POLICY_JQ_DEFS"'
     .tagOwners = ((.tagOwners // {}) | if has($tag) then . else . + {($tag): ["autogroup:admin"]} end)
-    | if $f == 1 and ([.nodeAttrs[]? | select((.attr // []) | index("funnel")) | (.target // [])[]] | any(. == $tag or . == "*") | not)
+    | if $f == 1 and (funnel_ok($tag) | not)
       then .nodeAttrs = ((.nodeAttrs // []) + [{target: [$tag], attr: ["funnel"]}])
-      else . end' >"$newfile"
+      else . end
+    | if $iso == 1 then isolate($tag) else . end' >"$newfile"
   api POST /tailnet/-/acl "$newfile" "If-Match: $etag"
   case "$API_STATUS" in
-    200) out POLICY "updated"; log "ポリシーに足しました: $snippet" ;;
+    200)
+      out POLICY "updated"
+      if [ "$need_iso" = 1 ]; then
+        if [ "$tag_out" -gt 0 ]; then out ISOLATION "partial"; else out ISOLATION "updated"; fi
+      fi
+      [ -n "$snippet" ] && log "ポリシーに足しました: $snippet"
+      [ "$need_iso" = 1 ] && log "ポリシーを変えました: $iso_change"
+      ;;
     412) finish "$EXIT_ERROR" "ポリシーを書く：その間にほかで書き換えられました（もう一度流してください）" ;;
     401) api_fail "ポリシーを書く" ;;
     000) api_fail "ポリシーを書く" ;;
     *)
-      # 403（GitOps でロック・スコープが足りない）など：足すものを出して、人に任せる
-      out POLICY "not_updated"
-      out POLICY_SNIPPET "$snippet"
-      out NEXT_ACTION "add_policy_snippet"
-      finish "$EXIT_NEEDS_HUMAN" "ポリシーを書けませんでした（HTTP $API_STATUS${API_BODY:+: $(api_message)}）。GitOps などで管理しているなら POLICY_SNIPPET をそちらに足し、--no-policy-edit を付けて流し直してください"
+      # 403（GitOps でロック・スコープが足りない）など：足すもの・変えるものを出して、人に任せる
+      POLICY_STATE=not_updated need_policy_human "$EXIT_NEEDS_HUMAN" "ポリシーを書けませんでした（HTTP $API_STATUS${API_BODY:+: $(api_message)}）。GitOps などで管理しているなら POLICY_SNIPPET・POLICY_CHANGE をそちらに入れ、--no-policy-edit を付けて流し直してください"
       ;;
   esac
 }
@@ -217,8 +283,9 @@ ensure_magicdns() {
 # tailnet で初めて有効にするときは、証明書の公開台帳（CT ログ）に名前が載ることへの同意が要り、API では断られることがある。
 # そのときは参加のあとの確かめ（CertDomains）で分かるので、ここでは止めない
 ensure_https_setting() {
+  local local_check=${1:-1}
   # もう参加していて証明書の名前があれば、有効になっている（GET /settings は httpsEnabled を返さないことがある）
-  if sidecar_running; then
+  if [ "$local_check" = 1 ] && sidecar_running; then
     TS_STATE_JSON=$(ts_status_json)
     if ts_https_ok; then
       out HTTPS_SETTING "ok"
@@ -260,18 +327,31 @@ mint_authkey() {
   [ -s "$AUTHKEY_FILE" ] || finish "$EXIT_ERROR" "auth key を作る：応答に鍵がありません"
 }
 
-# find_device_ids HOSTNAME TAG：tailnet の機器から、このサイドカーのもの（ホスト名・タグが同じ）の nodeId を FOUND_IDS に入れる
-# （$(...) の中で呼ぶと、失敗の結果がサブシェルで捨てられるので、変数で返す）
+# find_own_device_ids：このサイドカーの機器の nodeId を FOUND_IDS に入れる。
+# 参加したときに覚えた NODE_ID だけを使う。無ければ（古い版で参加した）覚えた DNS 名（FQDN）と完全に一致するものだけ。
+# ホスト名では探さない（同じ tailnet のほかの Atomosidea の鯖も同じホスト名・タグのことがあり、消してしまう）。
+# 2 件以上当たったら、消さずに止める（$(...) の中で呼ぶと、失敗の結果がサブシェルで捨てられるので、変数で返す）
 FOUND_IDS=""
-find_device_ids() {
-  local host=$1 tag=$2
+find_own_device_ids() {
+  local id dns n
   FOUND_IDS=""
-  [ -n "$host" ] || return 0
+  id=$(config_get NODE_ID)
+  if [ -n "$id" ]; then
+    FOUND_IDS=$id
+    return 0
+  fi
+  dns=$(config_get DNS_NAME)
+  [ -n "$dns" ] || return 0
   api GET "/tailnet/-/devices"
   [ "$API_STATUS" = 200 ] || api_fail "機器の一覧を読む"
-  FOUND_IDS=$(printf '%s' "$API_BODY" | jq -r --arg h "$host" --arg t "$tag" '
-    .devices[]? | select(.hostname == $h) | select($t == "" or ((.tags // []) | index($t)))
-    | (.nodeId // .id)')
+  FOUND_IDS=$(printf '%s' "$API_BODY" | jq -r --arg d "$dns" '
+    .devices[]? | select(((.name // "") | rtrimstr(".")) == $d) | (.nodeId // .id)') ||
+    finish "$EXIT_ERROR" "機器の一覧を読む：応答が JSON ではありません"
+  n=$(printf '%s\n' "$FOUND_IDS" | grep -c . || true)
+  if [ "$n" -gt 1 ]; then
+    out DEVICE_CANDIDATES "$(printf '%s' "$FOUND_IDS" | tr '\n' ' ')"
+    finish "$EXIT_ERROR" "$dns に当たる機器が $n 台あり、どれがこの鯖か分からないので消しません（setup.sh remove-device --node-id で 1 台ずつ）"
+  fi
 }
 
 # delete_device ID：API で tailnet から機器を消す（もう無ければそれでよい）
@@ -289,7 +369,12 @@ remove_state_volume() {
   project=$(project_name)
   [ -n "$project" ] || return 1
   # shellcheck disable=SC2086
-  $DOCKER volume rm "${project}_tailscale_state" >/dev/null 2>&1 && out VOLUME_REMOVED "${project}_tailscale_state"
+  if $DOCKER volume rm "${project}_tailscale_state" >/dev/null 2>&1; then
+    out VOLUME_REMOVED "${project}_tailscale_state"
+  elif $DOCKER volume inspect "${project}_tailscale_state" >/dev/null 2>&1; then
+    out VOLUME_REMOVE_FAILED "${project}_tailscale_state"
+    warn "ノードの鍵のボリューム ${project}_tailscale_state を消せませんでした（使っているコンテナが残っていないか見てください）"
+  fi
   return 0
 }
 
@@ -378,7 +463,7 @@ report_node() {
 # ---------------------------------------------------------------------------
 cmd_apply() {
   local mode="" hostname="" tag="" tag_set=0 token_file="" oauth_id="${TS_OAUTH_CLIENT_ID:-}" oauth_file=""
-  local authkey_file="" interactive=0 policy_edit=1 write_env=1 aurora="" rejoin=0
+  local authkey_file="" interactive=0 policy_edit=1 isolate=1 write_env=1 aurora="" rejoin=0
   while [ $# -gt 0 ]; do
     if parse_common_arg "$@"; then shift "$SHIFT_N"; continue; fi
     case "$1" in
@@ -392,6 +477,7 @@ cmd_apply() {
       --authkey-file) authkey_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--authkey-file にはファイル" ;;
       --interactive) interactive=1; shift ;;
       --no-policy-edit) policy_edit=0; shift ;;
+      --no-isolate) isolate=0; shift ;;
       --no-env) write_env=0; shift ;;
       --aurora-tcp) aurora=1; shift ;;
       --no-aurora-tcp) aurora=0; shift ;;
@@ -452,13 +538,12 @@ cmd_apply() {
   out AURORA_TCP "$aurora"
 
   # 前の値（参加し直しが要るかの判断と、公開中かどうか）
-  local prev_hostname prev_tags was_exposed
+  local prev_hostname prev_tags
   prev_hostname=$(config_get HOSTNAME)
   prev_tags=$(config_get TAGS)
-  was_exposed=$(config_get EXPOSED)
   if [ "$(config_get JOINED)" = 1 ] && [ "$rejoin" -eq 0 ] &&
     { { [ -n "$prev_hostname" ] && [ "$prev_hostname" != "$hostname" ]; } || [ "$prev_tags" != "$tag" ]; }; then
-    finish "$EXIT_USAGE" "参加したあとにホスト名・タグを変えるには --rejoin が要ります（前：$prev_hostname / ${prev_tags:-タグなし}）"
+    finish "$EXIT_USAGE" "参加したあとにホスト名・タグを変えるには --rejoin が要ります（前：$prev_hostname / ${prev_tags:-タグなし}。タグを今のままにするなら --tag ${prev_tags:-…} か --no-tag）"
   fi
 
   config_set MODE "$mode"
@@ -466,6 +551,13 @@ cmd_apply() {
   config_set TAGS "$tag"
   config_set AURORA_TCP "$aurora"
   ensure_state_dir
+
+  # 公開の範囲：狭める変更（funnel → serve、7443 をやめる）は、確かめを待たずに今すぐ効かせる。
+  # 広げるのは最後（確かめが通ってから）。初めて（serve.json が無い）なら閉じたまま
+  [ -f "$SERVE_DIR/serve.json" ] || write_serve_config off 0
+  local was_level
+  was_level=$(serve_file_level)
+  narrow_exposure "$mode" "$aurora"
 
   if [ "$aurora" = 1 ] && ! grep -q aurora <<<"$(env_get COMPOSE_PROFILES)"; then
     warn "--aurora-tcp ですが、.env の COMPOSE_PROFILES に aurora がありません（aurora-edge が動いていなければ 7443 は届きません）"
@@ -479,7 +571,7 @@ cmd_apply() {
       api_login
       local need_funnel=0
       [ "$mode" = funnel ] && need_funnel=1
-      ensure_policy "$tag" "$need_funnel" "$policy_edit"
+      ensure_policy "$tag" "$need_funnel" "$policy_edit" "$isolate"
       ensure_magicdns
       ensure_https_setting
     fi
@@ -489,13 +581,9 @@ cmd_apply() {
     out HTTPS_SETTING "not_checked"
   fi
 
-  # 2) サイドカーを起動する。公開の範囲はここでは広げない：初めて（serve.json が無い）なら閉じたまま、
-  #    もう公開しているなら確かめが通るまで前の serve.json のまま（最後に新しい mode にする）
-  if [ ! -f "$SERVE_DIR/serve.json" ]; then
-    write_serve_config off "$aurora"
-  fi
+  # 2) サイドカーを起動する（公開の範囲はここでは広げない）
   if [ "$rejoin" -eq 1 ]; then
-    rejoin_node "$prev_hostname" "$prev_tags" "$have_api"
+    rejoin_node "$have_api"
   fi
   start_sidecar
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -536,7 +624,9 @@ cmd_apply() {
     fi
   fi
   config_set JOINED 1
+  remember_node
   report_node
+  check_name_taken "$hostname"
 
   # 4) 人の操作が要るものが残っていないか
   if ! ts_https_ok; then
@@ -570,22 +660,21 @@ cmd_apply() {
     [ "$prev" = "$app_url" ] || warn ".env の APP_URL（$prev）が公開の名前と違います。ログイン・Cookie が動かないことがあります"
   fi
   # もう公開していたなら、確かめが通ったので新しい mode にする。まだなら閉じたまま（公開は run.sh）
-  if [ "$was_exposed" = 1 ]; then
+  if [ "$was_level" != off ]; then
     write_serve_config "$mode" "$aurora"
-    if [ "$mode" = funnel ]; then out PUBLIC "funnel"; else out PUBLIC "tailnet"; fi
-  else
-    out PUBLIC "off"
+    config_set EXPOSED 1
   fi
+  out_public
   out NEXT_ACTION "run"
   out RESULT "ok"
   log "準備ができました。起動と公開は tailscale/run.sh"
   finish "$EXIT_OK"
 }
 
-# rejoin_node PREV_HOSTNAME PREV_TAGS HAVE_API：古いノードを tailnet から外し、ノードの鍵（ボリューム）を作り直す。
+# rejoin_node HAVE_API：古いノードを tailnet から外し、ノードの鍵（ボリューム）を作り直す。
 # タグつきのノードはログアウトに失敗しやすいので、API の秘密値があれば API で消す。無ければログアウトし、失敗したら止める
 rejoin_node() {
-  local prev_host=$1 prev_tags=$2 have_api=$3 node_id="" ids id
+  local have_api=$1 node_id="" ids id
   if [ "$DRY_RUN" -eq 1 ]; then
     log "(dry-run) 古いノードを tailnet から外し（API があれば DELETE /device）、ボリュームを作り直す"
     return 0
@@ -598,13 +687,16 @@ rejoin_node() {
     if [ -n "$node_id" ]; then
       ids=$node_id
     else
-      find_device_ids "${prev_host:-$DEFAULT_HOSTNAME}" "$prev_tags"
+      find_own_device_ids
       ids=$FOUND_IDS
     fi
     for id in $ids; do
       delete_device "$id"
       out DEVICE_DELETED "$id"
     done
+    if [ -z "$ids" ] && [ "$(config_get JOINED)" = 1 ]; then
+      warn "古い機器が分かりませんでした（ID を覚えていない）。tailnet に残っていれば setup.sh remove-device --node-id で消してください"
+    fi
   elif sidecar_running; then
     log "参加し直します（ノードからログアウト）"
     ts_cli logout >&2 ||
@@ -614,6 +706,8 @@ rejoin_node() {
   compose rm -sf tailscale >&2 || die "サイドカーを消せませんでした"
   remove_state_volume || die "ノードの鍵のボリュームを消せませんでした"
   config_set JOINED 0
+  config_set NODE_ID ""
+  config_set DNS_NAME ""
 }
 
 # ---------------------------------------------------------------------------
@@ -732,20 +826,20 @@ cmd_cleanup() {
   fi
   if [ "$delete_device" -eq 1 ]; then
     # API で消すならログアウトは要らない（タグつきのノードはログアウトに失敗することがある：実機で
-    # "register request ... context canceled"）。サイドカーが止まっていて ID が分からなければ、一覧から名前とタグで探す
+    # "register request ... context canceled"）。サイドカーが止まっていれば、参加のときに覚えた ID で消す
     if [ "$DRY_RUN" -eq 1 ]; then
-      log "(dry-run) API で機器を消す（ID が分からなければ、ホスト名・タグで一覧から探す）"
+      log "(dry-run) API で機器を消す（参加のときに覚えた ID のものだけ）"
     else
       api_login
       local ids id
       if [ -n "$node_id" ]; then
         ids=$node_id
       else
-        find_device_ids "$(config_get HOSTNAME)" "$(config_get TAGS)"
+        find_own_device_ids
         ids=$FOUND_IDS
       fi
-      if [ -z "$ids" ]; then
-        log "tailnet に、このサイドカーの機器は見つかりませんでした（もう消えている）"
+      if [ -z "$ids" ] && [ "$(config_get JOINED)" = 1 ] && [ -z "$(config_get NODE_ID)$(config_get DNS_NAME)" ]; then
+        left=1
       fi
       for id in $ids; do
         delete_device "$id"
@@ -763,7 +857,11 @@ cmd_cleanup() {
   fi
   if [ "$left" -eq 1 ] && [ "$(config_get JOINED)" = 1 ]; then
     out DEVICE_LEFT_IN_TAILNET 1
-    warn "tailnet に機器が残ります（タグつきの機器は期限が無いので、オフラインのまま残り続けます）。消すには --delete-device と API の秘密値を付けて流し直す（ボリュームを消したあとでも、名前とタグで探して消せます）"
+    local left_id
+    left_id=${node_id:-$(config_get NODE_ID)}
+    [ -n "$left_id" ] && out NODE_ID "$left_id"
+    [ -n "$(config_get DNS_NAME)" ] && out DNS_NAME "$(config_get DNS_NAME)"
+    warn "tailnet に機器が残ります（タグつきの機器は期限が無いので、オフラインのまま残り続けます）。API の秘密値を持つ人が setup.sh remove-device --node-id ${left_id:-<NODE_ID>} --yes で消せます（鍵を受け取って参加した鯖なら、NODE_ID を配った人に伝える）"
   fi
 
   # サイドカーとノードの鍵（ボリューム）
@@ -772,11 +870,7 @@ cmd_cleanup() {
     log "(dry-run) ボリューム <project>_tailscale_state とネットワーク <project>_tailscale-net を消す"
   else
     remove_state_volume || warn "ボリュームの名前が分かりませんでした"
-    local project
-    project=$(project_name)
-    # frontend がまだつながっていれば消えない（素の docker compose up -d のあと、もう一度 cleanup すれば消える）
-    # shellcheck disable=SC2086
-    [ -n "$project" ] && $DOCKER network rm "${project}_tailscale-net" >/dev/null 2>&1 && out NETWORK_REMOVED "${project}_tailscale-net"
+    # tailscale-net は本体の docker-compose.yml のもの（frontend が入っている）なので消さない
   fi
 
   # APP_URL を元に戻す（今の値が、この仕組みが書いた Tailscale の URL のときだけ。あとで手で変えたものは残す）
@@ -788,7 +882,7 @@ cmd_cleanup() {
     if [ "$(config_get PREV_APP_URL_ABSENT)" = 1 ]; then
       env_set APP_URL "" 1
       out APP_URL ""
-    elif [ -n "$prev" ]; then
+    elif [ -n "$prev" ] || [ "$(config_get PREV_APP_URL_SET)" = 1 ]; then
       env_set APP_URL "$prev"
       out APP_URL "$prev"
     fi
@@ -798,18 +892,193 @@ cmd_cleanup() {
   fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
-    log "(dry-run) tailscale/state/ の serve.json・authkey・config.env を消す（policy の控え backups/ と env.bak は残す）"
+    log "(dry-run) tailscale/state/ の serve.json・authkey・config.env を消す（policy の控え backups/ は残す）"
   else
     rm -f "$SERVE_DIR/serve.json" "$AUTHKEY_FILE" "$CONFIG_FILE"
+    if [ -f "$STATE_DIR/env.bak" ]; then
+      warn "前に .env の書き換えに失敗したときの控え $STATE_DIR/env.bak が残っています（秘密値の古い複製です。確かめたら消してください）"
+    fi
   fi
   out RESULT "ok"
-  log "片付けました。APP_URL を戻したなら、docker compose up -d（tailscale の override なし）で本体に反映してください（tailnet のポリシーに足したタグ・nodeAttr は残しています）"
+  log "片付けました。APP_URL を戻したなら、docker compose up -d（tailscale の override なし）で本体に反映してください（tailnet のポリシーに足したタグ・nodeAttr・鯖どうしを見えなくする変更は残しています）"
+  finish "$EXIT_OK"
+}
+
+# ---------------------------------------------------------------------------
+# mint-key：ほかの人の鯖に渡す auth key を 1 本作る（配る人＝tailnet の持ち主が、API の秘密値で）
+# ---------------------------------------------------------------------------
+# parse_duration 1h / 30m / 2d / 3600 → 秒（DURATION_SECONDS に入れる）
+DURATION_SECONDS=0
+parse_duration() {
+  local v=$1 n unit
+  case "$v" in
+    '' | *[!0-9smhd]*) return 1 ;;
+  esac
+  n=${v%[smhd]}
+  unit=${v#"$n"}
+  case "$n" in '' | *[!0-9]*) return 1 ;; esac
+  case "$unit" in
+    '' | s) DURATION_SECONDS=$n ;;
+    m) DURATION_SECONDS=$((n * 60)) ;;
+    h) DURATION_SECONDS=$((n * 3600)) ;;
+    d) DURATION_SECONDS=$((n * 86400)) ;;
+  esac
+}
+
+cmd_mint_key() {
+  local tag=$DEFAULT_TAG out_file="" expiry="24h" mode=funnel for_host="" policy_edit=1 isolate=1
+  local token_file="" oauth_id="${TS_OAUTH_CLIENT_ID:-}" oauth_file=""
+  while [ $# -gt 0 ]; do
+    if parse_common_arg "$@"; then shift "$SHIFT_N"; continue; fi
+    case "$1" in
+      --out) out_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--out にはファイル" ;;
+      --expiry) expiry=${2:-}; shift 2 || finish "$EXIT_USAGE" "--expiry には期限（例 24h）" ;;
+      --tag) tag=${2:-}; shift 2 || finish "$EXIT_USAGE" "--tag には tag:名前" ;;
+      --mode) mode=${2:-}; shift 2 || finish "$EXIT_USAGE" "--mode には funnel か serve" ;;
+      --hostname) for_host=${2:-}; shift 2 || finish "$EXIT_USAGE" "--hostname には名前" ;;
+      --no-policy-edit) policy_edit=0; shift ;;
+      --no-isolate) isolate=0; shift ;;
+      --api-token-file) token_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--api-token-file にはファイル" ;;
+      --oauth-client-id) oauth_id=${2:-}; shift 2 || finish "$EXIT_USAGE" "--oauth-client-id には ID" ;;
+      --oauth-secret-file) oauth_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--oauth-secret-file にはファイル" ;;
+      -h | --help) usage; exit 0 ;;
+      *) finish "$EXIT_USAGE" "知らない引数です: $1" ;;
+    esac
+  done
+  [ -n "$out_file" ] || finish "$EXIT_USAGE" "mint-key には --out PATH（鍵を書くファイル。まだ無い名前）が要ります。鍵は標準出力には出しません"
+  [ -e "$out_file" ] && finish "$EXIT_USAGE" "--out のファイルはもうあります（上書きしません）: $out_file"
+  [ -d "$(dirname "$out_file")" ] || finish "$EXIT_USAGE" "--out のディレクトリがありません: $(dirname "$out_file")"
+  [ -e "$out_file.txt" ] && finish "$EXIT_USAGE" "手順のファイル $out_file.txt がもうあります（上書きしません）"
+  validate_tag "$tag" || finish "$EXIT_USAGE" "--tag の形が違います: $tag（例 tag:atomosidea）"
+  case "$mode" in funnel | serve) ;; *) finish "$EXIT_USAGE" "--mode は funnel か serve です" ;; esac
+  if [ -n "$for_host" ]; then
+    validate_hostname "$for_host" || finish "$EXIT_USAGE" "--hostname が使えません: $for_host"
+  fi
+  parse_duration "$expiry" || finish "$EXIT_USAGE" "--expiry の形が違います: $expiry（例 30m・24h・7d）"
+  # Tailscale の auth key は最長 90 日。短すぎると渡す前に切れる
+  if [ "$DURATION_SECONDS" -lt 300 ] || [ "$DURATION_SECONDS" -gt 7776000 ]; then
+    finish "$EXIT_USAGE" "--expiry は 5 分から 90 日までです: $expiry"
+  fi
+  need_cmd jq "JSON を読むのに使います"
+  need_cmd curl "Tailscale API を呼ぶのに使います"
+  load_api_credentials "$token_file" "$oauth_id" "$oauth_file"
+  [ "$HAVE_API" -eq 1 ] || finish "$EXIT_CREDENTIAL" "mint-key には API の秘密値（--api-token-file など。スコープ auth_keys・policy_file）が要ります"
+  out TAGS "$tag"
+  out MODE "$mode"
+  out EXPIRY_SECONDS "$DURATION_SECONDS"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log "(dry-run) ポリシー（$tag の持ち主・mode=$mode・鯖どうしを見えなくする）・MagicDNS・HTTPS を確かめ、$tag の使い捨ての auth key を $out_file に書く"
+    out RESULT "dry_run"
+    finish "$EXIT_OK"
+  fi
+  api_login
+  local need_funnel=0
+  [ "$mode" = funnel ] && need_funnel=1
+  ensure_policy "$tag" "$need_funnel" "$policy_edit" "$isolate"
+  ensure_magicdns
+  ensure_https_setting 0
+  if [ "$(_out_value HTTPS_SETTING)" = api_refused ]; then
+    out NEXT_ACTION "enable_https_in_admin_console"
+    out NEXT_ACTION_URL "$TS_ADMIN_DNS_URL"
+    finish "$EXIT_NEEDS_HUMAN" "この tailnet では HTTPS 証明書が有効か分かりません（API で有効にできませんでした）。NEXT_ACTION_URL で「Enable HTTPS」を押してから、もう一度流してください（鍵はまだ作っていません）"
+  fi
+  # 使い捨て・承認済み・タグつき・期限つき。受け取った人のアカウントは要らない
+  api_tmp
+  jq -cn --arg tag "$tag" --argjson exp "$DURATION_SECONDS" '{
+    capabilities: {devices: {create: {reusable: false, ephemeral: false, preauthorized: true, tags: [$tag]}}},
+    expirySeconds: $exp,
+    description: "atomosidea-handoff"}' >"$API_TMP/key.json"
+  api POST /tailnet/-/keys "$API_TMP/key.json"
+  [ "$API_STATUS" = 200 ] || api_fail "auth key を作る"
+  local key_id expires
+  key_id=$(printf '%s' "$API_BODY" | jq -r '.id // empty' 2>/dev/null || true)
+  expires=$(printf '%s' "$API_BODY" | jq -r '.expires // empty' 2>/dev/null || true)
+  (
+    umask 077
+    set -o noclobber
+    printf '%s' "$API_BODY" | jq -r '.key // empty' >"$out_file"
+  ) || finish "$EXIT_ERROR" "鍵のファイルを書けませんでした: $out_file"
+  API_BODY=""
+  rm -f "$API_TMP/body"
+  chmod 600 "$out_file"
+  [ -s "$out_file" ] || { rm -f "$out_file"; finish "$EXIT_ERROR" "auth key を作る：応答に鍵がありません"; }
+  # 受け取った人への手順（鍵は入れない）
+  local host_arg=${for_host:-<名前>} mode_arg=""
+  [ "$mode" = serve ] && mode_arg=" --mode serve"
+  (umask 022 && set -o noclobber && cat >"$out_file.txt" <<TXT
+Atomosidea を Tailscale で公開するための鍵です（使い捨て。${expires:-作ってから $expiry} までに使ってください）。
+Tailscale のアカウントは要りません。鍵は 1 回使うと無効になります。
+
+1. 鍵を、ほかの人から読めないファイルに置く（貼り付けて Enter、Ctrl+D）：
+     umask 077; cat > ~/atomosidea-ts-authkey
+2. Atomosidea のフォルダで（.env が無ければ先に ./setup.sh --no-start）：
+     tailscale/setup.sh --authkey-file ~/atomosidea-ts-authkey --hostname $host_arg$mode_arg
+   <名前> は URL の先頭になります（英小文字・数字・-）。同じ名前の鯖がもうあれば、-1 などが付いた名前になります（NAME_TAKEN=1）。
+3. tailscale/run.sh$mode_arg
+4. 結果の URL が公開の URL です。参加したら鍵のファイルは消してください：rm ~/atomosidea-ts-authkey
+
+やめるとき：tailscale/setup.sh cleanup --yes
+  DEVICE_LEFT_IN_TAILNET=1 が出たら、NODE_ID を鍵をくれた人に伝えてください（tailnet から消してもらう）。
+TXT
+  ) || warn "手順のファイルを書けませんでした: $out_file.txt"
+  out KEY_FILE "$out_file"
+  [ -n "$key_id" ] && out KEY_ID "$key_id"
+  [ -n "$expires" ] && out KEY_EXPIRES "$expires"
+  [ -f "$out_file.txt" ] && out HANDOFF_FILE "$out_file.txt"
+  out RESULT "ok"
+  log "鍵を $out_file（600）に書きました。$out_file.txt の手順と一緒に、安全な方法で渡してください（鍵は 1 回だけ使えます）"
+  finish "$EXIT_OK"
+}
+
+# _out_value KEY：結果に入れた値（無ければ空）
+_out_value() {
+  local i
+  for i in "${!_OUT_KEYS[@]}"; do
+    [ "${_OUT_KEYS[$i]}" = "$1" ] && { printf '%s' "${_OUT_VALS[$i]}"; return 0; }
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# remove-device：tailnet から機器を 1 台消す（ID を指定したものだけ。配った鯖をやめたとき）
+# ---------------------------------------------------------------------------
+cmd_remove_device() {
+  local yes=0 node_id="" token_file="" oauth_id="${TS_OAUTH_CLIENT_ID:-}" oauth_file=""
+  while [ $# -gt 0 ]; do
+    if parse_common_arg "$@"; then shift "$SHIFT_N"; continue; fi
+    case "$1" in
+      --node-id) node_id=${2:-}; shift 2 || finish "$EXIT_USAGE" "--node-id には ID" ;;
+      --yes | -y) yes=1; shift ;;
+      --api-token-file) token_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--api-token-file にはファイル" ;;
+      --oauth-client-id) oauth_id=${2:-}; shift 2 || finish "$EXIT_USAGE" "--oauth-client-id には ID" ;;
+      --oauth-secret-file) oauth_file=${2:-}; shift 2 || finish "$EXIT_USAGE" "--oauth-secret-file にはファイル" ;;
+      -h | --help) usage; exit 0 ;;
+      *) finish "$EXIT_USAGE" "知らない引数です: $1" ;;
+    esac
+  done
+  case "$node_id" in '' | *[!A-Za-z0-9]*) finish "$EXIT_USAGE" "--node-id には機器の ID（英数字。cleanup の NODE_ID）" ;; esac
+  [ "$yes" -eq 1 ] || [ "$DRY_RUN" -eq 1 ] || finish "$EXIT_USAGE" "tailnet から機器 $node_id を消します。よければ --yes を付けてください"
+  need_cmd jq "JSON を読むのに使います"
+  need_cmd curl "Tailscale API を呼ぶのに使います"
+  load_api_credentials "$token_file" "$oauth_id" "$oauth_file"
+  [ "$HAVE_API" -eq 1 ] || finish "$EXIT_CREDENTIAL" "remove-device には API の秘密値（--api-token-file など）が要ります"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log "(dry-run) DELETE /device/$node_id"
+    out RESULT "dry_run"
+    finish "$EXIT_OK"
+  fi
+  api_login
+  delete_device "$node_id"
+  out DEVICE_DELETED "$node_id"
+  out RESULT "ok"
   finish "$EXIT_OK"
 }
 
 sub=apply
 case "${1:-}" in
   apply | status | unexpose | cleanup) sub=$1; shift ;;
+  mint-key) sub=mint_key; shift ;;
+  remove-device) sub=remove_device; shift ;;
   -h | --help) usage; exit 0 ;;
 esac
 "cmd_$sub" "$@"

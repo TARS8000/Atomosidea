@@ -592,6 +592,9 @@ services:
       - aurora-site
       # 画面の Next.js（frontend-web）とだけ
       - frontend-web-net
+      # Tailscale のサイドカー（tailscale/compose.tailscale.yml）とだけ。使わない鯖では frontend しかいない空のネットワーク。
+      # ここで入れておくと、素の docker compose up -d で作り直しても、サイドカーから frontend に届く（Docs/Tailscale.md）
+      - tailscale-net
 
   auth-service:
     build:
@@ -1480,6 +1483,10 @@ networks:
     driver: bridge
     name: frontend-web-net
     internal: true
+  # Tailscale のサイドカーと nginx（frontend）だけ（tailscale/compose.tailscale.yml）。名前は固定しない（プロジェクトごとに別）。
+  # サイドカーが Tailscale の制御サーバーへ出るので internal にはしない
+  tailscale-net:
+    driver: bridge
 
 volumes:
   sfsp_temp_scan:

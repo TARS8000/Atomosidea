@@ -5,8 +5,10 @@ Atomosidea を Tailscale で外へ出すためのスクリプトです。管理�
 あとで GUI から呼べるように、対話はせず、結果は標準出力に `KEY=VALUE`（`--json` なら JSON 1 つ）、人向けの文は標準エラーに出します。
 
 - 既定は **Funnel**（インターネットに公開）。`--mode serve` で **tailnet の中だけ**にもできる。
+  - **Funnel を本番で使う前に、接続元 IP の扱いを直す別の PR が要ります**（5 章「接続元 IP」。今のままだとログインの上限が全員で 1 つ）。
 - 出すのは frontend（nginx、コンテナの中の :80）だけ。URL は `https://<ホスト名>.<tailnet>.ts.net/`（443。証明書は Tailscale が用意する）。
 - ホストの tailscale には触れない。compose に **tailscale のサイドカー**を足し、サイドカーが tailnet の 1 台になる。
+- tailnet の持ち主が **鍵を 1 本作って渡せば**、ほかの人の鯖も、Tailscale のアカウントも API トークンも無しで参加・公開できる（7 章）。
 
 ## 1. 方式：ホストに tailscale を入れるか、compose にサイドカーを足すか
 
@@ -17,7 +19,7 @@ Atomosidea を Tailscale で外へ出すためのスクリプトです。管理�
 | ホストへの影響 | 無い。コンテナとボリュームだけ。ホストにもう tailscale がある鯖（deskmini など）でもぶつからない | ホストの tailscale の設定（serve・funnel・タグ・ログイン）を書き換える。ホストを別の用途で tailnet に入れているとぶつかる |
 | 入れ方 | Docker だけ（README の前提と同じ）。Mac / Linux / Docker Desktop で同じ | OS ごとに入れ方・権限（root）が違う |
 | 起動・停止 | compose と一緒。`restart: unless-stopped` | 別に systemd などで管理 |
-| 守り | read_only・ケーパビリティなし・ユーザー空間のネットワーク（TUN 不要）。届くのは frontend だけ（専用のネットワーク `tailscale-net`） | ホストの全部のポートが tailnet から見える（ACL 次第） |
+| 守り | read_only・ケーパビリティなし・ユーザー空間のネットワーク（TUN 不要）。サイドカーの隣にいるのは frontend だけ（専用のネットワーク `tailscale-net`）。tailnet から届くのは serve.json で出したポートだけ | ホストの全部のポートが tailnet から見える（ACL 次第） |
 | 鍵 | ボリューム `tailscale_state` | ホストの `/var/lib/tailscale` |
 | 弱いところ | tailnet にもう 1 台増える。ユーザー空間のネットワークなので UDP は出せない | — |
 
@@ -31,7 +33,9 @@ Atomosidea を Tailscale で外へ出すためのスクリプトです。管理�
 | MagicDNS | `POST /tailnet/-/dns/preferences {"magicDNS":true}` | 不要 |
 | HTTPS 証明書 | `PATCH /tailnet/-/settings {"httpsEnabled":true}`（スコープ `networking_settings`） | **tailnet で初めて有効にするときは断られることがある**（下） |
 | 公開・tailnet だけ・やめる | サイドカーの `serve.json` を書き換える（すぐ反映） | 不要 |
-| tailnet から外す | `--delete-device` なら `DELETE /device/{id}`（タグつきのノードは `tailscale logout` に失敗することがあるので、こちらを使う）。無ければログアウトだけ | 不要 |
+| 鯖どうしを見えなくする | ポリシーの許可のルールの src `"*"` を `autogroup:member` とほかのタグに置き換える（7 章） | 不要 |
+| ほかの人の鯖に渡す鍵 | `setup.sh mint-key`：`POST /tailnet/-/keys`（タグつき・承認済み・使い捨て・期限つき） | 不要 |
+| tailnet から外す | `--delete-device` なら `DELETE /device/{id}`（参加したときに覚えた ID のものだけ。タグつきのノードは `tailscale logout` に失敗することがあるので、こちらを使う）。無ければログアウトだけ。配った鯖は `setup.sh remove-device --node-id` | 不要 |
 | **API の秘密値そのものを作る** | API では作れない（作るのに秘密値が要る） | **1 回だけ要る** |
 
 **API でできないこと（と、いちばん小さい代わり）**
@@ -50,8 +54,8 @@ Atomosidea を Tailscale で外へ出すためのスクリプトです。管理�
    書き戻しは必ず `If-Match`（読んだときの ETag）つきで、ほかの人の書き換えと競合したら（412）上書きせずに止まります。
    API が ETag を返さなかったときも書かずに、`POLICY_IF_MATCH=missing` と `POLICY_SNIPPET` を出して止まります。
    消したくない・GitOps でポリシーを管理しているなら
-   `--no-policy-edit`：足りないものだけを `POLICY_SNIPPET` に出して止まる（それを自分のポリシーに足す）。
-   書き換えを断られた（403 など）ときも同じく `POLICY_SNIPPET` と `EXIT_CODE=5` で止まります。
+   `--no-policy-edit`：足りないものだけを `POLICY_SNIPPET`（足すもの）と `POLICY_CHANGE`（変えるもの）に出して止まる（それを自分のポリシーに入れる）。
+   書き換えを断られた（403 など）ときも同じく `POLICY_SNIPPET`・`POLICY_CHANGE` と `EXIT_CODE=5` で止まります。
 
 ## 3. オーナーが用意するもの（1 回だけ）
 
@@ -96,15 +100,21 @@ tailscale/setup.sh unexpose          # 公開をやめる（本体・サイド�
 tailscale/setup.sh cleanup --yes     # サイドカー・ノードの鍵・状態を消し、APP_URL を戻す（--delete-device で tailnet からも消す）
 ```
 
-- `setup.sh` は**公開を広げません**。初めてなら公開しないまま（`PUBLIC=off`）で終わり、公開は `run.sh` が本体の起動を確かめてから始めます。
-  もう公開しているときに `setup.sh --mode …` を流すと、その mode に切り替えます。
-- 起動と公開は **`run.sh` から**。ふだんの `docker compose up -d` だけだと、サイドカーの送り先（`frontend`）が別のネットワークにいて 502 になります
-  （`status` が `NEXT_ACTION=run` を出します）。サイドカーを本体のネットワークに入れないのは、tailnet から届くのを frontend だけにするためです。
+- **広げるのは確かめてから、狭めるのはすぐ**：`setup.sh` は公開を広げません。初めてなら公開しないまま（`PUBLIC=off`）で終わり、
+  公開は `run.sh` が本体の起動を確かめてから始めます。funnel → serve、`--no-aurora-tcp` のような**狭める変更は、確かめを待たずに最初に効かせます**
+  （途中で止まってもインターネットに出たまま残らない）。止まったときも結果の `PUBLIC` が今の範囲です。
+- 起動と公開はふつう `run.sh` から。本体を素の `docker compose up -d`（backup.sh・restore.sh などが流す）で作り直しても、
+  frontend は `docker-compose.yml` で `tailscale-net` に入っているので、サイドカーから届きます。サイドカーを本体のネットワーク（`atmosidea-network`）に
+  入れないのは、インターネットからの入口であるサイドカーの隣に置くものを frontend だけにするためです。
 - 参加したあとで**ホスト名・タグを変える**ときは `--rejoin` が要ります（無いと `EXIT_CODE=2`）。`--rejoin` は API があれば今のノードを
   tailnet から消してから参加し直し、無ければログアウトしてから参加し直します（ログアウトに失敗したら止まる。前のノードが残らないように）。
 - `cleanup` は、tailnet のノードを消すのに API が要ります（`--delete-device` と秘密値）。秘密値が足りなければ**何も消さずに** `EXIT_CODE=4`。
-  `--delete-device` 無しでログアウトもできなかったとき（タグつきのノードなど）は `DEVICE_LEFT_IN_TAILNET=1` を出すので、管理画面か API で消してください。
-  `APP_URL` は、setup・run が書いた値のままのときだけ戻します（人が書き換えていたら触らず、警告だけ）。`.env` を書き換える前の控えは `tailscale/state/env.bak`（600）。
+  消すのは、参加したときに `config.env` に覚えた `NODE_ID` の機器だけです（ホスト名やタグでは探さない。同じ tailnet のほかの Atomosidea の鯖も
+  同じホスト名・タグのことがあるため）。ID を覚えていない古い状態なら、覚えた DNS 名と完全に一致する 1 台だけを消し、2 台以上当たれば消さずに止まります。
+  `--delete-device` 無しでログアウトもできなかったとき（タグつきのノードなど）は `DEVICE_LEFT_IN_TAILNET=1` と `NODE_ID` を出すので、
+  API の秘密値を持つ人が `setup.sh remove-device --node-id <ID> --yes` で消してください。
+  `APP_URL` は、setup・run が書いた値のままのときだけ戻します（人が書き換えていたら触らず、警告だけ）。
+- `.env` を書き換えるときは、先に `tailscale/state/env.bak`（600）へ控え、書き換えが済んだら控えを消します（失敗したときだけ残り、cleanup が知らせます）。
 
 `--dry-run` は何も変えず（API も docker も呼ばず）、することを標準エラーに出します。`--help` で全部のオプション。
 
@@ -130,12 +140,14 @@ EXIT_CODE=0
 
 ### 作るもの・変えるもの
 
-- `tailscale/compose.tailscale.yml`（サイドカーと `tailscale-net`。`docker-compose.yml` に重ねる）。起動は `run.sh` を使ってください
-  （ホスト名・タグなどの値を環境変数で渡すため。`COMPOSE_FILE` に足しても値が渡らず、override なしの `docker compose up -d` を流すと frontend が `tailscale-net` から外れて 502 になります）。
-- `tailscale/state/`（`.gitignore` 済み、700）：`serve.json`（公開のしかた）、`authkey`（参加の間だけ。644、ディレクトリが 700）、`config.env`（選んだ mode・ホスト名・タグ・前の APP_URL）、`backups/`（ポリシーの控え）。
+- `tailscale/compose.tailscale.yml`（サイドカー。`docker-compose.yml` に重ねる）。サイドカーの起動は `run.sh` を使ってください
+  （ホスト名・タグなどの値を環境変数で渡すため。`COMPOSE_FILE` に足しても値が渡りません）。
+- `docker-compose.yml`：frontend を `tailscale-net`（名前は固定しない）にも入れる。Tailscale を使わない鯖では frontend しかいない空のネットワークです
+  （この変更のあと最初の `docker compose up -d` で frontend が作り直されます）。
+- `tailscale/state/`（`.gitignore` 済み、700）：`serve.json`（公開のしかた）、`authkey`（参加の間だけ。644、ディレクトリが 700）、`config.env`（選んだ mode・ホスト名・タグ・前の APP_URL・参加したノードの ID と DNS 名）、`backups/`（ポリシーの控え）。
 - `.env` の **`APP_URL` だけ**を `https://<DNS 名>` に書き換える（前の値は `config.env` の `PREV_APP_URL`。`cleanup` で戻す。`--no-env` で書き換えない）。
   ほかのキー・秘密値には触れず、ファイルの持ち主・権限もそのまま。
-- tailnet：ポリシー（tagOwners・nodeAttrs）、MagicDNS、HTTPS 証明書。`cleanup` でも**ポリシーに足したものは残します**（ほかで使っているかもしれないので）。
+- tailnet：ポリシー（tagOwners・nodeAttrs・鯖どうしを見えなくする変更）、MagicDNS、HTTPS 証明書。`cleanup` でも**ポリシーに足したものは残します**（ほかで使っているかもしれないので）。
 
 ## 5. Atomosidea の中への影響
 
@@ -153,7 +165,10 @@ EXIT_CODE=0
 - **接続元 IP**：nginx からは全員がサイドカーの IP に見える（今の deskmini 経由と同じ）。**IP ごとの上限（ログイン・登録など）は
   サイト全体の上限として働く**ので、1 人が上限まで失敗すると、ほかの人もしばらくログインできなくなる。
   1 人ずつに分けるには、nginx でサイドカーの IP だけを `set_real_ip_from` にして `X-Forwarded-For` を信じる必要があるが、
-  serve・Funnel がこのヘッダーを付けるかを実機で確かめられていないので、この PR ではしない（確かめずに信じると、ヘッダーを偽って上限を逃れられる）。別の PR で。
+  serve・Funnel がこのヘッダーを付けるかを実機で確かめられていないので、この PR ではしない（確かめずに信じると、ヘッダーを偽って上限を逃れられる）。
+  **Funnel（インターネットに公開）を本番で使う前に、この扱いを直す別の PR を入れてください。** 中身は、サイドカーの IP を固定し、
+  nginx でその IP だけを `set_real_ip_from` にして `X-Forwarded-For` の最後の 1 つだけを使う（`real_ip_recursive off`）こと。
+  tailnet 1 つと curl 1 回で、serve・Funnel がヘッダーをどう付けるかを確かめてから入れます。
 - **Funnel の制限**：ポートは 443・8443・10000 だけ（ここでは 443）。帯域は Tailscale 側で絞られることがある（大きな動画のアップロードは遅いことがある）。
 
 ### Aurora-Link
@@ -163,7 +178,9 @@ EXIT_CODE=0
 - **同じ tailnet（か、このノードを共有した tailnet）の相手**には、`--aurora-tcp` で TCP 7443 を tailnet の中だけに出せる
   （サイドカーが `aurora-edge-net` に入り、`7443 → aurora-edge:7443`）。結果の `AURORA_PUBLIC_ENDPOINT_SUGGESTION=tcp://100.x.y.z:7443` を
   `.env` の `AURORA_PUBLIC_ENDPOINTS` に足す（自動では書かない）。この経路では相手が全部サイドカーの IP に見える（edge の接続元ごとの上限も同じ）。
-  このときサイドカーは `aurora-edge-net` にも入るので、tailnet からは frontend のほかに aurora-edge の 7443 も届きます（それ以外のポートは serve.json で出さない）。
+  このときサイドカーは `aurora-edge-net` にも入るので、サイドカーの隣には frontend のほかに aurora-edge の全部のポートがあります（tailnet に出すのは serve.json の 7443 だけ）。
+  - 鯖どうしを見えなくするルール（7 章）を入れた tailnet では、`tag:atomosidea` の鯖から別の `tag:atomosidea` の鯖の 7443 へは届きません。
+    この経路を使えるのは、タグの無い（メンバーの）機器から鯖への向きだけです。
 - `AURORA_APPS_ORIGIN` は今までどおり別のドメインが要る（ts.net はワイルドカードが無いので使えない）。
 
 ### コンテナから外へ出られないホスト
@@ -213,3 +230,57 @@ sudo iptables -t nat -A POSTROUTING -s 10.250.99.0/24 -o wlp3s0 -j MASQUERADE
 `--compose-file` で必ず重ねる（付け忘れると、動いている環境の DB に繋がる）。
 サイドカーの `container_name`（`atmosidea-tailscale`）と `tailscale/state/` は 1 つのチェックアウトで 1 つなので、
 2 つ目の環境は別のチェックアウトで流し、override で `container_name` も変えてください。
+
+## 7. 鍵を渡して配る（ほかの人の鯖を、自分の tailnet で公開させる）
+
+tailnet の持ち主（**配る人**）が鍵を 1 本作って渡せば、**受け取った人**は Tailscale のアカウントも API トークンも無しで、
+自分の鯖を `https://<名前>.<配る人の tailnet>.ts.net/` で公開できます。受け取った人の側は API を一度も呼びません。
+
+### 配る人
+
+```sh
+umask 077; cat > ~/ts-api-token    # 3 章の A（スコープは auth_keys・policy_file・dns・networking_settings）
+tailscale/setup.sh mint-key --api-token-file ~/ts-api-token --out ~/handoff/alice.key --hostname alice-web
+#   --expiry 24h（既定。30m・7d など、5 分〜90 日）、--mode serve（tailnet の中だけで公開させるなら）
+```
+
+- 鍵は**タグ `tag:atomosidea` つき・承認済み・使い捨て・期限つき**。`--out` のファイル（600、上書きしない）にだけ書き、画面・標準出力には出しません。
+- 受け取った人への手順を `--out` のファイル名 + `.txt` に書きます（鍵は入っていない）。鍵のファイルと一緒に、安全な方法で渡してください。
+- 作る前に、ポリシー（タグの持ち主、Funnel の nodeAttr、鯖どうしを見えなくする変更）・MagicDNS・HTTPS を確かめ、足りなければ足します（控えと If-Match は apply と同じ）。
+  HTTPS が有効にできなければ鍵を作らずに `EXIT_CODE=5`。
+- 結果：`KEY_FILE`・`KEY_ID`・`KEY_EXPIRES`・`HANDOFF_FILE`。使われなかった鍵は期限で無効になります。
+- 配った鯖をやめるとき（受け取った人から `NODE_ID` を聞いたら）：`tailscale/setup.sh remove-device --node-id <ID> --yes --api-token-file ~/ts-api-token`。
+
+### 受け取った人
+
+```sh
+umask 077; cat > ~/atomosidea-ts-authkey    # 受け取った鍵を貼り付けて Enter、Ctrl+D
+tailscale/setup.sh --authkey-file ~/atomosidea-ts-authkey --hostname alice-web
+tailscale/run.sh
+rm ~/atomosidea-ts-authkey                  # 参加したら要らない（もう使えない）
+```
+
+- `--hostname` が URL の先頭になります（英小文字・数字・-。ちょうど 10 文字の英数字だけの名前と `g-`・`s-` で始まる名前は不可）。
+  **同じ名前の機器がもう tailnet にあると、Tailscale が `-1` などを付けた別の名前にします**（結果に `NAME_TAKEN=1`・`REQUESTED_HOSTNAME`）。
+  ほかの人の鯖を消したり乗っ取ったりはしません。名前を変えたいなら、`cleanup --yes` で抜け（`NODE_ID` を配る人に伝えて消してもらう）、
+  新しい鍵をもらって `--hostname 別の名前` で setup し直します（API が無いと `--rejoin` はタグつきのノードのログアウトに失敗して止まることがある）。
+- 鍵のタグがノードに付くので、`--tag` は要りません。`--mode serve` の鍵なら setup・run にも `--mode serve` を付けます。
+- やめるとき：`tailscale/setup.sh cleanup --yes`。タグつきのノードはログアウトに失敗することがあり、そのときは `DEVICE_LEFT_IN_TAILNET=1` と
+  `NODE_ID` が出るので、配る人に伝えて消してもらいます。
+
+### 鯖どうしを見えなくする（ポリシーの変更）
+
+配る人の tailnet に、ほかの人の鯖が入ります。鯖が乗っ取られても、配る人の機器やほかの鯖に届かないよう、
+apply・mint-key は既定でポリシーをこう変えます（`--no-isolate` で変えない）：
+
+- 許可のルール（`acls` の `accept` と `grants`）の `src` にある `"*"` を、`autogroup:member`（tailnet のメンバーの機器）と、
+  `tagOwners` にあるほかのタグに置き換えます。`dst` はそのまま。
+- これで **`tag:atomosidea` の機器から出る通信は、どのルールにも当たらなくなります**（鯖どうし、鯖から配る人の PC など、どちらも届かない）。
+  返りの通信は届くので、配る人（メンバー）から鯖への serve・管理はこれまでどおり。Funnel はインターネットからの入口なので、ルールに関係なく公開されます。
+- **何が変わるか**：Tailscale の既定のポリシーは「全員から全部へ」（`src: ["*"]`）です。これが「メンバーの機器とほかのタグの機器から全部へ」になります。
+  届かなくなるのは、`src "*"` に頼っていたもののうち、メンバーでもほかのタグでもないものです：`tag:atomosidea` の機器（ねらいどおり）、
+  ほかの tailnet から共有で入っている人など。必要なら、その人・機器を `src` に足したルールを自分で書いてください。
+- 人が書いた `src` に `tag:atomosidea` か `autogroup:tagged` があるルールは触りません（`ISOLATION=partial`・`ISOLATION_TAG_RULES` で知らせる）。
+  `src` に IP の範囲（`100.64.0.0/10` など）があるルールも、タグの機器を含むことがあるので、自分で見直してください。
+- ポリシーに `acls`・`grants` がどちらも無いときは、何も変えません（`ISOLATION=unknown`）。
+- 書き換えの前に HuJSON を `tailscale/state/backups/` に控え、`If-Match` で書きます。戻すときはその控えを管理画面の Access controls に貼ります。

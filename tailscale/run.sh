@@ -13,8 +13,9 @@
 # すること：serve.json を書く → サイドカーを起動して tailnet に入るのを待つ → 名前から APP_URL を合わせる →
 #           docker compose up -d（.env の COMPOSE_PROFILES もそのまま効く。aurora なら Aurora-Link も）→
 #           サイドカーから frontend に届くのを確かめる → ここで初めて公開する（serve.json）→ URL を出す
-#           途中（HTTPS・nodeAttr・frontend の確かめ）で止まったら、公開の範囲は前のまま（初めてなら閉じたまま）
-# Tailscale を使う間は、本体もこの run.sh で起動する（素の docker compose up -d だと frontend が tailscale-net から外れ、URL が 502 になる）
+#           途中（HTTPS・nodeAttr・frontend の確かめ）で止まったら、公開の範囲は前のまま（初めてなら閉じたまま）。
+#           ただし狭める変更（funnel → serve、7443 をやめる）は、確かめを待たずに最初に効かせる。結果の PUBLIC が今の範囲
+# 本体を素の docker compose up -d で起動し直しても、frontend は tailscale-net に入ったまま（docker-compose.yml で入れている）
 # 終了コードは setup.sh と同じ（0 成功、3 setup がまだ、5 人の操作が要る、6 時間切れ…）
 set -euo pipefail
 PROG="tailscale/run"
@@ -61,9 +62,10 @@ aurora=${aurora:-0}
 out MODE "$mode"
 out AURORA_TCP "$aurora"
 
-# 1) サイドカー。公開の範囲は、確かめが全部通るまで前のまま（初めてなら閉じたまま）
+# 1) サイドカー。広げるのは確かめが全部通ってから（初めてなら閉じたまま）。狭めるのは今すぐ
 ensure_state_dir
-[ -f "$SERVE_DIR/serve.json" ] || write_serve_config off "$aurora"
+[ -f "$SERVE_DIR/serve.json" ] || write_serve_config off 0
+narrow_exposure "$mode" "$aurora"
 export ATOMOSIDEA_TS_AUTHKEY_REF=""
 compose up -d --no-deps tailscale >&2 || die "サイドカーを起動できませんでした"
 
@@ -84,6 +86,7 @@ elif [ "$rc" -ne 0 ]; then
   finish "$EXIT_TIMEOUT" "サイドカーが tailnet に入りませんでした（docker logs atmosidea-tailscale を見てください。コンテナから外へ出られないホスト（Docker の iptables を切っている等）なら Docs/Tailscale.md「コンテナから外へ出られないホスト」）"
 fi
 
+remember_node
 dns=$(ts_dns_name)
 ip=$(ts_ipv4)
 out DNS_NAME "$dns"
