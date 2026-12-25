@@ -738,10 +738,14 @@ func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *mov
 		}
 	}
 
-	// T2-1：新しく作る。数の上限（アカウントで数える。ホームの行では数えない）
+	// T2-1：新しく作る。数の上限（アカウントで数える。ホームの行では数えない）。
+	// 全体の数には、既定のホーム（ID 鯖）の人（そのホームの行が ok のアカウント）を数えない（ID 鯖の人が増えても、
+	// ほかのホームの新しい人を断らないように。オーナーの決定。Docs/AuroraLoginIdServer.md 1.7）
 	var createdAt time.Time
 	var total int64
-	if err := dbAuth.QueryRow(ctx, "SELECT count(*) FROM auth_aurora_accounts WHERE home_state <> 'rescued'").Scan(&total); err != nil {
+	if err := dbAuth.QueryRow(ctx, `SELECT count(*) FROM auth_aurora_accounts a WHERE a.home_state <> 'rescued'
+		AND ($1 = '' OR NOT EXISTS (SELECT 1 FROM auth_aurora_account_homes h WHERE h.user_id = a.user_id AND h.home_node_id = $1 AND h.state = 'ok'))`,
+		auroraDefaultHome()).Scan(&total); err != nil {
 		return sessionUser{}, false, err
 	}
 	dayKey := "aurora_new_acct:" + v.Home + ":" + time.Now().UTC().Format("2006-01-02")
