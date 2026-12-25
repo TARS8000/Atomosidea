@@ -1,7 +1,7 @@
 # 共通ログイン：ログインを専用の鯖にまとめる（ID 鯖）
 
 > **2026-12-25：設計だけ（コードは無い）。オーナーは 7 章の 12 項目を推奨案のまま決めた（2026-12-25）。**
-> 見直し（PR #50）の M-1〜M-12 を直した（本文に「見直し M-1」などと書いた）。2 回目の見直しの N-1〜N-7 も直した（「2 回目 N-1」などと書いた）。
+> 見直し（PR #50）の M-1〜M-12 を直した（本文に「見直し M-1」などと書いた）。2 回目の見直しの N-1〜N-7 も直した（「2 回目 N-1」などと書いた）。3 回目の見直しの P-1・P-2 も直した。
 > 見直しで出た決め直すことは 10 章。**D-2・D-3・D-4 はオーナーが決めた（2026-12-25）。D-1（admin_only と救済）はまだ決まっておらず、本文は推奨案のまま。**
 > あとでよいもの（L-1〜L-5 と 2 回目のもの）は 11 章に、作る段の課題として残した。
 >
@@ -385,7 +385,7 @@ sequenceDiagram
 | もの | どこから | 注意 |
 |---|---|---|
 | `users.id`・ログイン ID（`email` の列）・`password_hash`・`provider`・`provider_id`・`google_name`・`created_at`・`status` | 本番の auth_db | |
-| **表示名** | **profile_db の `users.username`**（無ければ auth の `users.username`） | 名前の変更は profile_db だけを書き、auth の `users.username` は変えない（Google の人は作ったときの `user_xxxxxxxx` のまま）。auth の値を運ぶと、1.6 の「合わせる」で本番のプロフィールの名前が古い名前に上書きされる（見直し M-4）。**証明の名前と同じ形にそろえる**：`cleanDisplayText` と同じく 30 文字で切り、見えない文字（制御・書式・私用領域）と `@`・`＠` を消す。空になったら auth の名前、それも空ならログイン ID。そろえた名前は ID 鯖と本番の profile_db・auth の両方に書く（移したあと最初のログインで勝手に変わらないように）。変わる人は `--dry-run` で一覧に出す（2 回目 N-3） |
+| **表示名** | **profile_db の `users.username`**（無ければ auth の `users.username`） | 名前の変更は profile_db だけを書き、auth の `users.username` は変えない（Google の人は作ったときの `user_xxxxxxxx` のまま）。auth の値を運ぶと、1.6 の「合わせる」で本番のプロフィールの名前が古い名前に上書きされる（見直し M-4）。**証明の名前と同じ形にそろえる**：`cleanDisplayText` と同じく 30 文字で切り、見えない文字（制御・書式・私用領域）と `@`・`＠` を消す。空になったら auth の名前を、同じくそろえて使う。それも空なら `user_<UUID の先頭 8 文字>`（Google の人の作り方と同じ）。**ログイン ID は使わない**（古い人のログイン ID はメールアドレスで、表示名に出すと個人情報が漏れ、`@` を含むのでほかのホームの人の形にも見える。3 回目 P-2）。どの手でも、最後にもう一度そろえる処理（30 文字・見えない文字・`@` を消す）を通し、`@` が残らないことを道具が確かめる。そろえた名前は ID 鯖と本番の profile_db・auth の両方に書く（移したあと最初のログインで勝手に変わらないように）。変わる人は `--dry-run` で一覧に出し、auth の名前・`user_<UUID>` になった人は分けて出す（2 回目 N-3・3 回目 P-2） |
 | 2 段階認証：TOTP の秘密・`auth_mfa.last_step` | 本番の auth_db | 秘密は AES-GCM（追加データは `users.id`）なので、同じ UUID のまま ID 鯖の鍵（本番と別。D-3）で閉じ直せる。予備コードは HMAC で一方向なので運ばず、作り直してもらう（10 章の D-3） |
 | `auth_password_state.must_change` | 本番の auth_db | 仮パスワードを出したまま変えていない人は、ID 鯖でも変更を求める |
 | 削除したユーザー名の予約（`auth_retired_login_ids`） | 本番の auth_db | 同じ名前の取り直しを防ぐ |
@@ -400,7 +400,8 @@ sequenceDiagram
 
 **本番の書き換え**（`users` は ALTER しない。救済と同じく UPDATE だけ。**全員を 1 つのトランザクション**で。見直し M-7・M-10）：
 
-- `users`：`provider = 'aurora'`、`provider_id`・`email` = `<ID 鯖のノード ID>:<同じ users.id>`、`password_hash = NULL`、`google_name = NULL`。`is_admin` は触らない。
+- `users`：`provider = 'aurora'`、`provider_id`・`email` = `<ID 鯖のノード ID>:<同じ users.id>`、`password_hash = NULL`、`google_name = NULL`、**`status = 'active'`**（`pending` の人もそろえる）。`is_admin` は触らない。
+  `pending` のままだと、作品鯖の管理者の操作（止める `aurora_admin.go`・救済 `aurora_rescue.go`・閉鎖の予告の相手 `aurora_closing.go`。どれも `status = 'active'` が条件）から外れ、荒らしでも止められない（ログインは `isLoginAllowedStatus` が通すので入れてしまう。3 回目 P-1）。
 - **初めてのログインで作る行と同じ形**を入れる（`findOrCreateAuroraAccount` が今入れるもの）：
   - `auth_aurora_account_homes`：`(home_node_id, home_user_id) = (ID 鯖, 同じ UUID)`、`user_id`、`home_name`、`state = 'ok'`、`display = TRUE`、`added_by = 'first'`。
   - `auth_aurora_accounts`：`user_id`、`home_node_id`、`home_user_id`、`home_name`（ホームの列は最初のまま凍らせる今の決まりどおり）。
@@ -422,7 +423,7 @@ sequenceDiagram
 
 **試験**（I4・I5）：移した人が ID 鯖から入る・救済・ホームを増やす・引っ越しのそれぞれで、**ふつうに初めてのログインで作った人と同じに動く**こと。
 表示名がプロフィールの名前（そろえたもの）のままであること。予備コードは運ばれず、2 段階認証は有効で予備コードが 0 個の人が、今の画面・API で困らず（ログイン・2 段目・作り直し）、ID 鯖の帯「予備コードを作り直してください」から作り直せること（D-3）。
-`pending` の人も入れること。
+`pending` だった人も入れ、作品鯖で止められ・救済でき・閉鎖の予告の相手に入ること（3 回目 P-1）。
 
 ### 4.4 作品の持ち主
 
@@ -579,4 +580,12 @@ sequenceDiagram
 | 2-1 | 表示名を合わせるのに失敗したとき（profile-service の内部 API が落ちていた）、auth の `users.username` だけ替わり profile_db が古いまま残る。「auth と比べて同じなら何もしない」だと二度と直らないので、救済の `profile_synced` と同じく合わせ終わった印を持つか、比べる先を profile_db にする | I3 |
 | 2-2 | D-2 の札を OGP など札を出せないところでどう見分けるか（名前に「（管理者）」を足すか） | I3 |
 | 2-3 | `GOOGLE_CREATE_ACCOUNTS`（知らない Google の人を作らない）の画面の文（「この鯖では今、新しいアカウントを作れません」） | I2 |
+| 3-1 | 「一般ユーザーが 0 人」の数え方：ID 鯖で Google の人を消しても行は `deleted_data` で残る（ローカルは行ごと消える）。数えるときに `deleted_data` を除く（テスト用の人が本番にいなければぶつからない）。Google の確かめは試しの環境に寄せたほうが手順が短い | I4 |
+| 3-2 | 消した Google の人が ID 鯖で作り直せる：本番の `deleted_data` の Google の行は運ばないので、`GOOGLE_CREATE_ACCOUNTS=true` のあと同じ Google で別の UUID のアカウントができる（今は断る）。今の決まりを変えてよいか、`deleted_data` の Google の行（`provider_id` だけ）も運ぶかを決める | I4 |
+| 3-3 | メンテナンス中の「オーナーの接続元だけ通す」の見分け方：Tailscale のサイドカー・中継の後ろでは利用者も同じ IP に見え、例外が全員に開く。localhost だけの別のポートや、オーナーだけの合言葉のクッキー・ヘッダーと比べる | I4 |
+| 3-4 | テスト用の人の後始末：移すと ID 鯖のアカウントにもなるので、移したあと ID 鯖と本番の両方で消す。本番の一般の登録が止まっているなら作り方（一時的に開ける・管理者が DB で作る）も書く | I4・手順 |
+| 3-5 | D-2 の量：作品鯖の auth-service が管理者の profile_db の名前を聞く内部 API、札のために profile-service・各作品の API が `is_admin` を返す道と画面の何か所もの変更が要る。I3 の「画面 100 行」では足りない見込み | I3 |
+| 3-6 | D-4 の量：打ち込みの確かめのボタンは core の管理画面にあり、既定のホームを知っているのは auth-service の `AURORA_LOGIN_DEFAULT_HOME`。core の管理画面にその値を渡す道が要る | I1 |
+| 3-7 | そろえた名前の書き込み先が 2 つの DB（auth と profile_db）で、profile_db は本番の書き換えの 1 つのトランザクションに入らない。道具が途中で落ちたときは 2-1（合わせ終わった印）で直る形にする | I4 |
+| 3-8 | D-1 で「救済を作品鯖で使わない」に決まったときは、ID 鯖がバックアップも無く消えると作品鯖の一般の人が二度と入れなくなる（作品は残る）。1.2・2.1・2.3 を直すときに、この結果と「年 1 回の戻す練習」の大事さを書く | D-1 のあと |
 | 2-4 | `AURORA_LOGIN_CODE_FAILS_ALERT`（ID 鯖の鯖全体の知らせ）のしきい値 200 が人数に合うか、動かしてから見直す | I2 のあと |
