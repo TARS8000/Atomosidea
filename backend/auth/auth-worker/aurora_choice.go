@@ -499,7 +499,8 @@ func resolveChoice(ctx context.Context, userID, keep, sid uuid.UUID) (choiceOutc
 		if !x.Display {
 			name = x.Username.String // 表示のホームでない行を付け替える：表示名は変えない
 		}
-		r, relinkID, err := applyRelink(ctx, tx, x, ch.home, ch.homeSub, ch.homeName, name, mid)
+		// 今のホームでの名前は、ここでは分からない（次のログイン・確かめで控える）
+		r, relinkID, err := applyRelink(ctx, tx, x, ch.home, ch.homeSub, ch.homeName, "", name, mid)
 		if err != nil {
 			return out, err
 		}
@@ -784,7 +785,7 @@ func revertRelink(ctx context.Context, tx pgx.Tx, r relinkRow, drop bool) ([]rev
 	}
 	// 書く順は付け替え・初めてのログインと同じく、ホームの行 → users（PR #44 見直し L-4）
 	if _, err := tx.Exec(ctx, `UPDATE auth_aurora_account_homes SET home_node_id = $3, home_user_id = $4, home_name = $5, home_note = '',
-		  hid = NULL, hid_eff = extract(epoch FROM now())::bigint, kid = ''
+		  hid = NULL, hid_eff = extract(epoch FROM now())::bigint, kid = '', home_display_name = NULL
 		WHERE home_node_id = $1 AND home_user_id = $2 AND user_id = $6`, r.toNode, r.toSub, r.fromNode, r.fromSub, r.fromName, r.user); isUniqueViolation(err) {
 		return nil, false, &assertionRefusal{http.StatusConflict, "引っ越し元のホームの行を、ほかのアカウントが使っています。戻せません。"}
 	} else if err != nil {

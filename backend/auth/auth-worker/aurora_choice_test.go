@@ -142,6 +142,13 @@ func TestChooseOldAccount(t *testing.T) {
 	if w := callAs(choicePostHandler, y.userID, ySid, map[string]string{"keep": uuid.NewString()}); w.Code != 400 {
 		t.Fatalf("keep a stranger: %d %s", w.Code, w.Body)
 	}
+	// X の鯖A での名前を控えてある（付け替えで残さない。PR #53 見直し 2）
+	homeDisp := func() string {
+		return scalar[string](t, e.ctx, "SELECT COALESCE(home_display_name, '-') FROM auth_aurora_account_homes WHERE user_id = $1", x.userID)
+	}
+	if _, err := dbAuth.Exec(e.ctx, "UPDATE auth_aurora_account_homes SET home_display_name = 'たろうA' WHERE user_id = $1", x.userID); err != nil {
+		t.Fatal(err)
+	}
 	// X を選ぶ
 	w = callAs(choicePostHandler, y.userID, ySid, map[string]string{"keep": x.userID.String()})
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"token"`) {
@@ -165,6 +172,12 @@ func TestChooseOldAccount(t *testing.T) {
 	}
 	if name := scalar[string](t, e.ctx, "SELECT username FROM users WHERE id = $1", x.userID); name != "たろう@鯖C" {
 		t.Fatalf("X name: %s", name)
+	}
+	if d := homeDisp(); d != "-" {
+		t.Fatalf("X home_display_name after choice: %s", d)
+	}
+	if _, err := dbAuth.Exec(e.ctx, "UPDATE auth_aurora_account_homes SET home_display_name = 'たろうC' WHERE user_id = $1", x.userID); err != nil {
+		t.Fatal(err)
 	}
 	// 2 回目は選べない
 	if w := callAs(choicePostHandler, y.userID, ySid, map[string]string{"keep": y.userID.String()}); w.Code != 404 {
@@ -197,6 +210,9 @@ func TestChooseOldAccount(t *testing.T) {
 	}
 	if name := scalar[string](t, e.ctx, "SELECT username FROM users WHERE id = $1", x.userID); name != "たろう@鯖A" {
 		t.Fatalf("X name after undo: %s", name)
+	}
+	if d := homeDisp(); d != "-" {
+		t.Fatalf("X home_display_name after undo: %s", d)
 	}
 	// 戻した mid の鎖は使わない：鯖C からは Y に入り、選ぶ画面も出ない
 	if u, err := e.login(e.c, "鯖C", y.homeUser.String(), chain); err != nil || u.ID != y.userID {

@@ -236,6 +236,13 @@ func homeEligible(isAdmin bool, status string) string {
 	return ""
 }
 
+// invisibleRune は見えない文字か：書式文字（ゼロ幅スペース・向きの制御など）・字形を選ぶ文字（U+FE00〜FE0F、U+E0100〜）・
+// そのほかの Default_Ignorable_Code_Point（U+034F、ハングルの埋め字 U+115F・U+1160・U+3164・U+FFA0 など）。
+// 名前に入ると、管理者と同じ見た目の名前や、空に見える名前が作れるので、断るか消す（D-2・1.6）。
+func invisibleRune(r rune) bool {
+	return unicode.In(r, unicode.Cf, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point)
+}
+
 // cleanDisplayText は相手から来た表示用の文字列を整える（壊れた UTF-8・制御文字・向きの制御・見えない文字を落とし、
 // 前後の空白を取り、maxRunes で切る）。
 func cleanDisplayText(s string, maxRunes int) string {
@@ -251,7 +258,7 @@ func cleanDisplayText(s string, maxRunes int) string {
 		switch {
 		case r == '\n' || r == '\t' || r == '\r':
 			r = ' '
-		case unicode.IsControl(r), unicode.Is(unicode.Cf, r), unicode.Is(unicode.Co, r),
+		case unicode.IsControl(r), invisibleRune(r), unicode.Is(unicode.Co, r),
 			r == 0x2028 || r == 0x2029:
 			continue
 		}

@@ -25,6 +25,25 @@ func TestNameKeyAndPlain(t *testing.T) {
 			t.Errorf("nameKey(%q) != nameKey(%q)", c.a, c.b)
 		}
 	}
+	// 見えない文字（字形を選ぶ文字・CGJ・ハングルの埋め字・ゼロ幅）は比べで消える（古い名前や Google の名前に入っていても）
+	for _, v := range []string{"オーナー\ufe0f", "オー\u034fナー", "オーナー\U000E0100", "\u3164オーナー", "オーナー\uffa0", "\u115fオー\u1160ナー", "オー\u200dナー", "オーナー\u180b"} {
+		if nameKey(v) != nameKey("オーナー") {
+			t.Errorf("nameKey(%q) != nameKey(オーナー)", v)
+		}
+		if usernameProblem(v) == "" {
+			t.Errorf("usernameProblem(%q) accepted", v)
+		}
+		if got := plainDisplayName(v); got != "オーナー" {
+			t.Errorf("plainDisplayName(%q) = %q", v, got)
+		}
+	}
+	// 埋め字だけの名前は空に見えるので、使えず、整えると user になる
+	if usernameProblem("\u3164") == "" || plainDisplayName("\u3164\ufe0f") != "user" {
+		t.Error("filler-only name")
+	}
+	if usernameProblem("❤たろう") != "" { // 字形を選ぶ文字の無い絵文字は今のまま使える
+		t.Error("plain emoji rejected")
+	}
 	if nameKey("owner") == nameKey("оwner") { // キリル文字の о は比べでは防がない（札で見分ける）
 		t.Error("cyrillic folded")
 	}

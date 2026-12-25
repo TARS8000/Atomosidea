@@ -47,11 +47,11 @@ func plainDisplayName(name string) string {
 	return name
 }
 
-// nameKey は名前を比べる形（NFKC・小文字・空白を全部消す。D-2）。
+// nameKey は名前を比べる形（NFKC・小文字・空白と見えない文字を全部消す。D-2）。
 func nameKey(s string) string {
 	s = strings.ToLower(norm.NFKC.String(s))
 	return strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || invisibleRune(r) {
 			return -1
 		}
 		return r
