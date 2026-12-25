@@ -35,6 +35,11 @@ type Config struct {
 	InternalKey  string // AURORA_LINK_KEY
 	SiteURL      string // AURORA_SITE_URL（既定 "http://frontend:80"）
 	SiteHost     string // AURORA_SITE_HOST（既定 "localhost"）
+	// AdminCheckURL は管理者の確かめ（GET /api/auth/me）の行き先（AURORA_ADMIN_CHECK_URL。空なら SiteURL）。
+	// compose では auth-service へ直接向ける（http://auth-service:8080）。nginx を通すと、メンテナンス中（MAINTENANCE_MODE）は
+	// この問い合わせも 503 になり、合言葉で通ったオーナーでも /admin/aurora が使えないため（Docs/AuroraLoginIdServer.md 11 章の 7）。
+	// 利用者から /api/aurora/admin/ への依頼は、これまでどおり nginx のメンテナンスの門（合言葉のクッキー）を通ってから core に来る。
+	AdminCheckURL string
 	// ゲーム・静的サイト（Docs/AuroraLink.md 4.13）
 	AppsListen       string // AURORA_APPS_LISTEN（既定 ":8082"）
 	AppsOrigin       string // AURORA_APPS_ORIGIN（空なら機能は無い）
@@ -110,6 +115,7 @@ type Server struct {
 	keyHash  [32]byte
 	edge     *edgeClient
 	site     *siteclient.Client
+	adminMe  *siteclient.Client // 管理者の確かめ（/api/auth/me）だけに使う（AdminCheckURL）
 	status   *statusCache
 	admins   *authCache   // 管理者と確かめたトークン（30 秒、確かめ直さない）
 	known    *authCache   // 管理者と確かめたことのあるトークン（12 時間、回数の上限に掛けない）
@@ -152,6 +158,13 @@ func New(cfg Config) (*Server, error) {
 	if err := site.CheckConfig(); err != nil {
 		return nil, fmt.Errorf("core: AURORA_SITE_URL / AURORA_SITE_HOST: %w", err)
 	}
+	adminMe := site
+	if cfg.AdminCheckURL != "" {
+		adminMe = siteclient.New(cfg.AdminCheckURL, cfg.SiteHost)
+		if err := adminMe.CheckConfig(); err != nil {
+			return nil, fmt.Errorf("core: AURORA_ADMIN_CHECK_URL: %w", err)
+		}
+	}
 	appsCfg, err := parseAppsOrigin(cfg.AppsOrigin, cfg.MainOrigin, cfg.StaticSiteDomain, cfg.AppsAllowPublicDNS)
 	if err != nil {
 		return nil, err
@@ -165,6 +178,7 @@ func New(cfg Config) (*Server, error) {
 		keyHash: sha256.Sum256([]byte(cfg.InternalKey)),
 		edge:    edge,
 		site:    site,
+		adminMe: adminMe,
 		now:     time.Now,
 		apps:    appsCfg,
 	}

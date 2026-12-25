@@ -105,7 +105,7 @@ func (s *Server) requireAdmin(ctx context.Context, r *http.Request) *authError {
 	if !s.known.ok(key) && !s.allowLookup(r) {
 		return &authError{http.StatusTooManyRequests, "rate_limited"}
 	}
-	me, err := s.site.Me(ctx, "Bearer "+token)
+	me, err := s.adminMe.Me(ctx, "Bearer "+token)
 	switch {
 	case errors.Is(err, siteclient.ErrUnauthorized):
 		s.unauth.add(key)

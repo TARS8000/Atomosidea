@@ -702,7 +702,7 @@ services:
     networks:
       - atmosidea-network
       - backend-db-network
-      - aurora-auth # aurora-core だけ（共通ログインの中継。:8090 は core からだけ使う）
+      - aurora-auth # aurora-core だけ（共通ログインの中継。:8090 は core からだけ使う。core は管理者の確かめに :8080 の /api/auth/me も使う）
 
   profile-service:
     build:
@@ -1414,6 +1414,9 @@ services:
       # この鯖の nginx（公開 API を匿名で読む。管理者の確認は利用者のトークンで /api/auth/me）
       AURORA_SITE_URL: http://frontend:80
       AURORA_SITE_HOST: ${AURORA_SITE_HOST:-localhost}
+      # 管理者の確かめ（/api/auth/me）だけは auth-service へ直接聞く。nginx を通すとメンテナンス中（MAINTENANCE_MODE）は 503 になり、
+      # 合言葉で通ったオーナーでも /admin/aurora が使えないため。/api/aurora/admin/ への依頼そのものは nginx のメンテナンスの門を通る
+      AURORA_ADMIN_CHECK_URL: http://auth-service:8080
       # ほかの鯖のゲーム・静的サイト（Docs/AuroraLink.md 4.13）。:8082 は nginx のアプリのホストからだけ。
       # AURORA_APPS_ORIGIN が空なら機能は無い（:8082 は 404・auth は 403 で答える）
       AURORA_APPS_LISTEN: ":8082"

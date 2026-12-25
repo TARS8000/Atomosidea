@@ -63,6 +63,8 @@ func serve() int {
 		InternalKey:  os.Getenv("AURORA_LINK_KEY"),
 		SiteURL:      os.Getenv("AURORA_SITE_URL"),
 		SiteHost:     os.Getenv("AURORA_SITE_HOST"),
+		// 管理者の確かめの行き先（空なら AURORA_SITE_URL。メンテナンス中も確かめられるよう compose は auth-service へ直接）
+		AdminCheckURL: os.Getenv("AURORA_ADMIN_CHECK_URL"),
 		// ゲーム・静的サイト（Docs/AuroraLink.md 4.13。AURORA_APPS_ORIGIN が空なら機能は無い）
 		AppsListen:       os.Getenv("AURORA_APPS_LISTEN"),
 		AppsOrigin:       os.Getenv("AURORA_APPS_ORIGIN"),

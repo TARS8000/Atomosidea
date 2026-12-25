@@ -164,7 +164,7 @@ const PUBLIC_WORD = 'PUBLIC';
 const DefaultHomeCutAlert = ({ what }: { what: string }) => (
   <Alert severity="error">
     <AlertTitle>ID 鯖の人が全員切れます</AlertTitle>
-    {what}と、この鯖の一般の人（ID 鯖のアカウントで入っている人）が全員、15 分ほどでログアウトし、新しく入れなくなります。
+    {what}と、この鯖の一般の人（ID 鯖のアカウントで入っている人）が全員、その場でログインが切れ、新しく入れなくなります（開いたままの画面も、長くて 15 分で使えなくなります）。
     管理者はこの鯖のパスワードで入れます。ID 鯖が落ちている・届かないだけなら、止めずに待ってください（ログイン中の人は最長 7 日使い続けられます）。
   </Alert>
 );

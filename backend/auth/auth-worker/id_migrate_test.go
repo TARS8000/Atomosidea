@@ -138,13 +138,34 @@ func TestIDMigrate(t *testing.T) {
 		s.long.String():  longName + "\u200b",
 	}, &fail, &calls)
 
+	// auth_aurora_accounts を手で消したときの残り（ローカルの人の auth_aurora_account_homes の行）は、生の SQL エラーではなく
+	// わかる文で止める（I5 の 4）
+	leftover := func() {
+		t.Helper()
+		if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_account_homes (home_node_id, home_user_id, user_id, home_name, state, display)
+			VALUES ($1, $2, $2, 'rescue-test', 'ok', TRUE)`, randomNodeID(t), s.taro); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clearLeftover := func() {
+		t.Helper()
+		if _, err := dbAuth.Exec(ctx, "DELETE FROM auth_aurora_account_homes WHERE home_name = 'rescue-test'"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	leftover()
+	if _, msg, err := migRunT(t, ctx, "export", true, "", nil); !isRefused(err) || !strings.Contains(err.Error(), "auth_aurora_account_homes") {
+		t.Fatalf("dry-run with a leftover home row: %v %s", err, msg)
+	}
+	clearLeftover()
+
 	out, msg, err := migRunT(t, ctx, "export", true, "", nil)
 	if err != nil {
 		t.Fatalf("dry-run: %v %s", err, msg)
 	}
 	for _, want := range []string{"運ぶ人：5 人", "local active：3 人", "local pending：1 人", "google active：1 人", "2 段階認証の人：1 人",
 		"仮パスワードのまま（変更を求める）：1 人", "削除したユーザー名の予約：1 件",
-		"auth の名前を使う人：1 人", `"user_abcd1234"`, "user_<UUID の末尾 8 文字> にする人：1 人", "表示名が変わる人（30 文字で切った・見えない文字や @ を消した）：2 人",
+		"auth の名前を使う）：1 人", `"user_abcd1234"`, "user_<UUID の末尾 8 文字> にする人：1 人", "表示名が変わる人（30 文字で切った・見えない文字や @ を消した）：2 人",
 		"（本番では「@ID鯖」を付けたままにする。D-2）：1 人"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("dry-run lacks %q:\n%s", want, msg)
@@ -376,6 +397,29 @@ func TestIDMigrate(t *testing.T) {
 	}
 	if _, _, err := migRunT(t, ctx, "rewrite", false, "", in); !isRefused(err) {
 		t.Fatal("rewrite without --id-node")
+	}
+	// 書き出したあとに戻したバックアップなどで残りの行が入っていれば、書き換えもわかる文で止める（何も変えない）
+	leftover()
+	if _, msg, err := migRunT(t, ctx, "rewrite", false, idNode, in); !isRefused(err) || !strings.Contains(err.Error(), "auth_aurora_account_homes") {
+		t.Fatalf("rewrite with a leftover home row: %v %s", err, msg)
+	}
+	if n := scalar[int64](t, ctx, "SELECT count(*) FROM users WHERE provider = 'aurora'"); n != 0 {
+		t.Fatalf("refused rewrite changed rows: %d", n)
+	}
+	clearLeftover()
+	// 救済した人の行（auth_aurora_accounts）が戻っていても、書き換えは生の SQL エラーではなくわかる文で止める（PR #55 見直し）
+	if _, err := dbAuth.Exec(ctx, "INSERT INTO auth_aurora_accounts (user_id, home_node_id, home_user_id, home_name) VALUES ($1, $2, $1, 'rescue-test')",
+		s.taro, randomNodeID(t)); err != nil {
+		t.Fatal(err)
+	}
+	if _, msg, err := migRunT(t, ctx, "rewrite", false, idNode, in); !isRefused(err) || !strings.Contains(err.Error(), "救済したアカウント") {
+		t.Fatalf("rewrite with a rescued row: %v %s", err, msg)
+	}
+	if n := scalar[int64](t, ctx, "SELECT count(*) FROM users WHERE provider = 'aurora'"); n != 0 {
+		t.Fatalf("refused rewrite changed rows: %d", n)
+	}
+	if _, err := dbAuth.Exec(ctx, "DELETE FROM auth_aurora_accounts WHERE home_name = 'rescue-test'"); err != nil {
+		t.Fatal(err)
 	}
 	_, msg, err = migRunT(t, ctx, "rewrite", false, idNode, in)
 	if err != nil {

@@ -176,7 +176,8 @@ func allowRegistration(ctx context.Context, ip string) (bool, time.Duration) {
 // configHandler: GET /api/auth/config → 画面の出し分けに使う（ログイン不要）
 func configHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
-		"local_registration": localRegistrationEnabled(),
+		// admin_only では一般の登録を LOCAL_REGISTRATION_ENABLED に関係なく断るので、画面にも false で返す（I5 の 9）
+		"local_registration": localRegistrationEnabled() && !adminOnlyMode(),
 		"google_login":       googleOauthConfig != nil,
 		"mfa_available":      mfaAvailable(),
 		"aurora_login":       auroraConfigInfo(),
@@ -327,6 +328,17 @@ func registerHandler(c *gin.Context) {
 	respondWithLogin(c, http.StatusCreated, sessionUser{ID: newID, Username: username, IsAdmin: isAdmin, CreatedAt: createdAt}, gin.H{"userID": newID.String()})
 }
 
+// wrongPasswordMsg はパスワードのログインが合わなかったときの文。
+// admin_only の作品鯖では、ID 鯖へ移した人が前のユーザー名とパスワードを入れることがある（移すとこの鯖のパスワードは消える。I5 の 8）。
+// そのユーザー名が移した人のものかどうかは、パスワードを確かめられないので言わない（ユーザー名があるかどうかを漏らさない）。
+// どのユーザー名でも同じ文で「ID 鯖でログイン」へ案内する。
+func wrongPasswordMsg() string {
+	if adminOnlyMode() {
+		return "ユーザー名かパスワードが違います。この鯖の一般のアカウントは ID 鯖へ移りました。管理者でなければ、「ID 鯖でログイン」から ID 鯖のユーザー名とパスワードで入ってください。"
+	}
+	return "ユーザー名かパスワードが違います。"
+}
+
 // loginHandler: POST /api/auth/login {username, password}
 // username にはユーザー名か、以前に登録したメールアドレスを入れる（古い画面のため "email" でも受け付ける）。
 // → 200 {token, must_change_password}、二段階認証が有効なら 200 {mfa_required: true, mfa_token}
@@ -383,7 +395,7 @@ func loginHandler(c *gin.Context) {
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil || err != nil || passwordHash.String == "" ||
 		len(req.Password) > maxPasswordBytes {
 		recordLoginFailure(c.Request.Context(), loginID)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "ユーザー名かパスワードが違います。"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": wrongPasswordMsg()})
 		return
 	}
 

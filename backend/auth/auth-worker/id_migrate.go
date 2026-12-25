@@ -118,6 +118,48 @@ func migName(profile, auth, loginID string, id uuid.UUID) (string, string) {
 
 // ---------------------------------------------------------------- 書き出す（本番）
 
+// migQueryRower は QueryRow だけを使う（読み取りのトランザクション・書き換えのトランザクションのどちらでも）。
+type migQueryRower interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+// migCheckRescued は、救済した人（ローカルなのに auth_aurora_accounts の行がある人）がいれば止める。
+// 書き出し（dry-run も）と書き換えの両方で数える。書き出したあとに古いバックアップを戻すと行が戻ることがあり、
+// 書き換えの INSERT INTO auth_aurora_accounts が一意の制約の生の SQL エラーで止まるため（PR #55 見直し）。
+func migCheckRescued(ctx context.Context, q migQueryRower) error {
+	var rescued int64
+	if err := q.QueryRow(ctx, `SELECT count(*) FROM users u JOIN auth_aurora_accounts a ON a.user_id = u.id
+		WHERE u.provider IN ('local', 'google') AND NOT COALESCE(u.is_admin, FALSE) AND u.status <> 'deleted_data'`).Scan(&rescued); err != nil {
+		return err
+	}
+	if rescued > 0 {
+		return migRefuse("救済したアカウント（ほかの鯖のアカウントからローカルに切り替えた人）が %d 人います。まとめて移す形に入っていません。", rescued)
+	}
+	return nil
+}
+
+// migLeftoverHomesWhere は、運ぶ一般ユーザー（local・google、active・pending）にひもづく auth_aurora_account_homes の行の条件。
+// 確かめと、止めるときに見せる SELECT で同じものを使う。
+const migLeftoverHomesWhere = `u.provider IN ('local', 'google') AND NOT COALESCE(u.is_admin, FALSE) AND u.status IN ('active', 'pending')`
+
+// migCheckLeftoverHomes は、運ぶ一般ユーザーにひもづく auth_aurora_account_homes の行が残っていないか確かめる。
+// auth_aurora_accounts の行を手で消すと、起動のときの写し（aurora_homes.go）が作った行だけが残ることがあり、
+// 書き換えが一意の索引（auth_aurora_account_homes_display_idx）の生の SQL エラーで止まる（I5 の 4）。前もってわかる文で止める。
+func migCheckLeftoverHomes(ctx context.Context, q migQueryRower) error {
+	var n int64
+	if err := q.QueryRow(ctx, `SELECT count(DISTINCT h.user_id) FROM auth_aurora_account_homes h JOIN users u ON u.id = h.user_id
+		WHERE `+migLeftoverHomesWhere).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return migRefuse("ローカルのアカウント %d 人に、ほかの鯖のアカウントの行（auth_aurora_account_homes）が残っています"+
+			"（救済の試しなどで auth_aurora_accounts の行を手で消したときの残り）。"+
+			"SELECT h.* FROM auth_aurora_account_homes h JOIN users u ON u.id = h.user_id WHERE "+migLeftoverHomesWhere+
+			" で中身を確かめ、要らない行を消してから流し直してください。", n)
+	}
+	return nil
+}
+
 func migExport(ctx context.Context) (*migFile, error) {
 	if idServer() {
 		return nil, migRefuse("ID 鯖では書き出しません（書き出すのは本番＝作品鯖です）。")
@@ -150,13 +192,11 @@ func migExport(ctx context.Context) (*migFile, error) {
 		return nil, migRefuse("運び方の決まっていないアカウントがあります（%s）。中身を確かめてから流してください。", strings.Join(bad, "、"))
 	}
 	// 救済した人（ローカルでも auth_aurora_accounts の行がある）は運ばない形がまだ無いので止める
-	var rescued int64
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM users u JOIN auth_aurora_accounts a ON a.user_id = u.id
-		WHERE u.provider IN ('local', 'google') AND NOT COALESCE(u.is_admin, FALSE) AND u.status <> 'deleted_data'`).Scan(&rescued); err != nil {
+	if err := migCheckRescued(ctx, tx); err != nil {
 		return nil, err
 	}
-	if rescued > 0 {
-		return nil, migRefuse("救済したアカウント（ほかの鯖のアカウントからローカルに切り替えた人）が %d 人います。まとめて移す形に入っていません。", rescued)
+	if err := migCheckLeftoverHomes(ctx, tx); err != nil {
+		return nil, err
 	}
 
 	f := &migFile{Format: idMigrateFormat, CreatedAt: time.Now().UTC(), Users: []migUser{}, Retired: []migRetired{}}
@@ -335,7 +375,7 @@ func migDryRun(ctx context.Context, w io.Writer, f *migFile) {
 		}
 	}
 	list("表示名が変わる人（30 文字で切った・見えない文字や @ を消した）", changed)
-	list("プロフィールの名前が無く、auth の名前を使う人", fromAuth)
+	list("プロフィールの名前が無い・@ などを消すと残らない人（auth の名前を使う）", fromAuth)
 	list("名前が残らず、user_<UUID の末尾 8 文字> にする人", fallback)
 	if kerr != nil {
 		fmt.Fprintf(w, "この鯖の管理者と同じ名前の人：管理者の名前を読めませんでした（%v）\n", kerr)
@@ -555,6 +595,13 @@ func migRewrite(ctx context.Context, f *migFile, idNode string) (migRewriteResul
 	}
 	if extra > 0 {
 		return r, migRefuse("書き出したあとに増えた一般ユーザーが %d 人います。メンテナンス中か確かめて、書き出しからやり直してください。", extra)
+	}
+	// 書き出したあとに戻したバックアップなどで、救済した人・残りの行が入っていれば、何も変えずにわかる文で止める
+	if err := migCheckRescued(ctx, tx); err != nil {
+		return r, err
+	}
+	if err := migCheckLeftoverHomes(ctx, tx); err != nil {
+		return r, err
 	}
 	var retire []string
 	for _, u := range f.Users {
