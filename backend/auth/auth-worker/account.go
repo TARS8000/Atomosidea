@@ -120,8 +120,9 @@ func usernameProblem(name string) string {
 		return "表示名に「@」は使えません。"
 	}
 	for _, r := range name {
-		// 制御文字・書式文字（ゼロ幅スペース、文字の向きを変える U+202E、BOM など）・行区切り・私用領域は使えない
-		if r == utf8.RuneError || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs, unicode.Zl, unicode.Zp) {
+		// 制御文字・見えない文字（ゼロ幅スペース、文字の向きを変える U+202E、BOM、字形を選ぶ U+FE0F、ハングルの埋め字など）・
+		// 行区切り・私用領域は使えない
+		if r == utf8.RuneError || invisibleRune(r) || unicode.In(r, unicode.Cc, unicode.Co, unicode.Cs, unicode.Zl, unicode.Zp) {
 			return "表示名に使えない文字（見えない文字など）が入っています。"
 		}
 	}

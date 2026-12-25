@@ -440,7 +440,7 @@ func relinkAccountAllow(ctx context.Context, v bReq, a auroraAssertion, src reli
 		auroraAudit(ctx, "login_refused", v.Home, &cur.UserID, "blocked server in the move chain")
 		return sessionUser{}, &assertionRefusal{http.StatusForbidden, blockedMoveRefusal(blocked, cur)}
 	}
-	revoked, _, err := applyRelink(ctx, tx, cur, v.Home, homeSub, v.HomeName, name, mid)
+	revoked, _, err := applyRelink(ctx, tx, cur, v.Home, homeSub, v.HomeName, a.Name, name, mid)
 	if err != nil {
 		return sessionUser{}, err
 	}
@@ -474,14 +474,17 @@ func relinkAccountAllow(ctx context.Context, v bReq, a auroraAssertion, src reli
 // （表 M の M-8。Docs/AuroraLoginMultiHome.md 4.2.6・7.5）。付け替えるのは元のホームの行だけで、もう片方のホームの行とそのセッションは残す。
 // 行の hid を消し、hid_eff を今にする（前の組の外す証明で外れないように）。表示のホームの行なら users の provider_id・email・username も替える。
 // L が前の付け替えの元だった（戻る引っ越し。A → C → A）なら、その記録に returned_at を入れる。
+// ホームでの表示名（home_display_name）は前のホームの値を残さず、homeDisplay（今のホームの証明の名前。分からなければ空で NULL）にする
+// （残すと、名前を返さない古い版のホームでは、次の確かめで前のホームの名前に替わる。PR #53 見直し 2）。
 // 付け替えの記録の id と、消したセッション（コミットのあとでブロックリストに入れる）を返す。選ぶ画面（aurora_choice.go）でも使う。
-func applyRelink(ctx context.Context, tx pgx.Tx, cur relinkCandidate, home string, homeSub uuid.UUID, homeName, name string, mid uuid.UUID) ([]revokedSession, int64, error) {
+func applyRelink(ctx context.Context, tx pgx.Tx, cur relinkCandidate, home string, homeSub uuid.UUID, homeName, homeDisplay, name string, mid uuid.UUID) ([]revokedSession, int64, error) {
 	conflict := &assertionRefusal{http.StatusConflict, "アカウントが同時に変わりました。もう一度お試しください。"}
 	// 書く順は初めてのログイン（T2-1）と同じく、ホームの行 → users（互いの書きかけの一意キーを待ち合わないように。PR #44 見直し L-4）
 	tag, err := tx.Exec(ctx, `UPDATE auth_aurora_account_homes SET home_node_id = $3, home_user_id = $4, home_name = $5, home_note = '',
 		  hid = NULL, hid_eff = extract(epoch FROM now())::bigint, kid = '', last_login_at = now(),
-		  display_pending = FALSE
-		WHERE home_node_id = $1 AND home_user_id = $2 AND user_id = $6`, cur.HomeNode, cur.HomeSub, home, homeSub, cleanDisplayText(homeName, 64), cur.UserID)
+		  display_pending = FALSE, home_display_name = NULLIF($7, '')
+		WHERE home_node_id = $1 AND home_user_id = $2 AND user_id = $6`, cur.HomeNode, cur.HomeSub, home, homeSub, cleanDisplayText(homeName, 64), cur.UserID,
+		cleanDisplayText(homeDisplay, displayUserNameRunes))
 	if isUniqueViolation(err) {
 		// 今のホーム鯖の行が同時に作られた（主キー）：付け替えない
 		return nil, 0, conflict

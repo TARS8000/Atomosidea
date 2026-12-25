@@ -716,7 +716,11 @@ func TestRelink(t *testing.T) {
 	}
 
 	// 付け替える
-	f := newAuroraAccount(t, ctx, a.node, "たろう@鯖A")
+	f := newAuroraAccount(t, ctx, a.node, "たろうA@鯖A")
+	// 前のホーム（鯖A）での名前を控えてある
+	if _, err := dbAuth.Exec(ctx, "UPDATE auth_aurora_account_homes SET home_display_name = 'たろうA' WHERE user_id = $1", f.userID); err != nil {
+		t.Fatal(err)
+	}
 	gid := uuid.New()
 	oldSid, _ := f.addSession(&gid)
 	created := scalar[time.Time](t, ctx, "SELECT created_at FROM users WHERE id = $1", f.userID)
@@ -725,6 +729,10 @@ func TestRelink(t *testing.T) {
 	u, err := login(f, y)
 	if err != nil || u.ID != f.userID || u.Home != c.node {
 		t.Fatalf("relink: %+v %v", u, err)
+	}
+	// 付け替えで、ホームでの名前は今のホーム（鯖C）の証明の名前になる（前のホームの名前を残さない。PR #53 見直し 2）
+	if s := scalar[string](t, ctx, "SELECT COALESCE(home_display_name, '') FROM auth_aurora_account_homes WHERE user_id = $1", f.userID); s != "たろう" {
+		t.Fatalf("home_display_name after relink: %q", s)
 	}
 	var pid, name string
 	var isAdmin bool
@@ -753,6 +761,11 @@ func TestRelink(t *testing.T) {
 	}
 	if v := moveNotices(ctx, f.userID, "aurora"); v["relinked"] == nil {
 		t.Fatalf("relinked notice: %v", v)
+	}
+	// 名前を返さない古い版の鯖C の確かめ（rawName が空）でも、前のホームの名前（たろうA）に替わらない
+	syncLinkedName(ctx, f.userID, c.node, "", "鯖C")
+	if n := scalar[string](t, ctx, "SELECT username FROM users WHERE id = $1", f.userID); n != "たろう@鯖C" {
+		t.Fatalf("renamed by the old home's name after relink: %q", n)
 	}
 	// 同じ証明でもう一度：付け替えは 1 回だけ（もう鯖C のアカウントなので、ふつうに入る）
 	u2, err := login(f, y)
