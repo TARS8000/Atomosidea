@@ -381,4 +381,35 @@ func TestDefaultHomeNewAccountLimit(t *testing.T) {
 	if ae, ok := err.(*assertionRefusal); !ok || ae.status != http.StatusForbidden {
 		t.Fatalf("other home must keep the limit: %v", err)
 	}
+
+	// 全体の数（AURORA_LOGIN_MAX_ACCOUNTS）は既定のホームの人を除いて数える（オーナーの決定）
+	if _, err := dbAuth.Exec(ctx, "TRUNCATE auth_aurora_accounts, auth_aurora_account_homes"); err != nil {
+		t.Fatal(err)
+	}
+	aurora.maxAccts, aurora.newDay = 2, 1000000
+	create := func(home string) error {
+		_, err := findOrCreateAuroraAccount(ctx, bReq{Home: home, HomeName: "x"}, auroraAssertion{Sub: uuid.NewString(), Gid: uuid.NewString(), Name: "n"}, nil)
+		return err
+	}
+	for i := 0; i < 3; i++ { // ID 鯖の人は上限を超えて作れる
+		if err := create(idHome); err != nil {
+			t.Fatalf("default home account %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 2; i++ { // ID 鯖の人が 3 人いても、ほかのホームは 2 人まで作れる
+		if err := create(other); err != nil {
+			t.Fatalf("other home account %d with default-home accounts over the limit: %v", i, err)
+		}
+	}
+	if ae, ok := create(other).(*assertionRefusal); !ok || ae.status != http.StatusForbidden {
+		t.Fatal("other home over the limit must be refused")
+	}
+	// 既定のホームを決めていなければ、今までどおり全員を数える
+	t.Setenv("AURORA_LOGIN_DEFAULT_HOME", "")
+	if _, err := dbAuth.Exec(ctx, "DELETE FROM auth_aurora_accounts WHERE user_id IN (SELECT user_id FROM auth_aurora_account_homes WHERE home_node_id = $1)", other); err != nil {
+		t.Fatal(err)
+	}
+	if ae, ok := create(other).(*assertionRefusal); !ok || ae.status != http.StatusForbidden {
+		t.Fatal("without a default home, every account must be counted")
+	}
 }
