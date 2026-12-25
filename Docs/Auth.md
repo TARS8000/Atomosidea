@@ -208,7 +208,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 | `GOOGLE_CREATE_ACCOUNTS` | `true` | `false` で、知らない Google の人を新しく作らない（`/login?error=no_new_accounts` に戻す）。ID 鯖は移し終わるまで `false` |
 | `AURORA_LOGIN_CODE_FAILS_PER_IP` | `20` | ID 鯖だけ。共通ログインのコードの間違いを接続元 IP ごとに 1 時間この回数で止める（ID 鯖は鯖全体の数で全員を止めない。[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.7） |
 | `AURORA_LOGIN_CODE_FAILS_ALERT` | `200` | ID 鯖だけ。鯖全体のコードの間違いが 1 時間にこの数に届いたら WARN と記録（`code_fail_alert`）を出す。止めはしない |
-| `MAINTENANCE_MODE` | `false` | frontend（nginx）。`true` で画面・API を全部 503 にする（ID 鯖へまとめて移す日。下の「ID 鯖へまとめて移す」）。`docker compose up -d frontend` で入れる・解く |
+| `MAINTENANCE_MODE` | `false` | frontend（nginx）。`true` で画面・API を全部 503 にする（ID 鯖へまとめて移す日。下の「ID 鯖へまとめて移す」）。`docker compose up -d frontend` で入れる・解く。作品鯖だけ（ID 鯖の nginx `nginx.id.conf` と `compose.id.yml` には無い。ID 鯖は移し終わるまで登録を止めておく） |
 | `MAINTENANCE_BYPASS_TOKEN` | 空 | frontend。メンテナンス中にオーナーだけ通す合言葉（32〜128 文字の英数字と `-` `_`。どの長さでも nginx は起動する。試験：`sudo sh frontend/test/nginx-maintenance-test.sh`）。`<APP_URL>/__maintenance/<合言葉>` を 1 回開くとクッキー（HttpOnly・SameSite=Strict・1 日）が付いて通れる。空・形が違うとだれも通れない。クッキーで通ったオーナーは `/admin/aurora` も使える（aurora-core は管理者の確かめを auth-service へ直接聞く。`AURORA_ADMIN_CHECK_URL`） |
 | `REGISTER_LIMIT_PER_HOUR` | `10` | IP ごとの 1 時間あたりの登録数 |
 | `REGISTER_GLOBAL_LIMIT_PER_HOUR` | `50` | サイト全体の 1 時間あたりの登録数 |
@@ -291,7 +291,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 | `./id-migrate.sh dry-run` | 本番 | 運ぶ人数（provider・status ごと）、2 段階認証・仮パスワードの人数、表示名が変わる人・auth の名前になる人（プロフィールの名前が無い人と、`@` などを消すと残らない人）・`user_<UUID の末尾 8 文字>` になる人・管理者と同じ名前の人（本番で「@ID鯖」を付けたまま）の一覧。何も書かない |
 | `./id-migrate.sh export FILE` | 本番 | 書き出す（暗号化した 1 ファイル。`openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256` と同じ形）。知らない `status`・救済した人・ローカルの人に残った `auth_aurora_account_homes` の行（`auth_aurora_accounts` を手で消したときの残り）があれば止める（`dry-run` も）。消した Google の人（`deleted_data`）は運ばない（ID 鯖では同じ Google のアカウントで作り直せる。設計書 11 章の 3-2） |
 | `./id-migrate.sh import FILE` | ID 鯖 | 一般ユーザーが 0 人（消した Google の人の `deleted_data` の行は数えない）を確かめ、1 つのトランザクションで入れる。ぶつかったら全部戻す。2 段階認証の秘密は ID 鯖の `MFA_ENCRYPTION_KEY` で閉じ直す（予備コードは運ばない）。最後に ID 鯖のノード ID を出す |
-| `./id-migrate.sh rewrite FILE --id-node NODE_ID` | 本番 | 1 つのトランザクションで書き換える（`provider = 'aurora'`・`status = 'active'`・初めてのログインで作る行と同じ形）。本番の 2 段階認証・予備コード・仮パスワードの行を消し、移したユーザー名を予約し、ログインを全部切る。書き出したあとに増えた人・ローカルの人に残った `auth_aurora_account_homes` の行（戻したバックアップに入っていたものなど）があれば、何も変えずにわかる文で止める。もう書き換え終わっていれば、プロフィールの名前だけ書き直す |
+| `./id-migrate.sh rewrite FILE --id-node NODE_ID` | 本番 | 1 つのトランザクションで書き換える（`provider = 'aurora'`・`status = 'active'`・初めてのログインで作る行と同じ形）。本番の 2 段階認証・予備コード・仮パスワードの行を消し、移したユーザー名を予約し、ログインを全部切る。書き出したあとに増えた人・救済した人・ローカルの人に残った `auth_aurora_account_homes` の行（戻したバックアップに入っていたものなど）があれば、何も変えずにわかる文で止める。もう書き換え終わっていれば、プロフィールの名前だけ書き直す |
 | `./id-migrate.sh unimport FILE` | ID 鯖 | 取り込みを取り消す（本番を戻したとき。ID 鯖が登録を受け付けていたり、ほかの一般ユーザーがいたりすれば止まる） |
 
 合言葉は `--pass PASSFILE`（1 行目。12 文字以上。`backup.sh` の合言葉とは別のもの。例：`openssl rand -base64 24 > ~/id-migrate.pass && chmod 600 ~/id-migrate.pass`）。
@@ -312,7 +312,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 1. 本番の `.env` に `MAINTENANCE_MODE=true` と `MAINTENANCE_BYPASS_TOKEN=<openssl rand -hex 24 の値>` を書き、`docker compose up -d frontend`。
    画面・API が 503 になる。オーナーはブラウザで `<APP_URL>/__maintenance/<合言葉>` を 1 回開く（クッキーが付き、オーナーのブラウザだけ通る）。
    接続元の IP で見分けないのは、Tailscale のサイドカー・cloudflared の後ろでは利用者も同じ IP に見えるため（11 章の 3-3）。
-   合言葉は 32〜128 文字のどの長さでもよい（`openssl rand -hex 24` は 48 文字）。クッキーで通ったオーナーは、メンテナンス中も `/admin/aurora` を使える。
+   合言葉は 32〜128 文字のどの長さでもよい（`openssl rand -hex 24` は 48 文字）。改行など、英数字と `-` `_` のほかの字が 1 つでも入ると、だれも通さない（nginx は起動する）。クッキーで通ったオーナーは、メンテナンス中も `/admin/aurora` を使える。
 2. 本番：`./backup.sh --all`（戻すための最後の点。このファイル名を控える）。
 3. 本番：`./id-migrate.sh export /安全な場所/migrate.enc --pass ~/id-migrate.pass`。
 4. ファイルを ID 鯖へ運び（Tailscale の中の scp など）、ID 鯖：`./id-migrate.sh import migrate.enc --pass ~/id-migrate.pass`。最後に出るノード ID を控える。

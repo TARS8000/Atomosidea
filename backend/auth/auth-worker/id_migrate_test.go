@@ -407,6 +407,20 @@ func TestIDMigrate(t *testing.T) {
 		t.Fatalf("refused rewrite changed rows: %d", n)
 	}
 	clearLeftover()
+	// 救済した人の行（auth_aurora_accounts）が戻っていても、書き換えは生の SQL エラーではなくわかる文で止める（PR #55 見直し）
+	if _, err := dbAuth.Exec(ctx, "INSERT INTO auth_aurora_accounts (user_id, home_node_id, home_user_id, home_name) VALUES ($1, $2, $1, 'rescue-test')",
+		s.taro, randomNodeID(t)); err != nil {
+		t.Fatal(err)
+	}
+	if _, msg, err := migRunT(t, ctx, "rewrite", false, idNode, in); !isRefused(err) || !strings.Contains(err.Error(), "救済したアカウント") {
+		t.Fatalf("rewrite with a rescued row: %v %s", err, msg)
+	}
+	if n := scalar[int64](t, ctx, "SELECT count(*) FROM users WHERE provider = 'aurora'"); n != 0 {
+		t.Fatalf("refused rewrite changed rows: %d", n)
+	}
+	if _, err := dbAuth.Exec(ctx, "DELETE FROM auth_aurora_accounts WHERE home_name = 'rescue-test'"); err != nil {
+		t.Fatal(err)
+	}
 	_, msg, err = migRunT(t, ctx, "rewrite", false, idNode, in)
 	if err != nil {
 		t.Fatalf("rewrite: %v %s", err, msg)

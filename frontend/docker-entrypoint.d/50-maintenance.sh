@@ -20,7 +20,13 @@ log() {
 mkdir -p "$out" 2>/dev/null || { log "cannot create $out; maintenance mode is NOT on"; exit 0; }
 
 token="${MAINTENANCE_BYPASS_TOKEN:-}"
-if ! printf '%s\n' "$token" | grep -Eqx '[A-Za-z0-9_-]{32,128}'; then
+# 改行を含め 1 文字でも外れたら断る（grep -x は 1 行でも合えば通るので、「正しい 32 文字＋改行＋何か」が設定に入り込んでいた）
+valid=1
+case $token in
+    *[!A-Za-z0-9_-]*) valid=0 ;;
+esac
+[ "${#token}" -ge 32 ] && [ "${#token}" -le 128 ] || valid=0
+if [ "$valid" != 1 ]; then
     log "MAINTENANCE_BYPASS_TOKEN is empty or invalid (32-128 of A-Z a-z 0-9 - _); nobody can pass"
     # 形の違う値（空でも）は、ありえない値に替える（設定に書くのはここで確かめた字だけ）
     token=""

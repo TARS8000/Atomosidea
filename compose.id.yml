@@ -329,7 +329,7 @@ services:
       # この鯖の nginx。作品の一覧の API は空の一覧を返す（nginx.id.conf。2.4）
       AURORA_SITE_URL: http://frontend:80
       AURORA_SITE_HOST: ${AURORA_SITE_HOST:-localhost}
-      # 管理者の確かめは auth-service へ直接（docker-compose.yml と同じ。メンテナンス中も確かめられる）
+      # 管理者の確かめは auth-service へ直接（docker-compose.yml と揃える。ID 鯖の nginx にはメンテナンスの 503 が無い）
       AURORA_ADMIN_CHECK_URL: http://auth-service:8080
       # ほかの鯖のアプリは出さない（ID 鯖には作品の画面が無い）
       AURORA_APPS_LISTEN: ":8082"

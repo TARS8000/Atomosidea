@@ -67,10 +67,17 @@ for n in 32 48 64 128; do
   expect 503 "$n 文字：クッキー無しで Aurora の管理の口は 503" http://127.0.0.1/api/aurora/admin/status
 done
 
-# 形の違う合言葉（31 文字・129 文字・記号）は、だれも通さないが nginx は起動する
+# 形の違う合言葉（31 文字・129 文字・記号・改行入り）は、だれも通さないが nginx は起動する
 for bad in "$(mktoken 31)" "$(mktoken 129)" "$(mktoken 40)\"x"; do
   start "$bad" || continue
   expect 503 "形の違う合言葉（${#bad} 文字）：その値のクッキーでも 503" -b "atm_maintenance=$bad" http://127.0.0.1/
 done
+# 改行入り（正しい 32 文字＋改行＋設定を書き換えようとする行）：起動し、頭の 32 文字のクッキーでも通さない
+good=$(mktoken 32)
+nl='
+'
+start "${good}${nl}x\") { set \$atm_maintenance_block 0; } if (\$x = \"" &&
+  expect 503 "改行入りの合言葉：頭の 32 文字のクッキーでも 503" -b "atm_maintenance=$good" http://127.0.0.1/ &&
+  expect 503 "改行入りの合言葉：/__maintenance/<頭の 32 文字> も 503" "http://127.0.0.1/__maintenance/$good"
 
 [ "$fail" = 0 ] && echo "すべて通りました" || { echo "失敗があります"; exit 1; }
