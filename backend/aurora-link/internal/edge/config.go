@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -121,6 +122,9 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("edge: AURORA_MTU: %w", err)
 	}
 	cfg.InternalClients = SplitEndpoints(getenv("AURORA_INTERNAL_CLIENTS"))
+	cfg.WSListen = strings.TrimSpace(getenv("AURORA_WS_LISTEN"))
+	cfg.WSPath = strings.TrimSpace(getenv("AURORA_WS_PATH"))
+	cfg.WSTrustedProxies = SplitEndpoints(getenv("AURORA_WS_TRUSTED_PROXIES"))
 	if v := strings.TrimSpace(getenv("AURORA_PEER_MAX_BYTES_PER_SEC")); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {
@@ -182,8 +186,8 @@ func (c Config) normalized() (Config, error) {
 	eps := make([]string, 0, len(c.PublicEndpoints))
 	for _, ep := range c.PublicEndpoints {
 		ep = strings.TrimSpace(ep)
-		if !strings.HasPrefix(ep, "udp://") && !strings.HasPrefix(ep, "tcp://") {
-			return Config{}, fmt.Errorf("edge: AURORA_PUBLIC_ENDPOINTS: %q must start with udp:// or tcp://", protocol.SanitizeText(ep, 80, false))
+		if !strings.HasPrefix(ep, "udp://") && !strings.HasPrefix(ep, "tcp://") && !strings.HasPrefix(ep, tcpbind.WSScheme) {
+			return Config{}, fmt.Errorf("edge: AURORA_PUBLIC_ENDPOINTS: %q must start with udp://, tcp:// or wss://", protocol.SanitizeText(ep, 80, false))
 		}
 		eps = append(eps, ep)
 	}
@@ -234,6 +238,9 @@ func (c Config) normalized() (Config, error) {
 		if _, err := parseInternalClient(cl); err != nil {
 			return Config{}, fmt.Errorf("edge: AURORA_INTERNAL_CLIENTS: %w", err)
 		}
+	}
+	if err := c.normalizeWS(); err != nil {
+		return Config{}, err
 	}
 	if c.PeerMaxBytesPerSec == 0 {
 		c.PeerMaxBytesPerSec = DefaultPeerMaxBytesPerSec
@@ -299,5 +306,34 @@ func (c *Config) normalizeSeeds() error {
 		}
 	}
 	c.PublicSeeds = out
+	return nil
+}
+
+// normalizeWS は WebSocket の待ち受けの設定（AURORA_WS_LISTEN・AURORA_WS_PATH・AURORA_WS_TRUSTED_PROXIES。
+// Docs/AuroraLink.md 4.3.1）を確かめる。形が違えば起動しない。
+func (c *Config) normalizeWS() error {
+	if c.WSPath == "" {
+		c.WSPath = tcpbind.DefaultWSPath
+	}
+	if !tcpbind.ValidWSPath(c.WSPath) {
+		return errors.New("edge: AURORA_WS_PATH must look like /aurora-link/v1/tunnel (letters, digits, - . _ ~ between slashes)")
+	}
+	if c.WSListen != "" {
+		_, port, err := net.SplitHostPort(c.WSListen)
+		if err != nil {
+			return errors.New("edge: AURORA_WS_LISTEN must be [host]:port")
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return errors.New("edge: AURORA_WS_LISTEN: bad port")
+		}
+	}
+	if len(c.WSTrustedProxies) > maxInternalClients {
+		return fmt.Errorf("edge: AURORA_WS_TRUSTED_PROXIES: at most %d entries", maxInternalClients)
+	}
+	for _, p := range c.WSTrustedProxies {
+		if _, err := parseInternalClient(p); err != nil {
+			return fmt.Errorf("edge: AURORA_WS_TRUSTED_PROXIES: %w", err)
+		}
+	}
 	return nil
 }

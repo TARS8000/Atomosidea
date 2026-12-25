@@ -209,6 +209,7 @@ services:
       - aurora-site
       - frontend-web-net
       - tailscale-net
+      - aurora-ws
 
   auth-service:
     build:
@@ -297,6 +298,11 @@ services:
       AURORA_CORE_EXPORT_URL: http://aurora-core:8081
       GOMEMLIMIT: 200MiB
       AURORA_LANDLOCK: ${AURORA_LANDLOCK:-required}
+      # https の入口（Funnel など）の後ろの WebSocket の道（Docs/AuroraLink.md 4.3.1）。frontend の nginx が
+      # /aurora-link/v1/tunnel をここへ渡す。作品鯖（NAT の後ろの手元の鯖も）は wss://<この鯖の名前>/aurora-link/v1/tunnel へ
+      # つなぎに来る（.env の AURORA_PUBLIC_ENDPOINTS に書くと招待に載る）。送信元は nginx が書く X-Real-IP
+      AURORA_WS_LISTEN: ":7444"
+      AURORA_WS_TRUSTED_PROXIES: frontend
     ports:
       - "${AURORA_PUBLISH_ADDR:-0.0.0.0}:${AURORA_UDP_PUBLISH:-51820}:51820/udp"
       - "${AURORA_PUBLISH_ADDR:-0.0.0.0}:${AURORA_TCP_PUBLISH:-7443}:7443/tcp"
@@ -312,6 +318,7 @@ services:
       - aurora-edge-net
       - aurora-internal
       - tailscale-aurora
+      - aurora-ws
 
   aurora-core:
     <<: *aurora-hardening
@@ -382,6 +389,11 @@ networks:
     driver: bridge
     internal: true
   tailscale-aurora:
+    driver: bridge
+    internal: true
+  # frontend（nginx）→ aurora-edge の WebSocket の待ち受け（:7444）だけ。edge の内部 API（:8080）は
+  # AURORA_INTERNAL_CLIENTS（aurora-core）で、ここからの依頼を鍵を見る前に断る
+  aurora-ws:
     driver: bridge
     internal: true
 

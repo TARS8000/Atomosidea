@@ -450,6 +450,8 @@ export interface AuroraSite {
   name: string;
   online: boolean;
   url: string;
+  /** 手元の網の中でしか開けない鯖（NAT の後ろの PC など）。url は空 */
+  local?: boolean;
 }
 
 export interface AuroraLoginInfo {

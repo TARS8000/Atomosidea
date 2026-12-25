@@ -39,12 +39,14 @@ package tcpbind
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -78,6 +80,15 @@ type Options struct {
 	ConnBurst     int
 	AllowLoopback bool // ループバック（127.0.0.0/8・::1）へもつなぐ（試験だけ。AURORA_ALLOW_LOOPBACK_ENDPOINTS）
 	Logger        *slog.Logger
+
+	// WSListen は WebSocket（https の入口の後ろ）の待ち受けのアドレス（例 ":7444"。空なら待ち受けない。ws.go）
+	WSListen string
+	// WSPath は WebSocket の待ち受けのパス（既定 DefaultWSPath）
+	WSPath string
+	// WSTrustProxy は、すぐ前の相手がこのアドレスなら X-Real-IP を送信元として使ってよいか（nil なら使わない）
+	WSTrustProxy func(netip.Addr) bool
+	// WSRootCAs はつなぎに行く側が外側の TLS の証明書を確かめる CA（試験だけ。nil ならシステムの CA）
+	WSRootCAs *x509.CertPool
 
 	// 扉の試験だけで変える（0 なら既定。外からは変えられない）
 	doorTimeout     time.Duration // 扉の関数の処理の上限（既定 doorHandlerTimeout）
@@ -182,6 +193,8 @@ type Counters struct {
 	DoorAccepted uint64 // 扉で AURA を返した数
 	DoorRefused  uint64 // 扉で AURN を返した数（同時の数を超えた busy を含む）
 	DoorLimited  uint64 // 扉の回数（送信元ごと・全体）を超えて、何も返さずに切った数
+	WSAccepted   uint64 // WebSocket の待ち受けで、ハンドシェイクを終えて受け付けに回した接続
+	WSRefused    uint64 // WebSocket の待ち受けで、形の違う依頼（Upgrade・鍵・サブプロトコル）を断った数
 	Inbound      int    // 今の受け付けた接続
 	Pending      int    // そのうち未認証のもの
 	Outbound     int    // 今のつなぎに行った接続（つなぎかけを含む）
@@ -213,6 +226,8 @@ type Bind struct {
 	doorAccepted atomic.Uint64
 	doorRefused  atomic.Uint64
 	doorLimited  atomic.Uint64
+	wsAccepted   atomic.Uint64
+	wsRefused    atomic.Uint64
 
 	door atomic.Pointer[DoorFunc] // 扉の関数（nil なら扉は閉じている）。SetDoor で替える
 }
@@ -257,6 +272,9 @@ func New(opts Options) *Bind {
 	}
 	if opts.ListenPort > 65535 {
 		opts.ListenPort = 0
+	}
+	if opts.WSPath == "" {
+		opts.WSPath = DefaultWSPath
 	}
 	if opts.doorTimeout <= 0 {
 		opts.doorTimeout = doorHandlerTimeout
@@ -318,6 +336,16 @@ func (b *Bind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 		s.ln = ln
 		s.wg.Add(1)
 		go s.acceptLoop()
+	}
+	if b.opts.WSListen != "" {
+		if err := s.startWS(b.opts.WSListen); err != nil {
+			if s.ln != nil {
+				_ = s.ln.Close()
+			}
+			cancel()
+			s.wg.Wait()
+			return nil, 0, fmt.Errorf("websocket listen: %w", err)
+		}
 	}
 	s.wg.Add(1)
 	go s.reapLoop()
@@ -431,8 +459,12 @@ func (b *Bind) Disconnect(endpoint string) int {
 	b.mu.Lock()
 	s := b.sess
 	b.mu.Unlock()
-	if s == nil || !strings.HasPrefix(endpoint, Scheme) {
+	if s == nil || !IsEndpoint(endpoint) {
 		return 0
+	}
+	key := endpoint
+	if strings.HasPrefix(endpoint, Scheme) {
+		key = endpoint[len(Scheme):]
 	}
 	var list []*tcpConn
 	s.mu.Lock()
@@ -441,7 +473,7 @@ func (b *Bind) Disconnect(endpoint string) int {
 			list = append(list, c)
 		}
 	}
-	if c := s.outbound[endpoint[len(Scheme):]]; c != nil {
+	if c := s.outbound[key]; c != nil {
 		list = append(list, c)
 	}
 	s.mu.Unlock()
@@ -475,6 +507,8 @@ func (b *Bind) Counters() Counters {
 		DoorAccepted: b.doorAccepted.Load(),
 		DoorRefused:  b.doorRefused.Load(),
 		DoorLimited:  b.doorLimited.Load(),
+		WSAccepted:   b.wsAccepted.Load(),
+		WSRefused:    b.wsRefused.Load(),
 	}
 	b.mu.Lock()
 	s := b.sess
@@ -570,6 +604,8 @@ type session struct {
 	ln     net.Listener
 	port   int
 	wg     sync.WaitGroup
+	wsLn   *capListener // WebSocket の待ち受け（Options.WSListen。なければ nil）
+	wsSrv  *http.Server
 
 	mu       sync.Mutex
 	closing  bool
@@ -641,6 +677,9 @@ func (s *session) shutdown() error {
 	var err error
 	if s.ln != nil {
 		err = s.ln.Close()
+	}
+	if s.wsSrv != nil {
+		_ = s.wsSrv.Close() // 待ち受けと、まだ WebSocket になっていない接続を閉じる
 	}
 	for _, c := range conns {
 		c.close()
@@ -1021,7 +1060,15 @@ func (c *tcpConn) name() string {
 	if c.inbound {
 		return c.ep.str
 	}
-	return Scheme + c.key
+	return keyString(c.key)
+}
+
+// keyString はつなぎに行く宛先の表から接続先の書き方に戻す（"tcp://" は宛先の表では頭を外して持つ。"wss://" はそのまま）。
+func keyString(key string) string {
+	if strings.HasPrefix(key, WSScheme) {
+		return key
+	}
+	return Scheme + key
 }
 
 // markAuthed は device がこの接続へ送った印を付ける（1 度だけ）。
@@ -1214,16 +1261,22 @@ func (c *tcpConn) runOutbound() {
 	defer s.wg.Done()
 	ctx, cancel := context.WithTimeout(s.ctx, s.b.opts.DialTimeout)
 	d := net.Dialer{ControlContext: destinationControl(s.b.opts.AllowLoopback)}
-	nc, err := d.DialContext(ctx, "tcp", c.key)
+	var nc net.Conn
+	var err error
+	if strings.HasPrefix(c.key, WSScheme) {
+		nc, err = s.dialWS(ctx, &d, c.key)
+	} else {
+		nc, err = d.DialContext(ctx, "tcp", c.key)
+	}
 	cancel()
 	if err != nil {
 		if !c.isClosed() {
 			s.dialFailed(c)
 			if errors.Is(err, ErrDestinationNotAllowed) {
 				s.b.dialRefused.Add(1)
-				s.b.log.Warn("tcp endpoint refused: destination address not allowed", "endpoint", Scheme+c.key)
+				s.b.log.Warn("tcp endpoint refused: destination address not allowed", "endpoint", keyString(c.key))
 			} else {
-				s.b.log.Debug("tcp dial failed", "endpoint", Scheme+c.key, "err", err)
+				s.b.log.Debug("tcp dial failed", "endpoint", keyString(c.key), "err", err)
 			}
 		}
 		c.close()
@@ -1241,7 +1294,7 @@ func (c *tcpConn) runOutbound() {
 		return
 	}
 	c.nc = nc
-	c.ep = &Endpoint{key: c.key, addr: ap, str: Scheme + c.key}
+	c.ep = &Endpoint{key: c.key, addr: ap, str: keyString(c.key)}
 	c.mu.Unlock()
 
 	s.wg.Add(1) // このゴルーチンがまだ数に入っているので、Wait と競合しない
@@ -1310,18 +1363,31 @@ func (l *rateLimiter) take(now time.Time) time.Duration {
 
 // ---- Endpoint ----
 
-// Endpoint は TCP の接続先。受け付けた接続（その接続だけに送る）か、つなぎに行く宛先 "host:port"。
+// Endpoint は TCP の接続先。受け付けた接続（その接続だけに送る）か、つなぎに行く宛先 "host:port"・"wss://..."。
 type Endpoint struct {
 	c    *tcpConn       // 受け付けた接続（nil ならつなぎに行く宛先）
-	key  string         // つなぎに行く宛先 "host:port"
+	key  string         // つなぎに行く宛先 "host:port"（WebSocket は "wss://host:port/path"）
 	addr netip.AddrPort // 相手のアドレス（ホスト名でまだつないでいなければ空）
 	str  string         // "tcp://..."
 }
 
 var _ conn.Endpoint = (*Endpoint)(nil)
 
-// ParseEndpoint は "tcp://host:port" を読む（ホスト名はつなぐたびに解決する）。
+// ParseEndpoint は "tcp://host:port" と "wss://host[:port]/path" を読む（ホスト名はつなぐたびに解決する）。
+// wss の書き方はポートを必ず書いた形にそろえる（canonicalWS）。
 func ParseEndpoint(s string) (*Endpoint, error) {
+	if strings.HasPrefix(s, WSScheme) {
+		host, port, path, err := SplitWSEndpoint(s)
+		if err != nil {
+			return nil, err
+		}
+		key := canonicalWS(host, port, path)
+		ep := &Endpoint{key: key, str: key}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			ep.addr = netip.AddrPortFrom(ip, port)
+		}
+		return ep, nil
+	}
 	if len(s) > maxEndpointLen || !strings.HasPrefix(s, Scheme) {
 		return nil, fmt.Errorf("tcpbind: endpoint must be %shost:port", Scheme)
 	}

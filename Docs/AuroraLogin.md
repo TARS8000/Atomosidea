@@ -197,7 +197,7 @@ nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログイン�
 | A | GET `/api/auth/aurora/grants` | JWT | `{"enabled": bool, "grants": [{"id", "node_id", "node_id_display", "name", "created_at", "last_used_at"}]}`（取り消したものは出さない。時刻は Unix 秒） |
 | A | PUT `/api/auth/display-name` | JWT | ID 鯖だけ（ほかは 403）。`{"name"}`（`usernameProblem` を通す・`@` を断る・30 文字）→ `{"name"}`。`users.username` を書く。作品鯖には次の許可の確かめで届く（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.6） |
 | B | GET `/api/auth/admins` | — | `{"ids": [...]}`。管理者（有効なもの）の users.id。画面が名前の横に「管理者」の札を出す（1.6 の D-2） |
-| A | GET `/api/auth/aurora/sites` | JWT | ID 鯖だけ（ほかは `{"enabled": false, "sites": []}`）。`{"enabled": true, "sites": [{"node_id", "node_id_display", "name", "online", "url"}], "unavailable"?: true}`。ID 鯖のトップの作品鯖の一覧（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.4）。相手は `/homes` と同じ決まり。`url` は相手の `login/key` の `web_origin`（10 分覚える。聞けなければ空） |
+| A | GET `/api/auth/aurora/sites` | JWT | ID 鯖だけ（ほかは `{"enabled": false, "sites": []}`）。`{"enabled": true, "sites": [{"node_id", "node_id_display", "name", "online", "url", "local"}], "unavailable"?: true}`。ID 鯖のトップの作品鯖の一覧（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.4）。相手は `/homes` と同じ決まり。`url` は相手の `login/key` の `web_origin`（10 分覚える。聞けなければ空）。`web_origin` が手元の網の中でしか開けない形（localhost・プライベート・CGNAT の IP、点のない名前、`.local` など）なら `url` は空で `local: true`（1.8） |
 | A | DELETE `/api/auth/aurora/grants/:id` | JWT | 204。鯖B のセッションは次の確かめ（最長 約 16 分）で切れる |
 | B | `/api/auth/admin/aurora/...` | JWT（管理者。DB の `is_admin` で確かめる） | 3.5 |
 | 両方 | GET `/api/auth/config` | — | `"aurora_login": {"enabled", "home"}` を足した |

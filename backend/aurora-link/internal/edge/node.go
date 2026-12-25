@@ -368,6 +368,9 @@ func (n *Node) logStartup() {
 	if len(n.cfg.InternalClients) == 0 {
 		n.log.Warn("AURORA_INTERNAL_CLIENTS is empty: any host that reaches the internal API can count toward the internal_auth tripwire (set it to aurora-core)")
 	}
+	if n.cfg.WSListen != "" && len(n.cfg.WSTrustedProxies) == 0 {
+		n.log.Warn("AURORA_WS_LISTEN is set but AURORA_WS_TRUSTED_PROXIES is empty: behind a proxy every peer shares one source address for the per-address connection limits (set it to the proxy, e.g. frontend)")
+	}
 }
 
 // goAsync は ctx に結びついた仕事を別の goroutine で動かす（serve の終わりで待つ）。止め始めたあとは動かさない。

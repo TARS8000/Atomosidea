@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"time"
 
@@ -51,8 +52,16 @@ type Config struct {
 	// PeerMaxBytesPerSec は 1 つの相手に送る動画（TS・サムネイル）の 1 秒あたりのバイト数の上限
 	// （AURORA_PEER_MAX_BYTES_PER_SEC、既定 8 MiB/s、0 で制限なし。内部では負の値が「なし」）
 	PeerMaxBytesPerSec int64
-	Version            string
-	Logger             *slog.Logger
+	// WSListen は WebSocket（https の入口の後ろ）の待ち受け（AURORA_WS_LISTEN、例 ":7444"。空なら待ち受けない。
+	// Docs/AuroraLink.md 4.3.1）。wss:// の接続先へつなぎに行くことは、これが空でもできる
+	WSListen string
+	// WSPath は WebSocket の待ち受けのパス（AURORA_WS_PATH、既定 "/aurora-link/v1/tunnel"）
+	WSPath string
+	// WSTrustedProxies は X-Real-IP を信じてよい、すぐ前の相手（AURORA_WS_TRUSTED_PROXIES、IP・CIDR・ホスト名。
+	// compose.id.yml は frontend）。空なら X-Real-IP を使わない
+	WSTrustedProxies []string
+	Version          string
+	Logger           *slog.Logger
 }
 
 // LogValue は鍵を伏せてログに出す（Config をそのままログに渡しても鍵が漏れないように）。
@@ -73,6 +82,9 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("allow_loopback_endpoints", c.AllowLoopbackEndpoints),
 		slog.Any("internal_clients", c.InternalClients),
 		slog.Int64("peer_max_bytes_per_sec", c.PeerMaxBytesPerSec),
+		slog.String("ws_listen", c.WSListen),
+		slog.String("ws_path", c.WSPath),
+		slog.Any("ws_trusted_proxies", c.WSTrustedProxies),
 		slog.String("version", c.Version),
 	)
 }
@@ -168,6 +180,9 @@ func Run(ctx context.Context, cfg Config) error {
 		MTU:                    cfg.MTU,
 		AllowLoopbackEndpoints: cfg.AllowLoopbackEndpoints,
 		Logger:                 cfg.Logger.With("part", "tunnel"),
+		WSListen:               cfg.WSListen,
+		WSPath:                 cfg.WSPath,
+		WSTrustProxy:           wsTrustFunc(cfg.WSTrustedProxies),
 	})
 	if err != nil {
 		return fmt.Errorf("edge: tunnel: %w", err)
@@ -202,4 +217,18 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("edge: internal listen: %w", err)
 	}
 	return n.serve(peerLn, intLn)
+}
+
+// wsTrustFunc は AURORA_WS_TRUSTED_PROXIES から「X-Real-IP を信じてよい、すぐ前の相手か」を作る（空なら nil＝信じない）。
+// ホスト名は内部 API の接続元と同じく、解決したアドレスを 30 秒覚える。
+func wsTrustFunc(list []string) func(netip.Addr) bool {
+	if len(list) == 0 {
+		return nil
+	}
+	g := newClientGuard(list)
+	return func(ip netip.Addr) bool {
+		ctx, cancel := context.WithTimeout(context.Background(), clientResolveTO)
+		defer cancel()
+		return g.allowed(ctx, netip.AddrPortFrom(ip, 0).String())
+	}
 }

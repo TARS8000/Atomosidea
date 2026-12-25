@@ -10,7 +10,7 @@ docker build -q --network host --target nginx -t "$tag" frontend >/dev/null
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; docker rmi "$tag" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 docker run -d --name "$name" --network none \
-  --add-host auth-service:127.0.0.1 --add-host frontend-web:127.0.0.1 --add-host aurora-core:127.0.0.1 \
+  --add-host auth-service:127.0.0.1 --add-host frontend-web:127.0.0.1 --add-host aurora-core:127.0.0.1 --add-host aurora-edge:127.0.0.1 \
   -v "$PWD/frontend/nginx.id.conf:/etc/nginx/nginx.conf:ro" "$tag" >/dev/null
 sleep 1
 docker exec "$name" nginx -t -q
@@ -37,5 +37,7 @@ for p in /api/aurora/peers/x/videos /api/aurora/videos /api/aurora/games /api/au
 done
 # ID 鯖で要る口は core へ通る（相手がいないので 502）
 for p in /api/aurora/status /api/aurora/peers /api/aurora/admin/peers; do expect 502 GET "$p"; done
+# Aurora-Link の WebSocket の道（Docs/AuroraLink.md 4.3.1）は aurora-edge へ通る（相手がいないので 502）。ほかの /aurora-link/ は画面へ
+expect 502 GET /aurora-link/v1/tunnel
 
 [ "$fail" = 0 ] && echo "すべて通りました" || { echo "失敗があります"; exit 1; }

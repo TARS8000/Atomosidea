@@ -13,6 +13,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -118,7 +120,44 @@ func idSitesHandler(c *gin.Context) {
 	wg.Wait()
 	out := make([]gin.H, 0, len(peers))
 	for i, p := range peers {
-		out = append(out, gin.H{"node_id": p.NodeID, "node_id_display": p.NodeIDDisplay, "name": p.Name, "online": p.Online, "url": urls[i]})
+		u, local := urls[i], false
+		if localOrigin(u) {
+			// 手元の網の中でしか開けない鯖（NAT の後ろの PC など。Docs/AuroraLoginIdServer.md 1.4）の URL は、
+			// ほかの人には自分の PC・家の網を指すことになるので出さない
+			u, local = "", true
+		}
+		out = append(out, gin.H{"node_id": p.NodeID, "node_id_display": p.NodeIDDisplay, "name": p.Name, "online": p.Online, "url": u, "local": local})
 	}
 	c.JSON(http.StatusOK, gin.H{"enabled": true, "sites": out})
+}
+
+// localOrigin は、作品鯖の画面の URL（cleanOrigin を通したもの）が、その鯖の手元の網の中でしか開けない形か：
+// ループバック・プライベート（RFC 1918・ULA）・リンクローカル・CGNAT（100.64.0.0/10。Tailscale の 100.x もここ）の IP、
+// localhost・点のない名前・.localhost・.local・.lan・.home・.home.arpa・.internal・.intranet・.corp。
+func localOrigin(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() ||
+			netip.MustParsePrefix("100.64.0.0/10").Contains(ip)
+	}
+	if !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suf := range []string{".localhost", ".local", ".lan", ".home", ".home.arpa", ".internal", ".intranet", ".corp"} {
+		if strings.HasSuffix(host, suf) {
+			return true
+		}
+	}
+	return false
 }

@@ -110,15 +110,17 @@ func TestIDServerCodeFailLimits(t *testing.T) {
 func TestIDSitesHandler(t *testing.T) {
 	ctx := testDB(t)
 	gin.SetMode(gin.TestMode)
-	on, off, offline, noURL := randomNodeID(t), randomNodeID(t), randomNodeID(t), randomNodeID(t)
+	on, off, offline, noURL, local := randomNodeID(t), randomNodeID(t), randomNodeID(t), randomNodeID(t), randomNodeID(t)
 	core := newFakeCore(randomNodeID(t),
 		loginPeer{NodeID: on, Name: "作品鯖1", Online: true, RemoteLogin: true},
+		loginPeer{NodeID: local, Name: "手元", Online: true, RemoteLogin: true},
 		loginPeer{NodeID: off, Name: "共有オフ", Online: true, RemoteLogin: false},
 		loginPeer{NodeID: offline, Name: "落ちている", Online: false, RemoteLogin: true},
 		loginPeer{NodeID: noURL, Name: "URL なし", Online: true, RemoteLogin: true},
 	)
 	core.set("GET "+on+"/key", http.StatusOK, `{"kid":"x","pub":"x","web_origin":"https://works.example/"}`)
 	core.set("GET "+noURL+"/key", http.StatusOK, `{"kid":"x","pub":"x","web_origin":"javascript:alert(1)"}`)
+	core.set("GET "+local+"/key", http.StatusOK, `{"kid":"x","pub":"x","web_origin":"http://localhost:3000"}`)
 	srv := httptest.NewServer(core)
 	t.Cleanup(srv.Close)
 	aurora = auroraConfig{enabled: true, coreURL: srv.URL}
@@ -153,11 +155,15 @@ func TestIDSitesHandler(t *testing.T) {
 		m := s.(map[string]any)
 		byName[m["name"].(string)] = m
 	}
-	if len(sites) != 3 || byName["共有オフ"] != nil {
+	if len(sites) != 4 || byName["共有オフ"] != nil {
 		t.Fatalf("sites: %v", sites)
 	}
-	if byName["作品鯖1"]["url"] != "https://works.example" {
+	if byName["作品鯖1"]["url"] != "https://works.example" || byName["作品鯖1"]["local"] != false {
 		t.Errorf("url: %v", byName["作品鯖1"])
+	}
+	// 手元の網の中でしか開けない鯖（NAT の後ろの PC）は URL を出さず、local の印だけ
+	if byName["手元"]["url"] != "" || byName["手元"]["local"] != true {
+		t.Errorf("local site: %v", byName["手元"])
 	}
 	if byName["URL なし"]["url"] != "" || byName["落ちている"]["url"] != "" || byName["落ちている"]["online"] != false {
 		t.Errorf("bad or offline: %v %v", byName["URL なし"], byName["落ちている"])
@@ -204,4 +210,19 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestLocalOrigin(t *testing.T) {
+	for _, u := range []string{"http://localhost:3000", "http://127.0.0.1", "http://192.168.1.5:3000", "http://10.0.0.2",
+		"http://172.20.0.3", "http://[fd00::1]:3000", "http://100.101.102.103:3000", "http://169.254.1.1",
+		"http://myhost:3000", "http://pc.local", "https://atm.home.arpa", "http://x.lan", "http://a.internal", "http://foo.localhost:3000"} {
+		if !localOrigin(u) {
+			t.Errorf("%s should be local", u)
+		}
+	}
+	for _, u := range []string{"", "https://works.example", "https://atomosidea-web.tail1234.ts.net", "http://203.0.113.5:3000", "https://[2001:db8::1]"} {
+		if localOrigin(u) {
+			t.Errorf("%s should not be local", u)
+		}
+	}
 }

@@ -61,13 +61,18 @@ type Config struct {
 	// AllowLoopbackEndpoints は接続先にループバック（127.0.0.0/8・::1）を許す（試験だけ。AURORA_ALLOW_LOOPBACK_ENDPOINTS=1）
 	AllowLoopbackEndpoints bool
 	Logger                 *slog.Logger
+	// WSListen・WSPath・WSTrustProxy は WebSocket（https の入口の後ろ）の待ち受け（tcpbind.Options の同じ名前。
+	// WSListen が空なら待ち受けない。wss:// の接続先へつなぎに行くことはいつでもできる）
+	WSListen     string
+	WSPath       string
+	WSTrustProxy func(netip.Addr) bool
 }
 
 // PeerConfig は WireGuard に載せる相手。
 type PeerConfig struct {
 	PublicKey [32]byte
 	TunnelIP  netip.Addr // AllowedIPs はこの /128 だけ
-	Endpoint  string     // "udp://host:port" / "tcp://host:port" / ""（相手からつないでくるのを待つ）
+	Endpoint  string     // "udp://host:port" / "tcp://host:port" / "wss://host[:port]/path" / ""（相手からつないでくるのを待つ）
 	Keepalive int        // 秒（0 で送らない）。Endpoint がある側は 25 にする
 }
 
@@ -194,7 +199,8 @@ func Start(cfg Config) (*Tunnel, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tunnel: netstack: %w", err)
 	}
-	tcpOpts := tcpbind.Options{ListenPort: cfg.TCPPort, AllowLoopback: cfg.AllowLoopbackEndpoints, Logger: cfg.Logger.With("component", "tcpbind")}
+	tcpOpts := tcpbind.Options{ListenPort: cfg.TCPPort, AllowLoopback: cfg.AllowLoopbackEndpoints, Logger: cfg.Logger.With("component", "tcpbind"),
+		WSListen: cfg.WSListen, WSPath: cfg.WSPath, WSTrustProxy: cfg.WSTrustProxy}
 	if testTCPOptions != nil {
 		testTCPOptions(&tcpOpts)
 	}
@@ -401,7 +407,7 @@ func (t *Tunnel) tcpEndpointsToCutLocked(desired map[[32]byte]*peerState) []stri
 			keep[st.Endpoint] = true
 			continue
 		}
-		if _, ok := t.peers[st.PublicKey]; ok && strings.HasPrefix(st.Endpoint, tcpbind.Scheme) {
+		if _, ok := t.peers[st.PublicKey]; ok && tcpbind.IsEndpoint(st.Endpoint) {
 			cand = append(cand, st.Endpoint)
 		}
 	}
@@ -577,6 +583,19 @@ func (t *Tunnel) resolveEndpoint(ctx context.Context, ep string) (string, error)
 		return "", err
 	}
 	allow := t.cfg.AllowLoopbackEndpoints
+	if scheme == "wss" {
+		// IP で書いた接続先はここで断る（ホスト名は tcpbind がつなぐたびに解決したアドレスで確かめる）
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if err := tcpbind.CheckDestination(ip, allow); err != nil {
+				return "", err
+			}
+		}
+		e, err := tcpbind.ParseEndpoint(ep)
+		if err != nil {
+			return "", err
+		}
+		return e.DstToString(), nil
+	}
 	if scheme == "tcp" {
 		// IP で書いた接続先はここで断る（ホスト名は tcpbind がつなぐたびに解決したアドレスで確かめる）
 		if ip, err := netip.ParseAddr(host); err == nil {
@@ -678,7 +697,7 @@ func (t *Tunnel) refresh() {
 		}
 		st, ok := current[k]
 		stale := !ok || st.LastHandshake.IsZero() || now.Sub(st.LastHandshake) > staleAfter
-		if !stale && st.Endpoint != ps.resolved && strings.HasPrefix(st.Endpoint, tcpbind.Scheme) {
+		if !stale && st.Endpoint != ps.resolved && tcpbind.IsEndpoint(st.Endpoint) {
 			stale = !t.tcp.HasInbound(st.Endpoint) // 相手から受け付けた接続が切れたまま
 		}
 		if stale && st.Endpoint != ps.resolved {
@@ -870,7 +889,7 @@ func parseStats(s string) []PeerStats {
 
 // endpointString は device の接続先の表し方に頭を付ける（UDP の Endpoint は "ip:port" だけを返す）。
 func endpointString(s string) string {
-	if s == "" || strings.HasPrefix(s, tcpbind.Scheme) {
+	if s == "" || tcpbind.IsEndpoint(s) {
 		return s
 	}
 	return "udp://" + s
@@ -889,16 +908,24 @@ func (t *Tunnel) Close() error {
 	return nil
 }
 
-// ParseEndpoint は "udp://host:port" / "tcp://host:port" を (scheme, host, port) に分ける。
-// scheme は "udp" / "tcp"。host は IP（ゾーンなし、IPv6 は角括弧なし）か小文字のホスト名。port は 1〜65535。
+// ParseEndpoint は "udp://host:port" / "tcp://host:port" / "wss://host[:port]/path" を (scheme, host, port) に分ける。
+// scheme は "udp" / "tcp" / "wss"。host は IP（ゾーンなし、IPv6 は角括弧なし）か小文字のホスト名。port は 1〜65535
+// （wss の既定は 443。パスはここでは返さない）。
 func ParseEndpoint(ep string) (scheme, host string, port uint16, err error) {
+	if strings.HasPrefix(ep, tcpbind.WSScheme) {
+		host, port, _, err = tcpbind.SplitWSEndpoint(ep)
+		if err != nil {
+			return "", "", 0, err
+		}
+		return "wss", host, port, nil
+	}
 	switch {
 	case strings.HasPrefix(ep, "udp://"):
 		scheme = "udp"
 	case strings.HasPrefix(ep, tcpbind.Scheme):
 		scheme = "tcp"
 	default:
-		return "", "", 0, errors.New("endpoint: must start with udp:// or tcp://")
+		return "", "", 0, errors.New("endpoint: must start with udp://, tcp:// or wss://")
 	}
 	host, port, err = tcpbind.SplitHostPort(ep[len("udp://"):])
 	if err != nil {
@@ -988,7 +1015,7 @@ func (b *compositeBind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	if scheme == "tcp" {
+	if scheme == "tcp" || scheme == "wss" {
 		ep, err := tcpbind.ParseEndpoint(s)
 		if err != nil {
 			return nil, err
