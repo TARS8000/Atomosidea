@@ -203,7 +203,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 | `LOCAL_REGISTRATION_ENABLED` | `false` | `true` で一般ユーザーのユーザー名での登録を受け付ける（`LOCAL_LOGIN_MODE=admin_only` なら無視して断る） |
 | `LOCAL_LOGIN_MODE` | `all` | `admin_only` で、パスワードで入れるのを管理者と救済した人だけにする（作品鯖を ID 鯖に任せるとき。下の「作品鯖を ID 鯖に任せる」）。知らない値は `admin_only` として扱う |
 | `ADMIN_REGISTRATION_DISABLED` | `false` | `true` で管理者コードの登録も断る（管理者を作り終えた鯖）。このとき `ADMIN_REGISTRATION_CODE` は空でもよい（`secret-check` が通す） |
-| `AURORA_LOGIN_DEFAULT_HOME` | 空 | ID 鯖のノード ID。ログイン画面で最初から選び、この鯖の人には共通ログインの数の上限（`AURORA_LOGIN_MAX_NEW_PER_DAY`・`AURORA_LOGIN_MAX_ACCOUNTS`・`AURORA_LOGIN_START_PER_HOME`）を掛けない（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.7） |
+| `AURORA_LOGIN_DEFAULT_HOME` | 空 | ID 鯖のノード ID。ログイン画面で最初から選び、この鯖の人には共通ログインの数の上限（`AURORA_LOGIN_MAX_NEW_PER_DAY`・`AURORA_LOGIN_MAX_ACCOUNTS`・`AURORA_LOGIN_START_PER_HOME`）を掛けない。`AURORA_LOGIN_MAX_ACCOUNTS` の全体の数にも、この鯖の人を数えない（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.7） |
 | `ID_SERVER` | `false` | `true` で ID 鯖（作品を置かない、ログイン専用の鯖）として動く。app-db・profile・team・MinIO に触らず、`/config` の `site_role` が `id` になる（下の「ID 鯖を起こす」）。`COMPOSE_FILE=compose.id.yml` と一緒に使う |
 | `GOOGLE_CREATE_ACCOUNTS` | `true` | `false` で、知らない Google の人を新しく作らない（`/login?error=no_new_accounts` に戻す）。ID 鯖は移し終わるまで `false` |
 | `AURORA_LOGIN_CODE_FAILS_PER_IP` | `20` | ID 鯖だけ。共通ログインのコードの間違いを接続元 IP ごとに 1 時間この回数で止める（ID 鯖は鯖全体の数で全員を止めない。[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.7） |
