@@ -56,6 +56,8 @@ COPY nginx.conf /etc/nginx/nginx.conf
 # 起動のたびに AURORA_APPS_ORIGIN から /etc/nginx/aurora.d/*.conf を作るスクリプト（公式イメージの入口が動かす）
 COPY nginx/aurora-apps.conf /etc/nginx/aurora-apps.conf
 COPY docker-entrypoint.d/40-aurora-apps-origin.sh /docker-entrypoint.d/40-aurora-apps-origin.sh
-RUN chmod 0755 /docker-entrypoint.d/40-aurora-apps-origin.sh && mkdir -p /etc/nginx/aurora.d
+# メンテナンス中の 503 とオーナーの合言葉のクッキー（MAINTENANCE_MODE。Docs/AuroraLoginIdServer.md 4.3）
+COPY docker-entrypoint.d/50-maintenance.sh /docker-entrypoint.d/50-maintenance.sh
+RUN chmod 0755 /docker-entrypoint.d/40-aurora-apps-origin.sh /docker-entrypoint.d/50-maintenance.sh && mkdir -p /etc/nginx/aurora.d
 EXPOSE 80
 CMD ["nginx", "-g", "daemon off;"]

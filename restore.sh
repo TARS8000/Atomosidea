@@ -4,9 +4,10 @@
 #   ./restore.sh --check FILE   戻さずに、開けるか・壊れていないか・鍵が目録と同じかだけ確かめる（数秒）
 #   ./restore.sh FILE           新しい機械に戻す：.env を置き、DB と Aurora-Link の鍵を戻す（起動はしない）
 #   ./restore.sh --start FILE   戻したあと docker compose up -d まで行う
+#   ./restore.sh --auth-db-only FILE  動いているこの鯖の auth_db だけを戻す（ID 鯖へ移す日の戻し方。.env・鍵・作品は戻さない）
 #   --pass FILE                 合言葉のファイル（無ければ環境変数か .env の BACKUP_PASSPHRASE_FILE）
 #   --force                     .env・アカウント・鍵がもうある機械に上書きする（前の .env は .env.before-restore-* に残す）
-#   --confirm-node XXXXXXXX     --force で別の鯖の鍵を上書きするとき、上書きされるノード ID の先頭 8 文字
+#   --confirm-node XXXXXXXX     --force で別の鯖の鍵を上書きするとき・--auth-db-only のとき、そのノード ID の先頭 8 文字
 #                               （渡さなければ、その場で打ってもらう）
 #
 # 大事：同じ鍵の鯖を 2 台同時に動かさない。古い機械が動くかもしれないなら、先に止めるかネットワークから外す。
@@ -15,7 +16,7 @@ set -eu
 cd "$(dirname "$0")"
 
 usage() {
-  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -27,6 +28,7 @@ die() {
 . ./backup/lib.sh
 
 check=0
+authonly=0
 force=0
 start=0
 pass=${BACKUP_PASSPHRASE_FILE:-}
@@ -35,6 +37,7 @@ file=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) check=1 ;;
+    --auth-db-only) authonly=1 ;;
     --force) force=1 ;;
     --start) start=1 ;;
     --pass) [ $# -ge 2 ] || die "--pass の後に合言葉のファイルを書いてください。"; pass=$2; shift ;;
@@ -94,6 +97,31 @@ if [ "$check" -eq 1 ]; then
     4) echo "restore: このバックアップは、この鯖の今の鍵のものではないので、記録しませんでした。" ;;
     *) echo "restore: 注意：記録は書けませんでした。" >&2 ;;
   esac
+  exit 0
+fi
+
+# auth_db だけ戻す（Docs/AuroraLoginIdServer.md 4.3。ID 鯖へまとめて移す日、メンテナンスを解く前だけ）
+if [ "$authonly" -eq 1 ]; then
+  [ -f .env ] || die "--auth-db-only は、動いている鯖（.env のある機械）でだけ使います。"
+  standalone check
+  use_backup_compose
+  auth_db_running || die "auth-db が動いていません。"
+  find_db_ips
+  echo "restore: auth-service を止めます（戻しているあいだにログイン・書き込みが起きないように）。"
+  docker compose stop auth-service || die "auth-service を止められませんでした。"
+  rc=0
+  # shellcheck disable=SC2086
+  docker compose run --rm --no-deps --quiet-pull $tty_flag backup restore-auth-db || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    echo "restore: 戻すのをやめました（auth_db は変えていません）。auth-service は止めたままです（docker compose up -d auth-service で起こす）。" >&2
+    exit 1
+  fi
+  [ "$rc" -eq 0 ] || die "戻せませんでした（上のメッセージを見てください）。auth-service は止めたままです。"
+  echo
+  echo "restore: auth_db だけを戻しました（auth-service は止めたまま）。次に："
+  echo "  1. .env を移す前の値に戻す（LOCAL_LOGIN_MODE=all・AURORA_LOGIN_ENABLED=false。AURORA_LOGIN_DEFAULT_HOME を消す）"
+  echo "  2. docker compose up -d auth-service"
+  echo "  3. ID 鯖の DB を空に戻す（ID 鯖はまだだれも使っていない。Docs/Auth.md の「ID 鯖へまとめて移す」）"
   exit 0
 fi
 

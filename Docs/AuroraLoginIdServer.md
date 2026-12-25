@@ -9,6 +9,9 @@
 > ID 鯖のトップの作品鯖の一覧のために `GET /api/auth/aurora/sites` を足した（相手の画面の URL は相手の `login/key` の `web_origin`）。ID 鯖では Aurora-Link が必須なので `compose.id.yml` の aurora-* に profiles を付けない。
 > **I3（表示名）を作った（2026-12-25）。** 設計書と違えたところ：D-2 の札は、各作品の API に `is_admin` を足す代わりに、管理者の ID の一覧（`GET /api/auth/admins`）を画面が 1 回読んで、名前の横に出す形にした（3-5）。
 > 管理者の profile_db の名前は profile-service の新しい内部 API（`POST /internal/users/names`）で聞く。名前を比べるときは auth の名前も足す。OGP は投稿者の名前を出していないので、「（管理者）」は足さない（2-2）。
+> **I4（まとめて移す道具）を作った（2026-12-25）。** 道具は auth-service の `id-migrate`（`export`・`import`・`rewrite`）をリポジトリの `id-migrate.sh` で包んだもの。手順は [Auth.md](Auth.md) の「ID 鯖へまとめて移す」。
+> 設計書に足したところ：戻すときに ID 鯖を空に戻す `unimport` を足した（手で SQL を打たないため）。auth の名前がログイン ID（メールアドレス）と同じなら、表示名の 2 番目の手に使わない（P-2 と同じ理由）。
+> 消した Google の人は provider_id だけ運び、ID 鯖でも作り直しを断る（3-2。今の決まりのまま）。メンテナンス中のオーナーは合言葉のクッキーで通す（3-3）。
 >
 > オーナーの指摘（2026-12-25）「どの鯖も自分でパスワードを持つと、管理者それぞれにバックアップ・救済・引っ越しの面倒が要る。各自管理は厳しい。
 > 認証情報は別の鯖で持っておいたほうがいいのでは」を受けた設計。**本番に出すのは、この設計を決めてから**（オーナーの決定）。
@@ -582,11 +585,11 @@ sequenceDiagram
 | 2-2 | （I3 で決めた）OGP は投稿者の名前を出していないので、札の文字は足さない。名前を出す画面（作品の詳細・一覧の投稿者、チームのメンバー・投稿、マイページ）には札を出す | I3 |
 | 2-3 | （I2 で作った）`GOOGLE_CREATE_ACCOUNTS=false` で知らない Google の人は `/login?error=no_new_accounts` に戻り、「この鯖では今、新しいアカウントを作れません。」と出す | I2 |
 | 2-4 | `AURORA_LOGIN_CODE_FAILS_ALERT`（ID 鯖の鯖全体の知らせ）のしきい値 200 が人数に合うか、動かしてから見直す | I2 のあと |
-| 3-1 | 「一般ユーザーが 0 人」の数え方：ID 鯖で Google の人を消しても行は `deleted_data` で残る（ローカルは行ごと消える）。数えるときに `deleted_data` を除く（テスト用の人が本番にいなければぶつからない）。Google の確かめは試しの環境に寄せたほうが手順が短い | I4 |
-| 3-2 | 消した Google の人が ID 鯖で作り直せる：本番の `deleted_data` の Google の行は運ばないので、`GOOGLE_CREATE_ACCOUNTS=true` のあと同じ Google で別の UUID のアカウントができる（今は断る）。今の決まりを変えてよいか、`deleted_data` の Google の行（`provider_id` だけ）も運ぶかを決める | I4 |
-| 3-3 | メンテナンス中の「オーナーの接続元だけ通す」の見分け方：Tailscale のサイドカー・中継の後ろでは利用者も同じ IP に見え、例外が全員に開く。localhost だけの別のポートや、オーナーだけの合言葉のクッキー・ヘッダーと比べる | I4 |
-| 3-4 | テスト用の人の後始末：移すと ID 鯖のアカウントにもなるので、移したあと ID 鯖と本番の両方で消す。本番の一般の登録が止まっているなら作り方（一時的に開ける・管理者が DB で作る）も書く | I4・手順 |
+| 3-1 | （I4 で作った）取り込みの「一般ユーザーが 0 人」は `status <> 'deleted_data'` で数える（ID 鯖で Google を試して消した人は数えない）。Google の確かめは試しの環境に寄せる（[Auth.md](Auth.md) の「ID 鯖へまとめて移す」） | I4 |
+| 3-2 | （I4 で作った。今の決まりのまま）本番の `deleted_data` の Google の行は、`provider_id` だけ（メールは `deleted:<id>` に替えて）運ぶ。ID 鯖でも同じ Google のアカウントの作り直しを断る（今の決まりと同じ）。決まりを変えるならオーナーが決める | I4 |
+| 3-3 | （I4 で作った）接続元の IP では見分けない。`MAINTENANCE_MODE=true` で nginx が画面・API を 503 にし、`MAINTENANCE_BYPASS_TOKEN` の合言葉のクッキー（`<APP_URL>/__maintenance/<合言葉>` で付く。HttpOnly・SameSite=Strict・1 日）を持つブラウザだけ通す。合言葉が無い・形が違えばだれも通さない | I4 |
+| 3-4 | （I4 で書いた）テスト用の人の作り方（本番の登録を一時的に開ける。管理者コードは使わない）と、移したあと ID 鯖と本番の両方で消す手順を [Auth.md](Auth.md) に書いた | I4・手順 |
 | 3-5 | （I3 で作った）各作品の API は変えず、`GET /api/auth/admins`（管理者の ID）を画面が読んで札を出す。管理者の profile_db の名前は profile-service の内部 API `POST /internal/users/names` で聞く | I3 |
 | 3-6 | D-4 の量：打ち込みの確かめのボタンは core の管理画面にあり、既定のホームを知っているのは auth-service の `AURORA_LOGIN_DEFAULT_HOME`。core の管理画面にその値を渡す道が要る | I1 |
-| 3-7 | そろえた名前の書き込み先が 2 つの DB（auth と profile_db）で、profile_db は本番の書き換えの 1 つのトランザクションに入らない。道具が途中で落ちたときは 2-1（合わせ終わった印）で直る形にする | I4 |
+| 3-7 | （I4 で作った）`rewrite` は profile_db を COMMIT のあとに書き、書けた人だけ `auth_aurora_accounts.profile_name` に控える。書けなかった人は 2-1 でログイン・確かめのたびに書き直し、`rewrite` をもう一度流しても書き直す | I4 |
 | 3-8 | （不要になった）D-1 で「救済を作品鯖で使わない」に決まったときの書き直し。D-1 は救済を残す (a) に決まったので要らない | — |

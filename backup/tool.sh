@@ -7,6 +7,7 @@
 #   tool.sh extract-env    確かめてから、.env を /work/.env に置く（restore の 1 段目）
 #   tool.sh restore        確かめてから、DB と edge の鍵を戻し、戻ったことを確かめる（restore の 2 段目）
 #   tool.sh record-check   /out/$BACKUP_FILE_NAME を確かめたことを site_backups に書く（restore --check のあと）
+#   tool.sh restore-auth-db  確かめてから、この鯖の auth_db だけを戻す（restore.sh --auth-db-only。ID 鯖へ移す日の戻し方）
 #
 # 秘密値（鍵・.env の中身・合言葉）は表示しない。平文は /tmp と /stage-mem（どちらも tmpfs）にだけ置く。
 # 作品まで入る --all は大きいので、取るときは /stage（run --rm で消える無名ボリューム。ディスクの上）に置く。
@@ -533,6 +534,42 @@ do_restore() {
   echo "backup: 戻しました。ノード ID：$(json_get "$m" node_id)　ログインの鍵の指紋：$(json_get "$m" login_kid)"
 }
 
+# ---------------------------------------------------------------- auth_db だけ戻す（Docs/AuroraLoginIdServer.md 4.3）
+#
+# ID 鯖へまとめて移す日に、メンテナンスを解く前なら、移す前のバックアップから本番の auth_db だけを戻す（作品の DB・.env・
+# 鍵は戻さない。メンテナンス中は書き込みを止めているので、作品の DB は移す前と同じ）。動いている鯖に流すので、
+# この鯖の今の鍵（ノード ID とログインの鍵）と同じバックアップだけを受け付け、ノード ID の先頭 8 文字を打ってもらう。
+do_restore_auth_db() {
+  open_and_check
+  print_summary
+  local m="$STAGE/manifest.json" cur mnode
+  mnode=$(json_get "$m" node_id)
+  cur=$(node_id_of /edge/identity.json)
+  [ -n "$cur" ] || refuse "この機械に Aurora-Link の鍵（identity.json）がありません。auth_db だけ戻すのは、鍵のある鯖（本番）でだけ使います。"
+  [ "$cur" = "$mnode" ] || refuse "このバックアップは、この鯖のものではありません（ノード ID ${mnode:-なし}。この鯖は $cur）。"
+  [ "$(kid_of_env /env/.env)" = "$(json_get "$m" login_kid)" ] ||
+    refuse "このバックアップのログインの鍵が、この鯖の .env と違います（鍵を替える前のものか、ほかの鯖のもの）。"
+  local got=${BACKUP_CONFIRM_NODE:-}
+  note "この鯖（ノード ID $cur）の auth_db を、バックアップ（$(json_get "$m" created_at)）のものに戻します。そのあとのアカウントの変更は消えます。"
+  if [ -z "$got" ] && [ -t 0 ]; then
+    printf 'backup: よければ、この鯖のノード ID の先頭 8 文字を打ってください：' >&2
+    read -r got || true
+  fi
+  [ "$got" = "${cur:0:8}" ] || refuse "ノード ID の先頭 8 文字が合いません。戻すなら、それを --confirm-node で渡してください。"
+  resolve_db auth-db
+  wait_db auth-db auth_db
+  restore_db auth-db auth_db "$STAGE/db/auth_db.dump"
+  local t want n
+  for t in "${COUNT_TABLES[@]}"; do
+    want=$(json_count "$m" "$t")
+    n=$(count_table "$t")
+    [ "$n" = "$want" ] || die "戻した auth_db の $t の行数（$n）が目録（$want）と違います。"
+  done
+  record backup "$mnode" "$(json_get "$m" login_kid)" "$(json_get "$m" scope)" \
+    "$(stat -c %s "/out/$BACKUP_FILE_NAME")" "$(json_get "$m" commit)" "$BACKUP_FILE_NAME" "$(json_get "$m" created_at)"
+  echo "backup: auth_db だけを戻しました（行数が目録と同じ）。作品の DB・.env・鍵は変えていません。"
+}
+
 # 上書きされる鯖のノード ID（$1）の先頭 8 文字を、BACKUP_CONFIRM_NODE（restore.sh --confirm-node）か、打って入れてもらう
 confirm_node() {
   local cur=$1 to=$2 got=${BACKUP_CONFIRM_NODE:-}
@@ -583,9 +620,10 @@ case "${1:-}" in
   check) do_check ;;
   extract-env) do_extract_env ;;
   restore) do_restore ;;
+  restore-auth-db) do_restore_auth_db ;;
   record-check) do_record_check ;;
   prune) prune "${2:?}" "${3:?}" ;;        # 試験用（backup/test/test-tool.sh）
   node-id) node_id_of "${2:?}" && echo ;; # 試験用
   kid) kid_of_env "${2:?}" ;;             # 試験用
-  *) die "使い方：tool.sh backup|check|extract-env|restore|record-check" ;;
+  *) die "使い方：tool.sh backup|check|extract-env|restore|restore-auth-db|record-check" ;;
 esac

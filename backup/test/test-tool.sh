@@ -290,6 +290,19 @@ want="20261220 20261219 20261218 20261217 20261216 20261215 20261214 20261213 20
   [ -f "$work/d/out/atomosidea-20200101-030000-keys.tar.enc" ] && [ -f "$work/d/out/atomosidea-aaaaaaaa-20201399-030000-keys.tar.enc" ] &&
   ok "ほかのファイル・別の範囲・前の形の名前・読めない日付は消さない" || ng "ほかのファイル・別の範囲・前の形の名前・読めない日付は消さない"
 
+# ---- auth_db だけ戻す（restore.sh --auth-db-only。ID 鯖へ移す日の戻し方。Docs/AuroraLoginIdServer.md 4.3）
+NET=$P-net ENVF=$work/a/env OUT=$work/a/out EDGE=$P-edge STORAGE=$work/a/storage WORKDIR=$work/a/work FILE=$f DBIPS=$(dbips "$P-db")
+sql "$P-db" "INSERT INTO users (name) VALUES ('moved')"
+sql "$P-db" "INSERT INTO videos VALUES (8)" app_db
+CONFIRM=zzzzzzzz expect_fail "ノード ID の先頭 8 文字が違えば戻さない" "先頭 8 文字が合いません" tool restore-auth-db
+[ "$(sql "$P-db" "SELECT count(*) FROM users")" = 4 ] && ok "断ったときは auth_db を変えない" || ng "断ったときは auth_db を変えない"
+EDGE=$P-edge3 CONFIRM=$label expect_fail "鍵の無い機械では戻さない" "鍵（identity.json）がありません" tool restore-auth-db
+if out=$(CONFIRM=$label tool restore-auth-db 2>&1); then ok "auth_db だけ戻せる"; else ng "auth_db だけ戻せる：$out"; fi
+[ "$(sql "$P-db" "SELECT count(*) FROM users")" = 3 ] && ok "auth_db はバックアップの行に戻る" || ng "auth_db はバックアップの行に戻る（$(sql "$P-db" "SELECT count(*) FROM users")）"
+[ "$(sql "$P-db" "SELECT count(*) FROM videos" app_db)" = 2 ] && ok "作品の DB は戻さない" || ng "作品の DB は戻さない"
+[ "$(helper -v "$P-edge:/data:ro" -v "$tool_dir:/tool:ro" "$IMG" bash /tool/tool.sh node-id /data/identity.json)" = "$want_node" ] && ok "鍵は変えない" || ng "鍵は変えない"
+echo "$out" | grep -q "$key" && ng "鍵を表示した" || ok "鍵を表示しない"
+
 echo
 if [ "$fails" -eq 0 ]; then
   echo "すべて通りました。"

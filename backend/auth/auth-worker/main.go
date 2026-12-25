@@ -238,6 +238,10 @@ func authMiddleware() gin.HandlerFunc {
 // main は環境変数から設定を読み込み、Redis・PostgreSQL（auth-db / app-db）・MinIO に接続したうえで、
 // /api/auth 以下のルートを登録して :8080 で HTTP サーバーを起動する。
 func main() {
+	// 今あるアカウントを ID 鯖へまとめて移す道具（id_migrate.go。Docs/AuroraLoginIdServer.md 4.3）
+	if len(os.Args) > 1 && os.Args[1] == "id-migrate" {
+		os.Exit(idMigrateMain(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	var err error
 	// 1. 環境変数から設定値を読み込む（未設定のサービス URL は Docker Compose 内の既定値を使う）
 	jwtSecret = []byte(os.Getenv("JWT_SECRET"))

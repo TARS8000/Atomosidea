@@ -141,15 +141,28 @@ func profileNames(ctx context.Context, ids []string) (map[string]string, error) 
 // linkedName は作品鯖でのひもづいたアカウントの表示名（1.6）。home は表示のホーム、homeName はその鯖の名前。
 func linkedName(ctx context.Context, name, home, homeName string) string {
 	if adminOnlyMode() && isDefaultHome(home) {
-		plain := plainDisplayName(name)
-		keys, err := adminNameKeys(ctx)
+		n, err := defaultHomeName(ctx, name, homeName)
 		if err != nil {
 			log.Printf("WARN: aurora display name: cannot read the admins' names (keeping @%s): %v", homeName, err)
-		} else if !keys[nameKey(plain)] {
-			return plain
+			return auroraDisplayName(name, homeName)
 		}
+		return n
 	}
 	return auroraDisplayName(name, homeName)
+}
+
+// defaultHomeName は既定のホーム（ID 鯖）の人の表示名：「@鯖」を付けない。管理者と同じ名前なら付けたまま（D-2）。
+// 管理者の名前を読めなければ誤り（まとめて移す道具は止まり、linkedName は付けたままにする）。
+func defaultHomeName(ctx context.Context, name, homeName string) (string, error) {
+	plain := plainDisplayName(name)
+	keys, err := adminNameKeys(ctx)
+	if err != nil {
+		return "", err
+	}
+	if keys[nameKey(plain)] {
+		return auroraDisplayName(name, homeName), nil
+	}
+	return plain, nil
 }
 
 // syncLinkedName は、ホーム home から入った・確かめたときに表示名を合わせる（1.6）。rawName はそのホームが言う今の名前
