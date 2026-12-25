@@ -8,6 +8,7 @@ import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';
 import MusicNoteIcon from '@mui/icons-material/MusicNote';
 import AuroraHomeSection from '../components/AuroraHomeSection';
+import AdminBadge from '../components/AdminBadge';
 
 // 一覧に表示するコンテンツ 1 件（動画・ゲーム・静的サイト・音楽を共通の形にそろえたもの）。
 interface Content {
@@ -175,7 +176,7 @@ const HomePage = () => {
                 )}
                 <Box sx={{ display: 'flex', alignItems: 'center', mt: 1 }}>
                   <Avatar src={content.uploader_icon || '/default-icon.png'} sx={{ width: 24, height: 24, mr: 1, border: `1px solid ${theme.palette.background.paper}`, boxShadow: `0 0 0 1px ${theme.palette.grey[400]}` }} />
-                  <Typography variant="body2" color="text.secondary">{content.uploader_name}</Typography>
+                  <Typography variant="body2" color="text.secondary">{content.uploader_name}<AdminBadge userId={content.uploader_id || content.user_id} /></Typography>
                 </Box>
               </CardContent>
               {/* 右上に種別アイコンを表示する */}

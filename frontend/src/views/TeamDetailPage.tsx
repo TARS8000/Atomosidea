@@ -57,6 +57,7 @@ import {
 } from '../api/team';
 import { useAuth } from '../context/AuthContext';
 import axios from 'axios';
+import AdminBadge from '../components/AdminBadge';
 
 // チームロールの内部値と画面表示名の対応（owner=ホスト、admin=オペレーター、member=メンバー）
 const ROLE_LABEL: Record<string, string> = { owner: 'ホスト', admin: 'オペレーター', member: 'メンバー' };
@@ -532,6 +533,7 @@ const TeamDetailPage = () => {
                     <PersonIcon sx={{ fontSize: 16, mr: 0.5, color: 'text.secondary' }} />
                     <Typography variant="body2" noWrap sx={{ flexGrow: 1, minWidth: 0 }} title={usernames[item.uploader_id ?? ''] || item.uploader_id || undefined}>
                       {usernames[item.uploader_id ?? ''] || '投稿者不明'}
+                      <AdminBadge userId={item.uploader_id} />
                     </Typography>
                   </Box>
                   {item.uploader_id === user?.userID && (
@@ -830,7 +832,7 @@ InputProps={{ startAdornment: <SearchIcon sx={{ mr: 1, color: 'text.secondary' }
                       <Box key={r.id} sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 1, py: 1 }}>
                         <Box sx={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
                           <Avatar sx={{ width: 32, height: 32, mr: 1 }}>{(r.user_id || '?').charAt(0).toUpperCase()}</Avatar>
-                          <Typography variant="body2" noWrap title={usernames[r.user_id] || r.user_id}>{usernames[r.user_id] || r.user_id}</Typography>
+                          <Typography variant="body2" noWrap title={usernames[r.user_id] || r.user_id}>{usernames[r.user_id] || r.user_id}<AdminBadge userId={r.user_id} /></Typography>
                           <Chip size="small" label={r.status} sx={{ ml: 1 }} color={r.status === 'pending' ? 'warning' : 'default'} />
                         </Box>
                         <Box sx={{ display: 'flex', gap: 1 }}>
@@ -879,6 +881,7 @@ InputProps={{ startAdornment: <SearchIcon sx={{ mr: 1, color: 'text.secondary' }
                           <Box sx={{ minWidth: 0 }}>
                             <Typography variant="body1" fontWeight="bold" noWrap title={usernames[m.user_id] || m.user_id}>
                               {usernames[m.user_id] || m.user_id}
+                              <AdminBadge userId={m.user_id} />
                             </Typography>
                             <Typography variant="caption" color="text.secondary" noWrap>
                               {m.user_id}

@@ -26,6 +26,7 @@ import { AuroraGrant, auroraLoginApi, loginErrorText } from '../api/auroraLogin'
 import { AuroraMoveSection } from '../components/AuroraMoveSection';
 import { AuroraHomeLinkSection } from '../components/AuroraHomeLinkSection';
 import { AuroraMyHomesSection } from '../components/AuroraMyHomesSection';
+import { isIdServer, useAuthConfig } from '../api/authConfig';
 
 /**
  * セキュリティ設定（auth-worker の account.go / mfa.go / session.go）。
@@ -608,6 +609,55 @@ const AdminTempPasswordSection = ({ isLocal, mfaEnabled }: { isLocal: boolean; m
   );
 };
 
+/**
+ * 表示名（ID 鯖だけ。Docs/AuroraLoginIdServer.md 1.6 の決めたこと 7）。ID 鯖には profile-service が無いので、ここで変える。
+ * 作品鯖には、次の確かめ（約 15 分ごと）で届く。
+ */
+const DisplayNameSection = () => {
+  const { user, updateUser } = useAuth();
+  const [name, setName] = useState(user?.username ?? '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setMessage('');
+    setBusy(true);
+    try {
+      const r = await axios.put<{ name: string }>('/api/auth/display-name', { name });
+      updateUser({ username: r.data.name });
+      setName(r.data.name);
+      setMessage('表示名を変えました。作品鯖には 15 分ほどで届きます。');
+    } catch (err) {
+      setError(errorText(err, '変えられませんでした。'));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Box component="form" onSubmit={save}>
+      <Typography variant="h6" gutterBottom>表示名</Typography>
+      <Typography variant="body2" color="text.secondary" gutterBottom>
+        作品鯖であなたの名前として出ます。30 文字まで。「@」は使えません。
+      </Typography>
+      <TextField
+        margin="dense"
+        fullWidth
+        label="表示名"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        inputProps={{ maxLength: 30 }}
+      />
+      {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
+      {message && <Alert severity="success" sx={{ mt: 1 }}>{message}</Alert>}
+      <Button type="submit" variant="contained" sx={{ mt: 1 }} disabled={busy || !name.trim() || name.trim() === user?.username}>
+        変える
+      </Button>
+    </Box>
+  );
+};
+
 const SecuritySettingsPage = () => {
   const { isAuthenticated, user } = useAuth();
   const navigate = useNavigate();
@@ -615,6 +665,8 @@ const SecuritySettingsPage = () => {
   const [status, setStatus] = useState<MfaStatus | null>(null);
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [loadError, setLoadError] = useState('');
+  // ID 鯖では表示名の欄を出す（Docs/AuroraLoginIdServer.md 1.4・1.6）
+  const idServer = isIdServer(useAuthConfig());
 
   const load = useCallback(async () => {
     setLoadError('');
@@ -665,6 +717,7 @@ const SecuritySettingsPage = () => {
       <Paper sx={{ p: { xs: 2, sm: 3 } }}>
         {/* Stack の区切り線は直下の子ごとに入るので、フラグメントでまとめずに並べる */}
         <Stack spacing={3} divider={<Divider flexItem />}>
+          {!force && idServer && status.provider !== 'aurora' && <DisplayNameSection />}
           {isLocal && <PasswordSection force={force} loginId={status.login_id} onChanged={load} />}
           {isLocal && !force && (
             <MfaSection status={status} reload={load} recoveryUsed={searchParams.get('recovery') === '1'} />

@@ -369,7 +369,7 @@ func relinkAccountAllow(ctx context.Context, v bReq, a auroraAssertion, src reli
 	if err != nil {
 		return sessionUser{}, err
 	}
-	name := auroraDisplayName(a.Name, v.HomeName)
+	name := linkedName(ctx, a.Name, v.Home, v.HomeName)
 	tx, err := dbAuth.Begin(ctx)
 	if err != nil {
 		return sessionUser{}, err
@@ -588,7 +588,8 @@ func syncLinkedProfileName(ctx context.Context, userID uuid.UUID, name string) e
 	if idServer() {
 		return nil // ID 鯖には profile-service が無い（表示名は auth の users.username だけ）
 	}
-	payload, _ := json.Marshal(map[string]any{"username": name, "linked": true})
+	// 「@鯖」を付けない名前（ID 鯖の人。Docs/AuroraLoginIdServer.md 1.6）は linked: false（「@」を 1 つも認めない形）で書く
+	payload, _ := json.Marshal(map[string]any{"username": name, "linked": strings.Contains(name, "@")})
 	return callInternal(ctx, http.MethodPut, fmt.Sprintf("%s/internal/users/%s/username", profileServiceURL, userID), payload)
 }
 

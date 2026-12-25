@@ -54,6 +54,8 @@ func (n *Node) handleSignal(peer store.Peer, sig protocol.Signal) {
 	r.remoteLoginClose = sig.LoginClose
 	// ホームを増やすの形を知っているか（Docs/AuroraLoginMultiHome.md 7.7。同じく版の印）
 	r.remoteLoginMultiHome = sig.LoginMultiHome
+	// 許可の確かめの name を知っているか（Docs/AuroraLoginIdServer.md 1.6。同じく版の印）
+	r.remoteLoginName = sig.LoginName
 	n.mu.Unlock()
 
 	switch sig.Type {

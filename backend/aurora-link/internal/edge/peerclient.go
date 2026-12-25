@@ -211,6 +211,8 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 		LoginClose: true,
 		// ホームを増やす（add_home・homes・login/homes）も知っている（Docs/AuroraLoginMultiHome.md 7.7）
 		LoginMultiHome: true,
+		// 許可の確かめの name（ホームでの表示名）も知っている（Docs/AuroraLoginIdServer.md 1.6）
+		LoginName: true,
 	}
 	// アプリ・チーム・音楽を見せる相手には apps・teams・music を付けた心拍（相手ごとに違う。4.13.1・4.15.1・4.16.1）。
 	// ログイン共有（login。Docs/AuroraLogin.md）も相手ごと。bodies[apps][teams][music][login] の 16 通りを先に作る

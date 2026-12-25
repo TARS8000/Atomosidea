@@ -600,6 +600,10 @@ func findOrCreateAuroraAccountHomes(ctx context.Context, v bReq, a auroraAsserti
 			if name := applyDisplayRename(ctx, u.ID, v.Home, homeUser, a.Name, v.HomeName); name != "" {
 				u.Username = name
 			}
+			// 表示名を合わせる（Docs/AuroraLoginIdServer.md 1.6。ホームで変えた名前・付ける／付けないの作り直し）
+			if name := syncLinkedName(ctx, u.ID, v.Home, a.Name, v.HomeName); name != "" {
+				u.Username = name
+			}
 		}
 		return u, err
 	}
@@ -754,7 +758,7 @@ func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *mov
 	if err != nil {
 		return sessionUser{}, false, err
 	}
-	name := auroraDisplayName(a.Name, v.HomeName)
+	name := linkedName(ctx, a.Name, v.Home, v.HomeName)
 	newID, err := uuid.NewV7()
 	if err != nil {
 		return sessionUser{}, false, err
@@ -895,6 +899,8 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 					At     int64  `json:"at"`
 				} `json:"moving"`
 				ClosingAt int64 `json:"closing_at"`
+				// ホームでの今の表示名（Docs/AuroraLoginIdServer.md 1.6。login_name を名乗る新しい版のホームだけ）
+				Name string `json:"name"`
 				// ホームを増やす予約の知らせ（Docs/AuroraLoginMultiHome.md 3.7 の鯖B の帯）
 				AddingHome *struct {
 					ToName string `json:"to_name"`
@@ -929,6 +935,8 @@ func auroraRefreshVerdict(ctx context.Context, sid uuid.UUID) (auroraVerdict, er
 			}
 			// ホーム鯖の閉鎖の予告（6.4 の 3。無ければ取り下げ）
 			recordHomeClosing(ctx, home, r.ClosingAt)
+			// 表示名を合わせる（Docs/AuroraLoginIdServer.md 1.6。name の無い古いホームでも、控えた名前で付ける／付けないを作り直す）
+			syncLinkedName(ctx, userID, home, r.Name, "")
 			redisClient.Set(ctx, bGrantOKKey(gid.String()), 1, aurora.cacheOK)
 			_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_sessions SET last_check_ok_at = now(), last_check_at = now() WHERE grant_id = $1", gid)
 			return v, nil

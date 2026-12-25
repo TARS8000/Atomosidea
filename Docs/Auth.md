@@ -269,6 +269,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
   作品の一覧の API（`/api/videos` など 6 つ）は nginx が空の `[]` を返し、ほかの作品の API は 404。
 - **アカウントを消したとき**：ID 鯖には作品が無いので、作品の後始末はしない。作品鯖に置いたその人の作品は作品鯖に残り、
   作品鯖の「許可の確かめで `gone`」の扱いに任せる（作品鯖のそのアカウントには入れなくなる）。削除の画面にもそう出す（11 章の L-1-5）。
+- 表示名：ID 鯖には profile-service が無いので、表示名は auth の `users.username`。セキュリティ設定の「表示名」（`PUT /api/auth/display-name`）で変え、作品鯖には次の許可の確かめ（約 15 分）で届く（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.6）。
 - コードの間違いの上限：本人ごと（15 分 `AURORA_LOGIN_CODE_FAILS_PER_USER` 回）と接続元 IP ごと（1 時間 `AURORA_LOGIN_CODE_FAILS_PER_IP` 回）。鯖全体では止めず、`AURORA_LOGIN_CODE_FAILS_ALERT` 回で知らせる。
 - バックアップ：`backup.sh` は ID 鯖では作品の DB と `backend/storage_data` を探さない（`--all` でも鍵・`.env`・auth_db だけ）。Aurora-Link は必須なので、鍵（`identity.json`）が無ければ置かない。
 

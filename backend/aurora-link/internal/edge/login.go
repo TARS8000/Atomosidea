@@ -161,7 +161,7 @@ func (n *Node) serveLogin(w http.ResponseWriter, r *http.Request, peer store.Pee
 		}
 	}
 	n.mon.Log(id, monitor.KindInfo, "login: "+r.Method+" "+route.Kind.String())
-	n.loginToCore(w, r, id, route, body, n.remoteLoginMove(id), n.remoteLoginClose(id), n.remoteLoginMultiHome(id))
+	n.loginToCore(w, r, id, route, body, n.remoteLoginMove(id), n.remoteLoginClose(id), n.remoteLoginMultiHome(id), n.remoteLoginName(id))
 }
 
 // loginToCore は相手の共通ログインの依頼を core の export（/export/v1/login/...）に取り次ぐ。
@@ -171,7 +171,8 @@ func (n *Node) serveLogin(w http.ResponseWriter, r *http.Request, peer store.Pee
 // login_close（閉鎖の予告の形を知っている）を名乗っていなければ、許可の確かめの応答から closing_at を落とす（6.4）。
 // login_multihome（ホームを増やすの形を知っている）を名乗っていなければ、ホームの証明・増やす予約の知らせを落とし、
 // 理由 left を revoked にする（Docs/AuroraLoginMultiHome.md 7.7）。
-func (n *Node) loginToCore(w http.ResponseWriter, r *http.Request, peerID string, route protocol.LoginRoute, body []byte, peerKnowsMove, peerKnowsClose, peerKnowsMultiHome bool) {
+// login_name（許可の確かめの name を知っている）を名乗っていなければ、許可の確かめの応答から name を落とす（Docs/AuroraLoginIdServer.md 1.6）。
+func (n *Node) loginToCore(w http.ResponseWriter, r *http.Request, peerID string, route protocol.LoginRoute, body []byte, peerKnowsMove, peerKnowsClose, peerKnowsMultiHome, peerKnowsName bool) {
 	ctx, cancel := context.WithTimeout(r.Context(), loginUpstreamTimeout)
 	defer cancel()
 	u := *n.coreURL
@@ -230,6 +231,12 @@ func (n *Node) loginToCore(w http.ResponseWriter, r *http.Request, peerID string
 	}
 	if !peerKnowsClose {
 		if clean, err = protocol.DropLoginClose(route, r.Method, resp.StatusCode, clean); err != nil {
+			unavailable(w)
+			return
+		}
+	}
+	if !peerKnowsName {
+		if clean, err = protocol.DropLoginName(route, r.Method, resp.StatusCode, clean); err != nil {
 			unavailable(w)
 			return
 		}

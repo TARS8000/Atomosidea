@@ -230,6 +230,8 @@ func main() {
 		internal.POST("/create", createInternalProfileHandler)
 		internal.DELETE("/users/:userId", deleteInternalUserHandler)
 		internal.PUT("/users/:userId/username", setInternalUsernameHandler)
+		// 管理者の名前を聞く（作品鯖の auth-service が、ID 鯖の人の表示名が管理者と同じかを見る。Docs/AuroraLoginIdServer.md 1.6 の D-2）
+		internal.POST("/users/names", internalUserNamesHandler)
 	}
 
 	// 公開 API。他人のプロフィール取得（GET /:userId）以外は JWT 認証が必要
@@ -351,6 +353,49 @@ func setInternalUsernameHandler(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusNoContent)
+}
+
+// internalUserNamesHandler は POST /internal/users/names {"ids": [...]}（200 件まで）→ {"names": {"<id>": "<username>"}}。
+// 行の無い人は返さない。
+func internalUserNamesHandler(c *gin.Context) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.IDs) > 200 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ids"})
+		return
+	}
+	ids := make([]uuid.UUID, 0, len(req.IDs))
+	for _, s := range req.IDs {
+		id, err := uuid.Parse(s)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid user ID format (UUID required)"})
+			return
+		}
+		ids = append(ids, id)
+	}
+	names := map[string]string{}
+	if len(ids) > 0 {
+		rows, err := db.Query(c.Request.Context(), "SELECT id, COALESCE(username, '') FROM users WHERE id = ANY($1)", ids)
+		if err != nil {
+			log.Printf("Error in internal user names: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read names"})
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id uuid.UUID
+			var name string
+			if rows.Scan(&id, &name) == nil {
+				names[id.String()] = name
+			}
+		}
+		if rows.Err() != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read names"})
+			return
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"names": names})
 }
 
 // deleteInternalUserHandler はアカウント削除時に auth-service から呼ばれ、

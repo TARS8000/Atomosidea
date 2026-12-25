@@ -31,6 +31,7 @@ import MusicNoteIcon from '@mui/icons-material/MusicNote';
 import { formatTime, PlayerTrack, useMusicPlayer } from '../context/MusicPlayerContext';
 import { ContentProgress } from '../api/progress';
 import ProcessingProgress from '../components/ProcessingProgress';
+import AdminBadge from '../components/AdminBadge';
 
 /** GET /api/music/:id が返す曲の情報（Docs/Music.md 8 章。文字列は無ければ ""、長さは分からなければ 0）。 */
 interface Music {
@@ -386,6 +387,7 @@ const MusicDetailPage = () => {
             )}
             <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
               投稿者: {uploader?.username || 'Unknown User'}
+              <AdminBadge userId={music.uploader_id} />
               {!Number.isNaN(createdAt.getTime()) && ` | 投稿日: ${createdAt.toLocaleDateString()}`}
             </Typography>
             {ownerActions && <Box sx={{ mt: 2 }}>{ownerActions}</Box>}

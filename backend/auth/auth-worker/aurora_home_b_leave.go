@@ -88,7 +88,7 @@ func applyDisplayRename(ctx context.Context, userID uuid.UUID, home string, home
 		home, homeSub, userID).Scan(&pending); err != nil || !pending {
 		return ""
 	}
-	newName := auroraDisplayName(name, homeName)
+	newName := linkedName(ctx, name, home, homeName)
 	var old string
 	_ = dbAuth.QueryRow(ctx, "SELECT COALESCE(username, '') FROM users WHERE id = $1", userID).Scan(&old)
 	if old != newName {

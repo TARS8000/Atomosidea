@@ -13,6 +13,7 @@ import ShareLinkPanel from '../components/ShareLinkPanel';
 import { detailApiUrl, shareTokenFromSearch } from '../api/shareLink';
 import { useElementWidth } from '../hooks/useElementWidth';
 import { useFrameFullscreen, PSEUDO_FULLSCREEN_SX } from '../hooks/useFrameFullscreen';
+import AdminBadge from '../components/AdminBadge';
 
 // 投稿者が調整画面で位置・倍率を決めるときの枠の大きさ（保存済みのオフセットはこの座標系の px）
 const FRAME_WIDTH = 800;
@@ -255,7 +256,7 @@ const GameDetailPage = () => {
         {/* 投稿者・投稿日と操作ボタン（編集・表示調整・フルスクリーン・削除） */}
         <Box sx={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 1, my: 2 }}>
           <Typography variant="subtitle1" color="text.secondary" sx={{ wordBreak: 'break-word' }}>
-            投稿者: {uploader?.username || 'Unknown User'} | 投稿日: {new Date(game.created_at).toLocaleDateString()}
+            投稿者: {uploader?.username || 'Unknown User'}<AdminBadge userId={game.uploader_id} /> | 投稿日: {new Date(game.created_at).toLocaleDateString()}
           </Typography>
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
             {canEdit && (
