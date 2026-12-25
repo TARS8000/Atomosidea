@@ -358,7 +358,7 @@ type loginPeers struct {
 	// （そのあいだは相手を見張れない）。古い edge は送らない＝nil
 	NetOK *bool `json:"net_ok"`
 	// PeerCount は、この鯖の Aurora-Link の相手の数（管理者が「つなぐ」にしている相手。隔離中も数える）。
-	// 1 のときだけ、net_ok が偽でもインターネットに届いていれば見張れているとみなす（aurora_watch_net.go）。古い edge は送らない＝nil
+	// 1 以下（0 はただ 1 つの相手を止めた・消したとき）だけ、net_ok が偽でもインターネットに届いていれば見張れているとみなす（aurora_watch_net.go）。古い edge は送らない＝nil
 	PeerCount *int `json:"peer_count"`
 }
 

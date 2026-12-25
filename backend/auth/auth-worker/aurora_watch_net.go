@@ -40,6 +40,13 @@ var defaultWatchNetURLs = []string{
 	"https://cloudflare.com/cdn-cgi/trace",
 }
 
+// watchNetRuleText は、救済を断る文に添える決まり（インターネットで見張るのが使えるときだけ。画面の rescueHoldText と同じ）。
+const watchNetRuleText = "Aurora-Link の相手が鯖A だけ（または鯖A を止めた・消して相手が無い）のときは、鯖A が落ちていても、" +
+	"この鯖がインターネットに届いていれば見張れている扱いになります（相手が 2 つ以上なら、どれかの相手と握手できていることが要ります）。"
+
+// watchNetEnabled は、インターネットで見張るのが使えるか（AURORA_WATCH_NET_URLS が off でなく、使える先が 1 つ以上ある）。
+func watchNetEnabled() bool { return len(watchNetURLs()) > 0 }
+
 // watchNetURLs は AURORA_WATCH_NET_URLS（カンマ区切りの https の URL）。空なら既定。off ならインターネットでは見張らない
 // （相手が 1 つのときも今までどおり）。形の違うものは捨て、1 つも残らなければ off と同じ。
 func watchNetURLs() []string {
@@ -54,7 +61,8 @@ func watchNetURLs() []string {
 	for _, s := range strings.Split(v, ",") {
 		s = strings.TrimSpace(s)
 		u, err := url.Parse(s)
-		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" || len(s) > 512 {
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery ||
+			len(s) > 512 || !publicWatchHost(u.Hostname()) {
 			warnWatchNetURLOnce(s)
 			continue
 		}
@@ -68,13 +76,43 @@ func watchNetURLs() []string {
 
 var watchNetWarned sync.Map
 
+// watchNetAllowLocal は中の先も受け付ける（試験の httptest の先のためだけ。本番では変えない）。
+var watchNetAllowLocal = false
+
 func warnWatchNetURLOnce(s string) {
 	if _, dup := watchNetWarned.LoadOrStore(s, true); !dup {
-		log.Printf("WARN: AURORA_WATCH_NET_URLS: ignoring %q (only https URLs without user info)", s)
+		log.Printf("WARN: AURORA_WATCH_NET_URLS: ignoring %q (only https URLs of outside hosts, without user info or query)", s)
 	}
 }
 
-// watchNetClient は確かめに使う HTTP の口（試験で差し替える）。リダイレクトを追わず、クッキーを持たない。
+// publicWatchHost は、外の先らしい名前か。中の鯖・自分の鯖（ループバック・私用の IP・点の無い名前・localhost・.local など）を書くと、
+// 回線が切れても「届いている」になってしまうので断る（PR #56 見直し）。名前を引いた先の IP までは確かめない（設定するのは管理者だけ）。
+func publicWatchHost(h string) bool {
+	if watchNetAllowLocal {
+		return true
+	}
+	h = strings.ToLower(strings.TrimSuffix(h, "."))
+	if h == "" {
+		return false
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
+			ip.IsMulticast() || ip.IsInterfaceLocalMulticast())
+	}
+	if !strings.Contains(h, ".") || h == "localhost" {
+		return false
+	}
+	for _, suf := range []string{".localhost", ".local", ".internal", ".lan", ".home.arpa", ".ts.net"} {
+		if strings.HasSuffix(h, suf) {
+			return false
+		}
+	}
+	return true
+}
+
+// watchNetClient は確かめに使う HTTP の口（試験で差し替える）。リダイレクトを追わず（3xx も「届いた」）、クッキーを持たない。
+// auth-service に HTTPS_PROXY などがあればプロキシを通る（compose では渡していない）。TLS は端から端まで確かめるので「届いた」の判断は
+// 変わらないが、問い合わせの先がプロキシに見える。
 var watchNetClient = &http.Client{
 	Timeout: watchNetTimeout,
 	Transport: &http.Transport{

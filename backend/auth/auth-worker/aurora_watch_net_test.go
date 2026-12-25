@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,10 +20,11 @@ func peerCount(n int) *int { return &n }
 
 // fakeInternet は、インターネットの確かめの先の代わり（TLS）。up が偽なら閉じたあとの先と同じく届かない。
 type fakeInternet struct {
-	srv  *httptest.Server
-	hits atomic.Int32
-	up   atomic.Bool
-	now  time.Time
+	srv      *httptest.Server
+	hits     atomic.Int32
+	followed atomic.Int32
+	up       atomic.Bool
+	now      time.Time
 }
 
 func newFakeInternet(t *testing.T) *fakeInternet {
@@ -43,6 +45,13 @@ func newFakeInternet(t *testing.T) *fakeInternet {
 			}
 			return
 		}
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/followed", http.StatusFound)
+			return
+		}
+		if r.URL.Path == "/followed" {
+			f.followed.Add(1)
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(f.srv.Close)
@@ -53,7 +62,8 @@ func newFakeInternet(t *testing.T) *fakeInternet {
 	watchNetClient = c
 	watchNet.now = func() time.Time { return f.now }
 	resetWatchNet()
-	t.Cleanup(func() { watchNetClient = oldClient; watchNet.now = nil; resetWatchNet() })
+	watchNetAllowLocal = true
+	t.Cleanup(func() { watchNetClient = oldClient; watchNet.now = nil; watchNetAllowLocal = false; resetWatchNet() })
 	// 2 つ目の先は届かない（閉じた口）。どれか 1 つに届けばよい
 	dead := httptest.NewTLSServer(http.NotFoundHandler())
 	deadURL := dead.URL
@@ -75,9 +85,39 @@ func TestWatchNetURLs(t *testing.T) {
 	if got := watchNetURLs(); len(got) != 1 || got[0] != "https://ok.example/a" {
 		t.Fatalf("filtered: %v", got)
 	}
+	// 中の鯖・自分の鯖（回線が切れても届いてしまう）と、クエリの付いたものは捨てる
+	for _, bad := range []string{"https://auth-db:5432/", "https://127.0.0.1/", "https://[::1]/", "https://10.0.0.5/", "https://192.168.1.2/",
+		"https://localhost/", "https://x.local/", "https://nas.lan/", "https://host.ts.net/", "https://ok.example/?id=1", "https://ok.example/#f"} {
+		t.Setenv("AURORA_WATCH_NET_URLS", bad)
+		if got := watchNetURLs(); len(got) != 0 || watchNetEnabled() {
+			t.Fatalf("%s must be ignored: %v", bad, got)
+		}
+	}
+	t.Setenv("AURORA_WATCH_NET_URLS", "https://8.8.8.8/, https://one.one.one.one/")
+	if got := watchNetURLs(); len(got) != 2 {
+		t.Fatalf("public hosts: %v", got)
+	}
 	t.Setenv("AURORA_WATCH_NET_URLS", "http://only-bad.example/")
 	if internetReachable(context.Background()) {
 		t.Fatal("no valid target must mean unreachable")
+	}
+}
+
+// off（大文字・空白入りも）なら外へ出ない。3xx は「届いた」に数え、先は追わない。
+func TestWatchNetOffAndRedirect(t *testing.T) {
+	f := newFakeInternet(t)
+	for _, v := range []string{"off", " OFF ", "Off"} {
+		t.Setenv("AURORA_WATCH_NET_URLS", v)
+		resetWatchNet()
+		if internetReachable(context.Background()) || watchNetEnabled() || f.hits.Load() != 0 {
+			t.Fatalf("%q: reached out (hits %d)", v, f.hits.Load())
+		}
+	}
+	if !probeInternet(context.Background(), []string{f.srv.URL + "/redirect"}) {
+		t.Fatal("a 3xx answer must count as reached")
+	}
+	if f.followed.Load() != 0 {
+		t.Fatal("the redirect was followed")
 	}
 }
 
@@ -182,10 +222,37 @@ func TestRescueWatchSinglePeerInternet(t *testing.T) {
 	if inet.hits.Load() != before {
 		t.Fatal("probed the internet with two peers / an old edge")
 	}
-	// AURORA_WATCH_NET_URLS=off なら、相手が 1 つでもインターネットでは見張らない
+	// AURORA_WATCH_NET_URLS=off なら、相手が 1 つでもインターネットでは見張らない（今までどおり no_net。断る文に決まりを添えない）
 	t.Setenv("AURORA_WATCH_NET_URLS", "off")
-	if err := observeAuroraHomes(ctx, down); !errors.Is(err, errWatchNoInternet) {
+	if err := observeAuroraHomes(ctx, down); !errors.Is(err, errWatchNoNet) {
 		t.Fatalf("off: %v", err)
+	}
+	f2.exec("UPDATE auth_aurora_watch SET fail_reason = 'no_net' WHERE id = 1")
+	if _, err := rescueAccount(ctx, f2.userID, uuid.New(), randomLoginID(t, "off"), string(hash), "test", time.Now()); err == nil {
+		t.Fatal("rescue while off and stale")
+	} else if rr, ok := err.(*rescueRefusal); !ok || strings.Contains(rr.msg, "インターネットに届いていれば") {
+		t.Fatalf("off: the refusal must not mention the internet rule: %v", err)
+	}
+	t.Setenv("AURORA_WATCH_NET_URLS", inet.srv.URL+"/generate_204")
+	resetWatchNet()
+
+	// 3b. 相手が 0（ただ 1 つの相手を管理者が止めた・消した）：インターネットに届けば見張れている。
+	// ホーム鯖は一覧に無いので removed_at が付き、そこから 7 日（数え始めは管理者が決めたこと。PR #56 見直し M-1）
+	f3 := newAuroraAccount(t, ctx, randomNodeID(t), "removed@ID")
+	f3.exec("INSERT INTO auth_aurora_home_status (node_id, last_ok_at) VALUES ($1, now() - interval '8 days')", f3.home)
+	f3.exec("UPDATE auth_aurora_watch SET last_seen_at = now(), resumed_at = now() - interval '30 days', fail_reason = NULL WHERE id = 1")
+	zero := loginPeers{Self: testSelf, Quarantined: held(), NetOK: netNo(), PeerCount: peerCount(0)}
+	if err := observeAuroraHomes(ctx, zero); err != nil {
+		t.Fatalf("zero peers, internet up: %v", err)
+	}
+	h = watchOf(t, ctx, f3.home)
+	if h.WatchMode != "net" || h.Removed == nil || !near(*h.Removed) || h.problem(time.Now()) != "home_recent" {
+		t.Fatalf("zero peers: %+v %s", h, h.problem(time.Now()))
+	}
+	// 止めてから 7 日たてば救済できる
+	f3.exec("UPDATE auth_aurora_home_status SET removed_at = now() - interval '8 days' WHERE node_id = $1", f3.home)
+	if _, err := rescueAccount(ctx, f3.userID, uuid.New(), randomLoginID(t, "zero"), string(hash), "test", time.Now()); err != nil {
+		t.Fatalf("rescue 8 days after removing the only peer: %v", err)
 	}
 
 	// 4. 相手と握手できていれば（相手が 1 つでも）今までどおり peer で見張る

@@ -58,7 +58,7 @@ const watchGap = 5 * time.Minute
 
 var (
 	errWatchNoNet      = errors.New("the Aurora-Link edge has had no WireGuard handshake with any peer for 5 minutes (this server may be offline)")
-	errWatchNoInternet = errors.New("the only Aurora-Link peer is unreachable and none of AURORA_WATCH_NET_URLS answered (this server may be offline)")
+	errWatchNoInternet = errors.New("no handshake with the only Aurora-Link peer (or no peer) and none of AURORA_WATCH_NET_URLS answered (this server may be offline)")
 	errWatchIsolated   = errors.New("the Aurora-Link edge of this server is isolated")
 	errWatchOldEdge    = errors.New("the Aurora-Link edge is too old to tell automatic quarantines (no \"quarantined\" in login peers)")
 )
@@ -75,11 +75,13 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 		return errWatchOldEdge
 	}
 	// この鯖が外とつながっていると言えない（どの相手とも最近握手できていない）：相手を見張れていない（N-1。断る側に倒す）。
-	// ただし相手が 1 つだけ（ID 鯖だけなど）なら、インターネットに届いていれば見張れているとみなす（I5 の 2。オーナー決定 2026-12-25）。
-	// 相手が 2 つ以上なら今までどおり（どれかの相手と握手できていなければ見張れていない）。
+	// ただし相手が 1 つだけ（ID 鯖だけなど）か 0（ただ 1 つの相手を管理者が止めた・消した）なら、インターネットに届いていれば
+	// 見張れているとみなす（I5 の 2。オーナー決定 2026-12-25。0 を含めるのは PR #56 見直し M-1：止めた・消したホームは removed_at から
+	// 数えるので、数え始めは管理者が自分で決めたことのまま）。相手が 2 つ以上なら今までどおり（どれかの相手と握手できていなければ見張れていない）。
+	// AURORA_WATCH_NET_URLS=off なら今までどおり（no_net）。
 	mode := "peer"
 	if !*lp.NetOK {
-		if lp.PeerCount == nil || *lp.PeerCount != 1 {
+		if lp.PeerCount == nil || *lp.PeerCount > 1 || !watchNetEnabled() {
 			return errWatchNoNet
 		}
 		if !internetReachable(ctx) {
@@ -160,7 +162,7 @@ func watchFailText(code string) string {
 	case "no_net":
 		return "Aurora-Link がどの相手とも 5 分以上握手できていない（この鯖の回線が切れているかもしれない）"
 	case "no_internet":
-		return "Aurora-Link のただ 1 つの相手と握手できず、インターネットの確かめの先にもどれも届かない（この鯖の回線が切れているかもしれない）"
+		return "Aurora-Link のただ 1 つの相手と握手できず（または相手が無く）、インターネットの確かめの先にもどれも届かない（この鯖の回線が切れているかもしれない）"
 	case "isolated":
 		return "この鯖の Aurora-Link が孤立している"
 	case "old_edge":
@@ -523,11 +525,13 @@ func rescueProblemText(code string, h homeWatch) string {
 		if t := watchFailText(h.FailReason); t != "" {
 			since += "・" + t
 		}
+		net := ""
+		if watchNetEnabled() {
+			net = watchNetRuleText
+		}
 		return fmt.Sprintf("この鯖は、いまホーム鯖を見張れていません（%s）。見張れないあいだに鯖A が動いていたかもしれないので、救済できません。"+
-			"Aurora-Link（edge・core）が動いているか、この鯖が外とつながっているかを確かめてください。見張れるようになったら、その時刻から %d 日を数え直します。"+
-			"Aurora-Link の相手が鯖A だけのときは、鯖A が落ちていても、この鯖がインターネットに届いていれば見張れている扱いになります"+
-			"（相手が 2 つ以上なら、どれかの相手と握手できていることが要ります）。",
-			since, int(rescueWait()/(24*time.Hour)))
+			"Aurora-Link（edge・core）が動いているか、この鯖が外とつながっているかを確かめてください。見張れるようになったら、その時刻から %d 日を数え直します。%s",
+			since, int(rescueWait()/(24*time.Hour)), net)
 	case "home_quarantined":
 		return fmt.Sprintf("この鯖の Aurora-Link が、ホーム鯖を自動で隔離しています（%s から・%s）。自動の隔離のあいだは救済できず、日数も数えません。"+
 			"隔離が解けた時刻か、管理者がつながりを消した・止めた時刻から %d 日を数えます。",

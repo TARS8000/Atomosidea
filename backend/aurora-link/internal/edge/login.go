@@ -349,8 +349,8 @@ func (n *Node) handleLoginPeers(w http.ResponseWriter) {
 		"quarantined":  held,
 		"isolated":     isolated,
 		"net_ok":       !isolated && netOK(stats, now),
-		// peer_count：管理者が「つなぐ」にしている相手の数（隔離中も数える。自動の相手は自動公開モードのあいだだけ）。
-		// auth-service は、これが 1 のときだけ、net_ok が偽でもインターネットに届いていれば見張れているとみなす
+		// peer_count：管理者が「つなぐ」にしている相手の数（隔離中・まだつながっていない招待も数える。自動の相手は自動公開モードのあいだだけ）。
+		// auth-service は、これが 1 以下のときだけ、net_ok が偽でもインターネットに届いていれば見張れているとみなす
 		// （Docs/AuroraLoginMove.md 7.1。インターネットの確かめは auth-service がする。edge は第三者に問い合わせない）
 		"peer_count": count,
 	})

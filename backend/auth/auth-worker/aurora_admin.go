@@ -256,6 +256,8 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 		if w.WatchMode != "" {
 			e["watch_mode"] = w.WatchMode
 		}
+		// インターネットで見張るのが使えるか（AURORA_WATCH_NET_URLS が off でない）。断る文に決まりを添えるかに使う
+		e["watch_net"] = watchNetEnabled()
 		if w.Quarantined != nil {
 			e["quarantined_at"] = w.quarantineShownAt().Unix()
 			e["quarantine_kind"] = quarantineKindText(w.QuarantineKind)

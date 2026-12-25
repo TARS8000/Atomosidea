@@ -401,6 +401,8 @@ export interface AuroraHomeWatch {
    * net：相手が 1 つだけで、その相手と握手できていないが、この鯖がインターネットに届いている（I5 の 2。オーナー決定 2026-12-25）
    */
   watch_mode?: 'peer' | 'net';
+  /** インターネットで見張るのが使えるか（AURORA_WATCH_NET_URLS が off でない）。古い auth-service は送らない */
+  watch_net?: boolean;
   /** 見回りが失敗している理由（文。回線が切れている・孤立・edge に届かない など） */
   watch_fail_reason?: string;
   /** 止まっていた見回りが戻った時刻（ここから日数を数え直す） */

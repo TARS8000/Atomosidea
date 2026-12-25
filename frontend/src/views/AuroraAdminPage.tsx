@@ -2052,9 +2052,12 @@ const watchStaleText = (w: AuroraHomeWatch): string =>
 /** 何で見張っているか（I5 の 2）。見張れていない・記録が無いときは空。 */
 const watchModeText = (w: AuroraHomeWatch): string => {
   if (w.watch_stale) return '';
-  if (w.watch_mode === 'net') return '。見張り：インターネット（相手が 1 つだけで、その相手と握手できていないが、この鯖はインターネットに届いている）';
-  if (w.watch_mode === 'peer') return '。見張り：Aurora-Link の相手との握手';
-  return '';
+  // 最後の見回りが失敗していても、最後の成功から 5 分のあいだは見張れている扱い（そのあいだは失敗を添える）
+  const failed = w.watch_fail_reason ? `（最後の確かめは失敗：${w.watch_fail_reason}）` : '';
+  if (w.watch_mode === 'net')
+    return `。見張り：インターネット（相手が 1 つ以下で、相手と握手できていないが、この鯖はインターネットに届いている）${failed}`;
+  if (w.watch_mode === 'peer') return `。見張り：Aurora-Link の相手との握手${failed}`;
+  return failed ? `。${failed}` : '';
 };
 
 /** 自動の隔離の文（S-2。オーナー決定 2026-12-21）。 */
@@ -2065,7 +2068,11 @@ const autoQuarantineText = (w: AuroraHomeWatch): string =>
 const rescueHoldText = (w: AuroraHomeWatch | undefined, days: number): string => {
   if (!w) return '';
   if (w.watch_stale)
-    return `この鯖は、いまホーム鯖を${watchStaleText(w)}ので、切り替えられません。Aurora-Link（edge・core）が動いているか、この鯖が外とつながっているかを確かめてください。見張れるようになった時刻から ${days} 日を数え直します。Aurora-Link の相手が鯖A だけのときは、鯖A が落ちていても、この鯖がインターネットに届いていれば見張れている扱いになります（相手が 2 つ以上なら、どれかの相手と握手できていることが要ります）。`;
+    return `この鯖は、いまホーム鯖を${watchStaleText(w)}ので、切り替えられません。Aurora-Link（edge・core）が動いているか、この鯖が外とつながっているかを確かめてください。見張れるようになった時刻から ${days} 日を数え直します。${
+      w.watch_net
+        ? 'Aurora-Link の相手が鯖A だけ（または鯖A を止めた・消して相手が無い）のときは、鯖A が落ちていても、この鯖がインターネットに届いていれば見張れている扱いになります（相手が 2 つ以上なら、どれかの相手と握手できていることが要ります）。'
+        : ''
+    }`;
   if (w.auto_quarantined)
     return `この鯖の Aurora-Link が、ホーム鯖を${autoQuarantineText(w)}。隔離が解けた時刻か、管理者がつながりを消した・止めた時刻から ${days} 日を数えます。`;
   return '';
