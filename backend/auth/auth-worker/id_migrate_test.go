@@ -460,3 +460,29 @@ func TestIDMigrate(t *testing.T) {
 		t.Fatalf("profile writes at the second rewrite: %d", d)
 	}
 }
+
+// TestMigNameMarks：今の本番の名前に字形を選ぶ印（U+FE0E・U+FE0F）があれば黙って消し、絵文字どうしのつなぎは残す。
+// ほかの見えない文字・点字の空白は消す（移したあとの名前は、ID 鯖の表示名の決まりに合う）。オーナーの決定・PR #53 再見直し。
+func TestMigNameMarks(t *testing.T) {
+	id := uuid.MustParse("01234567-89ab-7def-8123-456789abcdef")
+	for in, want := range map[string]string{
+		"❤\ufe0fたろう":         "❤たろう",
+		"☺\ufe0e":            "☺",
+		"❤\ufe0f\u200d🔥はなこ":  "❤\u200d🔥はなこ",
+		"じ\u034fろう\u2800":    "じろう",
+		"オー\u200dナー":         "オーナー",
+		"\u2800\ufe0f\u3164": "user_89abcdef", // 空になれば最後の手
+	} {
+		got, _ := migName(in, "", "login", id)
+		if got != want {
+			t.Errorf("migName(%q) = %q want %q", in, got, want)
+		}
+		if p := usernameProblem(got); p != "" {
+			t.Errorf("migName(%q) = %q does not pass usernameProblem: %s", in, got, p)
+		}
+	}
+	// 管理者の名前との比べも、消したあとの形で
+	if got, _ := migName("オーナー\ufe0f", "", "login", id); nameKey(got) != nameKey("オーナー") {
+		t.Errorf("admin comparison: %q", got)
+	}
+}
