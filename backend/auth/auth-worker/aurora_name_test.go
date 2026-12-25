@@ -26,7 +26,7 @@ func TestNameKeyAndPlain(t *testing.T) {
 		}
 	}
 	// 見えない文字（字形を選ぶ文字・CGJ・ハングルの埋め字・ゼロ幅）は比べで消える（古い名前や Google の名前に入っていても）
-	for _, v := range []string{"オーナー\ufe0f", "オー\u034fナー", "オーナー\U000E0100", "\u3164オーナー", "オーナー\uffa0", "\u115fオー\u1160ナー", "オー\u200dナー", "オーナー\u180b"} {
+	for _, v := range []string{"オーナー\ufe0f", "オー\u034fナー", "オーナー\U000E0100", "\u3164オーナー", "オーナー\uffa0", "\u115fオー\u1160ナー", "オー\u200dナー", "オーナー\u180b", "\u2800オーナー", "オー\u2800ナー"} {
 		if nameKey(v) != nameKey("オーナー") {
 			t.Errorf("nameKey(%q) != nameKey(オーナー)", v)
 		}
@@ -43,6 +43,37 @@ func TestNameKeyAndPlain(t *testing.T) {
 	}
 	if usernameProblem("❤たろう") != "" { // 字形を選ぶ文字の無い絵文字は今のまま使える
 		t.Error("plain emoji rejected")
+	}
+	// 点字の空白 U+2800 だけの名前も空に見えるので使えない（PR #53 再見直し）
+	if usernameProblem("\u2800") == "" || usernameProblem("たろう\u2800") == "" || plainDisplayName("\u2800") != "user" {
+		t.Error("braille blank")
+	}
+	// 絵文字に付く字形を選ぶ印（U+FE0E・U+FE0F）は断らずに黙って消す（オーナーの決定）
+	for in, want := range map[string]string{"❤\ufe0fたろう": "❤たろう", " ☺\ufe0e ": "☺", "\ufe0f": ""} {
+		got := stripEmojiSelectors(in)
+		if got != want || (want != "" && usernameProblem(got) != "") {
+			t.Errorf("stripEmojiSelectors(%q) = %q (problem %q)", in, got, usernameProblem(got))
+		}
+	}
+	// 消したあとの形で管理者の名前と比べる
+	if nameKey(stripEmojiSelectors("❤\ufe0fオーナー")) != nameKey("❤オーナー") || nameKey("❤\ufe0fオーナー") != nameKey("❤オーナー") {
+		t.Error("selector not folded in the comparison")
+	}
+	// 絵文字どうしのつなぎ U+200D は使える・残す。絵文字でない文字のあいだのつなぎは断る・消す
+	fire := stripEmojiSelectors("❤\ufe0f\u200d🔥")
+	if fire != "❤\u200d🔥" || usernameProblem(fire) != "" || usernameProblem("👨\u200d👩\u200d👧") != "" {
+		t.Errorf("emoji ZWJ sequence rejected: %q %q", fire, usernameProblem(fire))
+	}
+	if got := cleanDisplayText("❤\ufe0f\u200d🔥\u200dあ", 30); got != "❤\u200d🔥あ" {
+		t.Errorf("cleanDisplayText keeps/drops ZWJ: %q", got)
+	}
+	for _, bad := range []string{"\u200d❤", "❤\u200d", "あ\u200d❤", "\u200d"} {
+		if usernameProblem(bad) == "" {
+			t.Errorf("usernameProblem(%q) accepted", bad)
+		}
+	}
+	if nameKey("❤\u200d🔥") != nameKey("❤🔥") {
+		t.Error("ZWJ not folded in the comparison")
 	}
 	if nameKey("owner") == nameKey("оwner") { // キリル文字の о は比べでは防がない（札で見分ける）
 		t.Error("cyrillic folded")
@@ -321,6 +352,15 @@ func TestDisplayNameHandler(t *testing.T) {
 	}
 	t.Setenv("ID_SERVER", "true")
 	for _, bad := range []string{"", "a@b", "a＠b", strings.Repeat("あ", 31), "a\u202eb"} {
+		if w := put(bad); w.Code != http.StatusBadRequest {
+			t.Fatalf("%q: %d %s", bad, w.Code, w.Body)
+		}
+	}
+	// 字形を選ぶ印は黙って消して通す。ほかの見えない文字・点字の空白は断る
+	if w := put("❤\ufe0fじろう"); w.Code != http.StatusOK || scalar[string](t, ctx, "SELECT username FROM users WHERE id = $1", x) != "❤じろう" {
+		t.Fatalf("emoji selector: %d %s", w.Code, w.Body)
+	}
+	for _, bad := range []string{"じ\u034fろう", "\u3164", "\u2800", "\ufe0f"} {
 		if w := put(bad); w.Code != http.StatusBadRequest {
 			t.Fatalf("%q: %d %s", bad, w.Code, w.Body)
 		}

@@ -226,7 +226,7 @@ func displayNameHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "表示名を入れてください。"})
 		return
 	}
-	name := strings.TrimSpace(req.Name)
+	name := stripEmojiSelectors(req.Name) // 「❤️」は「❤」として通す
 	if msg := usernameProblem(name); msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return

@@ -95,14 +95,15 @@ func TestRescueAccountProblem(t *testing.T) {
 
 func TestRescuedDisplayName(t *testing.T) {
 	cases := map[string]string{
-		"たろう@鯖A":      "たろう",
-		"taro@a@b":    "taro",
-		"taro＠鯖A":     "taro",
-		"  hanako @x": "hanako",
-		"@鯖A":         "taro_1", // 空ならユーザー名
-		"user@aurora": "user",
-		"":            "taro_1",
-		"a\u202eb@x":  "taro_1", // 表示名の決まりに合わない
+		"たろう@鯖A":       "たろう",
+		"taro@a@b":     "taro",
+		"taro＠鯖A":      "taro",
+		"  hanako @x":  "hanako",
+		"@鯖A":          "taro_1", // 空ならユーザー名
+		"user@aurora":  "user",
+		"":             "taro_1",
+		"a\u202eb@x":   "taro_1", // 表示名の決まりに合わない
+		"❤\ufe0fたろう@x": "❤たろう",   // 字形を選ぶ印は消す
 	}
 	for in, want := range cases {
 		if got := rescuedDisplayName(in, "taro_1"); got != want {

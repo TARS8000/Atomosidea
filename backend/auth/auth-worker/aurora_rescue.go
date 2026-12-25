@@ -552,7 +552,7 @@ func quarantineKindText(kind string) string {
 func rescuedDisplayName(old, loginID string) string {
 	name, _, _ := strings.Cut(old, "@")
 	name, _, _ = strings.Cut(name, "＠")
-	name = strings.TrimSpace(strings.NewReplacer("@", "_", "＠", "_").Replace(name))
+	name = stripEmojiSelectors(strings.NewReplacer("@", "_", "＠", "_").Replace(name))
 	if usernameProblem(name) != "" {
 		return loginID
 	}
