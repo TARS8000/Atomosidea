@@ -533,6 +533,9 @@ func startHTTP() {
 		authRoutes.POST("/aurora/approve/lookup", authMiddleware(), approveLookupHandler)
 		authRoutes.POST("/aurora/approve", authMiddleware(), approveHandler)
 		authRoutes.GET("/aurora/grants", authMiddleware(), listGrantsHandler)
+		// 表示名（Docs/AuroraLoginIdServer.md 1.6）：ID 鯖での変更と、管理者の札（D-2）
+		authRoutes.PUT("/display-name", authMiddleware(), displayNameHandler)
+		authRoutes.GET("/admins", adminIDsHandler)
 		// ID 鯖のトップの作品鯖の一覧（Docs/AuroraLoginIdServer.md 1.4。ID 鯖でないときは空）
 		authRoutes.GET("/aurora/sites", authMiddleware(), idSitesHandler)
 		authRoutes.DELETE("/aurora/grants/:id", authMiddleware(), revokeGrantHandler)
@@ -852,6 +855,11 @@ func googleLoginHandler(c *gin.Context) {
 // callInternal は X-Internal-Key ヘッダーを付けて他の内部サービスへリクエストを送る。
 // 2xx 以外のレスポンスはエラーとして返す（レスポンス本文の先頭 1KB をエラーメッセージに含める）。
 func callInternal(ctx context.Context, method, url string, body []byte) error {
+	return callInternalJSON(ctx, method, url, body, nil)
+}
+
+// callInternalJSON は callInternal と同じく呼び、out が nil でなければ 2xx の本文（JSON。64 KiB まで）を out に読む。
+func callInternalJSON(ctx context.Context, method, url string, body []byte, out any) error {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -874,6 +882,9 @@ func callInternal(ctx context.Context, method, url string, body []byte) error {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("%s %s returned status %d: %s", method, url, resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	if out != nil {
+		return json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(out)
 	}
 	return nil
 }

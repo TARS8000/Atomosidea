@@ -229,3 +229,57 @@ func TestLoginCloseOnlyToNewPeers(t *testing.T) {
 		t.Fatalf("scored: %v", ks)
 	}
 }
+
+// 許可の確かめの name（Docs/AuroraLoginIdServer.md 1.6）：login_name を名乗った相手にだけ渡す。
+// 名乗らない古い版の相手（login_move・login_close・login_multihome まで）には落とす。点数にはしない。
+func TestLoginNameOnlyToNewPeers(t *testing.T) {
+	fn := newFakeNet()
+	a := newTestNode(t, fn, nodeOpt{name: "A"})
+	b := newTestNode(t, fn, nodeOpt{name: "B", threshold: 1e9})
+	link(a, b)
+	cert := certOf(t, a.id)
+	b.core.set(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		fmt.Fprint(w, `{"active":true,"closing_at":1900000000,"name":"たろう"}`)
+	})
+	b.updatePeer(a.id.NodeID, func(p *store.Peer) { p.AllowLogin = true })
+	get := func() string {
+		t.Helper()
+		resp, data, err := peerRaw(t, fn, a.id.TunnelIP, cert, b, "GET /aurora/v1/login/grants/"+loginRID+" HTTP/1.1\r\nHost: x\r\n\r\n")
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("grant: %v %v", resp, err)
+		}
+		return string(data)
+	}
+	hb := func(name bool) {
+		b.n.handleSignal(b.peer(a.id.NodeID), protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: a.id.NodeID, Status: "ok", Version: "v",
+			Login: true, LoginMove: true, LoginClose: true, LoginMultiHome: true, LoginName: name})
+	}
+	hb(false)
+	if got := get(); got != `{"active":true,"closing_at":1900000000}` {
+		t.Fatalf("old (no login_name): %s", got)
+	}
+	hb(true)
+	if got := get(); got != `{"active":true,"closing_at":1900000000,"name":"たろう"}` {
+		t.Fatalf("new: %s", got)
+	}
+	// 隔離・無効から戻した直後は名乗りを忘れる（次の心拍で戻る）
+	b.n.forgetRemoteShares(a.id.NodeID)
+	if b.n.remoteLoginName(a.id.NodeID) {
+		t.Fatal("login_name kept after forgetting the peer")
+	}
+	hb(true)
+	if got := get(); !strings.Contains(got, `"name":"たろう"`) {
+		t.Fatalf("after the next heartbeat: %s", got)
+	}
+	// 版を戻した（名乗らなくなった）ら、また落とす
+	hb(false)
+	if got := get(); strings.Contains(got, "name") {
+		t.Fatalf("downgraded: %s", got)
+	}
+	if ks := scored(b, a.id.NodeID); len(ks) != 0 {
+		t.Fatalf("scored: %v", ks)
+	}
+}

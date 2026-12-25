@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -292,6 +293,7 @@ type MovePeer struct {
 // ホームを増やすで足した項目：理由 "left"（本人がこのホームを外した。5.1）とその組の Hid（無くてもよい。付録 A.4）、
 // 有効なあいだの AddingHome（増やす予約。3.6。引っ越しの予約 Moving とは同時に持てない。7.5）。
 // login_multihome を名乗った相手にだけ送る（7.7）。
+// ID 鯖で足した項目：有効なあいだの Name（ホームでの今の表示名。Docs/AuroraLoginIdServer.md 1.6。login_name を名乗った相手にだけ送る）。
 type LoginGrantResp struct {
 	Active     bool         `json:"active"`
 	Reason     string       `json:"reason,omitempty"`
@@ -300,6 +302,7 @@ type LoginGrantResp struct {
 	Moving     *LoginMoving `json:"moving,omitempty"`
 	AddingHome *LoginMoving `json:"adding_home,omitempty"`
 	ClosingAt  int64        `json:"closing_at,omitempty"`
+	Name       string       `json:"name,omitempty"`
 }
 
 // LoginMoving は予約中の引っ越し（引っ越し先の名前と、決まる時刻）。
@@ -480,6 +483,9 @@ func CleanLoginResponse(r LoginRoute, method string, status int, body []byte) ([
 		if v.ClosingAt < 0 || v.ClosingAt > maxClosingAt || (v.ClosingAt != 0 && !v.Active) {
 			return nil, errors.New("protocol: bad login grant closing_at")
 		}
+		if v.Name != "" && (!v.Active || !validLoginName(v.Name)) {
+			return nil, errors.New("protocol: bad login grant name")
+		}
 		return json.Marshal(v)
 	case r.Kind == LoginMove && method == "GET":
 		var v LoginMoveResp
@@ -637,6 +643,39 @@ func DropLoginClose(r LoginRoute, method string, status int, clean []byte) ([]by
 		return clean, nil
 	}
 	v.ClosingAt = 0
+	return json.Marshal(v)
+}
+
+// MaxLoginNameBytes は許可の確かめの name の上限（バイト。表示名は 30 文字まで。余裕を持たせる）。
+const MaxLoginNameBytes = 200
+
+// validLoginName は許可の確かめの name の形（UTF-8・上限まで・制御文字なし。中身の整えは auth-service がする）。
+func validLoginName(s string) bool {
+	if len(s) > MaxLoginNameBytes || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// DropLoginName は、許可の確かめの name を知らない相手（hello・心拍で login_name を名乗らない）に返す前に、
+// 検査済みの応答から name を落とす（Docs/AuroraLoginIdServer.md 1.6。古い版は知らない項目を誤りにするため）。
+func DropLoginName(r LoginRoute, method string, status int, clean []byte) ([]byte, error) {
+	if r.Kind != LoginGrant || method != "GET" || status != 200 {
+		return clean, nil
+	}
+	var v LoginGrantResp
+	if err := json.Unmarshal(clean, &v); err != nil {
+		return nil, err
+	}
+	if v.Name == "" {
+		return clean, nil
+	}
+	v.Name = ""
 	return json.Marshal(v)
 }
 

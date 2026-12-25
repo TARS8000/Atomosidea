@@ -236,6 +236,60 @@ func homeEligible(isAdmin bool, status string) string {
 	return ""
 }
 
+// invisibleRune は見えない文字か：書式文字（ゼロ幅スペース・向きの制御など）・字形を選ぶ文字（U+FE00〜FE0F、U+E0100〜）・
+// そのほかの Default_Ignorable_Code_Point（U+034F、ハングルの埋め字 U+115F・U+1160・U+3164・U+FFA0 など）。
+// 名前に入ると、管理者と同じ見た目の名前や、空に見える名前が作れるので、断るか消す（D-2・1.6）。
+// 点字の空白 U+2800 は Default_Ignorable ではないが、空に見える名前が作れるので同じ扱いにする（PR #53 再見直し）。
+func invisibleRune(r rune) bool {
+	return r == 0x2800 || unicode.In(r, unicode.Cf, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point)
+}
+
+// emojiSelector は絵文字に付く字形を選ぶ印（U+FE0E テキスト・U+FE0F 絵文字）。名前からは断らずに黙って消す
+// （スマホで「❤️」と打つと付く。消しても「❤」として見える。オーナーの決定）。
+func emojiSelector(r rune) bool { return r == 0xFE0E || r == 0xFE0F }
+
+// emojiLike は絵文字として使われる文字か（だいたいの範囲。絵文字のつなぎ U+200D の前後を見るためだけに使う）。
+func emojiLike(r rune) bool {
+	switch {
+	case r >= 0x1F000 && r <= 0x1FAFF, r >= 0x2600 && r <= 0x27BF, r >= 0x2190 && r <= 0x21FF,
+		r >= 0x2300 && r <= 0x23FF, r >= 0x25A0 && r <= 0x25FF, r >= 0x2B00 && r <= 0x2BFF:
+		return true
+	}
+	switch r {
+	case 0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x24C2, 0x3030, 0x303D, 0x3297, 0x3299:
+		return true
+	}
+	return false
+}
+
+// emojiJoinerAt は rs[i] が絵文字どうしをつなぐ U+200D か（「❤‍🔥」「👨‍👩‍👧」など。前後に絵文字があるときだけ。
+// 字形を選ぶ印は飛ばして見る）。それ以外の U+200D は見えない文字として断る・消す。
+func emojiJoinerAt(rs []rune, i int) bool {
+	if rs[i] != 0x200D {
+		return false
+	}
+	p := i - 1
+	for p >= 0 && emojiSelector(rs[p]) {
+		p--
+	}
+	n := i + 1
+	for n < len(rs) && emojiSelector(rs[n]) {
+		n++
+	}
+	return p >= 0 && n < len(rs) && emojiLike(rs[p]) && emojiLike(rs[n])
+}
+
+// stripEmojiSelectors は名前から字形を選ぶ印（U+FE0E・U+FE0F）を消し、前後の空白を取る（表示名を受け取るところで、
+// usernameProblem の前に通す）。
+func stripEmojiSelectors(s string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if emojiSelector(r) {
+			return -1
+		}
+		return r
+	}, s))
+}
+
 // cleanDisplayText は相手から来た表示用の文字列を整える（壊れた UTF-8・制御文字・向きの制御・見えない文字を落とし、
 // 前後の空白を取り、maxRunes で切る）。
 func cleanDisplayText(s string, maxRunes int) string {
@@ -244,14 +298,17 @@ func cleanDisplayText(s string, maxRunes int) string {
 	}
 	var b strings.Builder
 	n := 0
-	for _, r := range s {
+	rs := []rune(s)
+	for i, r := range rs {
 		if n >= maxRunes {
 			break
 		}
 		switch {
 		case r == '\n' || r == '\t' || r == '\r':
 			r = ' '
-		case unicode.IsControl(r), unicode.Is(unicode.Cf, r), unicode.Is(unicode.Co, r),
+		case emojiJoinerAt(rs, i):
+			// 絵文字どうしのつなぎは残す（「❤‍🔥」が 2 つに分かれないように）
+		case unicode.IsControl(r), invisibleRune(r), unicode.Is(unicode.Co, r),
 			r == 0x2028 || r == 0x2029:
 			continue
 		}

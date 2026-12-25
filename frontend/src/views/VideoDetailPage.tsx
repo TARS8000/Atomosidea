@@ -31,6 +31,7 @@ import { ContentProgress, formatEta, progressPercent } from '../api/progress';
 import ProcessingProgress from '../components/ProcessingProgress';
 import ShareLinkPanel from '../components/ShareLinkPanel';
 import { detailApiUrl, shareTokenFromSearch } from '../api/shareLink';
+import AdminBadge from '../components/AdminBadge';
 
 // --- 独自プレイヤーコントロール用のスタイル付きコンポーネント ---
 // 動画の下端に重ねて表示する半透明のコントロールバー。opacity で表示/非表示を切り替える。
@@ -589,7 +590,7 @@ const VideoDetailPage = () => {
         <Box sx={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 1, mt: 2 }}>
           <Typography variant="subtitle1" color="text.secondary" sx={{ wordBreak: 'break-word' }}>
 
-            投稿者: {uploader?.username || 'Unknown User'} | 投稿日: {new Date(video.created_at).toLocaleDateString()}
+            投稿者: {uploader?.username || 'Unknown User'}<AdminBadge userId={video.uploader_id} /> | 投稿日: {new Date(video.created_at).toLocaleDateString()}
           </Typography>
           {canEdit && (
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>

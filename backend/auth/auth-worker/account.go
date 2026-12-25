@@ -119,9 +119,15 @@ func usernameProblem(name string) string {
 	if strings.ContainsAny(name, "@＠") {
 		return "表示名に「@」は使えません。"
 	}
-	for _, r := range name {
-		// 制御文字・書式文字（ゼロ幅スペース、文字の向きを変える U+202E、BOM など）・行区切り・私用領域は使えない
-		if r == utf8.RuneError || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs, unicode.Zl, unicode.Zp) {
+	rs := []rune(name)
+	for i, r := range rs {
+		if emojiJoinerAt(rs, i) {
+			continue // 絵文字どうしのつなぎ（「❤‍🔥」など）は使える
+		}
+		// 字形を選ぶ印（U+FE0E・U+FE0F）は受け取るところで stripEmojiSelectors が先に消す。
+		// 制御文字・見えない文字（ゼロ幅スペース、文字の向きを変える U+202E、BOM、字形を選ぶ U+FE0F、ハングルの埋め字など）・
+		// 行区切り・私用領域は使えない
+		if r == utf8.RuneError || invisibleRune(r) || unicode.In(r, unicode.Cc, unicode.Co, unicode.Cs, unicode.Zl, unicode.Zp) {
 			return "表示名に使えない文字（見えない文字など）が入っています。"
 		}
 	}
@@ -249,7 +255,7 @@ func registerHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
-	username := strings.TrimSpace(req.DisplayName)
+	username := stripEmojiSelectors(req.DisplayName)
 	if username == "" {
 		username = loginID
 	}

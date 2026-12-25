@@ -16,6 +16,7 @@ import CopyIcon from '@mui/icons-material/ContentCopy';
 import LinkIcon from '@mui/icons-material/Link';
 import GroupIcon from '@mui/icons-material/Group';
 import { teamApi, Team } from '../api/team';
+import AdminBadge from '../components/AdminBadge';
 
 // マイページに表示するコンテンツ 1 件（/api/my/* の結果に種別を付けたもの）。
 interface Content {
@@ -235,7 +236,7 @@ const MyPage = () => {
                 <Typography gutterBottom variant="h6" component="div" noWrap>{content.title}</Typography>
                 <Box sx={{ display: 'flex', alignItems: 'center', mt: 1 }}>
                   <Avatar src={content.uploader_icon || '/default-icon.png'} sx={{ width: 24, height: 24, mr: 1, border: `1px solid ${theme.palette.background.paper}`, bgcolor: theme.palette.grey[400], boxShadow: `0 0 0 1px ${theme.palette.grey[400]}` }} />
-                  <Typography variant="body2" color="text.secondary">{content.uploader_name}</Typography>
+                  <Typography variant="body2" color="text.secondary">{content.uploader_name}<AdminBadge userId={user?.userID} /></Typography>
                 </Box>
               </CardContent>
               {content.is_private && (
@@ -290,7 +291,7 @@ const MyPage = () => {
           <Box sx={{ height: { xs: 120, sm: 160 }, width: '100%', backgroundSize: 'cover', backgroundPosition: 'center', backgroundImage: `url(${profile.background_image_url || '/default-background.jpg'})`, backgroundColor: 'grey.300', borderBottom: `2px solid ${theme.palette.grey[400]}` }} />
           <Box sx={{ px: { xs: 2, sm: 3 }, pb: 3, pt: { xs: 6, sm: 7 }, bgcolor: 'background.paper', position: 'relative' }}>
             <Avatar src={profile.icon_url || '/default-icon.png'} sx={{ width: { xs: 80, sm: 100 }, height: { xs: 80, sm: 100 }, position: 'absolute', top: { xs: -40, sm: -50 }, left: { xs: 16, sm: 24 }, border: `4px solid ${theme.palette.background.paper}`, bgcolor: theme.palette.grey[400], boxShadow: `0 0 0 2px ${theme.palette.grey[400]}` }} />
-            <Typography variant="h4" component="h1" fontWeight="bold" sx={{ wordBreak: 'break-word' }}>{profile.username}</Typography>
+            <Typography variant="h4" component="h1" fontWeight="bold" sx={{ wordBreak: 'break-word' }}>{profile.username}<AdminBadge userId={user?.userID} /></Typography>
 {/* 自己紹介は 3 行まで表示し、はみ出す場合は「さらに表示」で全文のダイアログを開く */}
 {profile.bio && (
                <Box sx={{ mt: 2 }}>

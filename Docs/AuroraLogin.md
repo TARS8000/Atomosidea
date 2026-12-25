@@ -195,6 +195,8 @@ nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログイン�
 | A | POST `/api/auth/aurora/approve/lookup` | JWT | `{"code"}` → 200 `{"node_id", "node_id_display", "name", "requested_at", "already_granted": bool, "reauth_required": bool}` / 400（形）/ 404（無い・期限切れ。数える）/ 403（管理者は `"admin": true` 付き・止めたアカウント・ほかの鯖のアカウントで入っている・この鯖はホームになれない・その鯖との共有をやめた）/ 409（もう決めた）/ 429（間違いが多い）/ 502（edge に届かない） |
 | A | POST `/api/auth/aurora/approve` | JWT | `{"code", "decision": "allow"\|"deny", "password"?, "mfa_code"?}` → 200 `{"state": "approved"\|"denied", "name"?}` / 400（パスワード・コードが違う。`mfa_required`）/ 403（`reauth_required`：Google のアカウントでログインから 10 分を過ぎた・管理者など lookup と同じ）/ 404 / 409 / 429 |
 | A | GET `/api/auth/aurora/grants` | JWT | `{"enabled": bool, "grants": [{"id", "node_id", "node_id_display", "name", "created_at", "last_used_at"}]}`（取り消したものは出さない。時刻は Unix 秒） |
+| A | PUT `/api/auth/display-name` | JWT | ID 鯖だけ（ほかは 403）。`{"name"}`（`usernameProblem` を通す・`@` を断る・30 文字）→ `{"name"}`。`users.username` を書く。作品鯖には次の許可の確かめで届く（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.6） |
+| B | GET `/api/auth/admins` | — | `{"ids": [...]}`。管理者（有効なもの）の users.id。画面が名前の横に「管理者」の札を出す（1.6 の D-2） |
 | A | GET `/api/auth/aurora/sites` | JWT | ID 鯖だけ（ほかは `{"enabled": false, "sites": []}`）。`{"enabled": true, "sites": [{"node_id", "node_id_display", "name", "online", "url"}], "unavailable"?: true}`。ID 鯖のトップの作品鯖の一覧（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.4）。相手は `/homes` と同じ決まり。`url` は相手の `login/key` の `web_origin`（10 分覚える。聞けなければ空） |
 | A | DELETE `/api/auth/aurora/grants/:id` | JWT | 204。鯖B のセッションは次の確かめ（最長 約 16 分）で切れる |
 | B | `/api/auth/admin/aurora/...` | JWT（管理者。DB の `is_admin` で確かめる） | 3.5 |
@@ -220,7 +222,7 @@ nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログイン�
 | `POST /aurora/v1/login/requests` | `{"v":1, "rid", "code_hash", "exp"}` → 201 / 409（同じ `code_hash` がある：鯖B は作り直す）/ 429（その相手の待ちが 50 件）| 1 秒 1 回・最大 10 回 |
 | `GET /aurora/v1/login/requests/{rid}` | → `{"state":"pending"}` / `{"state":"approved","assertion"}`（渡したら要求を消す）/ `{"state":"denied"}` / 404 | 1 秒 5 回・最大 20 回 |
 | `DELETE /aurora/v1/login/requests/{rid}` | → 204 / 404 | 上と同じ枠 |
-| `GET /aurora/v1/login/grants/{gid}` | → `{"active": bool, "reason"?: "revoked"\|"gone"\|"admin"\|"disabled"}` / 404 | 1 秒 5 回・最大 50 回 |
+| `GET /aurora/v1/login/grants/{gid}` | → `{"active": bool, "reason"?: "revoked"\|"gone"\|"admin"\|"disabled", "name"?: "<今の表示名>"}` / 404（`name` は有効な許可にだけ、`login_name` を名乗った相手にだけ。200 バイトまで・制御文字なし。4.3） | 1 秒 5 回・最大 50 回 |
 | `DELETE /aurora/v1/login/sessions` | 本文なし → 204（送り手を家にする人のこちらのセッションを消した。5.1） | 1 秒 1 回・最大 5 回 |
 
 - 形：`rid`・`gid` は UUID（小文字）。`code_hash` は 16 進 64 文字。`exp` は今から 15 分以内（edge の決まり。先なら 400）で、
@@ -398,14 +400,23 @@ nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログイン�
 
 - 表示名は `<鯖A での表示名>@<鯖A の名前>`。区切りの `@` が 1 つだけになるよう、どちらの側からも `@`・全角の `＠` を消す。鯖A での表示名は 30 文字、鯖A の名前は 20 文字（`@` を除く）で切るので、全体で 51 文字まで
   （`users.username` は 255。profile-service の名前に長さの上限は無い）。鯖A の名前は鯖B の edge の相手の一覧の名前（相手の鯖が名乗り、
-  鯖B の管理者が変えられるもの）を使い、証明の中の文字は使わない。アカウントを作ったときの名前のまま変えない（7 章の 9）。
+  鯖B の管理者が変えられるもの）を使い、証明の中の文字は使わない（edge の一覧が読めないときはホームの行に控えた名前）。
+- **`@鯖A` を付けないのは**、鯖B が `LOCAL_LOGIN_MODE=admin_only` で、その人の表示のホームが `AURORA_LOGIN_DEFAULT_HOME`（ID 鯖）のときだけ
+  （[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.6）。付けない名前も `@`・`＠` は消す。
+  ただし鯖B の管理者の表示名（profile_db の名前と auth の名前。空白・全角半角・大文字小文字をそろえて比べる）と同じなら付けたままにする。
+  管理者の名前を読めないときも付けたまま。管理者の名前の横には画面で「管理者」の札を出す（`GET /api/auth/admins`）。
+- **名前は合わせ続ける**（ID 鯖で追加。作ったときのまま変えない、をやめた）：ログインのたびに証明の `name` で、許可の確かめ（約 15 分ごと）のたびに応答の `name` で合わせる。
+  - 許可の確かめの `name` は、hello・心拍で `login_name` を名乗った相手にだけ送る（edge が落とす。古い版は知らない項目を誤りにするため）。
+  - ホームでの名前はホームの行（`auth_aurora_account_homes.home_display_name`）に控える。`name` の無い古いホームでも、既定のホーム・`LOCAL_LOGIN_MODE`・
+    鯖A の名前を替えたときに、次の確かめで付ける／付けないを作り直す。表示のホームでないホームの名前では替えない。
+  - 名前が変わったら auth の `users.username` と profile_db（内部 API）を書き換える。profile_db に書けた名前は `auth_aurora_accounts.profile_name` に控え、書けるまで毎回やり直す。記録 `name_synced`。
 - ログイン ID（`users.email` の `local` の行）は使わないので、**ログイン ID のぶつかり・予約名・消した ID の予約とは関係しない。**
   ひもづきは `provider_id`（ノード ID ＋ UUID）で決まり、鯖B のローカルの `taro` と鯖A の `taro` は別のアカウント。
 - 表示名は今、一意ではない。鯖B の人が自分の表示名を `taro@鯖A` に変えて、なりすますことはできる。そこで（推奨。7 章）：
   - profile-service は、`home` の無い（ふつうの）アカウントが表示名を `@`（全角の `＠` も）を含む名前に**変える**ことを断る（400。今ある名前は
     そのまま使える）。auth-service の登録（`usernameProblem`）も同じ。
   - ひもづいたアカウントの表示名は鯖B では変えさせない（`home` がある JWT から名前を変えると 403。自己紹介は変えられる）。
-    プロフィールの編集画面は名前の欄を押せなくし、理由を出す。
+    プロフィールの編集画面は名前の欄を押せなくし、理由を出す。名前はホーム鯖で変える（ID 鯖は `PUT /api/auth/display-name`）。
   - 名前の横の「鯖A」の札（作品・チームの投稿者を含む）は段階 5 で、今回は作っていない（11 章）。
 
 ### 4.4 回数の上限（総当たり・大量送信）

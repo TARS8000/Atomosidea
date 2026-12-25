@@ -21,7 +21,9 @@ import (
 func internalRouter() *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Group("/internal", internalAuthMiddleware()).PUT("/users/:userId/username", setInternalUsernameHandler)
+	g := r.Group("/internal", internalAuthMiddleware())
+	g.PUT("/users/:userId/username", setInternalUsernameHandler)
+	g.POST("/users/names", internalUserNamesHandler)
 	return r
 }
 
@@ -107,6 +109,51 @@ func TestInternalUsernameWrites(t *testing.T) {
 	var name, bio string
 	if err := pool.QueryRow(ctx, "SELECT username, bio FROM users WHERE id = $1", id).Scan(&name, &bio); err != nil || name != "taro" || bio != "bio" {
 		t.Fatalf("row: %q %q %v", name, bio, err)
+	}
+
+	// 名前を聞く（D-2）：ある人だけ返る
+	w := postNames(r, "test-internal-key", map[string]any{"ids": []string{id.String(), uuid.NewString()}})
+	var got struct {
+		Names map[string]string `json:"names"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil || len(got.Names) != 1 || got.Names[id.String()] != "taro" {
+		t.Fatalf("names: %d %s", w.Code, w.Body)
+	}
+}
+
+func postNames(r *gin.Engine, key string, body any) *httptest.ResponseRecorder {
+	b, _ := json.Marshal(body)
+	req := httptest.NewRequest(http.MethodPost, "/internal/users/names", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("X-Internal-Key", key)
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+// 名前を聞く内部 API（D-2）：鍵が要る。形の違うものは DB に触る前に断る。
+func TestInternalUserNamesRejects(t *testing.T) {
+	old := internalApiKey
+	internalApiKey = "test-internal-key"
+	defer func() { internalApiKey = old }()
+	r := internalRouter()
+	if w := postNames(r, "", map[string]any{"ids": []string{}}); w.Code != http.StatusForbidden {
+		t.Errorf("no key: %d", w.Code)
+	}
+	if w := postNames(r, "test-internal-key", map[string]any{"ids": []string{"x"}}); w.Code != http.StatusBadRequest {
+		t.Errorf("bad id: %d", w.Code)
+	}
+	many := make([]string, 201)
+	for i := range many {
+		many[i] = uuid.NewString()
+	}
+	if w := postNames(r, "test-internal-key", map[string]any{"ids": many}); w.Code != http.StatusBadRequest {
+		t.Errorf("too many: %d", w.Code)
+	}
+	if w := postNames(r, "test-internal-key", map[string]any{"ids": []string{}}); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"names":{}`) {
+		t.Errorf("empty: %d %s", w.Code, w.Body)
 	}
 }
 

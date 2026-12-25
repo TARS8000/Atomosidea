@@ -739,10 +739,11 @@ func peerGrantStatus(w http.ResponseWriter, r *http.Request, peer string) {
 		isAdmin       *bool
 		status        *string
 		userID        uuid.UUID
+		username      *string
 	)
-	err = dbAuth.QueryRow(ctx, `SELECT g.revoked_at, g.revoked_reason, g.last_used_at, u.is_admin, u.status, g.user_id
+	err = dbAuth.QueryRow(ctx, `SELECT g.revoked_at, g.revoked_reason, g.last_used_at, u.is_admin, u.status, g.user_id, u.username
 		  FROM auth_aurora_grants g LEFT JOIN users u ON u.id = g.user_id
-		 WHERE g.id = $1 AND g.peer_node_id = $2`, gid, peer).Scan(&revoked, &revokedReason, &lastUsed, &isAdmin, &status, &userID)
+		 WHERE g.id = $1 AND g.peer_node_id = $2`, gid, peer).Scan(&revoked, &revokedReason, &lastUsed, &isAdmin, &status, &userID, &username)
 	if errors.Is(err, pgx.ErrNoRows) {
 		peerJSON(w, http.StatusNotFound, gin.H{"error": "not_found"})
 		return
@@ -782,6 +783,10 @@ func peerGrantStatus(w http.ResponseWriter, r *http.Request, peer string) {
 		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_grants SET last_used_at = now() WHERE id = $1", gid)
 	}
 	resp := gin.H{"active": true}
+	// 今の表示名（Docs/AuroraLoginIdServer.md 1.6。鯖B が名前を合わせる。edge は、login_name を名乗らない相手には落として渡す）
+	if n := grantName(username); n != "" {
+		resp["name"] = n
+	}
 	if moving != nil {
 		// 予約中の引っ越しの知らせ（4.5 の鯖B の帯）
 		resp["moving"] = moving
