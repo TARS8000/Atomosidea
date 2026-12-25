@@ -396,6 +396,11 @@ export interface AuroraHomeWatch {
   watch_stale: boolean;
   /** 見回りが最後に成功した時刻 */
   watch_last_seen_at?: number;
+  /**
+   * 最後に成功した見回りが何で見張っていたか（鯖B 全体で同じ値）。peer：Aurora-Link の相手との握手。
+   * net：相手が 1 つだけで、その相手と握手できていないが、この鯖がインターネットに届いている（I5 の 2。オーナー決定 2026-12-25）
+   */
+  watch_mode?: 'peer' | 'net';
   /** 見回りが失敗している理由（文。回線が切れている・孤立・edge に届かない など） */
   watch_fail_reason?: string;
   /** 止まっていた見回りが戻った時刻（ここから日数を数え直す） */

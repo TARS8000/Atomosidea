@@ -222,8 +222,10 @@ CREATE TABLE IF NOT EXISTS auth_aurora_watch (
 -- 見回りが最後に成功した時刻と、止まっていた見回りが戻った時刻（7.1。オーナー決定 2026-12-21）
 ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
 ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS resumed_at TIMESTAMPTZ;
--- 見回りが失敗している理由（no_net・isolated・old_edge・unreachable。成功したら消す）
+-- 見回りが失敗している理由（no_net・no_internet・isolated・old_edge・unreachable。成功したら消す）
 ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS fail_reason TEXT;
+-- 最後に成功した見回りが何で見張っていたか（peer：相手との握手／net：相手が 1 つで、インターネットに届いていた。I5 の 2）
+ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS watch_mode TEXT;
 INSERT INTO auth_aurora_watch (id) VALUES (1) ON CONFLICT DO NOTHING;
 -- 救済（ふつうのアカウントへの切り替え）の記録。消さない（Docs/AuroraLoginMove.md 7 章）
 CREATE TABLE IF NOT EXISTS auth_aurora_rescues (
@@ -355,6 +357,9 @@ type loginPeers struct {
 	// NetOK は、edge がどれかの相手と最近（5 分以内）握手できたか。偽なら、この鯖の回線が切れているかもしれない
 	// （そのあいだは相手を見張れない）。古い edge は送らない＝nil
 	NetOK *bool `json:"net_ok"`
+	// PeerCount は、この鯖の Aurora-Link の相手の数（管理者が「つなぐ」にしている相手。隔離中も数える）。
+	// 1 のときだけ、net_ok が偽でもインターネットに届いていれば見張れているとみなす（aurora_watch_net.go）。古い edge は送らない＝nil
+	PeerCount *int `json:"peer_count"`
 }
 
 var peersCache struct {

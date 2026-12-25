@@ -204,6 +204,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 | `LOCAL_LOGIN_MODE` | `all` | `admin_only` で、パスワードで入れるのを管理者と救済した人だけにする（作品鯖を ID 鯖に任せるとき。下の「作品鯖を ID 鯖に任せる」）。知らない値は `admin_only` として扱う |
 | `ADMIN_REGISTRATION_DISABLED` | `false` | `true` で管理者コードの登録も断る（管理者を作り終えた鯖）。このとき `ADMIN_REGISTRATION_CODE` は空でもよい（`secret-check` が通す） |
 | `AURORA_LOGIN_DEFAULT_HOME` | 空 | ID 鯖のノード ID。ログイン画面で最初から選び、この鯖の人には共通ログインの数の上限（`AURORA_LOGIN_MAX_NEW_PER_DAY`・`AURORA_LOGIN_MAX_ACCOUNTS`・`AURORA_LOGIN_START_PER_HOME`）を掛けない。`AURORA_LOGIN_MAX_ACCOUNTS` の全体の数にも、この鯖の人を数えない（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.7） |
+| `AURORA_WATCH_NET_URLS` | 空（既定の 4 つ） | 作品鯖。救済の見張りで、Aurora-Link の相手が 1 つだけ（ID 鯖だけなど）でその相手と握手できないとき、この鯖がインターネットに届くかを確かめる先（https の URL をカンマ区切り。どれか 1 つに届けばよい。3 分に 1 回まで。利用者の情報は載せない）。`off` で使わない（相手が 1 つでも、その相手と握手できなければ見張れていない扱い）。[AuroraLoginMove.md](AuroraLoginMove.md) 7.1 |
 | `ID_SERVER` | `false` | `true` で ID 鯖（作品を置かない、ログイン専用の鯖）として動く。app-db・profile・team・MinIO に触らず、`/config` の `site_role` が `id` になる（下の「ID 鯖を起こす」）。`COMPOSE_FILE=compose.id.yml` と一緒に使う |
 | `GOOGLE_CREATE_ACCOUNTS` | `true` | `false` で、知らない Google の人を新しく作らない（`/login?error=no_new_accounts` に戻す）。ID 鯖は移し終わるまで `false` |
 | `AURORA_LOGIN_CODE_FAILS_PER_IP` | `20` | ID 鯖だけ。共通ログインのコードの間違いを接続元 IP ごとに 1 時間この回数で止める（ID 鯖は鯖全体の数で全員を止めない。[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.7） |
@@ -249,6 +250,8 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 - 「管理者のログイン」でユーザー名かパスワードが違うときは、401 の文で「ID 鯖でログイン」へ案内する（ID 鯖へ移した人が前のユーザー名とパスワードを入れたとき用）。
   どのユーザー名でも同じ文にして、そのユーザー名があるか・移した人のものかは漏らさない。`/config` の `local_registration` は false で返す。
 - 通すのは管理者と、救済した人（`auth_aurora_accounts.home_state = 'rescued'`）。救済した人の仮パスワードの出し直しは `/admin/temp-password`。
+- **ID 鯖が落ちたとき**：ログイン中の人は最長 7 日使い続けられる。ID 鯖を戻せないときの最後の手は救済（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 2.1）。
+  相手が ID 鯖だけなら、この鯖がインターネットに届いていれば見張りは続き（管理画面に「見張り：インターネット」）、ID 鯖に最後に届いてから 7 日で救済できる。ほかの相手もつないでいるなら、どれかの相手と握手できていることが要る。
 - **ID 鯖とのつながりは止めない**（止める・消す・ログイン共有を切る・Aurora-Link 全体を止める・孤立する・まとめて止めると、一般の人が全員その場で切れる（開いたままの画面も長くて 15 分）。管理画面は打ち込みの確かめを出す）。
 - **管理者は共通ログインの対象外**。オーナー（管理者）自身がほかの作品鯖を一般の人として使うときは、ID 鯖に一般のアカウントを別に作る（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 11 章の L-3）。
 - 管理者を作り終えたら `ADMIN_REGISTRATION_DISABLED=true` にすると、管理者コードの登録も止まる（コードを長い値に替えて渡さない運用でもよい）。

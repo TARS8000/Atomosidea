@@ -294,6 +294,7 @@ func TestLoginPeersQuarantined(t *testing.T) {
 		Quarantined []held `json:"quarantined"`
 		Isolated    bool   `json:"isolated"`
 		NetOK       *bool  `json:"net_ok"`
+		PeerCount   *int   `json:"peer_count"`
 	}
 	get := func() list {
 		t.Helper()
@@ -304,7 +305,7 @@ func TestLoginPeersQuarantined(t *testing.T) {
 		}
 		return l
 	}
-	if l := get(); len(l.Peers) != 1 || len(l.Quarantined) != 0 || l.Isolated || l.NetOK == nil || *l.NetOK {
+	if l := get(); len(l.Peers) != 1 || len(l.Quarantined) != 0 || l.Isolated || l.NetOK == nil || *l.NetOK || l.PeerCount == nil || *l.PeerCount != 1 {
 		t.Fatalf("before (no handshake yet: net_ok=false): %+v", l)
 	}
 	// どれかの相手と 5 分以内に握手した → net_ok。6 分前なら false（鯖B の回線が切れて edge だけ動いている）
@@ -327,20 +328,30 @@ func TestLoginPeersQuarantined(t *testing.T) {
 		p.Quarantined, p.QuarantineKind, p.QuarantinedAt, p.QuarantineReason = true, kindReport, 1234, "3"+reasonReportsSuffix
 	})
 	l := get()
-	if len(l.Peers) != 0 || len(l.Quarantined) != 1 || l.Quarantined[0] != (held{mid, "auto", kindReport, 1234}) {
-		t.Fatalf("auto quarantine: %+v", l)
+	if len(l.Peers) != 0 || len(l.Quarantined) != 1 || l.Quarantined[0] != (held{mid, "auto", kindReport, 1234}) || *l.PeerCount != 1 {
+		t.Fatalf("auto quarantine (still counted as a peer): %+v", l)
 	}
 	b.updatePeer(mid, func(p *store.Peer) { p.QuarantineKind = kindAdmin })
 	if l := get(); len(l.Quarantined) != 1 || l.Quarantined[0].By != "admin" {
 		t.Fatalf("admin quarantine: %+v", l)
 	}
 	b.updatePeer(mid, func(p *store.Peer) { p.QuarantineKind = kindIsolating; p.Enabled = false })
-	if l := get(); len(l.Peers) != 0 || len(l.Quarantined) != 0 {
+	if l := get(); len(l.Peers) != 0 || len(l.Quarantined) != 0 || *l.PeerCount != 0 {
 		t.Fatalf("disabled: %+v", l)
 	}
 	b.updatePeer(mid, func(p *store.Peer) { p.Enabled = true; p.AllowLogin = false })
-	if l := get(); len(l.Peers) != 0 || len(l.Quarantined) != 0 {
-		t.Fatalf("login off: %+v", l)
+	if l := get(); len(l.Peers) != 0 || len(l.Quarantined) != 0 || *l.PeerCount != 1 {
+		t.Fatalf("login off (still a peer): %+v", l)
+	}
+	// 2 つ目の相手（ログイン共有なし）も数える
+	m2 := newEvilPeer(t, fn, nil)
+	b.addPeer(peerRecord(m2.id, "M2"))
+	if l := get(); *l.PeerCount != 2 {
+		t.Fatalf("two peers: %+v", l)
+	}
+	b.updatePeer(m2.id.NodeID, func(p *store.Peer) { p.Enabled = false })
+	if l := get(); *l.PeerCount != 1 {
+		t.Fatalf("second peer disabled: %+v", l)
 	}
 	b.updatePeer(mid, func(p *store.Peer) { p.AllowLogin = true; p.Unquarantine() })
 	b.n.forceIsolated.Store(true)

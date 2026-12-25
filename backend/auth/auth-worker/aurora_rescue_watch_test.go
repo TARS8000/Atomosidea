@@ -244,7 +244,7 @@ func TestRescueWatchNoNet(t *testing.T) {
 	hash, _ := bcrypt.GenerateFromPassword([]byte("temp-password-1"), bcrypt.MinCost)
 	_, err := rescueAccount(ctx, f.userID, uuid.New(), randomLoginID(t, "n"), string(hash), "test", time.Now())
 	refusedWith(t, "no net", err, "握手できていない")
-	refusedWith(t, "no net", err, "鯖A だけ")
+	refusedWith(t, "no net", err, "インターネットに届いていれば")
 	// 回線が戻った：戻った時刻から 7 日を数え直す（鯖A がまだオフラインでも）。理由は消える
 	observe(t, ctx, loginPeers{Quarantined: held(), Peers: []loginPeer{{NodeID: f.home, Online: false}}})
 	h = watchOf(t, ctx, f.home)
