@@ -57,9 +57,10 @@ func markHomeReached(ctx context.Context, node string) {
 const watchGap = 5 * time.Minute
 
 var (
-	errWatchNoNet    = errors.New("the Aurora-Link edge has had no WireGuard handshake with any peer for 5 minutes (this server may be offline)")
-	errWatchIsolated = errors.New("the Aurora-Link edge of this server is isolated")
-	errWatchOldEdge  = errors.New("the Aurora-Link edge is too old to tell automatic quarantines (no \"quarantined\" in login peers)")
+	errWatchNoNet      = errors.New("the Aurora-Link edge has had no WireGuard handshake with any peer for 5 minutes (this server may be offline)")
+	errWatchNoInternet = errors.New("no handshake with the only Aurora-Link peer (or no peer) and none of AURORA_WATCH_NET_URLS answered (this server may be offline)")
+	errWatchIsolated   = errors.New("the Aurora-Link edge of this server is isolated")
+	errWatchOldEdge    = errors.New("the Aurora-Link edge is too old to tell automatic quarantines (no \"quarantined\" in login peers)")
 )
 
 // observeAuroraHomes は edge の一覧を 1 回見て、オンラインの相手に「届いた」を書き、
@@ -73,9 +74,20 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 	if lp.Quarantined == nil || lp.NetOK == nil {
 		return errWatchOldEdge
 	}
-	// この鯖が外とつながっていると言えない（どの相手とも最近握手できていない）：相手を見張れていない（N-1。断る側に倒す）
+	// この鯖が外とつながっていると言えない（どの相手とも最近握手できていない）：相手を見張れていない（N-1。断る側に倒す）。
+	// ただし相手が 1 つだけ（ID 鯖だけなど）か 0（ただ 1 つの相手を管理者が止めた・消した）なら、インターネットに届いていれば
+	// 見張れているとみなす（I5 の 2。オーナー決定 2026-12-25。0 を含めるのは PR #56 見直し M-1：止めた・消したホームは removed_at から
+	// 数えるので、数え始めは管理者が自分で決めたことのまま）。相手が 2 つ以上なら今までどおり（どれかの相手と握手できていなければ見張れていない）。
+	// AURORA_WATCH_NET_URLS=off なら今までどおり（no_net）。
+	mode := "peer"
 	if !*lp.NetOK {
-		return errWatchNoNet
+		if lp.PeerCount == nil || *lp.PeerCount > 1 || !watchNetEnabled() {
+			return errWatchNoNet
+		}
+		if !internetReachable(ctx) {
+			return errWatchNoInternet
+		}
+		mode = "net"
 	}
 	listed := make([]string, 0, len(lp.Peers))
 	for _, p := range lp.Peers {
@@ -119,7 +131,7 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 			ON CONFLICT (node_id) DO UPDATE SET removed_at = now() WHERE h.removed_at IS NULL`, []any{seen}},
 		// 見回りの成功。前の成功から watchGap より長くあいていたら（初めても）、戻った時刻を書く
 		{`UPDATE auth_aurora_watch SET resumed_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < now() - $1::interval
-			THEN now() ELSE resumed_at END, last_seen_at = now(), fail_reason = NULL WHERE id = 1`, []any{fmt.Sprintf("%d seconds", int(watchGap.Seconds()))}},
+			THEN now() ELSE resumed_at END, last_seen_at = now(), fail_reason = NULL, watch_mode = $2 WHERE id = 1`, []any{fmt.Sprintf("%d seconds", int(watchGap.Seconds())), mode}},
 	}
 	for _, st := range steps {
 		if _, err := tx.Exec(ctx, st.sql, st.args...); err != nil {
@@ -134,6 +146,8 @@ func watchFailReason(err error) string {
 	switch {
 	case errors.Is(err, errWatchNoNet):
 		return "no_net"
+	case errors.Is(err, errWatchNoInternet):
+		return "no_internet"
 	case errors.Is(err, errWatchIsolated):
 		return "isolated"
 	case errors.Is(err, errWatchOldEdge):
@@ -147,6 +161,8 @@ func watchFailText(code string) string {
 	switch code {
 	case "no_net":
 		return "Aurora-Link がどの相手とも 5 分以上握手できていない（この鯖の回線が切れているかもしれない）"
+	case "no_internet":
+		return "Aurora-Link のただ 1 つの相手と握手できず（または相手が無く）、インターネットの確かめの先にもどれも届かない（この鯖の回線が切れているかもしれない）"
 	case "isolated":
 		return "この鯖の Aurora-Link が孤立している"
 	case "old_edge":
@@ -203,6 +219,7 @@ type homeWatch struct {
 	LastSeen        *time.Time // 見回りが最後に成功した時刻（鯖B 全体で 1 つ）
 	Resumed         *time.Time // 止まっていた見回りが戻った時刻（鯖B 全体で 1 つ）
 	FailReason      string     // 見回りが失敗している理由（鯖B 全体で 1 つ。成功していれば空）
+	WatchMode       string     // 最後に成功した見回りが何で見張っていたか（peer・net。鯖B 全体で 1 つ。記録が無ければ空）
 	QuarantineSince *time.Time // edge が隔離した時刻（画面に出すだけ）
 	Closing         *time.Time // ホーム鯖が知らせてきた閉じる日（6.4。M5）
 	ClosingSeen     *time.Time // その閉じる日を初めて受け取った時刻
@@ -284,17 +301,20 @@ type singleRowQuerier interface {
 
 func loadHomeWatch(ctx context.Context, q singleRowQuerier, node string) (homeWatch, error) {
 	var h homeWatch
-	var kind, fail *string
-	err := q.QueryRow(ctx, `SELECT w.started_at, w.last_seen_at, w.resumed_at, w.fail_reason, s.last_ok_at, s.removed_at, b.blocked_at,
+	var kind, fail, mode *string
+	err := q.QueryRow(ctx, `SELECT w.started_at, w.last_seen_at, w.resumed_at, w.fail_reason, w.watch_mode, s.last_ok_at, s.removed_at, b.blocked_at,
 		s.quarantined_at, s.quarantine_kind, s.released_at, s.quarantine_since, s.closing_at, s.closing_seen_at, s.closing_confirmed_at FROM auth_aurora_watch w
 		LEFT JOIN auth_aurora_home_status s ON s.node_id = $1
 		LEFT JOIN auth_aurora_home_blocks b ON b.node_id = $1 WHERE w.id = 1`, node).
-		Scan(&h.Started, &h.LastSeen, &h.Resumed, &fail, &h.LastOK, &h.Removed, &h.Blocked, &h.Quarantined, &kind, &h.Released, &h.QuarantineSince, &h.Closing, &h.ClosingSeen, &h.ClosingConfirm)
+		Scan(&h.Started, &h.LastSeen, &h.Resumed, &fail, &mode, &h.LastOK, &h.Removed, &h.Blocked, &h.Quarantined, &kind, &h.Released, &h.QuarantineSince, &h.Closing, &h.ClosingSeen, &h.ClosingConfirm)
 	if kind != nil {
 		h.QuarantineKind = *kind
 	}
 	if fail != nil {
 		h.FailReason = *fail
+	}
+	if mode != nil {
+		h.WatchMode = *mode
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		// 記録を始めた時刻が無い（表を作れていない）：今から数える（すぐ救済できる扱いにしない）
@@ -505,10 +525,13 @@ func rescueProblemText(code string, h homeWatch) string {
 		if t := watchFailText(h.FailReason); t != "" {
 			since += "・" + t
 		}
+		net := ""
+		if watchNetEnabled() {
+			net = watchNetRuleText
+		}
 		return fmt.Sprintf("この鯖は、いまホーム鯖を見張れていません（%s）。見張れないあいだに鯖A が動いていたかもしれないので、救済できません。"+
-			"Aurora-Link（edge・core）が動いているか、この鯖が外とつながっているかを確かめてください。見張れるようになったら、その時刻から %d 日を数え直します。"+
-			"Aurora-Link の相手が鯖A だけで、鯖A が落ちているときは、どの相手とも握手できないので救済できません。",
-			since, int(rescueWait()/(24*time.Hour)))
+			"Aurora-Link（edge・core）が動いているか、この鯖が外とつながっているかを確かめてください。見張れるようになったら、その時刻から %d 日を数え直します。%s",
+			since, int(rescueWait()/(24*time.Hour)), net)
 	case "home_quarantined":
 		return fmt.Sprintf("この鯖の Aurora-Link が、ホーム鯖を自動で隔離しています（%s から・%s）。自動の隔離のあいだは救済できず、日数も数えません。"+
 			"隔離が解けた時刻か、管理者がつながりを消した・止めた時刻から %d 日を数えます。",

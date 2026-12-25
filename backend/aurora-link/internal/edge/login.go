@@ -306,7 +306,7 @@ func netOK(stats map[[32]byte]tunnel.PeerStats, now time.Time) bool {
 // handleLoginPeers は GET /internal/v1/login/peers：自分のノード ID と、こちらがログイン共有をオンにしている相手
 // （招待の相手・有効・未隔離）。全体が無効・孤立中なら空。
 // quarantined には、ログイン共有をオンにしている有効な招待の相手のうち、いま隔離しているもの（理由つき）を載せる。
-// isolated はこの鯖が孤立中か、net_ok はどれかの相手と最近握手できたか（どちらも、相手を見張れているかに使う）。
+// isolated はこの鯖が孤立中か、net_ok はどれかの相手と最近握手できたか、peer_count は相手の数（どれも、相手を見張れているかに使う）。
 func (n *Node) handleLoginPeers(w http.ResponseWriter) {
 	snap := n.st.Snapshot()
 	stats := n.statsByKey()
@@ -315,7 +315,11 @@ func (n *Node) handleLoginPeers(w http.ResponseWriter) {
 	mq := n.memQuarSet()
 	out := []loginPeer{}
 	held := []heldLoginPeer{}
+	count := 0
 	for _, p := range snap.Peers {
+		if p.Enabled && (!p.IsPublic() || snap.Settings.PublicMode) {
+			count++
+		}
 		if !n.loginShared(snap, p) {
 			_, memQ := mq[p.NodeID]
 			if snap.Settings.Enabled && !isolated && p.Enabled && !p.IsPublic() && p.AllowLogin && (p.Quarantined || memQ) {
@@ -345,6 +349,10 @@ func (n *Node) handleLoginPeers(w http.ResponseWriter) {
 		"quarantined":  held,
 		"isolated":     isolated,
 		"net_ok":       !isolated && netOK(stats, now),
+		// peer_count：管理者が「つなぐ」にしている相手の数（隔離中・まだつながっていない招待も数える。自動の相手は自動公開モードのあいだだけ）。
+		// auth-service は、これが 1 以下のときだけ、net_ok が偽でもインターネットに届いていれば見張れているとみなす
+		// （Docs/AuroraLoginMove.md 7.1。インターネットの確かめは auth-service がする。edge は第三者に問い合わせない）
+		"peer_count": count,
 	})
 }
 
