@@ -54,9 +54,22 @@ const (
 	maxWSHandshakes    = 64               // 待ち受けで、まだ WebSocket になっていない接続の数の上限
 	wsHandshakeTimeout = 10 * time.Second // 待ち受けで、依頼の頭を読み切るまで
 	maxWSHeaderBytes   = 8 << 10
+	maxWSRespHeader    = 16 << 10 // つなぎに行く側で、答えの頭として読む上限
+
+	// 相手を確かめる前（待ち受け側は device が答える前、つなぎに行く側は相手から WireGuard のメッセージを受け取る前）に
+	// 受けるデータのフレームの数の上限。正しい相手は 1 つのメッセージを 1 つのフレームで送り、確かめる前に送るのは
+	// ハンドシェイクの始まりの数回（と、つなぎ直したあとの今のセッションのデータ数件）だけ（preAuthFrames）
+	maxPreAuthWSFrames = 64
+	// 相手を確かめたあとの、中身を運ばないフレーム（ping・pong・長さ 0 のデータ）の数の上限（件/秒と続けて受けられる数）。
+	// こちらの作りは ping を送らない。入口（Cloudflare など）が送る ping は数十秒に 1 回ほど
+	wsCtrlRate  = 5
+	wsCtrlBurst = 20
 )
 
 var errBadWSFrame = errors.New("tcpbind: bad websocket frame")
+
+// errWSControl は、相手を確かめる前の ping・pong・長さ 0 のデータのフレームか、確かめたあとでも数の上限を超えたもの。
+var errWSControl = errors.New("tcpbind: websocket control frame not allowed")
 
 // IsEndpoint は s が TCP の道（"tcp://" か "wss://"）の接続先か。
 func IsEndpoint(s string) bool {
@@ -166,13 +179,17 @@ func (s *session) dialWS(ctx context.Context, d *net.Dialer, key string) (net.Co
 		_ = tc.Close()
 		return nil, err
 	}
-	br := bufio.NewReaderSize(tc, readBufferSize)
+	// 答えの頭の大きさに上限を置く（悪い入口・相手が大きなヘッダーを流し続けてメモリを食わないように）。
+	// 101 を読み終えたら上限を外す（そのあとは WebSocket のフレームで、フレームの大きさの上限がある）
+	lr := &liftLimitReader{r: tc, n: maxWSRespHeader}
+	br := bufio.NewReaderSize(lr, readBufferSize)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if err != nil {
 		_ = tc.Close()
 		return nil, fmt.Errorf("websocket: %w", err)
 	}
 	_ = resp.Body.Close()
+	lr.lift()
 	switch {
 	case resp.StatusCode != http.StatusSwitchingProtocols:
 		err = fmt.Errorf("websocket: status %d", resp.StatusCode)
@@ -190,6 +207,30 @@ func (s *session) dialWS(ctx context.Context, d *net.Dialer, key string) (net.Co
 	_ = tc.SetDeadline(time.Time{})
 	return &wsConn{Conn: tc, br: br, client: true}, nil
 }
+
+// liftLimitReader は lift するまで n バイトまでしか読ませない（超えたら誤り）。読むのは 1 つのゴルーチンだけ。
+type liftLimitReader struct {
+	r      io.Reader
+	n      int64
+	lifted bool
+}
+
+func (l *liftLimitReader) Read(p []byte) (int, error) {
+	if l.lifted {
+		return l.r.Read(p)
+	}
+	if l.n <= 0 {
+		return 0, errors.New("websocket: response header too large")
+	}
+	if int64(len(p)) > l.n {
+		p = p[:l.n]
+	}
+	n, err := l.r.Read(p)
+	l.n -= int64(n)
+	return n, err
+}
+
+func (l *liftLimitReader) lift() { l.lifted = true }
 
 func wsAccept(key string) string {
 	h := sha1.Sum([]byte(key + wsGUID))
@@ -264,6 +305,13 @@ func (s *session) serveWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	// aurora-edge は Origin を送らない。Origin の付いた依頼はブラウザー（悪いページを見た人のブラウザーで
+	// 未認証の枠を埋めさせない。Cookie・Authorization は入口の nginx が消すので、もともと情報は渡らない）
+	if r.Header.Get("Origin") != "" || r.Header.Get("Sec-WebSocket-Origin") != "" {
+		s.b.wsRefused.Add(1)
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	ap, ok := addrPortOf(stringAddr(r.RemoteAddr))
 	if !ok {
 		http.Error(w, "bad request", http.StatusBadRequest)
@@ -283,8 +331,23 @@ func (s *session) serveWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	// 数の上限（送信元ごとの回数・数、未認証の枠、全体）は 101 を返す前に見て、断るなら HTTP で答える
+	// （つなぎに行く側が「101 のあとすぐ閉じる」と区別できるように。つなぎに行く側は失敗として待ちを伸ばす）
+	c, res := s.reserveInbound(netip.AddrPortFrom(ip, ap.Port()))
+	switch res {
+	case admitOK:
+	case admitRateLimited, admitPerIP:
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	default:
+		w.Header().Set("Retry-After", "30")
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	nc, brw, err := hj.Hijack()
 	if err != nil {
+		c.close()
 		return
 	}
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
@@ -295,11 +358,12 @@ func (s *session) serveWS(w http.ResponseWriter, r *http.Request) {
 	_ = nc.SetDeadline(time.Now().Add(writeTimeout))
 	if _, err := io.WriteString(nc, resp); err != nil {
 		_ = nc.Close()
+		c.close()
 		return
 	}
 	_ = nc.SetDeadline(time.Time{})
 	s.b.wsAccepted.Add(1)
-	s.admit(&wsConn{Conn: nc, br: brw.Reader, remote: &net.TCPAddr{IP: ip.AsSlice(), Port: int(ap.Port())}})
+	s.startInbound(c, &wsConn{Conn: nc, br: brw.Reader, remote: &net.TCPAddr{IP: ip.AsSlice(), Port: int(ap.Port())}, bad: &s.b.wsBadFrames})
 }
 
 func validWSKey(k string) bool {
@@ -356,12 +420,17 @@ type wsConn struct {
 	br     *bufio.Reader
 	client bool
 	remote net.Addr // 待ち受け側で、X-Real-IP を使ったときの送信元
+	// authed は相手を確かめたか（待ち受け側は tcpConn.authed、つなぎに行く側は tcpConn.gotMsg）。nil なら数えない（試験の道具）
+	authed *atomic.Bool
+	bad    *atomic.Uint64 // 制御のフレームの決まりで切った数（Counters.WSBadFrames。nil なら数えない）
 
 	// 読む側（読むのは readLoop の 1 つのゴルーチンだけ）
 	remain  int64
 	masked  bool
 	mask    [4]byte
 	maskPos int
+	preData int          // 相手を確かめる前に受けたデータのフレームの数
+	ctrl    *rateLimiter // 確かめたあとの、中身を運ばないフレームの数
 
 	wmu sync.Mutex
 }
@@ -391,6 +460,31 @@ func (c *wsConn) Read(p []byte) (int, error) {
 	}
 	c.remain -= int64(n)
 	return n, err
+}
+
+// noteIdle は中身を運ばないフレーム（ping・pong・長さ 0 のデータ）を数える。相手を確かめる前なら切る
+// （こちらの作りは ping を送らず、正しい相手が確かめる前にこれらを送ることはない）。確かめたあとは数の上限を超えたら切る。
+func (c *wsConn) noteIdle() error {
+	if c.authed == nil {
+		return nil
+	}
+	if !c.authed.Load() {
+		return c.refuse()
+	}
+	if c.ctrl == nil {
+		c.ctrl = newRateLimiter(wsCtrlRate, wsCtrlBurst)
+	}
+	if !c.ctrl.allow(time.Now()) {
+		return c.refuse()
+	}
+	return nil
+}
+
+func (c *wsConn) refuse() error {
+	if c.bad != nil {
+		c.bad.Add(1)
+	}
+	return errWSControl
 }
 
 // nextFrame は次のフレームの頭を読む。データ（バイナリ・続き）なら c.remain に中身の長さを置く。
@@ -439,11 +533,24 @@ func (c *wsConn) nextFrame() error {
 		if n > maxWSFramePayload {
 			return errBadWSFrame
 		}
+		if n == 0 {
+			return c.noteIdle()
+		}
+		if c.authed != nil && !c.authed.Load() {
+			if c.preData++; c.preData > maxPreAuthWSFrames {
+				return c.refuse()
+			}
+		}
 		c.remain, c.masked, c.mask, c.maskPos = n, masked, mask, 0
 		return nil
 	case 0x8, 0x9, 0xA: // close・ping・pong
 		if !fin || n > 125 {
 			return errBadWSFrame
+		}
+		if op != 0x8 {
+			if err := c.noteIdle(); err != nil {
+				return err
+			}
 		}
 		var buf [125]byte
 		body := buf[:n]
@@ -509,6 +616,9 @@ func (c *wsConn) writeFrame(op byte, p []byte) error {
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	// 書くたびに期限を置き直す（pong・close は読む側から書くので、writeLoop が前に置いた期限が過ぎていても
+	// 誤りにならないように。相手が読まないときは writeTimeout で諦める）
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_, err := c.Conn.Write(hdr)
 	return err
 }

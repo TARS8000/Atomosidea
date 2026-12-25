@@ -215,12 +215,16 @@ func mustJSON(t *testing.T, v any) []byte {
 func TestLocalOrigin(t *testing.T) {
 	for _, u := range []string{"http://localhost:3000", "http://127.0.0.1", "http://192.168.1.5:3000", "http://10.0.0.2",
 		"http://172.20.0.3", "http://[fd00::1]:3000", "http://100.101.102.103:3000", "http://169.254.1.1",
-		"http://myhost:3000", "http://pc.local", "https://atm.home.arpa", "http://x.lan", "http://a.internal", "http://foo.localhost:3000"} {
+		"http://myhost:3000", "http://pc.local", "https://atm.home.arpa", "http://x.lan", "http://a.internal", "http://foo.localhost:3000",
+		"http://pc.localdomain", "http://atm.fritz.box", "http://x.test", "http://127.1:3000", "http://10.1",
+		"http://192-168-1-5.nip.io:3000", "http://app.192.168.1.5.nip.io", "http://app-10-0-0-2.sslip.io", "http://0x7f000001",
+		"http://[::ffff:192.168.1.5]", "http://router.home.lan"} {
 		if !localOrigin(u) {
 			t.Errorf("%s should be local", u)
 		}
 	}
-	for _, u := range []string{"", "https://works.example", "https://atomosidea-web.tail1234.ts.net", "http://203.0.113.5:3000", "https://[2001:db8::1]"} {
+	for _, u := range []string{"", "https://works.example", "https://atomosidea-web.tail1234.ts.net", "http://203.0.113.5:3000", "https://[2001:db8::1]",
+		"https://203-0-113-5.nip.io", "https://app.8.8.8.8.sslip.io", "https://nip.io", "https://example.com.test.example"} {
 		if localOrigin(u) {
 			t.Errorf("%s should not be local", u)
 		}

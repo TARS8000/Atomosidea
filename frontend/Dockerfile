@@ -58,6 +58,9 @@ COPY nginx/aurora-apps.conf /etc/nginx/aurora-apps.conf
 COPY docker-entrypoint.d/40-aurora-apps-origin.sh /docker-entrypoint.d/40-aurora-apps-origin.sh
 # メンテナンス中の 503 とオーナーの合言葉のクッキー（MAINTENANCE_MODE。Docs/AuroraLoginIdServer.md 4.3）
 COPY docker-entrypoint.d/50-maintenance.sh /docker-entrypoint.d/50-maintenance.sh
-RUN chmod 0755 /docker-entrypoint.d/40-aurora-apps-origin.sh /docker-entrypoint.d/50-maintenance.sh && mkdir -p /etc/nginx/aurora.d
+# 本当の接続元（NGINX_REAL_IP_FROM・NGINX_REAL_IP_HEADER。ID 鯖の nginx.id.conf だけが読む。Docs/AuroraLoginIdServerDeploy.md 1.4）
+COPY docker-entrypoint.d/45-real-ip.sh /docker-entrypoint.d/45-real-ip.sh
+RUN chmod 0755 /docker-entrypoint.d/40-aurora-apps-origin.sh /docker-entrypoint.d/45-real-ip.sh /docker-entrypoint.d/50-maintenance.sh && \
+    mkdir -p /etc/nginx/aurora.d /etc/nginx/real-ip.d
 EXPOSE 80
 CMD ["nginx", "-g", "daemon off;"]

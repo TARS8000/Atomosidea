@@ -146,14 +146,30 @@ Funnel の https の中の WebSocket（`wss://`）で Aurora-Link をつなぐ�
 ### 1.4 接続元の IP（設計書 1.7 の注意）
 
 Funnel の後ろでは、nginx から見た接続元は全員 tailscaled（ID 鯖ではホストの Docker のゲートウェイ）になり、IP ごとの上限が鯖全体の上限に戻る。
+Aurora-Link の `wss://` の道（[AuroraLink.md](AuroraLink.md) 4.3.1）では、鍵を持たない人が匿名で作品鯖・本番の新しい接続（つなぎ直し）を止められることになる（PR #58 の見直し 1）。
 Funnel は本物の接続元を `X-Forwarded-For` に入れて渡す（外の報告による。実機で確かめる）。
 
-- **作る段の小さい PR が要る**（I6 の作るもの）：`nginx.id.conf` で、tailscaled から来る経路の IP だけを `set_real_ip_from` にし、
-  `real_ip_header X-Forwarded-For`・`real_ip_recursive off`（いちばん後ろの 1 つだけを使う）にする。
-  ID 鯖では frontend の公開を `127.0.0.1:3001` だけにし（`make-compose.py` で決め打ち。3.3）、ゲートウェイの IP が決まるように **`atmosidea-network`**（frontend がいる 4 つのネットワークのうち、internal でない唯一のもの。`127.0.0.1:3001` → docker-proxy の送信元はこのゲートウェイになる見込み）のサブネットを固定する。`set_real_ip_from` はそのゲートウェイの 1 つだけ（見直しのあとで 2）。
-  本番（サイドカー）は [Tailscale.md](Tailscale.md) 5 章の「サイドカーの IP を固定して `set_real_ip_from`」と同じ PR でよい。
-- 確かめ：スマホのモバイル回線から開き、auth-service のログの接続元がスマホの IP になること。ヘッダーに `X-Forwarded-For: 1.2.3.4` を付けても、それが使われないこと。
-- 確かめられなかったら（Funnel がヘッダーを付けない・偽れる）：設計書 1.7 のとおり、ID 鯖の IP ごとの上限を外して本人ごとだけにする（これもコードの PR）。**どちらかが済むまで本番に出さない。**
+- **作り（PR #58 で入れた）**：nginx の起動のたびに `frontend/docker-entrypoint.d/45-real-ip.sh` が、`NGINX_REAL_IP_FROM` の IP（1 つずつ、4 つまで。CIDR・`0.0.0.0`・`::` は断る）を
+  `set_real_ip_from` に、`NGINX_REAL_IP_HEADER`（既定 `X-Forwarded-For`）を `real_ip_header` に書き、`real_ip_recursive off`（いちばん後ろの 1 つだけを使う）にする。
+  値が違えば何も書かない（ヘッダーを信じない側に倒す）。読むのは `nginx.id.conf` だけ（作品鯖の `nginx.conf` は変わらない）。
+  `compose.id.yml` では `.env` の `ID_REAL_IP_FROM`・`ID_REAL_IP_HEADER` から渡す（空なら今までどおり）。
+  edge へ渡す `X-Real-IP` も nginx の接続元（`$remote_addr`）なので、edge の送信元ごとの上限も作品鯖ごとになる。
+  試験：`frontend/test/nginx-id-test.sh`（決まった入口からだけ使う・いちばん後ろだけ・ほかの入口・CIDR・`0.0.0.0`・空）。
+- **VM での値**（3.3）：ID 鯖では frontend の公開を `127.0.0.1:3001` だけにし（`make-compose.py` で決め打ち）、**`atmosidea-network`**（frontend がいる網のうち、internal でない唯一のもの）の
+  サブネットを固定する。`127.0.0.1:3001` → docker-proxy の送信元はこのゲートウェイになる見込みなので、`ID_REAL_IP_FROM` はそのゲートウェイの 1 つだけ（例：サブネット `172.31.250.0/24` ならゲートウェイ `172.31.250.1`。見直しのあとで 2）。
+  本番（サイドカー）は [Tailscale.md](Tailscale.md) 5 章の「サイドカーの IP を固定して `set_real_ip_from`」と同じ考え（本番の nginx.conf は別の PR）。
+- **確かめ（作る段。4.1 の 7）**：
+  1. ID 鯖の VM で、nginx のアクセスログの接続元（先頭）を見ながら、スマホのモバイル回線から `https://atomosidea-id.<tailnet>.ts.net/` を開く → 接続元がスマホの IP になる。
+  2. スマホ（か tailnet の外の機械）から `curl -H 'X-Forwarded-For: 1.2.3.4' https://atomosidea-id.<tailnet>.ts.net/api/auth/config` → 接続元が `1.2.3.4` にならない（tailscaled が後ろに本物を足し、いちばん後ろだけを使うので）。
+  3. VM の中から `curl -H 'X-Forwarded-For: 1.2.3.4' http://127.0.0.1:3001/api/auth/config` → **接続元が `1.2.3.4` になる**（ゲートウェイを信じているので、VM の中の人は偽れる。VM の中にいる人は ID 鯖の全部を触れるので、これは受け入れる）。
+  4. `.env` に `ID_REAL_IP_FROM` が入ったまま、ゲートウェイの IP が変わっていないか（`docker network inspect` の Gateway）。nginx のログに `real-ip: trusting ...` が出る。
+  5. edge の状態（管理画面の Aurora-Link の詳しい数、`tcp.rejected`・`tcp.rate_limited`）が、作品鯖ごとに別の送信元で数えられている（作品鯖 2 台をつないで、edge のログの接続元が別々）。
+- **確かめられなかったとき**（Funnel がヘッダーを付けない・偽れる。**オーナーの決定：5 章の 10**）：`ID_REAL_IP_FROM` は空のままにし、
+  ID 鯖の IP ごとの上限（ログイン・登録）を外して本人ごとだけにする（設計書 1.7。コードの小さい PR）。
+  Aurora-Link の `wss://` の道は、鍵を持たない相手の「本人」が無いので IP ごとの上限を本人ごとに置き換えられない。そのときは、**匿名でつなぎ直しを止められる危険が残る**ことを受け入れて出すか、
+  別の入口（Cloudflare Tunnel の `CF-Connecting-IP` など。`ID_REAL_IP_HEADER` で変えられる）を考えるかをオーナーに聞く
+  （今つながっている作品鯖・本番は切れない。ログイン中の人は 7 日の猶予で続く。edge は送信元ごとの上限で古い未認証の接続から追い出すので、枠を埋めるだけでは止められず、回数の枠を使い切り続ける必要がある）。
+- **どちらかが済むまで本番に出さない。**
 
 ---
 
@@ -331,7 +347,7 @@ vm-tofu と app-deploy が読むのは `docker/<VM名>/compose.yaml` だけ。at
 - `README.md`：開き方・`.env`・Tailscale・バックアップ（この文書の 2・3.4・4 章を短く）。
 
 **`.env` の注意**：VM では `COMPOSE_FILE` を書かない（app-deploy は `compose.yaml` で動かす。`.env` に `COMPOSE_FILE=compose.id.yml` があると、docker compose が VM 用に直していない元のファイルを読んでしまう）。
-`ID_SERVER=true`・`AURORA_UDP_PORT=0`・`AURORA_PUBLIC_ENDPOINTS=wss://atomosidea-id.<tailnet>.ts.net/aurora-link/v1/tunnel` は書く（空にしない。1.3）。念のため `ID_HTTP_PUBLISH=127.0.0.1:3001`・`AURORA_PUBLISH_ADDR=127.0.0.1` も書く（`make-compose.py` が決め打ちするので効かないが、手元の `compose.id.yml` で動かすときの守り）。
+`ID_SERVER=true`・`AURORA_UDP_PORT=0`・`AURORA_PUBLIC_ENDPOINTS=wss://atomosidea-id.<tailnet>.ts.net/aurora-link/v1/tunnel` は書く（空にしない。1.3）。`ID_REAL_IP_FROM=<atmosidea-network のゲートウェイ>` も書く（1.4。4.1 の 7 で確かめるまで外に出さない）。念のため `ID_HTTP_PUBLISH=127.0.0.1:3001`・`AURORA_PUBLISH_ADDR=127.0.0.1` も書く（`make-compose.py` が決め打ちするので効かないが、手元の `compose.id.yml` で動かすときの守り）。
 秘密値は atomosidea と同じく VM の上で作り（`setup.sh --id` を VM の一時の場所で流して `.env` を作り、`COMPOSE_FILE` の行を消してから `/var/lib/app-env/atomosidea-id.env` に置く）、手元に控えを持たない。控えはバックアップ（`.env` ごと入る）。
 
 ### 3.4 毎日のバックアップのやり方
@@ -374,12 +390,12 @@ flowchart LR
 |---|---|---|---|
 | 0 | 5 章の決めることを決める | オ | — |
 | 1 | **専用 tailnet の準備**：GitHub の専用 org で tailnet を作る（試しで済んでいれば使う）、tailnet の DNS の名前を決める、HTTPS を有効にする、API トークンを作る（短い期限） | オ | 管理画面の DNS の画面で HTTPS が有効 |
-| 2 | **I6 の作る PR**（Atomosidea）：1.4 の接続元の IP（ID 鯖・本番）。必要なら ID 鯖用のバックアップのタイマーの見本 | C | nginx の試験・PR の見直し |
+| 2 | **I6 の作る PR**（Atomosidea）：1.4 の接続元の IP は ID 鯖の分を PR #58 で入れた（`ID_REAL_IP_FROM`）。残りは、必要なら ID 鯖用のバックアップのタイマーの見本 | C | nginx の試験・PR の見直し |
 | 3 | **テナントと上限**：サーバーの RAM の上限を 40 → 42 GB（`limits.yaml`・`openstack-apply-limits`）。vm-template から private のリポジトリ `aurora-id-vms` を作り、vm-admin の `tenants.yaml` に隔離テナント `aurora-id` を足す PR（3.0） | オ（了承・リポジトリを作る・vm-admin の PR のマージ）＋C（PR） | vm-admin の検査が OK。`check-admin` に「ネットワーク：隔離 10.0.40.0/24」。quota に空きがある |
 | 4 | **VM を作る**：`aurora-id-vms` に `vms/atomosidea-id.yaml`（3.2）と `docker/atomosidea-id/`（3.3）の PR。plan のコメントで「新しく作る 1 台（`aid-atomosidea-id`）」と隔離のネットワーク一式ができることを見てマージ（ほかのテナントの VM には関係しない） | C（PR）・オ（マージ） | apply の結果に IP と .env の画面が出る。最初の配置は `.env` が無くて失敗してよい |
 | 5 | **ID 鯖を起こす**：ssh で `.env` を作って置く（3.3）、`docker compose -p atomosidea-id up -d`。管理者を 1 人作り（`ADMIN_REGISTRATION_CODE`）、作り終えたら `ADMIN_REGISTRATION_DISABLED=true` | C（設定）・オ（管理者のパスワードを決める） | VM の中で `curl -s http://127.0.0.1:3001/api/auth/config` の `site_role` が `id` |
 | 6 | **バックアップ**：合言葉のファイル、VM のタイマー、tars-server の引き取り、家の NAS か PC への写し。1 回流して `restore.sh --check`。空の機械に戻す練習（3.4 の 5） | オ（合言葉を控える・NAS か PC を決めて用意）＋C | 管理画面のバックアップの知らせが消える。storage VM にファイルがある |
-| 7 | **Tailscale・https**：ポリシーを 1.3 の全体の形に手で書き換える（`setup.sh` に書き換えさせない）。`tailscale/setup.sh mint-key --tag tag:atomosidea-id --mode funnel --no-isolate --no-policy-edit --expiry 30m --out <鍵のファイル>`（か管理画面）で使い捨ての鍵を作って VM へ運ぶ。ID 鯖の VM に ssh で tailscale を入れ（公式の apt の置き場）、`sudo tailscale up --auth-key=file:<鍵のファイル> --hostname=atomosidea-id --advertise-tags=tag:atomosidea-id`、`sudo tailscale funnel --bg http://127.0.0.1:3001`。鍵のファイルを消す | オ（ポリシー・鍵）＋C | tailnet の外（スマホのモバイル回線）で `https://atomosidea-id.<tailnet>.ts.net/` が開く。証明書が Let's Encrypt。接続元の IP がスマホの IP（1.4）。ID 鯖からオーナーの機器に届かない（1.3 の表）。ポリシーに鯖から鯖への grant が無い |
+| 7 | **Tailscale・https**：ポリシーを 1.3 の全体の形に手で書き換える（`setup.sh` に書き換えさせない）。`tailscale/setup.sh mint-key --tag tag:atomosidea-id --mode funnel --no-isolate --no-policy-edit --expiry 30m --out <鍵のファイル>`（か管理画面）で使い捨ての鍵を作って VM へ運ぶ。ID 鯖の VM に ssh で tailscale を入れ（公式の apt の置き場）、`sudo tailscale up --auth-key=file:<鍵のファイル> --hostname=atomosidea-id --advertise-tags=tag:atomosidea-id`、`sudo tailscale funnel --bg http://127.0.0.1:3001`。鍵のファイルを消す | オ（ポリシー・鍵）＋C | tailnet の外（スマホのモバイル回線）で `https://atomosidea-id.<tailnet>.ts.net/` が開く。証明書が Let's Encrypt。1.4 の「確かめ」1〜5（接続元がスマホの IP・外からヘッダーで偽れない）。だめなら 1.4 の「確かめられなかったとき」。ID 鯖からオーナーの機器に届かない（1.3 の表）。ポリシーに鯖から鯖への grant が無い |
 | 8 | **Google**：試し用のプロジェクトを作り、試しの環境で人を作るところまで確かめる。本番用のプロジェクトを作り（2.2）、ID 鯖の `.env` に入れる（2.3）。`no_new_accounts` まで通ったら「アプリを公開」 | オ（Google の画面）＋C（`.env`・試しの環境） | 2.3 の「確かめ方」 |
 | 9 | **本番を準備する**（共通ログインはまだオフ）：本番の Atomosidea を `wss://` の入った版に上げる（vms の PR）。ID 鯖の `AURORA_PUBLIC_ENDPOINTS` が `wss://atomosidea-id.<tailnet>.ts.net/aurora-link/v1/tunnel` か見る（3.3）。ID 鯖と本番を招待でつなぎ（両方から足す。本番の edge が ID 鯖の `wss://` へつなぎに行く）、両方でログイン共有をオン。本番の Tailscale・`--aurora-tcp`・本番の `AURORA_PUBLIC_ENDPOINTS` の変更は**要らない**（1.3）。ID 鯖の名前（`AURORA_NODE_NAME`）を決めておく。**前提は下の「9 の前提」** | オ＋C | 両方の `/admin/aurora` で相手が「オンライン」。本番の edge から ID 鯖の `wss://` へつながっている。1.3 の「届かないことの確かめ」の表が全部期待どおり |
 | 10 | **移す前の通し**：deskmini の本番の写しで I5 と同じ通し（`dry-run`・本番どおり・戻す）、本番で `./id-migrate.sh dry-run`、テスト用の一般ユーザーを本番に 1 人作る、利用者へのお知らせ | C（通し）・オ（お知らせ・日を決める） | `dry-run` の人数・表示名が変わる人の一覧をオーナーが見る |
@@ -393,7 +409,7 @@ flowchart LR
   - 本番の edge は `wss://`（PR #58）と、TLS の確かめに使う CA の束（同じ PR で edge のイメージに入れた）が要る。**本番の `docker/atomosidea/` を PR #58 の入った版に上げる vms の PR が別に要る**。
     本番の VM から外向きの 443（`atomosidea-id.<tailnet>.ts.net`。Tailscale の Funnel の中継の IP）へ出られること（共有の private の VM はインターネットへ出られる。名前が引けることも見る）。
   - 本番のサイドカー（`--aurora-tcp` の `tailscale-aurora`）を `make-compose.py` に入れる vms の PR は、**ID 鯖とつなぐためには要らない**（前の案 1 では要った）。
-  - 本番を上げる vms の PR と 1.4 の接続元の IP の PR が済むまで、9 には進めない。
+  - 本番を上げる vms の PR が済み、1.4 の接続元の IP の確かめ（4.1 の 7）が通る（か、確かめられなかったときの扱いをオーナーが決める）まで、9 には進めない。
 - 移す日（11）を決めるのは、5・6・7・8 が全部済んで、10 の通しが通ってから（Google が間に合わないうちは決めない。設計書 4.3 の 2）。
 
 ### 4.2 確かめ（移したあと）
@@ -439,7 +455,7 @@ flowchart LR
 | 7 | Google の同意画面の公開とページ | 本番環境に公開、ホームページ・プライバシーポリシーなし／ID 鯖に短いプライバシーポリシーのページを足してから公開 | **本番環境に公開**。ページはあとでよい（機密でないスコープだけで審査が要らないため）。ブランドの確認をしたくなったら 1.1 の案 B |
 | 8 | ID 鯖の名前（`AURORA_NODE_NAME`。本番での「名前@ID鯖」と管理画面に出る） | `Atomosidea ID`（今の既定）／短い `ID` | **`Atomosidea ID`**（`admin_only` の本番では ID 鯖の人に「@」が付かないので、出るのは管理者と同じ名前のときと管理画面だけ） |
 | 9 | ID 鯖をどのテナントに置くか（**決め直した**） | (a) 新しい隔離テナント／(b) `sites`（隔離テナント）の枠を広げて置く／(c) `vms` のまま（危険を受け入れる） | **(a) ID 鯖用の新しい隔離テナント（オーナーの決定）**。形は 3.0。`vms`（共有の private）に Funnel で出す VM を置くのは vm-admin の ARCHITECTURE 12.1 と逆になる。`vms`（共有の private）でも、ホストの nftables で tars-server（`172.16.2.1`・`10.20.0.0/24`）・自宅の LAN・tailnet への新しい接続は落ちる（br-ex からの新しい接続を `input` と `forward` で落とす。送信元を絞らないので共有の private の VM にも効く）。ほかの VM の 22・`ports` も、セキュリティグループで受信が `172.16.2.1/32` からだけなので届かない。それでも、家の回線のグローバル IP へのヘアピン（`wan_hairpin_guard` が落とすのは隔離 VM の Floating IP だけ）・同じ L2 のほかの VM（ICMP）・インターネット以外への外向きの通信を絞るため、これから誰かが `ports` を広く開けたときの横移動を防ぐため、また ARCHITECTURE 12.1 の決まり（外に公開する VM は隔離テナント）なので、隔離テナントに置く（2 回目の見直し 1）。(b) は持ち主の違う公開の鯖と 1 つの枠をまとめることになる |
-| 10 | Funnel の接続元の IP が確かめられなかったとき | ID 鯖の IP ごとの上限を外して本人ごとだけにする（設計書 1.7）／本番に出すのを待つ | **外して本人ごとだけにする**（コードの小さい PR。確かめが済むまで本番に出さないのは同じ） |
+| 10 | Funnel の接続元の IP が確かめられなかったとき | ID 鯖の IP ごとの上限を外して本人ごとだけにする（設計書 1.7）／本番に出すのを待つ | **外して本人ごとだけにする**（コードの小さい PR。確かめが済むまで本番に出さないのは同じ）。Aurora-Link の `wss://` の道は本人ごとに置き換えられないので、そのときの扱いは 1.4 の「確かめられなかったとき」（オーナーに聞く） |
 
 ---
 
@@ -447,7 +463,7 @@ flowchart LR
 
 - Funnel が `X-Forwarded-For` に本物の接続元を入れること、ヘッダーを偽れないこと（1.4）。
 - 1.3 の道（案 W）：本番の edge から Funnel の `wss://` を通って ID 鯖の edge へつながること（手元の docker の網と NAT・TLS の入口では確かめた。[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.8。本物の Funnel では未確認）。Funnel が WebSocket の Upgrade と長くつながったままの接続を通すこと、10 分より長く切れないこと（切れても edge がつなぎ直す）。
-- 1.4 の PR が入るまでは、nginx から edge に渡る `X-Real-IP` が全員 tailscaled（Docker のゲートウェイ）になり、edge の送信元ごとの上限（8 本・5 本/秒）を本番と手元の作品鯖で分け合う（合わせて 8 台まで。[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.8 の「残っていること」）。
+- 1.4 の本当の接続元：本物の Funnel が `X-Forwarded-For` を付けること・外から偽れないこと・`atmosidea-network` のゲートウェイが docker-proxy の送信元になること（1.4 の「確かめ」）。`ID_REAL_IP_FROM` が空のあいだは、nginx から edge に渡る `X-Real-IP` が全員 tailscaled になり、匿名でつなぎ直しを止められる（[AuroraLink.md](AuroraLink.md) 4.3.1）。
 - `ts.net` の名前を Google の承認済みのドメインに入れられるか（入れられなくても戻り先は登録できる見込み）。
 - `backup.sh`・`restore.sh` が VM の `compose.yaml`（`-p atomosidea-id`）で動くこと（動いている auth-db のラベルから compose のファイルを決めるので、動く見込み）。
 - 2 GB＋スワップで、配置のたびのビルドが 10 分の打ち切りに収まるか（収まらなければ atomosidea と同じく ssh で続きから流す）。
@@ -460,7 +476,7 @@ flowchart LR
   直すまでは、専用 tailnet では 1.3 のとおりポリシーを手で書き、`setup.sh apply`・`mint-key` には `--no-isolate --no-policy-edit` を付ける。
 - **管理の口を Funnel から外すか**（見直しのあとで 5。まだ決めていない）：Funnel では `/admin`・`/api/aurora/admin/`・`/api/auth/admin/...` もインターネットから届く（管理者のトークンで守られている。本番も同じ作り）。
   ID 鯖はログインのおおもとなので、nginx で Funnel から来た依頼（tailscaled が付ける `Tailscale-Funnel-Request` ヘッダー）の `/admin`・`/api/aurora/admin` を断り、管理は ssh のポート転送（`127.0.0.1:3001`）で開く形を勧める。
-  ヘッダーが本当に付くか・偽れないか（外から同じ名前のヘッダーを付けたときに消えるか）を実機で見てから、1.4 の PR と一緒に入れるかを決める。
+  ヘッダーが本当に付くか・偽れないか（外から同じ名前のヘッダーを付けたときに消えるか）を実機で見てから、入れるかを決める（1.4 の確かめと同じときに見る。nginx の小さい PR）。
   `.env` の画面（8999）と aurora-core の口は Funnel には出ない（Funnel は 443 → `127.0.0.1:3001` だけ。nginx は `/internal`・`/api/aurora/peers/` を 404 にしている）。
 - **本番を Tailscale で出す案**：本番のサイドカーを vms の `docker/atomosidea/make-compose.py` に入れる別の文書・別の PR。ID 鯖とのつながり（1.3）には要らなくなったので、急がない。出すときも `--aurora-tcp` は付けない。
 - **家の NAS か PC**：どれかが決まったら、取り方（3.4 の 3）を決める。

@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -15,8 +16,11 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"aurora-link/internal/invite"
 )
 
 func TestSplitWSEndpoint(t *testing.T) {
@@ -344,5 +348,287 @@ func TestWSCloseAndReopen(t *testing.T) {
 	defer b.Close()
 	if b.WSAddr() == "" {
 		t.Fatal("no ws addr after reopen")
+	}
+}
+
+// Origin の付いた依頼（ブラウザー）は 101 の前に 403 で断る
+func TestWSRefusesOrigin(t *testing.T) {
+	srv, _, _ := openBind(t, Options{WSListen: "127.0.0.1:0"})
+	if st, _, _ := wsHandshake(t, srv.WSAddr(), func(h http.Header) { h.Set("Origin", "https://evil.example") }, DefaultWSPath); st != 403 {
+		t.Fatalf("status %d", st)
+	}
+	if c := srv.Counters(); c.WSAccepted != 0 || c.WSRefused != 1 || c.Inbound != 0 {
+		t.Fatalf("counters %+v", c)
+	}
+}
+
+// wsClient は試験の相手（つなぎに行く側として、マスクして送る。受ける側の決まりは数えない）。
+func wsClient(t *testing.T, addr string, realIP string) (*wsConn, net.Conn) {
+	t.Helper()
+	var mutate func(h http.Header)
+	if realIP != "" {
+		mutate = func(h http.Header) { h.Set("X-Real-IP", realIP) }
+	}
+	st, c, br := wsHandshake(t, addr, mutate, DefaultWSPath)
+	if st != 101 {
+		t.Fatalf("status %d", st)
+	}
+	_ = c.SetDeadline(time.Time{})
+	return &wsConn{Conn: c, br: br, client: true}, c
+}
+
+// 相手を確かめる前の ping・pong・長さ 0 のデータのフレームは切る（pong を返さない）
+func TestWSPreAuthControlFramesClose(t *testing.T) {
+	srv, sfn, _ := openBind(t, Options{WSListen: "127.0.0.1:0", AuthTimeout: 5 * time.Second})
+	startReceiver(t, srv, sfn, nil)
+	for i, send := range []func(w *wsConn) error{
+		func(w *wsConn) error { return w.writeFrame(0x9, []byte("hi")) },
+		func(w *wsConn) error { return w.writeFrame(0xA, nil) },
+		func(w *wsConn) error { return w.writeFrame(0x2, nil) },
+	} {
+		w, c := wsClient(t, srv.WSAddr(), "")
+		if err := send(w); err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := waitClosed(t, c, 3*time.Second); n != 0 {
+			t.Fatalf("case %d: got %d bytes (pong?) before close", i, n)
+		}
+		want := uint64(i + 1)
+		waitFor(t, 2*time.Second, "bad frame counted", func() bool { return srv.Counters().WSBadFrames == want })
+	}
+	waitFor(t, 2*time.Second, "all closed", func() bool { return srv.Counters().Inbound == 0 })
+}
+
+// 確かめる前のデータのフレームの数にも上限がある（小さく分けたフレームで読む側を回させない）
+func TestWSPreAuthDataFrameLimit(t *testing.T) {
+	srv, sfn, _ := openBind(t, Options{WSListen: "127.0.0.1:0", AuthTimeout: 5 * time.Second})
+	startReceiver(t, srv, sfn, nil)
+	w, c := wsClient(t, srv.WSAddr(), "")
+	// 1 つのメッセージ（2 バイトの長さ＋148 バイト）を 1 バイトずつのフレームで送る
+	p := frame(msg(1, 148, 9))
+	go func() {
+		for _, b := range p {
+			if w.writeFrame(0x2, []byte{b}) != nil {
+				return
+			}
+		}
+	}()
+	waitClosed(t, c, 3*time.Second)
+	waitFor(t, 2*time.Second, "bad frame counted", func() bool { return srv.Counters().WSBadFrames == 1 })
+}
+
+// 確かめたあとは ping に pong を返すが、数の上限を超えたら切る
+func TestWSPostAuthControlLimit(t *testing.T) {
+	srv, sfn, _ := openBind(t, Options{WSListen: "127.0.0.1:0", AuthTimeout: 5 * time.Second})
+	startReceiver(t, srv, sfn, replyAuth)
+	w, c := wsClient(t, srv.WSAddr(), "")
+	if _, err := w.Write(frame(msg(1, 148, 1))); err != nil {
+		t.Fatal(err)
+	}
+	r := &wsConn{Conn: c, br: w.br, client: true}
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil { // 答え（認証した）
+		t.Fatal(err)
+	}
+	body := make([]byte, int(hdr[0])<<8|int(hdr[1]))
+	if _, err := io.ReadFull(r, body); err != nil {
+		t.Fatal(err)
+	}
+	// 1 回の ping には pong（フレームの頭を直に読む）
+	if err := w.writeFrame(0x9, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	var ph [3]byte
+	if _, err := io.ReadFull(w.br, ph[:]); err != nil || ph[0] != 0x8A || ph[1] != 1 || ph[2] != 'x' {
+		t.Fatalf("pong %x %v", ph, err)
+	}
+	// 嵐は切る
+	go func() {
+		for i := 0; i < 200; i++ {
+			if w.writeFrame(0x9, nil) != nil {
+				return
+			}
+		}
+	}()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, _ = io.Copy(io.Discard, w.br)
+	waitFor(t, 2*time.Second, "bad frame counted", func() bool { return srv.Counters().WSBadFrames == 1 })
+	waitFor(t, 2*time.Second, "closed", func() bool { return srv.Counters().Inbound == 0 })
+}
+
+// writeLoop が前に置いた書き込みの期限が過ぎたあとでも、pong の書き込みは誤りにならない
+func TestWSPongAfterWriteDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	cc, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+	sc, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	var ok atomic.Bool
+	ok.Store(true)
+	server := &wsConn{Conn: sc, br: bufio.NewReader(sc), authed: &ok}
+	_ = server.SetWriteDeadline(time.Now().Add(-time.Second))
+	client := &wsConn{Conn: cc, br: bufio.NewReader(cc), client: true}
+	errc := make(chan error, 1)
+	go func() {
+		var b [1]byte
+		_, err := server.Read(b[:])
+		errc <- err
+	}()
+	if err := client.writeFrame(0x9, []byte("p")); err != nil {
+		t.Fatal(err)
+	}
+	_ = cc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var ph [3]byte
+	if _, err := io.ReadFull(client.br, ph[:]); err != nil || ph[0] != 0x8A || ph[2] != 'p' {
+		t.Fatalf("pong %x %v", ph, err)
+	}
+	if _, err := client.Write([]byte{7}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errc; err != nil {
+		t.Fatalf("server read: %v", err)
+	}
+}
+
+// 数の上限は 101 の前に見て、HTTP の 429 で答える。送信元ごとの数を超えたら、その送信元の古い未認証の接続を追い出す。
+// 入口の後ろで送信元が別々に見えるとき、1 つの送信元が未認証の接続で枠を埋めても、別の送信元（作品鯖）はつながる。
+func TestWSLimitsPerSourceBehindProxy(t *testing.T) {
+	trust := func(ip netip.Addr) bool { return ip == netip.MustParseAddr("127.0.0.1") }
+	srv, sfn, _ := openBind(t, Options{WSListen: "127.0.0.1:0", MaxConnsPerIP: 8, AuthTimeout: 5 * time.Second, WSTrustProxy: trust})
+	sr := startReceiver(t, srv, sfn, replyAuth)
+	addr := srv.WSAddr()
+	// 悪い送信元が鍵なしで 8 本（枠いっぱい）。9 本目は自分のいちばん古いものを追い出すだけ
+	var bad []net.Conn
+	for i := 0; i < 9; i++ {
+		_, c := wsClient(t, addr, "203.0.113.66")
+		bad = append(bad, c)
+	}
+	if n, _ := waitClosed(t, bad[0], 3*time.Second); n != 0 {
+		t.Fatalf("evicted got %d", n)
+	}
+	waitFor(t, 2*time.Second, "8 pending from bad source", func() bool { c := srv.Counters(); return c.Pending == 8 && c.Evicted == 1 })
+	// 別の送信元の作品鯖はつながり、ハンドシェイクが通る
+	w, _ := wsClient(t, addr, "198.51.100.10")
+	if _, err := w.Write(frame(msg(1, 148, 0x10))); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		got := sr.next(t, 3*time.Second)
+		if strings.HasPrefix(got.ep.DstToString(), "tcp://198.51.100.10:") {
+			break
+		}
+	}
+	waitFor(t, 2*time.Second, "good peer authed", func() bool { c := srv.Counters(); return c.Inbound == 9 && c.Pending == 8 })
+	if c := srv.Counters(); c.Rejected != 0 {
+		t.Fatalf("counters %+v", c)
+	}
+
+	// 送信元ごとの数がすべて認証した接続で埋まっているときは、101 の前に 429
+	srv2, sfn2, _ := openBind(t, Options{WSListen: "127.0.0.1:0", MaxConnsPerIP: 1, AuthTimeout: 5 * time.Second, WSTrustProxy: trust})
+	sr2 := startReceiver(t, srv2, sfn2, replyAuth)
+	w2, _ := wsClient(t, srv2.WSAddr(), "198.51.100.20")
+	if _, err := w2.Write(frame(msg(1, 148, 0x20))); err != nil {
+		t.Fatal(err)
+	}
+	sr2.next(t, 3*time.Second)
+	waitFor(t, 2*time.Second, "authed", func() bool { return srv2.Counters().Pending == 0 && srv2.Counters().Inbound == 1 })
+	if st, _, _ := wsHandshake(t, srv2.WSAddr(), func(h http.Header) { h.Set("X-Real-IP", "198.51.100.20") }, DefaultWSPath); st != 429 {
+		t.Fatalf("status %d want 429", st)
+	}
+	if c := srv2.Counters(); c.Rejected != 1 || c.WSAccepted != 1 {
+		t.Fatalf("counters %+v", c)
+	}
+}
+
+// tlsRaw は TLS の入口の代わりに、どの依頼にも resp をそのまま返す（応答の頭を読み終えるまで待ってから）。
+func tlsRaw(t *testing.T, cfg *tls.Config, resp string) int {
+	t.Helper()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				br := bufio.NewReader(c)
+				if _, err := http.ReadRequest(br); err != nil {
+					return
+				}
+				_, _ = io.WriteString(c, resp)
+			}()
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// wss の宛先は、断られる（429）たびに待ちを倍にする。答えの頭が大きすぎるときも失敗にする
+func TestWSDialBackoffGrows(t *testing.T) {
+	stls, roots := testTLS(t)
+	port := tlsRaw(t, stls, "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
+	cli, _, _ := openBind(t, Options{AllowLoopback: true, WSRootCAs: roots})
+	ep, _ := ParseEndpoint("wss://localhost:" + strconv.Itoa(port) + DefaultWSPath)
+	wait := func() time.Duration {
+		cli.mu.Lock()
+		s := cli.sess
+		cli.mu.Unlock()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.dialFail[ep.key].wait
+	}
+	_ = cli.Send([][]byte{msg(1, 148, 1)}, ep)
+	waitFor(t, 5*time.Second, "1st failure", func() bool { return cli.Counters().DialFailures == 1 })
+	if w := wait(); w != dialBackoff {
+		t.Fatalf("wait %v", w)
+	}
+	if err := cli.Send([][]byte{msg(1, 148, 1)}, ep); !errors.Is(err, errDialBackoff) {
+		t.Fatalf("want backoff, got %v", err)
+	}
+	time.Sleep(dialBackoff + 50*time.Millisecond)
+	_ = cli.Send([][]byte{msg(1, 148, 1)}, ep)
+	waitFor(t, 5*time.Second, "2nd failure", func() bool { return cli.Counters().DialFailures == 2 })
+	if w := wait(); w != 2*dialBackoff {
+		t.Fatalf("wait %v", w)
+	}
+
+	big := tlsRaw(t, stls, "HTTP/1.1 101 Switching Protocols\r\nX-Big: "+strings.Repeat("a", 20<<10)+"\r\n\r\n")
+	ep2, _ := ParseEndpoint("wss://localhost:" + strconv.Itoa(big) + DefaultWSPath)
+	_ = cli.Send([][]byte{msg(1, 148, 1)}, ep2)
+	waitFor(t, 5*time.Second, "big header failure", func() bool { return cli.Counters().DialFailures == 3 })
+}
+
+// 招待の確かめ（invite.ValidateEndpoint）と tcpbind のパスの決まりは同じ（写しがずれないように同じ表を流す）
+func TestWSPathRulesMatchInvite(t *testing.T) {
+	paths := []string{
+		"/a", "/aurora-link/v1/tunnel", "/x/y_z~1.2-3", "/A/B", "/" + strings.Repeat("a", MaxWSPathLen-1),
+		"/", "", "a", "/a/", "//a", "/a//b", "/.", "/..", "/a/./b", "/a/../b", "/a b", "/a%2e", "/a?b", "/a#b",
+		"/é", "/a+b", "/a:b", "/a@b", "/" + strings.Repeat("a", MaxWSPathLen), "/a\x00",
+	}
+	for _, p := range paths {
+		want := ValidWSPath(p)
+		got := invite.ValidateEndpoint("wss://h.example"+p) == nil
+		if got != want {
+			t.Errorf("%q: invite=%v tcpbind=%v", p, got, want)
+		}
+		if _, _, _, err := SplitWSEndpoint("wss://h.example" + p); (err == nil) != want {
+			t.Errorf("%q: SplitWSEndpoint err=%v want ok=%v", p, err, want)
+		}
 	}
 }

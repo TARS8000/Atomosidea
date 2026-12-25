@@ -251,6 +251,10 @@ ID 鯖の nginx が `/aurora-link/v1/tunnel` を aurora-edge の `:7444` へ渡�
 相手を確かめるのは今までどおり WireGuard の鍵とトンネルの中の mTLS（https の入口は包みだけ）。
 あわせて、ID 鯖のトップの作品鯖の一覧（1.4）で、画面の URL が手元の網の中でしか開けない形（localhost・プライベートの IP・点のない名前・`.local` など）の鯖は、
 URL を出さず「手元の鯖」の印だけにした（ほかの人には自分の PC・家の網を指すため）。
+手元と見るもの：ループバック・プライベート・リンクローカル・CGNAT（100.64.0.0/10）の IP、数字だけの名前（`127.1` のような略した IPv4）、
+nip.io・sslip.io でそれらの IP を指す名前、点のない名前、`.localhost`・`.local`・`.localdomain`・`.lan`・`.home`・`.home.arpa`・`.internal`・`.intranet`・`.corp`・`.box`（`fritz.box`）・`.test`・`.invalid`。
+**`*.ts.net` は隠さない**（決めたこと。Funnel で外に出している鯖が多く、Funnel なしの名前は tailnet の外からは引けないので、出しても開けないだけ。
+tailnet の名前が見えるのは受け入れる）。ほかの私的な名前（社内の DNS など）は取りこぼす（そのときは URL が出るが、外からは開けない）。
 
 **手元の作品鯖のつなぎ方**（1.5 と同じ。違うのは作品鯖の `AURORA_PUBLIC_ENDPOINTS` が空でよいことだけ）：
 1. 作品鯖の `.env`：`COMPOSE_PROFILES=aurora`・`AURORA_LOGIN_ENABLED=true`・`LOCAL_LOGIN_MODE=admin_only`・`AURORA_LOGIN_DEFAULT_HOME=<ID 鯖のノード ID>`。`AURORA_PUBLIC_ENDPOINTS` は空。
@@ -279,12 +283,16 @@ ID 鯖（`compose.id.yml`）を「外」の網に置き、前に Funnel の代�
 | 落ちているあいだの取り消し・名前の変更 | 戻ってから伝わる | 設計どおり（ID 鯖が戻ったあとの次の更新）。今回は試していない |
 
 **残っていること**（この版では直していない）
-- **Funnel の接続元**：Funnel の後ろでは作品鯖が全部同じ送信元に見える（試験でも A・B は入口の IP に見えた）。edge の送信元ごとの上限（8 本・5 本/秒）と
-  nginx の上限が鯖全体の上限になり、**作品鯖が 8 台を超えるとつながらない**。I6 の「本当の接続元を使う」小さい PR（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.4。本番に出す前に要るもの）が済むまで 8 台まで。
+- **Funnel の接続元**（PR #58 の見直し 1 で直した）：Funnel の後ろでは作品鯖が全部同じ送信元に見える（試験でも A・B は入口の IP に見えた）。
+  そのままだと edge の送信元ごとの上限（8 本・5 本/秒）と nginx の上限が鯖全体でひとつの枠になり、**台数にかかわらず、鍵を持たない人が匿名で新しい接続（つなぎ直し）を止められる**。
+  この PR で本当の接続元（`ID_REAL_IP_FROM`。[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.4）を入れ、edge は送信元ごとの上限で断る前にその送信元の古い未認証の接続を追い出すようにした。
+  **残っているのは本物の Funnel での確かめ**（I6 の 4.1 の 7。確かめられなかったときの扱いも 1.4）。この試験は本物の Funnel の代わりに nginx の TLS の入口を使ったので、`ID_REAL_IP_FROM` は使っていない。
 - **相手の数**：edge の相手は 64 件まで。ID 鯖に作品鯖が 64 台を超えて集まるなら、上限と心拍の重さを見直す。
 - **招待を両方から貼る手間**：作品鯖が増えると、ID 鯖の管理者が作品鯖ごとに招待を貼る。数が増えたら「作品鯖からの申し込みを ID 鯖の管理者が 1 回押して受ける」形を考える（設計が要る）。
 - **古い edge**：この版より古い作品鯖は `wss://` の入った招待を取り込めない。ID 鯖の招待に `tcp://` も載せるか、作品鯖を新しくする。
-- **本番とのつなぎ方（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.3）**：**決まった（2026-12-25、オーナー）。本番も ID 鯖の `wss://` へつなぎに行く**。ポリシーの grant（`tag:atomosidea-id` → `tag:atomosidea` の `tcp:7443`）と本番の `--aurora-tcp` は使わない（ID 鯖のホストの tailscale は Funnel のために残す）。本番も上の「Funnel の接続元」の 8 台に数える。本番の edge を `wss://` の入った版に上げる vms の PR が要る。
+- **本番とのつなぎ方（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.3）**：**決まった（2026-12-25、オーナー）。本番も ID 鯖の `wss://` へつなぎに行く**。ポリシーの grant（`tag:atomosidea-id` → `tag:atomosidea` の `tcp:7443`）と本番の `--aurora-tcp` は使わない（ID 鯖のホストの tailscale は Funnel のために残す）。本番の edge を `wss://` の入った版に上げる vms の PR が要る。
+- **古い版に戻すとき**：状態のファイルの相手の接続先に `wss://` があると、古い edge は起動しない。先に `wss://` の相手を外す（[AuroraLink.md](AuroraLink.md) 4.3.1）。
+- **プロキシ**：つなぎに行く側は HTTP(S) のプロキシ（CONNECT）に対応していない。プロキシを通さないと外へ出られない網の手元の鯖はつながらない。
 
 ## 2. 落ちたとき
 

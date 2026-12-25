@@ -158,7 +158,7 @@ frontend/
 | `AURORA_UDP_PORT` / `AURORA_TCP_PORT` | edge | `51820` / `7443` | コンテナの中の待ち受け。0 でその方式を使わない（両方 0 なら起動時に警告。こちらからの `tcp://` だけになる）。UDP が 0 なら相手の `udp://` の接続先も使わない |
 | `AURORA_PUBLIC_ENDPOINTS` | edge | 空 | 招待に載せる接続先（カンマ区切り、`udp://`・`tcp://`・`wss://`、4 つまで）。形が違えば起動しない |
 | `AURORA_WS_LISTEN` | edge | 空 | WebSocket の待ち受け（例 `:7444`。平文の HTTP。https の入口の後ろに置く。4.3.1）。空なら待ち受けない（`wss://` の相手へつなぎに行くことはできる）。形が違えば起動しない |
-| `AURORA_WS_PATH` | edge | `/aurora-link/v1/tunnel` | WebSocket の待ち受けのパス（`/` で始まる 128 文字まで、区切りごとに英数字と `-` `.` `_` `~`）。形が違えば起動しない |
+| `AURORA_WS_PATH` | edge | `/aurora-link/v1/tunnel` | WebSocket の待ち受けのパス（`/` で始まる 128 文字まで、区切りごとに英数字と `-` `.` `_` `~`）。形が違えば起動しない。**変えるときは、入口の nginx（ID 鯖は `frontend/nginx.id.conf` の `location = /aurora-link/v1/tunnel`）と `AURORA_PUBLIC_ENDPOINTS` のパスも合わせる**（nginx はパスを決め打ちで書いている） |
 | `AURORA_WS_TRUSTED_PROXIES` | edge | 空（compose.id.yml は `frontend`） | WebSocket の依頼の `X-Real-IP` を送信元として信じてよい、すぐ前の相手（IP・CIDR・ホスト名、16 個まで）。空なら `X-Real-IP` を使わない（入口の後ろでは相手が全部入口の IP に見え、送信元ごとの上限が鯖全体の上限になる。起動時に警告） |
 | `AURORA_PUBLIC_SEEDS` | edge | 空 | 自動公開モードで最初につなぎに行く公開の鯖（カンマ区切り、`tcp://` だけ、8 つまで。形が違えば起動しない。4.14.4） |
 | `AURORA_PUBLIC_EXCHANGE` | edge | `5m` | 自動公開モードの紹介の間隔（10 秒〜1 時間。範囲の外・形の誤りなら起動しない。compose には書かない。試験用。4.14.5） |
@@ -233,7 +233,8 @@ compose は edge・core に `GOMEMLIMIT=200MiB`（コンテナの上限 256m よ
 - TCP の外側（tcpbind）：1 つのパケット＝2 バイト（ビッグエンディアン）の長さ＋本体。長さ 0、WireGuard のメッセージの形でないもの
   （種類 1〜4 以外・種類の上位 3 バイトが 0 でない・種類 1 は 148、2 は 92、3 は 64 バイトちょうど、4 は 32 バイト以上でないもの）は
   誤りとしてその場で切る（`BadFrames`。device に渡さない）。待ち受けの守り：
-  - 同時の接続は 256、同じ送信元（IPv4 はアドレス、IPv6 は /64）からは 8 まで。送信元ごとの上限を超えたら受け付けてすぐ閉じる。
+  - 同時の接続は 256、同じ送信元（IPv4 はアドレス、IPv6 は /64）からは 8 まで。送信元ごとの上限を超えたら、**その送信元のいちばん古い未認証の接続を切って空ける**
+    （`Evicted`。同じ送信元の未認証の接続だけで枠を埋めて、同じ NAT・入口の後ろの正しい相手を締め出せないように）。その送信元の接続が全部認証済みなら、受け付けてすぐ閉じる。
   - **同じ送信元からの新しい接続は 5 件/秒まで**（20 件まで続けてよい。`ConnRate`・`ConnBurst`）。超えた接続は受け付けた直後に、
     読み書きを始めず何も割り当てずに閉じる（`RateLimited`）。鍵を持たない相手が「つなぐ → 形の違うフレームで切られる → すぐつなぎ直す」を
     繰り返す洪水（通し試験で 1 つの送信元から毎秒数千本）でも、接続ごとの割り当て（読み取りのバッファ・ゴルーチン・タイマー）が増えない。
@@ -263,25 +264,41 @@ compose は edge・core に `GOMEMLIMIT=200MiB`（コンテナの上限 256m よ
 外に出ない。Funnel は TLS の名前で振り分ける https の入口なので、WireGuard の UDP も、TLS でない TCP（`tcp://`）も通らない。
 いっぽう手元の PC の作品鯖は NAT の後ろで、外からつなぎに来てもらえない。両方とも受け口が無いので、今までの道ではつながらなかった。
 そこで、ID 鯖の https の入口の 1 つのパスで WebSocket を受け、その中で WireGuard を運ぶ。作品鯖は外向きの https（443）が出られればつながる
-（UDP を止めている網・社内の網でもふつうは通る）。
+（UDP を止めている網・社内の網でもふつうは通る。ただし HTTP(S) のプロキシ（`HTTPS_PROXY`・CONNECT）には対応していないので、
+プロキシを通さないと外へ出られない網では通らない）。
 
 **形**：
 - 接続先の書き方：`wss://host[:port]/path`（ポートの既定は 443。招待・`AURORA_PUBLIC_ENDPOINTS`・状態のファイルで同じ）。`path` は `AURORA_WS_PATH` の決まりと同じ。
   クエリ・利用者情報・フラグメントは誤り。長さは他の接続先と同じく 270 文字まで。この版より古い edge は `wss://` の入った招待を「形の誤り」で取り込めない
-  （ID 鯖の招待に `tcp://` も載せれば古い版も `tcp://` でつながる）。
+  （ID 鯖の招待に `tcp://` も載せれば古い版も `tcp://` でつながる）。**古い版に戻すとき**は、先に `wss://` の接続先を持つ相手を外す（招待を取り込み直す）。
+  状態のファイルの相手の接続先に `wss://` が残っていると、古い edge は状態のファイルを「形の誤り」として起動しない。
+- 自動公開モード（4.14）のカードの `wss://` は使わない（知らない公開の鯖が紹介したカードで、ほかの公開の鯖に任意のホスト・パスへ https の依頼を
+  出させないため。扉・種・「アドレスで繋ぐ」はもともと `tcp://` だけ）。
 - 中身は TCP の道（4.3）とまったく同じ（2 バイトの長さ＋WireGuard のメッセージ）。それを WebSocket（RFC 6455）のバイナリのフレームに入れるだけ。
-  `tcpbind` の受け付けた接続・つなぎに行った接続として扱うので、4.3 の守り（同時の数・送信元ごとの数と回数・未認証の上限・`AuthTimeout`・
-  `SendIdle`・形の誤りで切る・`Disconnect`）は全部そのまま効く。外す・隔離した相手の WebSocket もすぐ切れる。
+  `tcpbind` の受け付けた接続・つなぎに行った接続として扱うので、4.3 の守り（同時の数・送信元ごとの数と回数・未認証の上限と追い出し・`AuthTimeout`・
+  preAuth・`FrameRate`・`SendIdle`・形の誤りで切る・`Disconnect`）が効く。外す・隔離した相手の WebSocket もすぐ切れる。
+  4.3 の守りが数えるのは WireGuard のメッセージなので、WebSocket だけにあるもの（制御のフレーム・空のフレーム・細かく分けたフレーム）は下の「フレームの守り」で別に数える。
+  数の上限（送信元ごとの回数・数、未認証の枠、全体）は **101 を返す前に**見て、断るときは HTTP の 429（送信元ごと）・503（全体）で答える。
 - **相手を確かめるのは今までどおり WireGuard の鍵とトンネルの中の mTLS**。WebSocket と外側の TLS は「https の入口を通るための包み」。
   外側の TLS の証明書はシステムの CA で確かめる（edge のイメージに CA の束を入れた）が、もし入口が乗っ取られても、鍵を持たない相手とは
   ハンドシェイクが通らず、中身も読めない（できるのは止めることだけ）。
 - つなぎに行く側：名前を解決したあとのアドレスを `CheckDestination` で確かめてから TCP でつなぎ（ループバック・リンクローカルなどへは行かない）、
   TLS（SNI は host、TLS 1.2 以上）→ `GET <path>`（`Upgrade: websocket`・`Sec-WebSocket-Protocol: aurora-link.v1`）→ 101 と
-  `Sec-WebSocket-Accept`・サブプロトコルを確かめる。10 秒（`DialTimeout`）までに済まなければ失敗。送るフレームはマスクする。
+  `Sec-WebSocket-Accept`・サブプロトコルを確かめる。10 秒（`DialTimeout`）までに済まなければ失敗。答えの頭は 16 KiB まで（超えたら失敗）。
+  リダイレクトは追わない（101 以外は失敗）。送るフレームはマスクする。
+  **失敗が続いたら待ちを伸ばす**：つなげない・101 以外（429 など）・つながったが相手から WireGuard のメッセージを 1 つも受け取らないまま切れた
+  （相手が自分を登録していない・止めた）ときは、次につなぐまで 1 秒 → 2 秒 → … と倍にし、1 分で止める。メッセージを受け取ったら戻す。
+  入口の回数の上限（ほかの鯖と共有）を、止められた鯖のつなぎ直しで食わないため。`tcp://` は今までどおり 1 秒。
 - 待ち受け側（`AURORA_WS_LISTEN`）：平文の HTTP で `GET <AURORA_WS_PATH>` の Upgrade だけを受ける（ほかのパス・クエリ付きは 404、
   Upgrade・版 13・鍵・サブプロトコルが違えば 400 で `WSRefused` に数える）。依頼の頭は 10 秒・8 KiB まで。まだ WebSocket になっていない接続と
-  受け付けた接続を合わせて `MaxConns`＋64 まで（超えたら閉じる）。受けるフレームはマスクを求める（無ければ切る）。テキスト・拡張のフレームは切る。
-  ping には pong を返す。待ち受けは `tunnel.Down()`（全体の OFF・孤立）で閉じ、`Up()` で開け直す（UDP・TCP と同じ）。
+  受け付けた接続を合わせて `MaxConns`＋64 まで（超えたら閉じる）。`Origin` の付いた依頼（ブラウザー）は 403（`WSRefused`。aurora-edge は Origin を送らない）。
+  待ち受けは `tunnel.Down()`（全体の OFF・孤立）で閉じ、`Up()` で開け直す（UDP・TCP と同じ）。
+- **フレームの守り**（両方の側）：受けるフレームのマスクの向きが違えば切る。テキスト・拡張・知らない種類のフレーム、1 MiB を超えるデータのフレームは切る。
+  - 相手を確かめる前（待ち受け側は device がまだ 1 度も送っていない、つなぎに行く側は相手から WireGuard のメッセージをまだ受け取っていない）は、
+    **ping・pong・長さ 0 のデータのフレームが来たら切る**（こちらの作りは ping を送らず、正しい相手が確かめる前にこれらを送ることはない）。
+    データのフレームも 64 個まで（1 バイトずつ細かく分けて読む側を回させない）。どれも `WSBadFrames` に数える。
+  - 確かめたあとは ping に pong を返す。中身を運ばないフレーム（ping・pong・長さ 0 のデータ）は 5 件/秒（20 件まで続けて）まで、超えたら切る。
+  - 書き込みはフレームごとに 10 秒の期限を置き直す（pong・close は読む側から書くので、前に置いた期限が過ぎていても誤りにならない）。
 - 送信元：すぐ前の相手が `AURORA_WS_TRUSTED_PROXIES` に入るときだけ `X-Real-IP` を使う（ポートは入口からの接続のもの。同じ NAT の後ろの
   2 台を別の接続先にするため）。入口の nginx は `X-Real-IP` を `$remote_addr` で上書きして渡す。
 - 相手側の動き：NAT の後ろの作品鯖は、ID 鯖の招待の `wss://` へつなぎに行き、PersistentKeepalive（25 秒）で道を保つ。ID 鯖は作品鯖の接続先を
@@ -291,14 +308,24 @@ compose は edge・core に `GOMEMLIMIT=200MiB`（コンテナの上限 256m よ
 **ID 鯖での置き方**（`compose.id.yml`・`frontend/nginx.id.conf`）：
 - aurora-edge は `AURORA_WS_LISTEN=:7444`・`AURORA_WS_TRUSTED_PROXIES=frontend`。frontend と aurora-edge だけの internal の網 `aurora-ws` を足した
   （edge の内部 API（:8080）にも届くが、`AURORA_INTERNAL_CLIENTS=aurora-core` で鍵を見る前に 403、トリップワイヤーにも数えない）。
+  **`AURORA_INTERNAL_CLIENTS` を広げない**（compose.id.yml は空でも `aurora-core` になる書き方。`frontend` などを足すと、nginx から内部 API に届く）。
 - nginx は `location = /aurora-link/v1/tunnel` を aurora-edge:7444 へ渡す（Upgrade のヘッダー、`proxy_read_timeout 600s`、利用者の Authorization・Cookie は渡さない、
-  接続元 IP ごとに 60 回/分（30 まで続けて））。Funnel は https の WebSocket をそのまま nginx へ渡す。
+  接続元 IP ごとに 60 回/分（30 まで続けて））。同時の接続は画面・ログインの `conn_ip` とは別の区画で、接続元ごとに 16・鯖全体で 320
+  （つながったままのトンネルが画面・ログインの同時接続の枠を食わないように）。Funnel は https の WebSocket をそのまま nginx へ渡す。
+  `AURORA_WS_PATH` を変えるなら、この `location` も合わせる。
 - `.env` の `AURORA_PUBLIC_ENDPOINTS=wss://atomosidea-id.<tailnet>.ts.net/aurora-link/v1/tunnel`（`APP_URL` の名前と同じ）。
-- **注意（Funnel の接続元）**：Funnel の後ろでは、nginx から見た接続元が全員 tailscaled になる。nginx の IP ごとの上限と、edge の送信元ごとの上限
-  （同じ送信元から 8 本・5 本/秒）が鯖全体の上限になり、**作品鯖が 8 台を超えるとつながらない**。ID 鯖を出す前に、nginx で本当の接続元を
-  使う（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.4 の `set_real_ip_from`・`real_ip_header X-Forwarded-For`）か、それができるまで作品鯖を 8 台までにする。
+- **本当の接続元（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.4）**：Funnel の後ろでは、nginx から見た接続元が全員 tailscaled になる。
+  そのままだと nginx の IP ごとの上限と、edge の送信元ごとの上限（同じ送信元から 8 本・5 本/秒）が鯖全体でひとつの枠になり、
+  **鍵を持たない人が匿名で、作品鯖の新しい接続（つなぎ直し）を止められる**（回数の枠を使い切るだけでよい。今つながっている作品鯖は切れない）。
+  そこで、`compose.id.yml` の `ID_REAL_IP_FROM` に Funnel の tailscaled から来る経路の IP（VM では `atmosidea-network` のゲートウェイ）を 1 つだけ書く。
+  nginx（`docker-entrypoint.d/45-real-ip.sh`）がその IP からの依頼のときだけ `X-Forwarded-For` のいちばん後ろを接続元にし、edge へ渡す `X-Real-IP` もそれになる
+  （ヘッダーは `ID_REAL_IP_HEADER` で変えられる）。これで送信元ごとの上限が作品鯖ごとの意味に戻り、1 つの送信元が枠を埋めても、ほかの作品鯖はつながる。
+  本物の Funnel が `X-Forwarded-For` を付けること・偽れないことは作る段（I6 の 4.1）で確かめる。確かめられなかったときの扱いも 1.4。
+  `ID_REAL_IP_FROM` が空のあいだは上の「止められる」が残るので、外に出す ID 鯖では空のまま使わない。
 
-**試験**：`internal/tcpbind/ws_test.go`（形・往復・証明書を確かめる・宛先の決まり・形の違う依頼・マスクの無いフレーム・X-Real-IP を信じる／信じない・開け直し）、
+**試験**：`internal/tcpbind/ws_test.go`（形・往復・証明書を確かめる・宛先の決まり・形の違う依頼・Origin・マスクの無いフレーム・X-Real-IP を信じる／信じない・開け直し・
+確かめる前の ping/pong/空のフレームで切る・細かいフレームの数・確かめたあとの制御のフレームの上限・期限のあとの pong・101 の前の 429・
+入口の後ろで 1 つの送信元が未認証で埋めても別の送信元がつながる・つなぎ直しの待ちが伸びる・答えの頭の上限・招待とパスの決まりが同じ）、
 `internal/tunnel/ws_test.go`（https の入口の後ろの WebSocket だけで待ち受ける鯖に、待ち受けない鯖がつなぎ、両方向に HTTP が届く・外すと切れる・Down で閉じる）。
 NAT の後ろの作品鯖 2 台と、外の ID 鯖を docker の網で作った通しの試験は [AuroraLoginIdServer.md](AuroraLoginIdServer.md) の 1.8。
 

@@ -577,6 +577,8 @@ func (n *Node) doorEndpoints(eps []string, src netip.Addr) []string {
 }
 
 // cardEndpoints はカードの接続先のうち、形と checkEndpointPolicy を通るもの（first があれば先頭に。4 つまで）。
+// "wss://" は使わない（知らない公開の鯖が紹介したカードで、ほかの公開の鯖に任意のホスト・パスへ https の依頼を
+// 出させないため。自動公開モードの種・扉・「アドレスで繋ぐ」は "tcp://" だけ。Docs/AuroraLink.md 4.14）。
 func (n *Node) cardEndpoints(first string, eps []string) []string {
 	out := []string{}
 	if first != "" {
@@ -586,7 +588,7 @@ func (n *Node) cardEndpoints(first string, eps []string) []string {
 		if len(out) >= maxEndpoints {
 			break
 		}
-		if containsString(out, ep) || n.inv.ValidateEndpoint(ep) != nil || n.checkEndpointPolicy(ep) != nil {
+		if strings.HasPrefix(ep, tcpbind.WSScheme) || containsString(out, ep) || n.inv.ValidateEndpoint(ep) != nil || n.checkEndpointPolicy(ep) != nil {
 			continue
 		}
 		out = append(out, ep)

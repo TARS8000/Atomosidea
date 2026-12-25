@@ -7,7 +7,12 @@ cd "$(dirname "$0")/../.."
 tag=atm-nginx-id-test:local
 name=atm-nginx-id-test-$$
 docker build -q --network host --target nginx -t "$tag" frontend >/dev/null
-cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; docker rmi "$tag" >/dev/null 2>&1 || true; }
+cleanup() {
+  for n in "$name" "$name-trusted" "$name-last-only" "$name-other-proxy" "$name-cidr-refused" "$name-any-refused" "$name-empty"; do
+    docker rm -f "$n" >/dev/null 2>&1 || true
+  done
+  docker rmi "$tag" >/dev/null 2>&1 || true
+}
 trap cleanup EXIT
 docker run -d --name "$name" --network none \
   --add-host auth-service:127.0.0.1 --add-host frontend-web:127.0.0.1 --add-host aurora-core:127.0.0.1 --add-host aurora-edge:127.0.0.1 \
@@ -39,5 +44,26 @@ done
 for p in /api/aurora/status /api/aurora/peers /api/aurora/admin/peers; do expect 502 GET "$p"; done
 # Aurora-Link の WebSocket の道（Docs/AuroraLink.md 4.3.1）は aurora-edge へ通る（相手がいないので 502）。ほかの /aurora-link/ は画面へ
 expect 502 GET /aurora-link/v1/tunnel
+
+# 本当の接続元（45-real-ip.sh。Docs/AuroraLoginIdServerDeploy.md 1.4）：決まった入口（ここでは 127.0.0.1）から来たときだけ
+# X-Forwarded-For のいちばん後ろを接続元にする。値が違えば何も信じない。アクセスログの先頭（$remote_addr）で見る
+# realip <名前> <NGINX_REAL_IP_FROM> <送る X-Forwarded-For> <期待する接続元>
+realip() {
+  docker run -d --name "$name-$1" --network none -e NGINX_REAL_IP_FROM="$2" \
+    --add-host auth-service:127.0.0.1 --add-host frontend-web:127.0.0.1 --add-host aurora-core:127.0.0.1 --add-host aurora-edge:127.0.0.1 \
+    -v "$PWD/frontend/nginx.id.conf:/etc/nginx/nginx.conf:ro" "$tag" >/dev/null
+  sleep 1
+  docker run --rm --network "container:$name-$1" "$curl" -s -o /dev/null -H "X-Forwarded-For: $3" "http://127.0.0.1/api/videos" || true
+  sleep 0.3
+  got=$(docker logs "$name-$1" 2>/dev/null | grep '/api/videos' | tail -1 | cut -d' ' -f1)
+  docker rm -f "$name-$1" >/dev/null 2>&1 || true
+  if [ "$got" = "$4" ]; then echo "ok   real-ip $1: $got"; else echo "FAIL real-ip $1: $got（期待 $4）"; fail=1; fi
+}
+realip trusted 127.0.0.1 "1.2.3.4" 1.2.3.4
+realip last-only 127.0.0.1 "9.9.9.9, 1.2.3.4" 1.2.3.4
+realip other-proxy 10.9.9.9 "1.2.3.4" 127.0.0.1
+realip cidr-refused 127.0.0.0/8 "1.2.3.4" 127.0.0.1
+realip any-refused 0.0.0.0 "1.2.3.4" 127.0.0.1
+realip empty "" "1.2.3.4" 127.0.0.1
 
 [ "$fail" = 0 ] && echo "すべて通りました" || { echo "失敗があります"; exit 1; }

@@ -199,6 +199,11 @@ services:
       - "${ID_HTTP_PUBLISH:-3001}:80"
     volumes:
       - ./frontend/nginx.id.conf:/etc/nginx/nginx.conf:ro
+    environment:
+      # 本当の接続元（Docs/AuroraLoginIdServerDeploy.md 1.4）。Funnel の後ろでは、tailscaled から来る経路の IP（VM では
+      # atmosidea-network のゲートウェイ。サブネットを固定して決める）を 1 つだけ書く。空なら今までどおり（接続元は nginx から見た相手）
+      NGINX_REAL_IP_FROM: ${ID_REAL_IP_FROM:-}
+      NGINX_REAL_IP_HEADER: ${ID_REAL_IP_HEADER:-X-Forwarded-For}
     depends_on:
       auth-service:
         condition: service_started
@@ -293,6 +298,7 @@ services:
       AURORA_MTU: ${AURORA_MTU:-1280}
       AURORA_DATA_DIR: /data
       AURORA_INTERNAL_LISTEN: ":8080"
+      # 内部 API（:8080）へ来てよい相手。frontend も網 aurora-ws で edge に届くので、ここを広げない（空でも aurora-core になる）
       AURORA_INTERNAL_CLIENTS: ${AURORA_INTERNAL_CLIENTS:-aurora-core}
       AURORA_PEER_MAX_BYTES_PER_SEC: ${AURORA_PEER_MAX_BYTES_PER_SEC:-8388608}
       AURORA_CORE_EXPORT_URL: http://aurora-core:8081
