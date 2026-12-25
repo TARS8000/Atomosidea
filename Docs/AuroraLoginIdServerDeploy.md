@@ -119,6 +119,8 @@ deskmini の VM はふつう Tailscale からしか届かない（[vms の READM
 - 既定の「全員から全部へ」（`"src": ["*"]`）は消して、上の 1 行目に置き換える。
 - ID 鯖（`tag:atomosidea-id`）へ届くルールは、メンバーからのほかに無い（利用者は Funnel で外から 443 に来るだけ）。本番から ID 鯖へは何も届かない。ID 鯖からは本番の 7443 のほかへは届かない。
 - この tailnet にほかの人の鯖を `mint-key` で配るようになったら、このポリシーを見直す（そのときは `setup.sh` の直し（6 章）を先に）。
+- **`autogroup:member` の広さ**（2 回目の見直しのあとで 1）：専用 tailnet は GitHub の専用 org で作るので、その org の人が tailnet にログインすると `autogroup:member` になり、ID 鯖の VM の全部のポート（22・8999 も）に届く。
+  org の人がオーナーだけなら今のままでよい。人を足すときは、1 行目の送り元を `autogroup:admin` にするか、tailnet の「ユーザーの承認」「機器の承認」を有効にしてから足す。
 
 **届かないことの確かめ**（4.1 の 7 と 9 のあと。どちらかが届いたら、本番とつなぐのを止めてポリシーを直す）：
 
@@ -127,6 +129,7 @@ deskmini の VM はふつう Tailscale からしか届かない（[vms の READM
 | 本番のサイドカー | ID 鯖の 100.x の 22・8999・3001 | 届かない | サイドカーの中で `tailscale nc <ID 鯖の 100.x> 22`（8999・3001 も） |
 | ID 鯖の VM | 本番のサイドカーの 100.x の 443 | 届かない | ID 鯖の VM で `nc -vz -w 5 <本番の 100.x> 443` |
 | ID 鯖の VM | オーナーの機器（tailnet にあるもの全部） | 届かない | `tailscale ping`・`nc -vz` で 1 台ずつ |
+| 本番のサイドカー | オーナーの機器（tailnet にあるもの全部） | 届かない | サイドカーの中で `tailscale nc <機器の 100.x> <ポート>`（ポリシーの形からは届かないが、本番の側からも確かめる） |
 | ID 鯖の VM | 本番のサイドカーの 100.x の 7443 | **届く** | `nc -vz -w 5 <本番の 100.x> 7443` |
 
 ### 1.4 接続元の IP（設計書 1.7 の注意）
@@ -210,7 +213,7 @@ vms リポジトリ（TARS-WorkStation/vms）と sites-vms の今の形、vm-adm
 ### 3.0 ID 鯖用の新しい隔離テナント（5 章の 9。オーナーの決定）
 
 vm-admin の ARCHITECTURE 12.1 のとおり、Funnel で外に出す VM は共有の private（テナント `vms`）に置かず、隔離テナントに置く。
-`vms` では入ってくる向き（`172.16.2.1` からだけ）しか絞られず、ID 鯖が乗っ取られると tars-server・自宅の LAN・ほかの VM に届くため。
+`vms`（共有の private）でも、ホストの nftables で tars-server（`172.16.2.1`・`10.20.0.0/24`）・自宅の LAN・tailnet への新しい接続は落ちる（br-ex からの新しい接続を `input` と `forward` で落とす。送信元を絞らないので共有の private の VM にも効く）。ほかの VM の 22・`ports` も、セキュリティグループで受信が `172.16.2.1/32` からだけなので届かない。それでも、家の回線のグローバル IP へのヘアピン（`wan_hairpin_guard` が落とすのは隔離 VM の Floating IP だけ）・同じ L2 のほかの VM（ICMP）・インターネット以外への外向きの通信を絞るため、これから誰かが `ports` を広く開けたときの横移動を防ぐため、また ARCHITECTURE 12.1 の決まり（外に公開する VM は隔離テナント）なので、隔離テナントに置く（2 回目の見直し 1）。
 
 **作るもの**（ARCHITECTURE 9.1「リポジトリを増やす」。サーバー側の作業は要らない）：
 
@@ -252,7 +255,8 @@ vm-admin の ARCHITECTURE 12.1 のとおり、Funnel で外に出す VM は共�
 | Google（OAuth のトークン・userinfo）・apt・Docker Hub・Go・npm | VM → インターネット | ○ | 送信はインターネットだけ許す |
 | DNS | VM → `1.1.1.1`・`8.8.8.8` | ○ | サブネットの DNS がこの 2 つ（インターネット） |
 | storage VM・本番の VM（内部 IP・Floating IP） | VM → ほかの VM | × | ルーターが別・`10.0.0.0/8`・`172.16.0.0/12` を除く。**バックアップは tars-server が運ぶ**（3.4） |
-| tars-server・自宅の LAN・ほかの tailnet（オーナーの個人の tailnet） | VM → | × | セキュリティグループとホストの nftables（これがねらい） |
+| tars-server・自宅の LAN・ほかの tailnet（オーナーの個人の tailnet） | VM → | × | セキュリティグループとホストの nftables（ホストの nftables は共有の private の VM にも効く） |
+| 家の回線のグローバル IP（ヘアピン） | VM → | × | `wan_hairpin_guard`（隔離 VM の Floating IP だけ。5 分ごとのタイマーが自動で足す） |
 | ping | → VM | × | ICMP を開けない（vm-tofu の準備待ちは SSH なので困らない） |
 
 ### 3.1 今の使用量と上限（2026-12-25、`vm-tofu output` と `/etc/tofu-openstack/limits.yaml`）
@@ -296,7 +300,7 @@ user_data: |
     - [install, -d, -o, ubuntu, -g, ubuntu, -m, "0700", /var/backups/atomosidea-id-pickup]
 ```
 
-- `docker: true` は新しい VM なのでよい（今ある VM の yaml は変えない。vms の `atomosidea.yaml` にも触らない）。隔離テナントでも `docker: true` と Floating IP は使える（sites と同じ）。
+- `docker: true` は新しい VM なのでよい（今ある VM の yaml は変えない。vms の `atomosidea.yaml` にも触らない）。隔離テナントでも `docker: true` と Floating IP は書ける（ただし隔離 VM で `docker: true` が実際に動くのは ID 鯖が初めての見込み。6 章）。
 - `ports` を書かないので、外（tars-server 経由の Tailscale）から届くのは SSH と 8999 だけ。サイトは Funnel からだけ届く。
 - tailscale は user_data では入れない（見直しのあとで 3）。4.1 の 7 で、ssh で入れて（Tailscale の公式の apt の置き場から `apt-get install tailscale`）そのまま tailnet に入れる。鍵は ssh で 1 回だけ渡す。user_data に鍵を書かない。
 - `/var/backups/atomosidea-id-pickup` は、tars-server が `ubuntu` で引き取るための置き場（3.4 の 2）。
@@ -308,7 +312,7 @@ vm-tofu と app-deploy が読むのは `docker/<VM名>/compose.yaml` だけ。at
 - Atomosidea のコピー（ID 鯖に要るものだけ）：`compose.id.yml`・`.dockerignore`・`backend/auth`・`backend/aurora-link`・`backend/secret-check`・`backend/db-init`・`frontend`・`backup/`・`backup.sh`・`restore.sh`・`id-migrate.sh`。
   auth-service のビルドはリポジトリの根を材料にする（`backend/auth/auth-worker/Dockerfile` の `COPY . .`）ので、ビルドに要るほかのディレクトリ（go.work で参照するものなど）が欠けていないかを作る段で確かめる。
   1 アプリ 20 MB・2000 ファイルに収まるかを PR の plan で見る（見直しでは head で 337 ファイル・約 4.9 MB）。
-- app-deploy は `/opt/apps/<VM名>/` に置いて `docker compose -p <VM名>` で動かす。この文書のパス（`/opt/apps/atomosidea-id`）とプロジェクト名は、`<VM名>` がファイル名（`atomosidea-id`）になる前提。先頭つき（`aid-atomosidea-id`）になるなら、3.4 のパスを合わせる（作る段で確かめる）。
+- app-deploy は `/opt/apps/<VM名>/` に置いて `docker compose -p <VM名>` で動かす。`<VM名>` はファイル名（`atomosidea-id`。先頭なし）なので、この文書のパスとプロジェクト名のままでよい（2 回目の見直しで確かめた。6.1）。
 - `make-compose.py`（ID 鯖用）：`compose.id.yml` → `compose.yaml`。atomosidea と同じく、ビルドを `network: host`、ネットワークを MTU 1400、`docker-gc` を足す。そのうえで：
   - **公開を `.env` に任せない**（見直しのあとで 1）：frontend の公開は `127.0.0.1:3001:80` に決め打ちする（`${ID_HTTP_PUBLISH:-3001}` を置き換える）。aurora-edge の UDP 51820・TCP 7443 の公開は両方外す（ID 鯖はつなぎに行くだけ）。
     `.env` に書き忘れても 0.0.0.0 に出ない。vm-tofu の「ports にないポートの公開」の ⚠ も出ない。
@@ -422,7 +426,7 @@ flowchart LR
 | 6 | Google のプロジェクト | 新しく本番用と試し用の 2 つ／今ある OAuth のクライアントを使い回す | **新しく 2 つ**（本番の公開のクライアントに試しの戻り先を混ぜない。今のクライアントがあれば試し用に回してよい） |
 | 7 | Google の同意画面の公開とページ | 本番環境に公開、ホームページ・プライバシーポリシーなし／ID 鯖に短いプライバシーポリシーのページを足してから公開 | **本番環境に公開**。ページはあとでよい（機密でないスコープだけで審査が要らないため）。ブランドの確認をしたくなったら 1.1 の案 B |
 | 8 | ID 鯖の名前（`AURORA_NODE_NAME`。本番での「名前@ID鯖」と管理画面に出る） | `Atomosidea ID`（今の既定）／短い `ID` | **`Atomosidea ID`**（`admin_only` の本番では ID 鯖の人に「@」が付かないので、出るのは管理者と同じ名前のときと管理画面だけ） |
-| 9 | ID 鯖をどのテナントに置くか（**決め直した**） | (a) 新しい隔離テナント／(b) `sites`（隔離テナント）の枠を広げて置く／(c) `vms` のまま（危険を受け入れる） | **(a) ID 鯖用の新しい隔離テナント（オーナーの決定）**。形は 3.0。`vms`（共有の private）に Funnel で出す VM を置くのは vm-admin の ARCHITECTURE 12.1 と逆になる。`vms` で絞られているのは入ってくる向き（`172.16.2.1` からだけ）だけで、**ID 鯖が乗っ取られると、tars-server（`172.16.2.1`・`10.20.0.0/24`）・自宅の LAN・ほかの VM に届く**（12.5 の表で × なのは隔離 VM だけ）。(b) は持ち主の違う公開の鯖と 1 つの枠をまとめることになる |
+| 9 | ID 鯖をどのテナントに置くか（**決め直した**） | (a) 新しい隔離テナント／(b) `sites`（隔離テナント）の枠を広げて置く／(c) `vms` のまま（危険を受け入れる） | **(a) ID 鯖用の新しい隔離テナント（オーナーの決定）**。形は 3.0。`vms`（共有の private）に Funnel で出す VM を置くのは vm-admin の ARCHITECTURE 12.1 と逆になる。`vms`（共有の private）でも、ホストの nftables で tars-server（`172.16.2.1`・`10.20.0.0/24`）・自宅の LAN・tailnet への新しい接続は落ちる（br-ex からの新しい接続を `input` と `forward` で落とす。送信元を絞らないので共有の private の VM にも効く）。ほかの VM の 22・`ports` も、セキュリティグループで受信が `172.16.2.1/32` からだけなので届かない。それでも、家の回線のグローバル IP へのヘアピン（`wan_hairpin_guard` が落とすのは隔離 VM の Floating IP だけ）・同じ L2 のほかの VM（ICMP）・インターネット以外への外向きの通信を絞るため、これから誰かが `ports` を広く開けたときの横移動を防ぐため、また ARCHITECTURE 12.1 の決まり（外に公開する VM は隔離テナント）なので、隔離テナントに置く（2 回目の見直し 1）。(b) は持ち主の違う公開の鯖と 1 つの枠をまとめることになる |
 | 10 | Funnel の接続元の IP が確かめられなかったとき | ID 鯖の IP ごとの上限を外して本人ごとだけにする（設計書 1.7）／本番に出すのを待つ | **外して本人ごとだけにする**（コードの小さい PR。確かめが済むまで本番に出さないのは同じ） |
 
 ---
@@ -434,10 +438,11 @@ flowchart LR
 - `ts.net` の名前を Google の承認済みのドメインに入れられるか（入れられなくても戻り先は登録できる見込み）。
 - `backup.sh`・`restore.sh` が VM の `compose.yaml`（`-p atomosidea-id`）で動くこと（動いている auth-db のラベルから compose のファイルを決めるので、動く見込み）。
 - 2 GB＋スワップで、配置のたびのビルドが 10 分の打ち切りに収まるか（収まらなければ atomosidea と同じく ssh で続きから流す）。
-- app-deploy の `<VM名>` がファイル名か先頭つきか（3.3）。
+- 隔離 VM で `docker: true`（docker-setup.sh・app-deploy・8999 の `.env` の画面）が動くこと。今の隔離 VM（sites-int-01・sites-pub-01）は `docker: false` で、ARCHITECTURE 12.8 の `docker: true` の確かめは plan だけ。ID 鯖が初めてになる見込み（2 回目の見直しのあとで 4）。
+- ID 鯖 ↔ 本番の tailscale は、直結ではなく DERP の中継になる見込み（隔離 VM から家の WAN IP へのヘアピンは `wan_hairpin_guard` が落とし、内部 IP どうしもセキュリティグループで届かない）。ログインの中継は小さいので困らない見込み。`tailscale ping` で道（direct か DERP か）を見る（2 回目の見直しのあとで 3）。
 - Aurora-Link の道で、ID 鯖の Docker のネットワーク（MTU 1400）から tailscale0（MTU 1280）へ出る aurora-edge の TCP が詰まらないこと（MSS のクランプか PMTU で通る見込み。見直しのあとで 7）。
 - 1.3 の grant の書き方（`"ip": ["tcp:7443"]`）が通ること。ポリシーを保存するときの管理画面の検証で見る（見直しのあとで 8）。
-- 隔離テナントの quota（ルーター・セキュリティグループ・ルール）に空きがあること（3.0）。
+- 隔離テナントの quota（3.0）：2 回目の見直しの時点で、プロジェクト `vms` のセキュリティグループは 10 のうち 7（ルーター 2/10、ルール 31/100）。ID 鯖で 2 つ（`aid-isolated` と VM の `-ports`）使って 9/10 になる。足りるが、次に `ports` のある VM か隔離テナントを足すときは quota を上げる（2 回目の見直しのあとで 5）。
 
 ### 6.1 あとで（別の PR・決めること）
 
@@ -449,4 +454,6 @@ flowchart LR
   `.env` の画面（8999）と aurora-core の口は Funnel には出ない（Funnel は 443 → `127.0.0.1:3001` だけ。nginx は `/internal`・`/api/aurora/peers/` を 404 にしている）。
 - **本番を Tailscale で出す案**（4.1 の 9 の前提）：本番のサイドカーを vms の `docker/atomosidea/make-compose.py` に入れる別の文書・別の PR。
 - **家の NAS か PC**：どれかが決まったら、取り方（3.4 の 3）を決める。
+- **確かめたこと（2 回目の見直しのあとで 6・7）**：app-deploy は `docker/<アプリ名>/` のアプリ名（＝ファイル名 `atomosidea-id`）で動き、`/opt/apps/atomosidea-id`・`docker compose -p atomosidea-id`・`/var/lib/app-env/atomosidea-id.env` を使う（先頭なし）。この文書のパスとプロジェクト名のままでよい（OpenStack の名前だけが `aid-atomosidea-id`）。
+  隔離 VM の Floating IP は `wan-hairpin-guard-update`（5 分ごとのタイマー）が自動で `isolated_src` に足すので、サーバー側の作業は要らない（作った直後の最大 5 分は足されていないが困らない）。
 - vms の README と vm-admin の `tenants.yaml` の説明には、全体のディスクの上限が「300 GB」と古いまま書いてある（`limits.yaml` は 500 GB。この文書の値が正しい）。vms・vm-admin の側で直すもの（見直しのあとで 9）。
