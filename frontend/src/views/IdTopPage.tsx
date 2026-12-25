@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Link as RouterLink } from 'react-router-dom';
+import axios from 'axios';
 import { Alert, Box, Button, Chip, CircularProgress, Container, List, ListItem, ListItemText, Paper, Stack, Typography } from '@mui/material';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import { AuroraSite, auroraLoginApi, loginErrorText } from '../api/auroraLogin';
@@ -88,6 +90,37 @@ const SitesSection = () => {
   );
 };
 
+/**
+ * 予備コードを作り直してもらう帯（D-3）。まとめて移した人は 2 段階認証が有効のまま予備コードが 0 個で来る
+ * （予備コードは一方向のハッシュなので運べない。Docs/AuroraLoginIdServer.md 4.3）。自分で使い切った人にも出す。
+ */
+const RecoveryCodesBanner = () => {
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    axios
+      .get<{ enabled: boolean; recovery_codes_left: number }>('/api/auth/mfa')
+      .then((r) => alive && setShow(r.data.enabled && r.data.recovery_codes_left === 0))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+  if (!show) return null;
+  return (
+    <Alert
+      severity="warning"
+      action={
+        <Button component={RouterLink} to="/settings/security" color="inherit" size="small" sx={{ whiteSpace: 'nowrap' }}>
+          作り直す
+        </Button>
+      }
+    >
+      予備コードを作り直してください。2 段階認証の予備コードがありません（スマホをなくしたときに入れなくなります）。
+    </Alert>
+  );
+};
+
 const IdTopPage = () => {
   const { user } = useAuth();
   // 許可・拒否が決まったら、許可した鯖の一覧を読み直す
@@ -97,6 +130,7 @@ const IdTopPage = () => {
   return (
     <Container maxWidth="sm" sx={{ py: { xs: 2, sm: 4 } }}>
       <Stack spacing={3}>
+        <RecoveryCodesBanner />
         <Box>
           <AuroraLoginApprovePanel embedded onDecided={() => setGrantsKey((k) => k + 1)} />
         </Box>

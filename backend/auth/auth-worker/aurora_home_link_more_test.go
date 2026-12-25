@@ -245,7 +245,11 @@ func TestHomeLinkBadPeerCert(t *testing.T) {
 		if _, err := dbAuth.Exec(e.ctx, "UPDATE auth_aurora_home_links SET my_cert = $2 WHERE id = $1", la.ID, tok); err != nil {
 			t.Fatal(err)
 		}
-		e.due(time.Minute)
+		// 決まる時刻（effective_at）は動かさない（e.due で今から 1 分前に置き直すと、秒をまたいだときに C の eff が
+		// good.Eff+1 になり、「other eff」の証明が合ってしまう。まれに落ちていた原因）
+		if _, err := dbAuth.Exec(e.ctx, "UPDATE auth_aurora_home_links SET sign_after = NULL, last_try_at = NULL WHERE user_id IN ($1, $2) AND state = 'waiting'", e.xa, e.xc); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := dbAuth.Exec(e.ctx, "UPDATE auth_aurora_home_links SET sign_after = NULL WHERE user_id = $1", e.xc); err != nil {
 			t.Fatal(err)
 		}

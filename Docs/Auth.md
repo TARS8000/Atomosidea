@@ -208,6 +208,8 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 | `GOOGLE_CREATE_ACCOUNTS` | `true` | `false` で、知らない Google の人を新しく作らない（`/login?error=no_new_accounts` に戻す）。ID 鯖は移し終わるまで `false` |
 | `AURORA_LOGIN_CODE_FAILS_PER_IP` | `20` | ID 鯖だけ。共通ログインのコードの間違いを接続元 IP ごとに 1 時間この回数で止める（ID 鯖は鯖全体の数で全員を止めない。[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.7） |
 | `AURORA_LOGIN_CODE_FAILS_ALERT` | `200` | ID 鯖だけ。鯖全体のコードの間違いが 1 時間にこの数に届いたら WARN と記録（`code_fail_alert`）を出す。止めはしない |
+| `MAINTENANCE_MODE` | `false` | frontend（nginx）。`true` で画面・API を全部 503 にする（ID 鯖へまとめて移す日。下の「ID 鯖へまとめて移す」）。`docker compose up -d frontend` で入れる・解く |
+| `MAINTENANCE_BYPASS_TOKEN` | 空 | frontend。メンテナンス中にオーナーだけ通す合言葉（32〜128 文字の英数字と `-` `_`）。`<APP_URL>/__maintenance/<合言葉>` を 1 回開くとクッキー（HttpOnly・SameSite=Strict・1 日）が付いて通れる。空・形が違うとだれも通れない |
 | `REGISTER_LIMIT_PER_HOUR` | `10` | IP ごとの 1 時間あたりの登録数 |
 | `REGISTER_GLOBAL_LIMIT_PER_HOUR` | `50` | サイト全体の 1 時間あたりの登録数 |
 | `MFA_ENCRYPTION_KEY` | 空 | 二段階認証の鍵の暗号化と予備コードの HMAC に使う鍵。32 文字以上のランダムな値。空なら二段階認証は使えない。**替えると今の二段階認証の設定と予備コードが全部使えなくなる** |
@@ -271,9 +273,79 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
   （まとめる一覧は、ログインしていない依頼でも core が作品鯖を全部回るため）。試験：`sudo sh frontend/test/nginx-id-test.sh`。
 - **アカウントを消したとき**：ID 鯖には作品が無いので、作品の後始末はしない。作品鯖に置いたその人の作品は作品鯖に残り、
   作品鯖の「許可の確かめで `gone`」の扱いに任せる（作品鯖のそのアカウントには入れなくなる）。削除の画面にもそう出す（11 章の L-1-5）。
+  Google のアカウントは、ID 鯖では同じ Google のアカウントで作り直せる（新しいアカウント・新しい UUID。消した前のアカウントや作品鯖の前のアカウントにはつながらない。11 章の 3-2）。作品鯖は今のまま作り直せない。
 - 表示名：ID 鯖には profile-service が無いので、表示名は auth の `users.username`。セキュリティ設定の「表示名」（`PUT /api/auth/display-name`）で変え、作品鯖には次の許可の確かめ（約 15 分）で届く（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.6）。
 - コードの間違いの上限：本人ごと（15 分 `AURORA_LOGIN_CODE_FAILS_PER_USER` 回）と接続元 IP ごと（1 時間 `AURORA_LOGIN_CODE_FAILS_PER_IP` 回）。鯖全体では止めず、`AURORA_LOGIN_CODE_FAILS_ALERT` 回で知らせる。
 - バックアップ：`backup.sh` は ID 鯖では作品の DB と `backend/storage_data` を探さない（`--all` でも鍵・`.env`・auth_db だけ）。Aurora-Link は必須なので、鍵（`identity.json`）が無ければ置かない。
+
+### ID 鯖へまとめて移す（今あるアカウントを ID 鯖へ）
+
+設計は [AuroraLoginIdServer.md](AuroraLoginIdServer.md) 4.3。本番の一般ユーザー（ローカル・Google。`active`・`pending`）を、
+同じ `users.id`・同じユーザー名・パスワード・2 段階認証のまま ID 鯖に写し、本番の行を「ID 鯖にひもづいたアカウント」に書き換える。
+作品の持ち主（`users.id`）は変わらない。管理者と、ほかの鯖のアカウントは運ばない。道具はリポジトリの `id-migrate.sh`（動いている auth-service の中で動く）。
+
+| コマンド | どこで | すること |
+|---|---|---|
+| `./id-migrate.sh dry-run` | 本番 | 運ぶ人数（provider・status ごと）、2 段階認証・仮パスワードの人数、表示名が変わる人・auth の名前になる人・`user_<UUID の末尾 8 文字>` になる人・管理者と同じ名前の人（本番で「@ID鯖」を付けたまま）の一覧。何も書かない |
+| `./id-migrate.sh export FILE` | 本番 | 書き出す（暗号化した 1 ファイル。`openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256` と同じ形）。知らない `status`・救済した人がいれば止める。消した Google の人（`deleted_data`）は運ばない（ID 鯖では同じ Google のアカウントで作り直せる。設計書 11 章の 3-2） |
+| `./id-migrate.sh import FILE` | ID 鯖 | 一般ユーザーが 0 人（消した Google の人の `deleted_data` の行は数えない）を確かめ、1 つのトランザクションで入れる。ぶつかったら全部戻す。2 段階認証の秘密は ID 鯖の `MFA_ENCRYPTION_KEY` で閉じ直す（予備コードは運ばない）。最後に ID 鯖のノード ID を出す |
+| `./id-migrate.sh rewrite FILE --id-node NODE_ID` | 本番 | 1 つのトランザクションで書き換える（`provider = 'aurora'`・`status = 'active'`・初めてのログインで作る行と同じ形）。本番の 2 段階認証・予備コード・仮パスワードの行を消し、移したユーザー名を予約し、ログインを全部切る。書き出したあとに増えた人がいれば止める。もう書き換え終わっていれば、プロフィールの名前だけ書き直す |
+| `./id-migrate.sh unimport FILE` | ID 鯖 | 取り込みを取り消す（本番を戻したとき。ID 鯖が登録を受け付けていたり、ほかの一般ユーザーがいたりすれば止まる） |
+
+合言葉は `--pass PASSFILE`（1 行目。12 文字以上。`backup.sh` の合言葉とは別のもの。例：`openssl rand -base64 24 > ~/id-migrate.pass && chmod 600 ~/id-migrate.pass`）。
+運ぶファイルにはパスワードのハッシュと 2 段階認証の秘密が入る。終わったら、本番・ID 鯖・途中の置き場のすべてで `shred -u` で消す。
+
+**前もってすること**（移す日より前）
+
+1. ID 鯖を起こし（上の「ID 鯖を起こす」）、`./backup.sh` を 1 回通す（通らないと許可を出せない）。公開の https の名前・証明書と Google の OAuth（リダイレクト先に ID 鯖の URL）を用意し、Google のログインを試しの環境で確かめる。**間に合わないうちは移す日を決めない。**
+   移し終わるまで ID 鯖で一般の人を作らない（`LOCAL_REGISTRATION_ENABLED=false`・`GOOGLE_CREATE_ACCOUNTS=false`）。ID 鯖で Google を試したなら、そのアカウントを消す（消した Google の人は `deleted_data` で残るが、取り込みは数えない。Google の ID とメールは外すので、同じ Google のアカウントで作り直せる）。
+2. 本番に Aurora-Link を出し（共通ログインはまだオフ）、ID 鯖と招待でつなぎ、両方でログイン共有をオンにする。ID 鯖に名前を付ける（本番での表示「名前@ID鯖」に使う）。
+3. 本番の写しの試しの環境で、`dry-run`・本番どおりの通し・下の「戻すとき」を 1 回ずつ試す。
+4. 本番で `./id-migrate.sh dry-run` を流し、表示名が変わる人を見ておく。
+5. 利用者にお知らせ（止める時間・移したあとは「ID 鯖でログイン」・2 段階認証の予備コードを作り直す）。
+6. 本番にテスト用の一般ユーザーを 1 人作る（本番の登録を止めているなら、`LOCAL_REGISTRATION_ENABLED=true` で作って `false` に戻す。管理者コードで作ると管理者になるので使わない）。
+
+**移す日**（戻せるのはメンテナンスを解くまで）
+
+1. 本番の `.env` に `MAINTENANCE_MODE=true` と `MAINTENANCE_BYPASS_TOKEN=<openssl rand -hex 24 の値>` を書き、`docker compose up -d frontend`。
+   画面・API が 503 になる。オーナーはブラウザで `<APP_URL>/__maintenance/<合言葉>` を 1 回開く（クッキーが付き、オーナーのブラウザだけ通る）。
+   接続元の IP で見分けないのは、Tailscale のサイドカー・cloudflared の後ろでは利用者も同じ IP に見えるため（11 章の 3-3）。
+2. 本番：`./backup.sh --all`（戻すための最後の点。このファイル名を控える）。
+3. 本番：`./id-migrate.sh export /安全な場所/migrate.enc --pass ~/id-migrate.pass`。
+4. ファイルを ID 鯖へ運び（Tailscale の中の scp など）、ID 鯖：`./id-migrate.sh import migrate.enc --pass ~/id-migrate.pass`。最後に出るノード ID を控える。
+5. 本番：`./id-migrate.sh rewrite migrate.enc --id-node <ID 鯖のノード ID> --pass ~/id-migrate.pass`。
+   「プロフィールの名前を書けなかった人」が出たら、もう一度同じコマンドを流す（ログイン・許可の確かめのたびにも書き直される）。
+6. 本番の `.env` に `AURORA_LOGIN_ENABLED=true`・`LOCAL_LOGIN_MODE=admin_only`・`AURORA_LOGIN_DEFAULT_HOME=<ID 鯖のノード ID>`（と 1.7 の上限）を書き、`docker compose up -d`。
+7. 試す（オーナーのブラウザから）：テスト用の人で「ID 鯖でログイン」から入る（ここで ID 鯖の鍵が自動で控えられる → 本番の `/admin/aurora` の指紋を ID 鯖の画面の指紋と見比べる）。
+   管理者がローカルで入れる・テスト用の人の作品の持ち主が同じ・表示名がプロフィールの名前のまま、を見る。
+8. メンテナンスを解く：`MAINTENANCE_MODE=false`、`MAINTENANCE_BYPASS_TOKEN` を消して `docker compose up -d frontend`。**ここが戻せる最後。**
+9. ID 鯖の `.env` を `LOCAL_REGISTRATION_ENABLED=true`・`GOOGLE_CREATE_ACCOUNTS=true` にして `docker compose up -d`（登録を受け始める）。
+10. 運んだファイルを両方の機械（と途中の置き場）で `shred -u` で消す。
+11. テスト用の人を消す（11 章の 3-4）：ID 鯖ではその人で入ってアカウントを削除し、本番では管理画面（`/admin/aurora`）でそのアカウントを消す。
+
+**戻すとき**（メンテナンスを解く前だけ。解いたあとは ID 鯖でパスワードの変更・2 段階認証・登録が始まるので、戻さずに前へ直す）
+
+1. 本番（`MAINTENANCE_MODE=true` のまま）：`./restore.sh --accounts-only <手順 2 のバックアップ> --confirm-node <本番のノード ID の先頭 8 文字>`。
+   auth-service と profile-service を止め、auth_db と profile_db だけを戻す（まとめて移す道具は profile_db の表示名も書き換えるので、両方を戻す）。
+   作品の DB（app_db・team_db）・保存場所・`.env`・鍵は戻さない。メンテナンス中は書き込みを止めているので、作品は移す前と同じ。
+   守り：`.env` が `MAINTENANCE_MODE=true` でなければ止まる。`--all` のバックアップ（profile_db 入り）で、この鯖の今の鍵（ノード ID とログインの鍵）と同じものだけを受け付ける。
+2. 本番の `.env` を戻す（`LOCAL_LOGIN_MODE=all`・`AURORA_LOGIN_ENABLED=false`・`AURORA_LOGIN_DEFAULT_HOME` を消す）、`docker compose up -d auth-service profile-service`。
+3. ID 鯖：`./id-migrate.sh unimport migrate.enc --pass ~/id-migrate.pass`（運んだ人の行を消す）。
+   守り：ID 鯖が登録を受け付けている（`LOCAL_REGISTRATION_ENABLED=true`、または `GOOGLE_CREATE_ACCOUNTS` が `false` でない）か、運んだ人のほかに一般ユーザーがいれば止まる（手順 9 のあと＝使われ始めた ID 鯖の全員を消さないように）。
+4. メンテナンスを解く。
+
+**古いハッシュの残り**（移す日の 30 日後）
+
+本番の毎日のバックアップ（移す日のものも）には、全員のパスワードのハッシュと 2 段階認証の秘密が残る。前へ直すのに要るかもしれない 30 日を過ぎたら、
+移す日以前の本番のバックアップを日付で消す（`BACKUP_KEEP` を待つと月のものが 3 か月残る）。名前は `atomosidea-<鯖の印 8 文字>-<YYYYMMDD>-<時刻>-<範囲>.tar.enc`：
+
+```sh
+# 置き場所で（NAS なら NAS の上か、つないだ先で）。<印> は本番のノード ID の先頭 8 文字、<日付> は移した日（YYYYMMDD）
+ls atomosidea-<印>-*.tar.enc | awk -F- '$3 <= "<日付>"'            # 消すものを見る
+ls atomosidea-<印>-*.tar.enc | awk -F- '$3 <= "<日付>"' | xargs -r shred -u
+```
+
+置き場所を別の機械（NAS など）にしているなら、そちらでも同じように消す（同期の先・ごみ箱・スナップショットにも残っていないか見る）。
 
 ### 今ある環境に `MFA_ENCRYPTION_KEY` を入れる
 

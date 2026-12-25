@@ -558,6 +558,9 @@ services:
       AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS: ${AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS:-}
       AURORA_MAIN_ORIGIN: ${APP_URL:-http://localhost:3001}
       AURORA_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}
+      # メンテナンス中の 503（ID 鯖へまとめて移す日。オーナーは <APP_URL>/__maintenance/<合言葉> で通る。Docs/Auth.md）
+      MAINTENANCE_MODE: ${MAINTENANCE_MODE:-false}
+      MAINTENANCE_BYPASS_TOKEN: ${MAINTENANCE_BYPASS_TOKEN:-}
     volumes:
       - ./frontend/nginx.conf:/etc/nginx/nginx.conf:ro
       # Aurora-Link のアプリのホストの server（nginx.conf が include する。Docs/AuroraLink.md 4.13.9）
