@@ -273,6 +273,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
   （まとめる一覧は、ログインしていない依頼でも core が作品鯖を全部回るため）。試験：`sudo sh frontend/test/nginx-id-test.sh`。
 - **アカウントを消したとき**：ID 鯖には作品が無いので、作品の後始末はしない。作品鯖に置いたその人の作品は作品鯖に残り、
   作品鯖の「許可の確かめで `gone`」の扱いに任せる（作品鯖のそのアカウントには入れなくなる）。削除の画面にもそう出す（11 章の L-1-5）。
+  Google のアカウントは、ID 鯖では同じ Google のアカウントで作り直せる（新しいアカウント・新しい UUID。消した前のアカウントや作品鯖の前のアカウントにはつながらない。11 章の 3-2）。作品鯖は今のまま作り直せない。
 - 表示名：ID 鯖には profile-service が無いので、表示名は auth の `users.username`。セキュリティ設定の「表示名」（`PUT /api/auth/display-name`）で変え、作品鯖には次の許可の確かめ（約 15 分）で届く（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.6）。
 - コードの間違いの上限：本人ごと（15 分 `AURORA_LOGIN_CODE_FAILS_PER_USER` 回）と接続元 IP ごと（1 時間 `AURORA_LOGIN_CODE_FAILS_PER_IP` 回）。鯖全体では止めず、`AURORA_LOGIN_CODE_FAILS_ALERT` 回で知らせる。
 - バックアップ：`backup.sh` は ID 鯖では作品の DB と `backend/storage_data` を探さない（`--all` でも鍵・`.env`・auth_db だけ）。Aurora-Link は必須なので、鍵（`identity.json`）が無ければ置かない。
@@ -286,7 +287,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 | コマンド | どこで | すること |
 |---|---|---|
 | `./id-migrate.sh dry-run` | 本番 | 運ぶ人数（provider・status ごと）、2 段階認証・仮パスワードの人数、表示名が変わる人・auth の名前になる人・`user_<UUID の末尾 8 文字>` になる人・管理者と同じ名前の人（本番で「@ID鯖」を付けたまま）の一覧。何も書かない |
-| `./id-migrate.sh export FILE` | 本番 | 書き出す（暗号化した 1 ファイル。`openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256` と同じ形）。知らない `status`・救済した人がいれば止める |
+| `./id-migrate.sh export FILE` | 本番 | 書き出す（暗号化した 1 ファイル。`openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256` と同じ形）。知らない `status`・救済した人がいれば止める。消した Google の人（`deleted_data`）は運ばない（ID 鯖では同じ Google のアカウントで作り直せる。設計書 11 章の 3-2） |
 | `./id-migrate.sh import FILE` | ID 鯖 | 一般ユーザーが 0 人（消した Google の人の `deleted_data` の行は数えない）を確かめ、1 つのトランザクションで入れる。ぶつかったら全部戻す。2 段階認証の秘密は ID 鯖の `MFA_ENCRYPTION_KEY` で閉じ直す（予備コードは運ばない）。最後に ID 鯖のノード ID を出す |
 | `./id-migrate.sh rewrite FILE --id-node NODE_ID` | 本番 | 1 つのトランザクションで書き換える（`provider = 'aurora'`・`status = 'active'`・初めてのログインで作る行と同じ形）。本番の 2 段階認証・予備コード・仮パスワードの行を消し、移したユーザー名を予約し、ログインを全部切る。書き出したあとに増えた人がいれば止める。もう書き換え終わっていれば、プロフィールの名前だけ書き直す |
 | `./id-migrate.sh unimport FILE` | ID 鯖 | 取り込みを取り消す（本番を戻したとき。ID 鯖が登録を受け付けていたり、ほかの一般ユーザーがいたりすれば止まる） |
@@ -297,7 +298,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 **前もってすること**（移す日より前）
 
 1. ID 鯖を起こし（上の「ID 鯖を起こす」）、`./backup.sh` を 1 回通す（通らないと許可を出せない）。公開の https の名前・証明書と Google の OAuth（リダイレクト先に ID 鯖の URL）を用意し、Google のログインを試しの環境で確かめる。**間に合わないうちは移す日を決めない。**
-   移し終わるまで ID 鯖で一般の人を作らない（`LOCAL_REGISTRATION_ENABLED=false`・`GOOGLE_CREATE_ACCOUNTS=false`）。ID 鯖で Google を試したなら、そのアカウントを消す（消した Google の人は `deleted_data` で残るが、取り込みは数えない）。
+   移し終わるまで ID 鯖で一般の人を作らない（`LOCAL_REGISTRATION_ENABLED=false`・`GOOGLE_CREATE_ACCOUNTS=false`）。ID 鯖で Google を試したなら、そのアカウントを消す（消した Google の人は `deleted_data` で残るが、取り込みは数えない。Google の ID とメールは外すので、同じ Google のアカウントで作り直せる）。
 2. 本番に Aurora-Link を出し（共通ログインはまだオフ）、ID 鯖と招待でつなぎ、両方でログイン共有をオンにする。ID 鯖に名前を付ける（本番での表示「名前@ID鯖」に使う）。
 3. 本番の写しの試しの環境で、`dry-run`・本番どおりの通し・下の「戻すとき」を 1 回ずつ試す。
 4. 本番で `./id-migrate.sh dry-run` を流し、表示名が変わる人を見ておく。

@@ -710,6 +710,18 @@ func googleCallbackHandler(c *gin.Context) {
 	err = dbAuth.QueryRow(context.Background(),
 		"SELECT id, username, is_admin, status FROM users WHERE provider = 'google' AND provider_id = $1", googleUser.ID).Scan(&user.ID, &user.Username, &user.IsAdmin, &status)
 
+	if err == nil && status == "deleted_data" && idServer() {
+		// ID 鯖では、消した Google のアカウントを同じ Google のアカウントで作り直せる（新しいアカウント・新しい UUID。
+		// 消した前のアカウントや、作品鯖の前のアカウントにはつながらない。Docs/AuroraLoginIdServer.md 11 章の 3-2）。
+		// 消した行から Google の ID とメールを外し（前の版で消した行も）、知らない人として扱う
+		if err := releaseDeletedGoogle(context.Background(), user.ID); err != nil {
+			log.Printf("ERROR: Failed to release a deleted Google account %s: %v", user.ID, err)
+			c.Redirect(http.StatusTemporaryRedirect, "/login?error=db_error")
+			return
+		}
+		log.Printf("INFO: deleted Google account %s released for re-creation (ID server)", user.ID)
+		err = pgx.ErrNoRows
+	}
 	if err == pgx.ErrNoRows && !googleCreateAccounts() {
 		// 知らない Google の人は作らない（ID 鯖で、移し終わるまで。Docs/AuroraLoginIdServer.md 4.3 の 2）
 		log.Printf("INFO: Google login of an unknown account refused (GOOGLE_CREATE_ACCOUNTS=false)")
@@ -1176,11 +1188,19 @@ func deleteUserWorks(ctx context.Context, userID uuid.UUID, fail func(step strin
 
 }
 
+// releaseDeletedGoogle は消した Google の行（deleted_data）から Google の ID とメールを外す（ID 鯖だけ。11 章の 3-2）。
+// 行（UUID）は残すので、消した前のアカウントの UUID が新しい人に使われることはない。
+func releaseDeletedGoogle(ctx context.Context, userID uuid.UUID) error {
+	_, err := dbAuth.Exec(ctx, `UPDATE users SET provider_id = NULL, email = 'deleted:' || id::text
+		WHERE id = $1 AND provider = 'google' AND status = 'deleted_data'`, userID)
+	return err
+}
+
 // finishUserDeletion は auth-db のユーザーを処理する。
 func finishUserDeletion(ctx context.Context, userID uuid.UUID, provider string, cleanupErrors []string, unmark func()) ([]string, int, string) {
 	var err error
 	// ローカルアカウントは行ごと削除する（ユーザー名は使い回されないよう控える）。Google アカウントは行を残して status を 'deleted_data' にし、
-	// ユーザー名と Google 名を消す（以後の Google ログインは isLoginAllowedStatus で拒否される）
+	// ユーザー名と Google 名を消す（以後の Google ログインは isLoginAllowedStatus で拒否される。ID 鯖では作り直せる：releaseDeletedGoogle）
 	if provider == "local" {
 		err = deleteLocalUser(ctx, userID)
 		if err != nil {
@@ -1190,6 +1210,10 @@ func finishUserDeletion(ctx context.Context, userID uuid.UUID, provider string, 
 		}
 	} else {
 		_, err = dbAuth.Exec(ctx, "UPDATE users SET status = 'deleted_data', username = NULL, google_name = NULL WHERE id = $1", userID)
+		if err == nil && provider == "google" && idServer() {
+			// ID 鯖では、同じ Google のアカウントで作り直せるよう、Google の ID とメールも外す（11 章の 3-2）
+			err = releaseDeletedGoogle(ctx, userID)
+		}
 		if err != nil {
 			log.Printf("Error updating Google user status after data deletion: %v", err)
 			unmark()
@@ -1324,6 +1348,9 @@ func buildJWT(userID uuid.UUID, username string, isAdmin bool, sid uuid.UUID, cr
 	return signed, jti.String(), exp, err
 }
 
+// googleUserInfoURL は Google の userinfo API（試験で差し替える）。
+var googleUserInfoURL = "https://www.googleapis.com/oauth2/v2/userinfo"
+
 // getGoogleUserData は認可コードをアクセストークンに交換し、Google の userinfo API からユーザー情報を取得する。
 // ID・メールアドレスが空の場合や、メールアドレスが未確認（verified_email が false）の場合はエラーを返す。
 func getGoogleUserData(parent context.Context, code string) (*googleUserInfo, error) {
@@ -1340,7 +1367,7 @@ func getGoogleUserData(parent context.Context, code string) (*googleUserInfo, er
 
 	// 3. userinfo API を呼び出す
 	// アクセストークンは URL ではなく Authorization ヘッダーで送る
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.googleapis.com/oauth2/v2/userinfo", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, googleUserInfoURL, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -12,7 +12,7 @@
 > **I4（まとめて移す道具）を作った（2026-12-25）。** 道具は auth-service の `id-migrate`（`export`・`import`・`rewrite`）をリポジトリの `id-migrate.sh` で包んだもの。手順は [Auth.md](Auth.md) の「ID 鯖へまとめて移す」。
 > 設計書に足したところ：戻すときに ID 鯖を空に戻す `unimport` を足した（手で SQL を打たないため）。auth の名前がログイン ID（メールアドレス）と同じなら、表示名の 2 番目の手に使わない（P-2 と同じ理由）。
 > 戻し方は `restore.sh --accounts-only`（auth_db と profile_db。道具が profile_db の表示名も書くため。メンテナンス中だけ）。`unimport` は ID 鯖が登録を受け付け始めたら止まる（PR #54 の見直し）。
-> 消した Google の人は provider_id だけ運び、ID 鯖でも作り直しを断る（3-2。今の決まりのまま）。メンテナンス中のオーナーは合言葉のクッキーで通す（3-3）。
+> 消した Google の人は運ばず、ID 鯖では同じ Google のアカウントで新しいアカウントを作り直せる（3-2。オーナーが決めた。作品鯖は今のまま断る）。メンテナンス中のオーナーは合言葉のクッキーで通す（3-3）。
 >
 > オーナーの指摘（2026-12-25）「どの鯖も自分でパスワードを持つと、管理者それぞれにバックアップ・救済・引っ越しの面倒が要る。各自管理は厳しい。
 > 認証情報は別の鯖で持っておいたほうがいいのでは」を受けた設計。**本番に出すのは、この設計を決めてから**（オーナーの決定）。
@@ -587,7 +587,7 @@ sequenceDiagram
 | 2-3 | （I2 で作った）`GOOGLE_CREATE_ACCOUNTS=false` で知らない Google の人は `/login?error=no_new_accounts` に戻り、「この鯖では今、新しいアカウントを作れません。」と出す | I2 |
 | 2-4 | `AURORA_LOGIN_CODE_FAILS_ALERT`（ID 鯖の鯖全体の知らせ）のしきい値 200 が人数に合うか、動かしてから見直す | I2 のあと |
 | 3-1 | （I4 で作った）取り込みの「一般ユーザーが 0 人」は `status <> 'deleted_data'` で数える（ID 鯖で Google を試して消した人は数えない）。Google の確かめは試しの環境に寄せる（[Auth.md](Auth.md) の「ID 鯖へまとめて移す」） | I4 |
-| 3-2 | （I4 で作った。今の決まりのまま）本番の `deleted_data` の Google の行は、`provider_id` だけ（メールは `deleted:<id>` に替えて）運ぶ。ID 鯖でも同じ Google のアカウントの作り直しを断る（今の決まりと同じ）。決まりを変えるならオーナーが決める | I4 |
+| 3-2 | （決まった。オーナーの決定）ID 鯖では、消した Google のアカウントを同じ Google のアカウントで作り直せる。作り直したものは新しいアカウント（新しい UUID）で、消した前のアカウントや作品鯖の前のアカウントにはつながらない（作品鯖は ID 鯖の UUID でひもづけるため）。<br>・ID 鯖で消すと、行は `deleted_data` で残し（UUID を使い回さない）、`provider_id` を NULL、メールを `deleted:<id>` にする。前の版で消した行も、その Google のアカウントで入ったときに同じく外す（`releaseDeletedGoogle`）。作り直しは新しい人を作ることなので、`GOOGLE_CREATE_ACCOUNTS=false` のあいだは作らない。<br>・まとめて移すときは、本番の `deleted_data` の Google の行を運ばない（402 行の決まりどおり。作り直しを断る行を ID 鯖に置かない）。<br>・作品鯖（ID 鯖でない鯖。今の本番）の決まりは変えない：消しても `provider_id` を残し、作り直しを断る | I4 |
 | 3-3 | （I4 で作った）接続元の IP では見分けない。`MAINTENANCE_MODE=true` で nginx が画面・API を 503 にし、`MAINTENANCE_BYPASS_TOKEN` の合言葉のクッキー（`<APP_URL>/__maintenance/<合言葉>` で付く。HttpOnly・SameSite=Strict・1 日）を持つブラウザだけ通す。合言葉が無い・形が違えばだれも通さない | I4 |
 | 3-4 | （I4 で書いた）テスト用の人の作り方（本番の登録を一時的に開ける。管理者コードは使わない）と、移したあと ID 鯖と本番の両方で消す手順を [Auth.md](Auth.md) に書いた | I4・手順 |
 | 3-5 | （I3 で作った）各作品の API は変えず、`GET /api/auth/admins`（管理者の ID）を画面が読んで札を出す。管理者の profile_db の名前は profile-service の内部 API `POST /internal/users/names` で聞く | I3 |

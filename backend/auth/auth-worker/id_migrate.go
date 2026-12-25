@@ -74,24 +74,17 @@ type migMFA struct {
 	EnabledAt time.Time `json:"enabled_at"`
 }
 
-// migDeletedGoogle は消した Google の人（provider_id だけ。ID 鯖で同じ Google のアカウントを作り直させない。11 章の 3-2）。
-type migDeletedGoogle struct {
-	ID         uuid.UUID `json:"id"`
-	ProviderID string    `json:"provider_id"`
-	CreatedAt  time.Time `json:"created_at"`
-}
-
 type migRetired struct {
 	LoginID   string    `json:"login_id"`
 	RetiredAt time.Time `json:"retired_at"`
 }
 
+// 消した Google の人（deleted_data）は運ばない：ID 鯖では同じ Google のアカウントで新しいアカウントを作り直せる（11 章の 3-2）。
 type migFile struct {
-	Format        string             `json:"format"`
-	CreatedAt     time.Time          `json:"created_at"`
-	Users         []migUser          `json:"users"`
-	DeletedGoogle []migDeletedGoogle `json:"deleted_google"`
-	Retired       []migRetired       `json:"retired"`
+	Format    string       `json:"format"`
+	CreatedAt time.Time    `json:"created_at"`
+	Users     []migUser    `json:"users"`
+	Retired   []migRetired `json:"retired"`
 }
 
 // errMigRefused は何も変える前に止めたこと（終わりの番号 3）。
@@ -166,7 +159,7 @@ func migExport(ctx context.Context) (*migFile, error) {
 		return nil, migRefuse("救済したアカウント（ほかの鯖のアカウントからローカルに切り替えた人）が %d 人います。まとめて移す形に入っていません。", rescued)
 	}
 
-	f := &migFile{Format: idMigrateFormat, CreatedAt: time.Now().UTC(), Users: []migUser{}, DeletedGoogle: []migDeletedGoogle{}, Retired: []migRetired{}}
+	f := &migFile{Format: idMigrateFormat, CreatedAt: time.Now().UTC(), Users: []migUser{}, Retired: []migRetired{}}
 	authNames := map[uuid.UUID]string{}
 	rows, err = tx.Query(ctx, `SELECT id, email, password_hash, provider, provider_id, google_name, created_at, status, COALESCE(username, '')
 		FROM users WHERE provider IN ('local', 'google') AND NOT COALESCE(is_admin, FALSE) AND status IN ('active', 'pending')
@@ -271,24 +264,6 @@ func migExport(ctx context.Context) (*migFile, error) {
 		return nil, err
 	}
 
-	rows, err = tx.Query(ctx, `SELECT id, provider_id, created_at FROM users WHERE provider = 'google' AND status = 'deleted_data'
-		AND NOT COALESCE(is_admin, FALSE) AND COALESCE(provider_id, '') <> '' ORDER BY created_at, id`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var d migDeletedGoogle
-		if err := rows.Scan(&d.ID, &d.ProviderID, &d.CreatedAt); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		f.DeletedGoogle = append(f.DeletedGoogle, d)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
 	rows, err = tx.Query(ctx, `SELECT login_id, retired_at FROM auth_retired_login_ids ORDER BY login_id`)
 	if err != nil {
 		return nil, err
@@ -305,7 +280,7 @@ func migExport(ctx context.Context) (*migFile, error) {
 	return f, rows.Err()
 }
 
-// migSummary は運ぶ人数（provider・status ごと）と、2 段階認証・仮パスワード・予約・消した Google の数（秘密は出さない）。
+// migSummary は運ぶ人数（provider・status ごと）と、2 段階認証・仮パスワード・予約の数（秘密は出さない）。
 func migSummary(w io.Writer, f *migFile) {
 	counts := map[string]int{}
 	mfa, must := 0, 0
@@ -330,7 +305,6 @@ func migSummary(w io.Writer, f *migFile) {
 	fmt.Fprintf(w, "2 段階認証の人：%d 人（予備コードは運ばない。作り直してもらう）\n", mfa)
 	fmt.Fprintf(w, "仮パスワードのまま（変更を求める）：%d 人\n", must)
 	fmt.Fprintf(w, "削除したユーザー名の予約：%d 件\n", len(f.Retired))
-	fmt.Fprintf(w, "消した Google の人（作り直させないため provider_id だけ運ぶ）：%d 人\n", len(f.DeletedGoogle))
 }
 
 // migDryRun は --dry-run の一覧：表示名が変わる人と、auth の名前・user_<末尾 8 文字> になった人、
@@ -373,7 +347,7 @@ func migDryRun(ctx context.Context, w io.Writer, f *migFile) {
 // ---------------------------------------------------------------- 取り込む（ID 鯖）
 
 type migImportResult struct {
-	users, mfa, must, deleted, retired int
+	users, mfa, must, retired int
 }
 
 func migImport(ctx context.Context, f *migFile) (migImportResult, error) {
@@ -433,14 +407,6 @@ func migImport(ctx context.Context, f *migFile) (migImportResult, error) {
 			r.must++
 		}
 	}
-	for _, d := range f.DeletedGoogle {
-		// メールは運ばない（消した人の個人情報）。Google のログインは provider_id で探すので、これで作り直しを断る
-		if _, err := tx.Exec(ctx, `INSERT INTO users (id, username, email, provider, provider_id, is_admin, status, created_at)
-			VALUES ($1, NULL, $2, 'google', $3, FALSE, 'deleted_data', $4)`, d.ID, "deleted:"+d.ID.String(), d.ProviderID, d.CreatedAt); err != nil {
-			return r, fmt.Errorf("消した Google の人 %s を入れられません（ぶつかった？）：%w", d.ID, err)
-		}
-		r.deleted++
-	}
 	for _, x := range f.Retired {
 		// 予約は ID 鯖にもう同じものがあってよい（試しの人を消した名前など）
 		tag, err := tx.Exec(ctx, "INSERT INTO auth_retired_login_ids (login_id, retired_at) VALUES ($1, $2) ON CONFLICT DO NOTHING", x.LoginID, x.RetiredAt)
@@ -452,12 +418,12 @@ func migImport(ctx context.Context, f *migFile) (migImportResult, error) {
 	if err := tx.Commit(ctx); err != nil {
 		return r, err
 	}
-	auroraAudit(ctx, "id_migrate_import", "", nil, fmt.Sprintf("users %d mfa %d deleted_google %d", r.users, r.mfa, r.deleted))
+	auroraAudit(ctx, "id_migrate_import", "", nil, fmt.Sprintf("users %d mfa %d", r.users, r.mfa))
 	return r, nil
 }
 
 // migUnimport は取り込みを取り消す（ID 鯖）。本番をアカウントの DB だけ戻したとき（メンテナンスを解く前だけ）に、ID 鯖を空に戻す。
-// 運んだ人（と消した Google の人）の行と、その人の 2 段階認証・ログイン・許可を消す。予約（auth_retired_login_ids）は残す（害は無い）。
+// 運んだ人の行と、その人の 2 段階認証・ログイン・許可を消す。予約（auth_retired_login_ids）は残す（害は無い）。
 // 守り：ID 鯖が登録を受け始めた（移す日の手順 9 で開ける LOCAL_REGISTRATION_ENABLED・GOOGLE_CREATE_ACCOUNTS）か、
 // 運んだ人のほかに一般ユーザーがいれば止める（使われ始めた ID 鯖の全員を消さないように）。
 func migUnimport(ctx context.Context, f *migFile) (int, int, error) {
@@ -468,12 +434,9 @@ func migUnimport(ctx context.Context, f *migFile) (int, int, error) {
 		return 0, 0, migRefuse("この ID 鯖は登録を受け付けています（LOCAL_REGISTRATION_ENABLED=true か GOOGLE_CREATE_ACCOUNTS が false でない）。" +
 			"移し終わって使われ始めた ID 鯖では取り消しません（取り消せるのは、本番のメンテナンスを解く前だけ）。")
 	}
-	ids := make([]uuid.UUID, 0, len(f.Users)+len(f.DeletedGoogle))
+	ids := make([]uuid.UUID, 0, len(f.Users))
 	for _, u := range f.Users {
 		ids = append(ids, u.ID)
-	}
-	for _, d := range f.DeletedGoogle {
-		ids = append(ids, d.ID)
 	}
 	tx, err := dbAuth.Begin(ctx)
 	if err != nil {
@@ -848,8 +811,8 @@ func migRun(ctx context.Context, cmd string, dry bool, idNode string, stdin io.R
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "取り込みました：%d 人（2 段階認証 %d 人・仮パスワード %d 人）、消した Google の人 %d 人、予約 %d 件\n",
-			r.users, r.mfa, r.must, r.deleted, r.retired)
+		fmt.Fprintf(stdout, "取り込みました：%d 人（2 段階認証 %d 人・仮パスワード %d 人）、予約 %d 件\n",
+			r.users, r.mfa, r.must, r.retired)
 		if lp, err := auroraLoginPeers(ctx); err == nil {
 			fmt.Fprintf(stdout, "この ID 鯖のノード ID：%s（本番の rewrite の --id-node に使う）\n", lp.Self)
 		} else {

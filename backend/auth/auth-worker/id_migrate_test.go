@@ -143,7 +143,7 @@ func TestIDMigrate(t *testing.T) {
 		t.Fatalf("dry-run: %v %s", err, msg)
 	}
 	for _, want := range []string{"運ぶ人：5 人", "local active：3 人", "local pending：1 人", "google active：1 人", "2 段階認証の人：1 人",
-		"仮パスワードのまま（変更を求める）：1 人", "削除したユーザー名の予約：1 件", "消した Google の人（作り直させないため provider_id だけ運ぶ）：1 人",
+		"仮パスワードのまま（変更を求める）：1 人", "削除したユーザー名の予約：1 件",
 		"auth の名前を使う人：1 人", `"user_abcd1234"`, "user_<UUID の末尾 8 文字> にする人：1 人", "表示名が変わる人（30 文字で切った・見えない文字や @ を消した）：2 人",
 		"（本番では「@ID鯖」を付けたままにする。D-2）：1 人"} {
 		if !strings.Contains(msg, want) {
@@ -195,8 +195,8 @@ func TestIDMigrate(t *testing.T) {
 	if m := byID[s.taro].MFA; m == nil || string(m.Secret) != string(s.secret) || m.LastStep != 42 {
 		t.Fatalf("mfa: %+v", m)
 	}
-	if !byID[s.pend].MustChange || byID[s.pend].Status != "pending" || len(f.DeletedGoogle) != 1 || len(f.Retired) != 1 {
-		t.Fatalf("must_change/status/deleted/retired: %+v %d %d", byID[s.pend], len(f.DeletedGoogle), len(f.Retired))
+	if !byID[s.pend].MustChange || byID[s.pend].Status != "pending" || byID[s.delG].ID != uuid.Nil || len(f.Retired) != 1 {
+		t.Fatalf("must_change/status/deleted/retired: %+v %d", byID[s.pend], len(f.Retired))
 	}
 	// 違う合言葉・壊れたファイルは開かない
 	if _, err := migOpen(file, []byte("wrong-passphrase-1")); err == nil {
@@ -250,7 +250,7 @@ func TestIDMigrate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("import: %v %s", err, msg)
 	}
-	if !strings.Contains(msg, "取り込みました：5 人（2 段階認証 1 人・仮パスワード 1 人）、消した Google の人 1 人、予約 1 件") || !strings.Contains(msg, idNode) {
+	if !strings.Contains(msg, "取り込みました：5 人（2 段階認証 1 人・仮パスワード 1 人）、予約 1 件") || !strings.Contains(msg, idNode) {
 		t.Fatalf("import message: %s", msg)
 	}
 	if n := scalar[int64](t, ctx, "SELECT count(*) FROM users WHERE NOT is_admin AND status = 'active'"); n != 5 {
@@ -282,9 +282,9 @@ func TestIDMigrate(t *testing.T) {
 		t.Fatal("the ID server's secret opens with the production key")
 	}
 	t.Setenv("MFA_ENCRYPTION_KEY", migIDKey)
-	if scalar[string](t, ctx, "SELECT status FROM users WHERE provider_id = 'g-deleted'") != "deleted_data" ||
-		scalar[string](t, ctx, "SELECT email FROM users WHERE provider_id = 'g-deleted'") == "gone@example.com" {
-		t.Fatal("deleted Google user")
+	// 消した Google の人は運ばない（ID 鯖では同じ Google のアカウントで作り直せる。11 章の 3-2）
+	if n := scalar[int64](t, ctx, "SELECT count(*) FROM users WHERE provider_id = 'g-deleted' OR id = $1", s.delG); n != 0 {
+		t.Fatal("deleted Google user carried")
 	}
 	if n := scalar[int64](t, ctx, "SELECT count(*) FROM auth_retired_login_ids WHERE login_id = 'gone_user'"); n != 1 {
 		t.Fatal("retired login IDs")
@@ -320,7 +320,7 @@ func TestIDMigrate(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, msg, err = migRunT(t, ctx, "unimport", false, "", in)
-	if err != nil || !strings.Contains(msg, "取り込みを取り消しました：6 人の行を消し") {
+	if err != nil || !strings.Contains(msg, "取り込みを取り消しました：5 人の行を消し") {
 		t.Fatalf("unimport: %v %s", err, msg)
 	}
 	if n := scalar[int64](t, ctx, "SELECT count(*) FROM users WHERE provider_id IS DISTINCT FROM 'g-test'"); n != 1 {
