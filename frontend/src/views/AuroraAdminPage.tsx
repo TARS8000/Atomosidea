@@ -91,6 +91,7 @@ import {
 } from '../api/auroraLogin';
 import { invalidateSiteNotice } from '../components/SiteNotice';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useAuthConfig } from '../api/authConfig';
 
 // 自動で読み直す間隔
 const REFRESH_MS = 15000;
@@ -154,6 +155,19 @@ const sourceLabel = (s: string): string => {
 const ISOLATE_WORD = 'ISOLATE';
 // 自動公開モードを ON にする、を確かめるために打ち込ませる言葉
 const PUBLIC_WORD = 'PUBLIC';
+
+/**
+ * 既定のホーム（ID 鯖。AURORA_LOGIN_DEFAULT_HOME）とのつながりを切る操作に出す知らせ（Docs/AuroraLoginIdServer.md 2.4。D-4）。
+ * ID 鯖は全員のホームなので、止める・消す・ログイン共有を切る・全体を止める・孤立する・まとめて止めると、
+ * この鯖の一般の人が全員切れる。打ち込みの確かめ（typeWord）と一緒に出す。
+ */
+const DefaultHomeCutAlert = ({ what }: { what: string }) => (
+  <Alert severity="error">
+    <AlertTitle>ID 鯖の人が全員切れます</AlertTitle>
+    {what}と、この鯖の一般の人（ID 鯖のアカウントで入っている人）が全員、15 分ほどでログアウトし、新しく入れなくなります。
+    管理者はこの鯖のパスワードで入れます。ID 鯖が落ちている・届かないだけなら、止めずに待ってください（ログイン中の人は最長 7 日使い続けられます）。
+  </Alert>
+);
 // 自動の相手の上限（edge の MaxPublicPeers。状態に無いときの表示用）
 const DEFAULT_MAX_PUBLIC_PEERS = 32;
 
@@ -373,6 +387,7 @@ const SettingsSection = ({
   tcpPort,
   onSaved,
   notify,
+  defaultHome,
 }: {
   settings: AuroraSettings;
   /** edge が自動公開モードを知っているか（古い edge には public_mode を送らない） */
@@ -382,6 +397,8 @@ const SettingsSection = ({
   tcpPort: number;
   onSaved: (st: AuroraStatus) => void;
   notify: Notify;
+  /** つないでいる相手に既定のホーム（ID 鯖）がいれば、そのノード ID */
+  defaultHome?: string;
 }) => {
   const [form, setForm] = useState<SettingsForm>(() => toForm(settings));
   // 書きかけのあいだは、自動の読み直しで入力を上書きしない
@@ -730,7 +747,7 @@ const SettingsSection = ({
             ? 'warning'
             : 'primary'
         }
-        typeWord={publicOn ? PUBLIC_WORD : undefined}
+        typeWord={defaultHome && settings.enabled && !form.enabled ? shortNodeId(defaultHome) : publicOn ? PUBLIC_WORD : undefined}
         busy={busy}
         error={error}
         disabled={invalid || changes.length === 0}
@@ -751,6 +768,7 @@ const SettingsSection = ({
           {settings.enabled && !form.enabled && (
             <Alert severity="warning">止めると、待ち受けのポートを閉じ、どの相手ともやり取りしなくなります。</Alert>
           )}
+          {settings.enabled && !form.enabled && defaultHome && <DefaultHomeCutAlert what="Aurora-Link 全体を止める" />}
           {genresOn.length > 0 && (
             <Alert severity="warning">
               {genresOn.map((g) => g.label).join('・')}の、ログインしていない人にも見える作品を、相手ごとの設定が ON の相手に見せ始めます。
@@ -888,12 +906,15 @@ const PeersSection = ({
   reload,
   notify,
   nameOf,
+  defaultHome,
 }: {
   status: AuroraStatus;
   onPeer: (p: AuroraPeerStatus) => void;
   reload: () => void;
   notify: Notify;
   nameOf: NameOf;
+  /** 既定のホーム（ID 鯖）のノード ID（無ければ空） */
+  defaultHome: string;
 }) => {
   const [pending, setPending] = useState<Record<string, boolean>>({});
   // 確かめてから行う操作（削除・隔離の解除・切り替え）
@@ -966,6 +987,13 @@ const PeersSection = ({
   // 紹介元の表示（相手の表にいれば表示名、いなければノード ID の頭）
   const introducerName = (id: string) => (status.peers.some((x) => x.node_id === id) ? nameOf(id) : shortNodeId(id));
   const confirmToggle = confirm?.kind === 'toggle' ? TOGGLES.find((t) => t.key === confirm.key) : undefined;
+  // ID 鯖とのつながりを切る操作か（止める・ログイン共有を切る・消す。Docs/AuroraLoginIdServer.md 2.4）
+  const cutsDefaultHome =
+    !!confirm &&
+    !!defaultHome &&
+    confirm.peer.node_id === defaultHome &&
+    (confirm.kind === 'delete' ||
+      (confirm.kind === 'toggle' && !confirm.on && (confirm.key === 'enabled' || confirm.key === 'allow_login') && confirm.peer[confirm.key]));
 
   return (
     <Section title={`相手の鯖（${status.peers.length}）`}>
@@ -1003,6 +1031,9 @@ const PeersSection = ({
                         </Typography>
                         {p.origin === 'public' && (
                           <Chip size="small" color="info" variant="outlined" label="自動" title="自動公開モードで自動に足した相手" />
+                        )}
+                        {defaultHome === p.node_id && (
+                          <Chip size="small" color="primary" label="ID 鯖" title="この鯖の一般の人のホーム（AURORA_LOGIN_DEFAULT_HOME）。止めると全員が切れます" />
                         )}
                       </Stack>
                       <Typography variant="caption" display="block" sx={{ fontFamily: 'monospace' }}>
@@ -1162,7 +1193,8 @@ const PeersSection = ({
         }
         color={confirm?.kind === 'delete' ? 'error' : confirm?.kind === 'release' ? 'warning' : 'primary'}
         // 削除と隔離の解除は、相手のノード ID の頭を打ち込んでから（別の相手を選んでいないかを確かめる）
-        typeWord={confirm && (confirm.kind === 'delete' || confirm.kind === 'release') ? shortNodeId(confirm.peer.node_id) : undefined}
+        // ID 鯖を止める・ログイン共有を切るときも打ち込ませる（D-4）
+        typeWord={confirm && (confirm.kind === 'delete' || confirm.kind === 'release' || cutsDefaultHome) ? shortNodeId(confirm.peer.node_id) : undefined}
         busy={confirmBusy}
         error={confirmError}
         onConfirm={runConfirm}
@@ -1173,6 +1205,11 @@ const PeersSection = ({
             <Typography sx={{ wordBreak: 'break-word' }}>
               「{label(confirm.peer)}」（{formatNodeId(confirm.peer.node_id)}）
             </Typography>
+            {cutsDefaultHome && (
+              <DefaultHomeCutAlert
+                what={confirm.kind === 'delete' ? 'ID 鯖を削除する' : confirm.kind === 'toggle' && confirm.key === 'enabled' ? 'ID 鯖とのトンネルを切る' : 'ID 鯖とのログイン共有を切る'}
+              />
+            )}
             {confirm.kind === 'delete' && confirm.peer.origin !== 'public' && (
               <Typography variant="body2">
                 トンネルを切り、登録を消します。もう一度つなぐには、招待コードをやり取りし直す必要があります。
@@ -1747,10 +1784,13 @@ const EmergencySection = ({
   status,
   onStatus,
   notify,
+  defaultHome,
 }: {
   status: AuroraStatus;
   onStatus: (st: AuroraStatus) => void;
   notify: Notify;
+  /** つないでいる相手に既定のホーム（ID 鯖）がいれば、そのノード ID */
+  defaultHome?: string;
 }) => {
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState('');
@@ -1811,6 +1851,7 @@ const EmergencySection = ({
         onClose={() => setOpen(false)}
       >
         <Stack spacing={2}>
+          {defaultHome && <DefaultHomeCutAlert what="孤立する" />}
           <Typography variant="body2">
             全部の相手（{status.peers.length} 台）に知らせてから、すべてのトンネルを切ります。解くまで、この鯖の利用者は他の鯖の動画を見られず、相手もこの鯖の動画を見られません。
           </Typography>
@@ -3522,6 +3563,7 @@ const LoginSharingSection = ({
                 ? 'この鯖のアカウントで入っている人を全員すぐにログアウトさせ、新しく入れないようにします。アカウントと作品は残ります。'
                 : 'この鯖のアカウントで、また入れるようにします（ログイン共有がオンのときだけ）。'}
             </Typography>
+            {confirm.kind === 'block' && info?.default_home && confirm.node === info.default_home && <DefaultHomeCutAlert what="ID 鯖からのログインをまとめて止める" />}
             {confirm.kind === 'block' && <AddedViaList node={confirm.node} homeName={homeName} />}
           </Stack>
         )}
@@ -3884,6 +3926,9 @@ const AuroraAdminPage = () => {
   const denied = useRef(false);
 
   const notify = useCallback<Notify>((severity, text) => setNotice({ severity, text, key: Date.now() }), []);
+  // 既定のホーム（ID 鯖）。止める・消すなどで「全員が切れます」と出すのに使う（Docs/AuroraLoginIdServer.md 2.4。core はこの値を知らない）
+  const authConfig = useAuthConfig();
+  const defaultHome = authConfig?.default_home || '';
 
   const load = useCallback(async () => {
     if (inflight.current) {
@@ -4033,6 +4078,9 @@ const AuroraAdminPage = () => {
     );
   }
 
+  // ID 鯖が相手の表にいて、つないでいるときだけ「全体を止める」「孤立する」で知らせる
+  const connectedDefaultHome = status.peers.some((p) => p.node_id === defaultHome && p.enabled && p.allow_login) ? defaultHome : undefined;
+
   return (
     <Container maxWidth="lg" sx={{ py: { xs: 2, sm: 4 } }}>
       <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" alignItems={{ sm: 'center' }} spacing={1} sx={{ mb: 2 }}>
@@ -4082,15 +4130,16 @@ const AuroraAdminPage = () => {
           tcpPort={status.listening.tcp}
           onSaved={applyStatus}
           notify={notify}
+          defaultHome={connectedDefaultHome}
         />
-        <PeersSection status={status} onPeer={applyPeer} reload={load} notify={notify} nameOf={nameOf} />
+        <PeersSection status={status} onPeer={applyPeer} reload={load} notify={notify} nameOf={nameOf} defaultHome={defaultHome} />
         <AddPeerSection status={status} reload={load} notify={notify} />
         {status.public && (status.settings.public_mode || status.public.blocked.length > 0) && (
           <PublicSection status={status} reload={load} notify={notify} nameOf={nameOf} />
         )}
         <LoginSharingSection status={status} notify={notify} nameOf={nameOf} isLocalAdmin={user?.provider !== 'google'} />
         <SiteSettingsSection notify={notify} />
-        <EmergencySection status={status} onStatus={applyStatus} notify={notify} />
+        <EmergencySection status={status} onStatus={applyStatus} notify={notify} defaultHome={connectedDefaultHome} />
         <EventsSection events={events} error={eventsError} nameOf={nameOf} />
       </Stack>
 

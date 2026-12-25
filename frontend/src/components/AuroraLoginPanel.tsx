@@ -22,8 +22,17 @@ import { AuroraHome, AuroraStartResult, auroraLoginApi, loginErrorText } from '.
  * ログイン画面の「ほかの鯖のアカウントで」（共通ログイン。Docs/AuroraLogin.md 8.1）。
  * ホーム鯖を選ぶ欄だけを出し、始めたら onStart で待ちの画面（AuroraLoginWait）に切り替える。
  * ログイン共有をしている鯖が無ければ何も出さない。
+ *
+ * 既定のホーム（ID 鯖）があれば最初から選ぶ。prominent（admin_only の作品鯖。Docs/AuroraLoginIdServer.md 1.5）なら、
+ * 「ID 鯖でログイン」をいちばん上に大きく出し、ホーム鯖が無ければ「いまは入れません」と出す。
  */
-export const AuroraHomePicker = ({ onStart }: { onStart: (r: AuroraStartResult) => void }) => {
+export const AuroraHomePicker = ({
+  onStart,
+  prominent = false,
+}: {
+  onStart: (r: AuroraStartResult) => void;
+  prominent?: boolean;
+}) => {
   const [homes, setHomes] = useState<AuroraHome[] | null>(null);
   const [home, setHome] = useState('');
   const [error, setError] = useState('');
@@ -37,7 +46,9 @@ export const AuroraHomePicker = ({ onStart }: { onStart: (r: AuroraStartResult) 
         if (!alive) return;
         const list = r.enabled ? r.homes : [];
         setHomes(list);
-        if (list.length === 1) setHome(list[0].node_id);
+        const def = list.find((h) => h.default && h.online);
+        if (def) setHome(def.node_id);
+        else if (list.length === 1) setHome(list[0].node_id);
       })
       .catch(() => alive && setHomes([]));
     return () => {
@@ -45,7 +56,16 @@ export const AuroraHomePicker = ({ onStart }: { onStart: (r: AuroraStartResult) 
     };
   }, []);
 
-  if (!homes || homes.length === 0) return null;
+  if (!homes) return null;
+  if (homes.length === 0) {
+    if (!prominent) return null;
+    return (
+      <Alert severity="warning" sx={{ width: '100%', mt: 2 }}>
+        いまは ID 鯖でログインできません（この鯖と ID 鯖がつながっていません）。しばらくしてからお試しいただくか、この鯖の管理者に連絡してください。
+      </Alert>
+    );
+  }
+  const defaultHome = homes.find((h) => h.default);
 
   const start = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -61,34 +81,70 @@ export const AuroraHomePicker = ({ onStart }: { onStart: (r: AuroraStartResult) 
     }
   };
 
+  const picker = (
+    <FormControl fullWidth size="small">
+      <InputLabel id="aurora-home-label">ホーム鯖</InputLabel>
+      <Select labelId="aurora-home-label" label="ホーム鯖" value={home} onChange={(e) => setHome(e.target.value)}>
+        {homes.map((h) => (
+          <MenuItem key={h.node_id} value={h.node_id} disabled={!h.online}>
+            <Stack sx={{ minWidth: 0 }}>
+              <Typography variant="body2" noWrap>
+                {h.name || '(名前なし)'}
+                {h.default && (
+                  <Typography component="span" variant="caption" color="primary">
+                    {'　'}ID 鯖
+                  </Typography>
+                )}
+                {!h.online && (
+                  <Typography component="span" variant="caption" color="text.secondary">
+                    {'　'}いまは届きません
+                  </Typography>
+                )}
+              </Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }} noWrap>
+                {h.node_id_display}
+              </Typography>
+            </Stack>
+          </MenuItem>
+        ))}
+      </Select>
+    </FormControl>
+  );
+
+  if (prominent) {
+    // admin_only の作品鯖：一般の人はここからだけ入る
+    const chosen = homes.find((h) => h.node_id === home);
+    return (
+      <Box component="form" onSubmit={start} sx={{ width: '100%', mt: 2 }}>
+        <Typography variant="body1" sx={{ mb: 1.5 }}>
+          この鯖には ID 鯖のアカウントで入ります。ボタンを押すと確認コードが出るので、ID 鯖で入れて許可してください。パスワードはこの鯖に送りません。
+        </Typography>
+        {homes.length > 1 && <Box sx={{ mb: 1.5 }}>{picker}</Box>}
+        {defaultHome && !defaultHome.online && (
+          <Alert severity="warning" sx={{ mb: 1.5 }}>
+            いまは ID 鯖（{defaultHome.name || defaultHome.node_id_display}）に届きません。しばらくしてからお試しください。
+          </Alert>
+        )}
+        {error && <Alert severity="error" sx={{ mb: 1.5 }}>{error}</Alert>}
+        <Button type="submit" fullWidth variant="contained" size="large" sx={{ py: 1.5, fontSize: '1.05rem' }} disabled={!home || busy}>
+          {busy ? <CircularProgress size={24} color="inherit" /> : chosen?.default || !chosen ? 'ID 鯖でログイン' : `「${chosen.name || '(名前なし)'}」でログイン`}
+        </Button>
+        {chosen && (
+          <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1, textAlign: 'center', wordBreak: 'break-word' }}>
+            {chosen.name || '(名前なし)'}（{chosen.node_id_display}）
+          </Typography>
+        )}
+      </Box>
+    );
+  }
+
   return (
     <Box component="form" onSubmit={start} sx={{ width: '100%' }}>
       <Divider sx={{ width: '100%', mt: 3, mb: 2 }}>または ほかの鯖のアカウントで</Divider>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
         この鯖とつながっている鯖のアカウントを持っているなら、その鯖（ホーム鯖）で許可して入れます。パスワードはこの鯖に送りません。
       </Typography>
-      <FormControl fullWidth size="small">
-        <InputLabel id="aurora-home-label">ホーム鯖</InputLabel>
-        <Select labelId="aurora-home-label" label="ホーム鯖" value={home} onChange={(e) => setHome(e.target.value)}>
-          {homes.map((h) => (
-            <MenuItem key={h.node_id} value={h.node_id} disabled={!h.online}>
-              <Stack sx={{ minWidth: 0 }}>
-                <Typography variant="body2" noWrap>
-                  {h.name || '(名前なし)'}
-                  {!h.online && (
-                    <Typography component="span" variant="caption" color="text.secondary">
-                      {'　'}いまは届きません
-                    </Typography>
-                  )}
-                </Typography>
-                <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }} noWrap>
-                  {h.node_id_display}
-                </Typography>
-              </Stack>
-            </MenuItem>
-          ))}
-        </Select>
-      </FormControl>
+      {picker}
       {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
       <Button type="submit" fullWidth variant="outlined" sx={{ mt: 2 }} disabled={!home || busy}>
         {busy ? <CircularProgress size={22} /> : 'ホーム鯖で許可してログイン'}

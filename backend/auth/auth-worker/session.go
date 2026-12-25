@@ -380,6 +380,20 @@ func minTime(a, b time.Time) time.Time {
 
 // respondWithLogin はログイン（登録・Google・二段階認証のあと）を終えて、アクセストークンを返す。
 func respondWithLogin(c *gin.Context, status int, u sessionUser, extra gin.H) {
+	// admin_only の作品鯖では、共通ログインでないセッションは管理者と救済した人にだけ出す（Docs/AuroraLoginIdServer.md 1.2）。
+	// 口ごとにも断っているが、新しい口が増えても漏れないよう、セッションを作る手前でも断る
+	if u.Home == "" {
+		allowed, err := localSessionAllowed(c.Request.Context(), dbAuth, u.ID, u.IsAdmin)
+		if err != nil {
+			log.Printf("ERROR: admin_only check for %s: %v", u.ID, err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "ログインの処理に失敗しました。"})
+			return
+		}
+		if !allowed {
+			c.JSON(http.StatusForbidden, gin.H{"error": adminOnlyMsg, "code": "admin_only"})
+			return
+		}
+	}
 	token, _, err := issueTokens(c, u)
 	if err != nil {
 		log.Printf("ERROR: failed to issue session for %s: %v", u.ID, err)
@@ -548,6 +562,19 @@ func refreshHandler(c *gin.Context) {
 		log.Printf("ERROR: refresh user lookup: %v", err)
 		failed()
 		return
+	}
+	if !verdict.aurora {
+		// admin_only：管理者・救済した人でないローカル・Google のセッションは、作り直さずに消す（Docs/AuroraLoginIdServer.md 1.2）
+		allowed, err := localSessionAllowed(ctx, tx, userID, isAdmin)
+		if err != nil {
+			log.Printf("ERROR: refresh admin_only check: %v", err)
+			failed()
+			return
+		}
+		if !allowed {
+			endSession(adminOnlyMsg)
+			return
+		}
 	}
 
 	newSecret, err := randomURLToken(32)

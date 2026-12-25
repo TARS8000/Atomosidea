@@ -103,9 +103,15 @@ func homesHandler(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"enabled": true, "homes": []any{}, "unavailable": true})
 		return
 	}
+	// 既定のホーム（ID 鯖）をいちばん上にし、印を付ける（画面が最初から選び、大きく出す。Docs/AuroraLoginIdServer.md 1.5）
 	out := make([]gin.H, 0, len(homes))
 	for _, p := range homes {
-		out = append(out, gin.H{"node_id": p.NodeID, "node_id_display": p.NodeIDDisplay, "name": p.Name, "online": p.Online})
+		h := gin.H{"node_id": p.NodeID, "node_id_display": p.NodeIDDisplay, "name": p.Name, "online": p.Online, "default": isDefaultHome(p.NodeID)}
+		if isDefaultHome(p.NodeID) {
+			out = append([]gin.H{h}, out...)
+		} else {
+			out = append(out, h)
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"enabled": true, "homes": out})
 }
@@ -298,12 +304,16 @@ func startAllowed(ctx context.Context, ipHash, home string, now time.Time) (stri
 	if n > aurora.startIP {
 		return "続けて試しすぎです。10 分ほどしてからお試しください。", nil
 	}
-	n, err = incrWithTTL(ctx, "aurora_start_rate:"+home, time.Hour)
-	if err != nil {
-		return "", err
-	}
-	if n > aurora.startHome {
-		return "その鯖からのログインが混み合っています。しばらくしてからお試しください。", nil
+	// 既定のホーム（ID 鯖）は全員のホームなので、ホームごとの 1 時間の上限は掛けない（Docs/AuroraLoginIdServer.md 1.7）。
+	// IP ごとの上限（上）と待ちの数（下）は残す
+	if !isDefaultHome(home) {
+		n, err = incrWithTTL(ctx, "aurora_start_rate:"+home, time.Hour)
+		if err != nil {
+			return "", err
+		}
+		if n > aurora.startHome {
+			return "その鯖からのログインが混み合っています。しばらくしてからお試しください。", nil
+		}
 	}
 	pending, err := countPending(ctx, bPendingKey(home), now)
 	if err != nil {
@@ -724,10 +734,14 @@ func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *mov
 		}
 	}
 
-	// T2-1：新しく作る。数の上限（アカウントで数える。ホームの行では数えない）
+	// T2-1：新しく作る。数の上限（アカウントで数える。ホームの行では数えない）。
+	// 全体の数には、既定のホーム（ID 鯖）の人（そのホームの行が ok のアカウント）を数えない（ID 鯖の人が増えても、
+	// ほかのホームの新しい人を断らないように。オーナーの決定。Docs/AuroraLoginIdServer.md 1.7）
 	var createdAt time.Time
 	var total int64
-	if err := dbAuth.QueryRow(ctx, "SELECT count(*) FROM auth_aurora_accounts WHERE home_state <> 'rescued'").Scan(&total); err != nil {
+	if err := dbAuth.QueryRow(ctx, `SELECT count(*) FROM auth_aurora_accounts a WHERE a.home_state <> 'rescued'
+		AND ($1 = '' OR NOT EXISTS (SELECT 1 FROM auth_aurora_account_homes h WHERE h.user_id = a.user_id AND h.home_node_id = $1 AND h.state = 'ok'))`,
+		auroraDefaultHome()).Scan(&total); err != nil {
 		return sessionUser{}, false, err
 	}
 	dayKey := "aurora_new_acct:" + v.Home + ":" + time.Now().UTC().Format("2006-01-02")
@@ -735,7 +749,8 @@ func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *mov
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return sessionUser{}, false, err
 	}
-	if total >= aurora.maxAccts || today >= aurora.newDay {
+	// 既定のホーム（ID 鯖）の人には数の上限を掛けない（荒らしの登録は ID 鯖の登録の上限で止める。Docs/AuroraLoginIdServer.md 1.7）
+	if !isDefaultHome(v.Home) && (total >= aurora.maxAccts || today >= aurora.newDay) {
 		auroraAudit(ctx, "new_account_limit", v.Home, nil, fmt.Sprintf("total %d today %d", total, today))
 		return sessionUser{}, false, &assertionRefusal{http.StatusForbidden, "この鯖では今、新しいアカウントを作れません。"}
 	}

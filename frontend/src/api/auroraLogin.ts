@@ -12,6 +12,8 @@ export interface AuroraHome {
   node_id_display: string;
   name: string;
   online: boolean;
+  /** 既定のホーム（ID 鯖。AURORA_LOGIN_DEFAULT_HOME）。いちばん上に来る */
+  default?: boolean;
 }
 
 export interface AuroraStartResult {
@@ -444,6 +446,10 @@ export interface AuroraLoginEvent {
 export interface AuroraLoginInfo {
   enabled: boolean;
   home: boolean;
+  /** all / admin_only（Docs/AuroraLoginIdServer.md 1.2。古い auth-service は返さない） */
+  local_login?: 'all' | 'admin_only';
+  /** 既定のホーム（ID 鯖）のノード ID（無ければ空） */
+  default_home?: string;
   kid?: string;
   kid_display?: string;
   session_max_days: number;
