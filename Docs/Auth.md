@@ -267,6 +267,8 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 - 画面：作品・プロフィール・チーム・マイページ・紹介の画面とメニューは出さない（ルートごと外し、トップへ移す）。
   ログインしたあとのトップは「コードを入れる」「作品鯖（ログイン共有がオンの相手と開くリンク。`GET /api/auth/aurora/sites`）」「許可した鯖」の 3 つ。
   作品の一覧の API（`/api/videos` など 6 つ）は nginx が空の `[]` を返し、ほかの作品の API は 404。
+  Aurora-Link の作品の口（ほかの鯖の作品 `/api/aurora/peers/...` と、全部の鯖をまとめる一覧 `/api/aurora/videos`・`games`・`static-sites`・`music`・`teams`）も 404 にして core へ通さない
+  （まとめる一覧は、ログインしていない依頼でも core が作品鯖を全部回るため）。試験：`sudo sh frontend/test/nginx-id-test.sh`。
 - **アカウントを消したとき**：ID 鯖には作品が無いので、作品の後始末はしない。作品鯖に置いたその人の作品は作品鯖に残り、
   作品鯖の「許可の確かめで `gone`」の扱いに任せる（作品鯖のそのアカウントには入れなくなる）。削除の画面にもそう出す（11 章の L-1-5）。
 - コードの間違いの上限：本人ごと（15 分 `AURORA_LOGIN_CODE_FAILS_PER_USER` 回）と接続元 IP ごと（1 時間 `AURORA_LOGIN_CODE_FAILS_PER_IP` 回）。鯖全体では止めず、`AURORA_LOGIN_CODE_FAILS_ALERT` 回で知らせる。
