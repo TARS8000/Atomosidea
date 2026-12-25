@@ -468,7 +468,7 @@ sequenceDiagram
 | I3 **表示名** | auth-service の表示名の変更（`PUT /api/auth/display-name`）と画面、付ける／付けない（1.6 の全部と D-2）、確かめの応答の `name`・`login_name`（protocol・edge。新旧が混ざる試験）、作り直す場面、合わせるのに失敗したときの印（11 章）、AuroraLogin.md 4.3 の書き直し | Go 450 行（edge・protocol 80 行を含む）、画面 100 行、試験 350 行 | 3 日 |
 | I4 **まとめて移す道具** | 書き出し（profile_db の名前・`last_step`・`must_change`・予約）・取り込み（空の確かめ・1 トランザクション・流し直せる）・書き換え（2 つのホームの表・予約・セッションとブロックリスト）・`status` と表示名のそろえ・ぶつかったら止める・`--dry-run`・暗号化・auth_db だけ戻す手順・メンテナンス中のオーナーの例外・予備コードを作り直す帯、試験（4.3 の「試験」） | Go 650 行、スクリプト 250 行、試験 500 行 | 4〜5 日 |
 | I5 本番の写しでの通し | deskmini で本番の写しと ID 鯖の 2 台を起こし、I4 で移して、ローカル・Google・2 段階認証の人・管理者で入る。救済・ID 鯖を止める・戻す。作品鯖から ID 鯖の一覧を開く。auth_db だけを戻す | 試験の台本 | 1〜2 日 |
-| I6 **ID 鯖の公開の名前と Google** | 公開の https の名前・証明書（Tailscale の `ts.net` で足りるかの確かめを含む）、本物の接続元の IP が auth-service に届くことの確かめ（1.7）、Google の OAuth の設定、ID 鯖の VM の yaml（バックアップの送り先・Tailscale に入れるか） | 設定と手順 | 1 日 |
+| I6 **ID 鯖の公開の名前と Google** | 公開の https の名前・証明書（Tailscale の `ts.net` で足りるかの確かめを含む）、本物の接続元の IP が auth-service に届くことの確かめ（1.7）、Google の OAuth の設定、ID 鯖の VM の yaml（バックアップの送り先・Tailscale に入れるか）。**案は [AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md)（2026-12-25）** | 設定と手順 | 1 日 |
 | I7（あとで） | 本人が 1 人ずつつなぐ道（4.2 の (b)） | Go 500 行、画面 300 行、試験 300 行 | 3 日 |
 
 合わせて I1〜I6 で 14〜18 日ほど。I1・I2・I6 は独立していて、別の PR にできる。I3 は I1 のあと。I4 は I1〜I3 のあと。
