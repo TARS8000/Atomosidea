@@ -6,7 +6,7 @@ package main
 //	docker compose exec -T auth-service ./main id-migrate export [--dry-run]   本番：一般ユーザーを書き出す（暗号化した 1 ファイル）
 //	docker compose exec -T auth-service ./main id-migrate import               ID 鯖：空の DB を確かめ、1 つのトランザクションで入れる
 //	docker compose exec -T auth-service ./main id-migrate rewrite --id-node X  本番：ID 鯖にひもづいたアカウントに書き換える
-//	docker compose exec -T auth-service ./main id-migrate unimport             ID 鯖：取り込みを取り消す（本番を auth_db だけ戻したとき）
+//	docker compose exec -T auth-service ./main id-migrate unimport             ID 鯖：取り込みを取り消す（本番をアカウントの DB だけ戻したとき。メンテナンス中だけ）
 //
 // ホストではリポジトリの id-migrate.sh が包む。合言葉は標準入力の 1 行目、続けて（import・rewrite は）運ぶファイル。
 // 書き出したファイルは標準出力、知らせは標準エラーに出す。秘密値（ハッシュ・2 段階認証の秘密・合言葉）は表示しない。
@@ -456,11 +456,17 @@ func migImport(ctx context.Context, f *migFile) (migImportResult, error) {
 	return r, nil
 }
 
-// migUnimport は取り込みを取り消す（ID 鯖）。本番を auth_db だけ戻したとき（メンテナンスを解く前だけ）に、ID 鯖を空に戻す。
+// migUnimport は取り込みを取り消す（ID 鯖）。本番をアカウントの DB だけ戻したとき（メンテナンスを解く前だけ）に、ID 鯖を空に戻す。
 // 運んだ人（と消した Google の人）の行と、その人の 2 段階認証・ログイン・許可を消す。予約（auth_retired_login_ids）は残す（害は無い）。
+// 守り：ID 鯖が登録を受け始めた（移す日の手順 9 で開ける LOCAL_REGISTRATION_ENABLED・GOOGLE_CREATE_ACCOUNTS）か、
+// 運んだ人のほかに一般ユーザーがいれば止める（使われ始めた ID 鯖の全員を消さないように）。
 func migUnimport(ctx context.Context, f *migFile) (int, int, error) {
 	if !idServer() {
 		return 0, 0, migRefuse("取り消しは ID 鯖（ID_SERVER=true）でだけ流せます。")
+	}
+	if localRegistrationEnabled() || googleCreateAccounts() {
+		return 0, 0, migRefuse("この ID 鯖は登録を受け付けています（LOCAL_REGISTRATION_ENABLED=true か GOOGLE_CREATE_ACCOUNTS が false でない）。" +
+			"移し終わって使われ始めた ID 鯖では取り消しません（取り消せるのは、本番のメンテナンスを解く前だけ）。")
 	}
 	ids := make([]uuid.UUID, 0, len(f.Users)+len(f.DeletedGoogle))
 	for _, u := range f.Users {
@@ -474,6 +480,17 @@ func migUnimport(ctx context.Context, f *migFile) (int, int, error) {
 		return 0, 0, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := tx.Exec(ctx, "LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+		return 0, 0, err
+	}
+	var others int64
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM users WHERE NOT COALESCE(is_admin, FALSE) AND status <> 'deleted_data' AND NOT (id = ANY($1))`,
+		ids).Scan(&others); err != nil {
+		return 0, 0, err
+	}
+	if others > 0 {
+		return 0, 0, migRefuse("この ID 鯖には、運んだ人のほかに一般ユーザーが %d 人います（使われ始めています）。取り消しません。", others)
+	}
 	revoked, err := deleteSessions(ctx, tx, "user_id = ANY($1)", ids)
 	if err != nil {
 		return 0, 0, err

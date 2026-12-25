@@ -287,7 +287,7 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 | `./id-migrate.sh export FILE` | 本番 | 書き出す（暗号化した 1 ファイル。`openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256` と同じ形）。知らない `status`・救済した人がいれば止める |
 | `./id-migrate.sh import FILE` | ID 鯖 | 一般ユーザーが 0 人（消した Google の人の `deleted_data` の行は数えない）を確かめ、1 つのトランザクションで入れる。ぶつかったら全部戻す。2 段階認証の秘密は ID 鯖の `MFA_ENCRYPTION_KEY` で閉じ直す（予備コードは運ばない）。最後に ID 鯖のノード ID を出す |
 | `./id-migrate.sh rewrite FILE --id-node NODE_ID` | 本番 | 1 つのトランザクションで書き換える（`provider = 'aurora'`・`status = 'active'`・初めてのログインで作る行と同じ形）。本番の 2 段階認証・予備コード・仮パスワードの行を消し、移したユーザー名を予約し、ログインを全部切る。書き出したあとに増えた人がいれば止める。もう書き換え終わっていれば、プロフィールの名前だけ書き直す |
-| `./id-migrate.sh unimport FILE` | ID 鯖 | 取り込みを取り消す（本番を戻したとき） |
+| `./id-migrate.sh unimport FILE` | ID 鯖 | 取り込みを取り消す（本番を戻したとき。ID 鯖が登録を受け付けていたり、ほかの一般ユーザーがいたりすれば止まる） |
 
 合言葉は `--pass PASSFILE`（1 行目。12 文字以上。`backup.sh` の合言葉とは別のもの。例：`openssl rand -base64 24 > ~/id-migrate.pass && chmod 600 ~/id-migrate.pass`）。
 運ぶファイルにはパスワードのハッシュと 2 段階認証の秘密が入る。終わったら、本番・ID 鯖・途中の置き場のすべてで `shred -u` で消す。
@@ -322,11 +322,13 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 
 **戻すとき**（メンテナンスを解く前だけ。解いたあとは ID 鯖でパスワードの変更・2 段階認証・登録が始まるので、戻さずに前へ直す）
 
-1. 本番：`./restore.sh --auth-db-only <手順 2 のバックアップ> --confirm-node <本番のノード ID の先頭 8 文字>`。
-   auth-service を止め、auth_db だけを戻す（作品の DB・`.env`・鍵は戻さない。メンテナンス中は書き込みを止めているので、作品の DB は移す前と同じ）。
-   この鯖の今の鍵（ノード ID とログインの鍵）と同じバックアップだけを受け付ける。
-2. 本番の `.env` を戻す（`LOCAL_LOGIN_MODE=all`・`AURORA_LOGIN_ENABLED=false`・`AURORA_LOGIN_DEFAULT_HOME` を消す）、`docker compose up -d auth-service`。
-3. ID 鯖：`./id-migrate.sh unimport migrate.enc --pass ~/id-migrate.pass`（運んだ人の行を消す。ID 鯖はまだだれも使っていない）。
+1. 本番（`MAINTENANCE_MODE=true` のまま）：`./restore.sh --accounts-only <手順 2 のバックアップ> --confirm-node <本番のノード ID の先頭 8 文字>`。
+   auth-service と profile-service を止め、auth_db と profile_db だけを戻す（まとめて移す道具は profile_db の表示名も書き換えるので、両方を戻す）。
+   作品の DB（app_db・team_db）・保存場所・`.env`・鍵は戻さない。メンテナンス中は書き込みを止めているので、作品は移す前と同じ。
+   守り：`.env` が `MAINTENANCE_MODE=true` でなければ止まる。`--all` のバックアップ（profile_db 入り）で、この鯖の今の鍵（ノード ID とログインの鍵）と同じものだけを受け付ける。
+2. 本番の `.env` を戻す（`LOCAL_LOGIN_MODE=all`・`AURORA_LOGIN_ENABLED=false`・`AURORA_LOGIN_DEFAULT_HOME` を消す）、`docker compose up -d auth-service profile-service`。
+3. ID 鯖：`./id-migrate.sh unimport migrate.enc --pass ~/id-migrate.pass`（運んだ人の行を消す）。
+   守り：ID 鯖が登録を受け付けている（`LOCAL_REGISTRATION_ENABLED=true`、または `GOOGLE_CREATE_ACCOUNTS` が `false` でない）か、運んだ人のほかに一般ユーザーがいれば止まる（手順 9 のあと＝使われ始めた ID 鯖の全員を消さないように）。
 4. メンテナンスを解く。
 
 **古いハッシュの残り**（移す日の 30 日後）

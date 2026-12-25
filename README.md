@@ -750,10 +750,10 @@ schtasks /Create /SC DAILY /ST 03:15 /TN "Atomosidea backup" /TR "C:\path\to\Ato
 4. 公開の接続先が変わったなら `.env` の `AURORA_PUBLIC_ENDPOINTS` を直し、`docker compose up -d --build`（`--start` を付ければ 3 のあとにここまで行います）。
 5. 管理画面（`/admin/aurora`）で、ノード ID とログインの鍵の指紋がバックアップと同じか、相手が数分でつながるかを見ます。
 
-**動いている鯖の auth_db だけ戻す**（ID 鯖へまとめて移す日の戻し方。Mac / Linux だけ）
+**動いている鯖のアカウントの DB だけ戻す**（ID 鯖へまとめて移す日の戻し方。Mac / Linux だけ）
 
-`./restore.sh --auth-db-only <ファイル> --confirm-node <この鯖のノード ID の先頭 8 文字>`：auth-service を止め、auth_db だけをバックアップのものに戻します（作品の DB・`.env`・鍵は戻しません）。
-この鯖の今の鍵（ノード ID とログインの鍵）と同じバックアップだけを受け付けます。使う場面と次の手順は Docs/Auth.md の「ID 鯖へまとめて移す」。
+`./restore.sh --accounts-only <--all のファイル> --confirm-node <この鯖のノード ID の先頭 8 文字>`：auth-service・profile-service を止め、auth_db と profile_db だけをバックアップのものに戻します（作品の DB・保存場所・`.env`・鍵は戻しません）。
+`.env` が `MAINTENANCE_MODE=true` のときだけ動き、この鯖の今の鍵（ノード ID とログインの鍵）と同じバックアップだけを受け付けます。使う場面と次の手順は Docs/Auth.md の「ID 鯖へまとめて移す」。
 
 **同じ機械にほかの環境があるとき**（`COMPOSE_FILE`・`COMPOSE_PROJECT_NAME`・`docker-compose.override.yml` でネットワークや名前を替えている）
 

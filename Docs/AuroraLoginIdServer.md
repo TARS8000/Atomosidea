@@ -11,6 +11,7 @@
 > 管理者の profile_db の名前は profile-service の新しい内部 API（`POST /internal/users/names`）で聞く。名前を比べるときは auth の名前も足す。OGP は投稿者の名前を出していないので、「（管理者）」は足さない（2-2）。
 > **I4（まとめて移す道具）を作った（2026-12-25）。** 道具は auth-service の `id-migrate`（`export`・`import`・`rewrite`）をリポジトリの `id-migrate.sh` で包んだもの。手順は [Auth.md](Auth.md) の「ID 鯖へまとめて移す」。
 > 設計書に足したところ：戻すときに ID 鯖を空に戻す `unimport` を足した（手で SQL を打たないため）。auth の名前がログイン ID（メールアドレス）と同じなら、表示名の 2 番目の手に使わない（P-2 と同じ理由）。
+> 戻し方は `restore.sh --accounts-only`（auth_db と profile_db。道具が profile_db の表示名も書くため。メンテナンス中だけ）。`unimport` は ID 鯖が登録を受け付け始めたら止まる（PR #54 の見直し）。
 > 消した Google の人は provider_id だけ運び、ID 鯖でも作り直しを断る（3-2。今の決まりのまま）。メンテナンス中のオーナーは合言葉のクッキーで通す（3-3）。
 >
 > オーナーの指摘（2026-12-25）「どの鯖も自分でパスワードを持つと、管理者それぞれにバックアップ・救済・引っ越しの面倒が要る。各自管理は厳しい。

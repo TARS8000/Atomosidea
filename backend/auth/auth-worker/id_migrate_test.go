@@ -298,6 +298,27 @@ func TestIDMigrate(t *testing.T) {
 	if _, err := dbAuth.Exec(ctx, `INSERT INTO auth_aurora_grants (id, user_id, peer_node_id) VALUES ($1, $2, 'peer')`, uuid.New(), s.taro); err != nil {
 		t.Fatal(err)
 	}
+	// 登録を受け付け始めた ID 鯖・運んだ人のほかに一般ユーザーがいる ID 鯖では取り消さない（メンテナンスを解いたあと）
+	t.Setenv("GOOGLE_CREATE_ACCOUNTS", "true")
+	if _, _, err := migRunT(t, ctx, "unimport", false, "", in); !isRefused(err) {
+		t.Fatalf("unimport while Google accounts are created: %v", err)
+	}
+	t.Setenv("GOOGLE_CREATE_ACCOUNTS", "false")
+	t.Setenv("LOCAL_REGISTRATION_ENABLED", "true")
+	if _, _, err := migRunT(t, ctx, "unimport", false, "", in); !isRefused(err) {
+		t.Fatalf("unimport while registration is open: %v", err)
+	}
+	t.Setenv("LOCAL_REGISTRATION_ENABLED", "false")
+	newcomer := newLocalUser(t, ctx, "あとから登録した人")
+	if _, _, err := migRunT(t, ctx, "unimport", false, "", in); !isRefused(err) {
+		t.Fatalf("unimport with a newcomer: %v", err)
+	}
+	if n := scalar[int64](t, ctx, "SELECT count(*) FROM users WHERE NOT is_admin AND status = 'active'"); n != 6 {
+		t.Fatalf("refused unimport changed rows: %d", n)
+	}
+	if _, err := dbAuth.Exec(ctx, "DELETE FROM users WHERE id = $1", newcomer); err != nil {
+		t.Fatal(err)
+	}
 	_, msg, err = migRunT(t, ctx, "unimport", false, "", in)
 	if err != nil || !strings.Contains(msg, "取り込みを取り消しました：6 人の行を消し") {
 		t.Fatalf("unimport: %v %s", err, msg)

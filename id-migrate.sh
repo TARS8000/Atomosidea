@@ -6,7 +6,7 @@
 #   ./id-migrate.sh export FILE                      本番：一般ユーザーを書き出す（暗号化した 1 ファイル。メンテナンス中に）
 #   ./id-migrate.sh import FILE                      ID 鯖：空の DB を確かめ、1 つのトランザクションで入れる
 #   ./id-migrate.sh rewrite FILE --id-node NODE_ID   本番：ID 鯖にひもづいたアカウントに書き換え、ログインを全部切る
-#   ./id-migrate.sh unimport FILE                    ID 鯖：取り込みを取り消す（本番を restore.sh --auth-db-only で戻したとき）
+#   ./id-migrate.sh unimport FILE                    ID 鯖：取り込みを取り消す（本番を restore.sh --accounts-only で戻したとき）
 #   --pass PASSFILE                                  合言葉のファイル（1 行目。12 文字以上。backup.sh とは別のもの）
 #                                                    無ければ環境変数 ID_MIGRATE_PASSPHRASE_FILE
 #
