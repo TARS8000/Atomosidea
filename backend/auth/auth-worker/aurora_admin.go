@@ -31,6 +31,8 @@ func adminAuroraInfoHandler(c *gin.Context) {
 		"max_new_per_day":      aurora.newDay,
 		"max_accounts":         aurora.maxAccts,
 		"reauth_after_minutes": int(aurora.reauth / time.Minute),
+		"local_login":          localLoginMode(),
+		"default_home":         auroraDefaultHome(),
 	}
 	if aurora.homeCapable() {
 		resp["kid"] = kidOf(aurora.pub())

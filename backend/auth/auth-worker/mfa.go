@@ -432,6 +432,15 @@ func loginMFAHandler(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "このアカウントは使えません（削除済みか、止められています）。"})
 		return
 	}
+	// admin_only：コードが通ったあとで断る（切り替えの前に出た引換券でも入れないように）。失敗の数は消さない
+	if allowed, err := localSessionAllowed(ctx, dbAuth, userID, isAdmin); err != nil {
+		log.Printf("ERROR: admin_only check on login mfa: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログインの処理に失敗しました。"})
+		return
+	} else if !allowed {
+		c.JSON(http.StatusForbidden, gin.H{"error": adminOnlyMsg, "code": "admin_only"})
+		return
+	}
 	clearLoginFailures(ctx, email)
 	if usedRecovery {
 		log.Printf("INFO: user %s logged in with a recovery code", userID)

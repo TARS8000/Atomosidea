@@ -174,6 +174,10 @@ func configHandler(c *gin.Context) {
 		"google_login":       googleOauthConfig != nil,
 		"mfa_available":      mfaAvailable(),
 		"aurora_login":       auroraConfigInfo(),
+		// Docs/AuroraLoginIdServer.md 1.2：admin_only ならログイン画面は「ID 鯖でログイン」を大きく出し、管理者のログインは小さいリンクにする
+		"local_login":        localLoginMode(),
+		"default_home":       auroraDefaultHome(),
+		"admin_registration": !adminRegistrationDisabled(),
 	})
 }
 
@@ -218,6 +222,15 @@ func registerHandler(c *gin.Context) {
 	}
 
 	wantsAdmin := req.AdminCode != ""
+	if wantsAdmin && adminRegistrationDisabled() {
+		c.JSON(http.StatusForbidden, gin.H{"error": "この鯖では管理者の登録を止めています。"})
+		return
+	}
+	// admin_only の作品鯖は、一般の登録を LOCAL_REGISTRATION_ENABLED に関係なく断る（Docs/AuroraLoginIdServer.md 1.2）
+	if !wantsAdmin && adminOnlyMode() {
+		c.JSON(http.StatusForbidden, gin.H{"error": "この鯖では登録を受け付けていません。ID 鯖でアカウントを作り、「ID 鯖でログイン」から入ってください。", "code": "admin_only"})
+		return
+	}
 	if !wantsAdmin && !localRegistrationEnabled() {
 		c.JSON(http.StatusForbidden, gin.H{"error": "ユーザー名での登録は今は受け付けていません。"})
 		return
@@ -377,6 +390,20 @@ func loginHandler(c *gin.Context) {
 		log.Printf("ERROR: mfa lookup on login: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログインの処理に失敗しました。"})
 		return
+	}
+	// admin_only で管理者でも救済した人でもない：2 段階認証のある人は 2 段目のあとで断る
+	// （先に断ると、2 段階認証を知らない人にも「パスワードは合っている」が分かるため）。断るときは失敗の数を消さない
+	if !enabled {
+		allowed, err := localSessionAllowed(c.Request.Context(), dbAuth, userID, isAdmin)
+		if err != nil {
+			log.Printf("ERROR: admin_only check on login: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "ログインの処理に失敗しました。"})
+			return
+		}
+		if !allowed {
+			c.JSON(http.StatusForbidden, gin.H{"error": adminOnlyMsg, "code": "admin_only"})
+			return
+		}
 	}
 	if enabled {
 		token, err := createMFAChallenge(c.Request.Context(), userID, loginID)

@@ -6,6 +6,7 @@ import { setMustChangePassword } from '../api/session';
 import { AuroraStartResult } from '../api/auroraLogin';
 import { AuroraHomePicker, AuroraLoginWait } from '../components/AuroraLoginPanel';
 import { SiteContactNote } from '../components/SiteNotice';
+import { isAdminOnly, useAuthConfig } from '../api/authConfig';
 import {
   Container,
   Button,
@@ -15,6 +16,7 @@ import {
   Divider,
   TextField,
   Link,
+  CircularProgress,
 } from '@mui/material';
 
 // Google ログインのコールバックから ?error=<code> で戻ってきたときの表示文言
@@ -35,8 +37,11 @@ interface LoginResponse {
 /** サーバーのエラー文言（日本語）を取り出す。無ければ fallback。 */
 const serverError = (err: unknown, fallback: string): string => {
   if (axios.isAxiosError(err)) {
+    const data = err.response?.data as { error?: string; code?: string } | undefined;
+    // admin_only の作品鯖で、一般の人がパスワードで入ろうとした（Docs/AuroraLoginIdServer.md 1.2）
+    if (err.response?.status === 403 && data?.code === 'admin_only' && data.error) return data.error;
     if (err.response?.status === 403) return 'このアカウントは無効化されているため、ログインできません。';
-    const msg = (err.response?.data as { error?: string } | undefined)?.error;
+    const msg = data?.error;
     if (msg) return msg;
   }
   return fallback;
@@ -46,6 +51,9 @@ const serverError = (err: unknown, fallback: string): string => {
  * ログイン画面。Google ログインと、ユーザー名とパスワードのログイン（以前にメールアドレスで登録した人はメールアドレスで）。
  * 二段階認証を有効にしているアカウントは、パスワードのあとに認証アプリのコード（または予備コード）を入れる。
  * Google ログイン失敗時に付く ?error=<code> を読み取ってエラーを表示する。
+ *
+ * admin_only の作品鯖（ID 鯖に任せた鯖。Docs/AuroraLoginIdServer.md 1.2・1.5）では、「ID 鯖でログイン」をいちばん上に大きく出し、
+ * Google と新規登録は出さない。パスワードのログインは「管理者のログイン」の小さいリンクの先（管理者と救済した人のため）。
  */
 const LoginPage = () => {
   const [searchParams] = useSearchParams();
@@ -65,6 +73,10 @@ const LoginPage = () => {
   const [auroraStart, setAuroraStart] = useState<AuroraStartResult | null>(null);
   const navigate = useNavigate();
   const { login } = useAuth();
+  const config = useAuthConfig();
+  const adminOnly = isAdminOnly(config);
+  // admin_only のとき、パスワードの欄を開いたか（?admin=1 でも開く）
+  const [showAdminLogin, setShowAdminLogin] = useState(searchParams.get('admin') === '1');
 
   // Google ログインは、バックエンドの OAuth 開始エンドポイントへページごと遷移して始める。
   const handleGoogleLogin = () => {
@@ -185,6 +197,90 @@ const LoginPage = () => {
     );
   }
 
+  const passwordForm = (
+        <Box component="form" onSubmit={handlePasswordSubmit} sx={{ mt: 1, width: '100%' }}>
+          <TextField
+            margin="normal"
+            required
+            fullWidth
+            id="username"
+            label="ユーザー名"
+            helperText={adminOnly ? undefined : '以前にメールアドレスで登録した人は、メールアドレスを入れてください'}
+            name="username"
+            autoComplete="username"
+            autoCapitalize="none"
+            spellCheck={false}
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+          />
+          <TextField
+            margin="normal"
+            required
+            fullWidth
+            name="password"
+            label="パスワード"
+            type="password"
+            id="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+          {error && <Alert severity="error" sx={{ mt: 2, mb: 1 }}>{error}</Alert>}
+          <Button type="submit" fullWidth variant={adminOnly ? 'outlined' : 'contained'} sx={{ mt: 3, mb: 2 }} disabled={submitting}>
+            {adminOnly ? '管理者としてログイン' : 'ログイン'}
+          </Button>
+          <Typography variant="body2" color="text.secondary">
+            {adminOnly
+              ? 'この欄は、この鯖の管理者と、管理者から仮のパスワードを受け取った人のためのものです。'
+              : 'パスワードを忘れたときは、管理者に連絡してください（仮のパスワードを出してもらえます）。'}
+          </Typography>
+          {!adminOnly && (
+            <Typography variant="body2" sx={{ mt: 2 }}>
+              アカウントがない方は <Link component={RouterLink} to="/register">新規登録</Link>
+            </Typography>
+          )}
+        </Box>
+  );
+
+  if (!config) {
+    // 設定を読むまでは何も出さない（admin_only の鯖で、一瞬だけふつうの欄が出ないように）
+    return (
+      <Container maxWidth="xs">
+        <Box sx={{ mt: 8, display: 'flex', justifyContent: 'center' }}>
+          <CircularProgress />
+        </Box>
+      </Container>
+    );
+  }
+
+  if (adminOnly) {
+    return (
+      <Container maxWidth="xs">
+        <Box sx={{ mt: 8, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+          <Typography variant="h4" component="h1" gutterBottom>
+            ログイン
+          </Typography>
+          {oauthErrorMessage && (
+            <Alert severity="error" sx={{ width: '100%', mt: 2 }}>{oauthErrorMessage}</Alert>
+          )}
+          <AuroraHomePicker onStart={setAuroraStart} prominent />
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 2, alignSelf: 'stretch' }}>
+            ID 鯖のアカウントが無いときは、ID 鯖で登録してください。パスワードを忘れたとき・スマホをなくしたときも、ID 鯖の管理者に連絡してください。
+          </Typography>
+          <Divider sx={{ width: '100%', mt: 4, mb: 1 }} />
+          {showAdminLogin ? (
+            passwordForm
+          ) : (
+            <Link component="button" type="button" variant="body2" color="text.secondary" onClick={() => setShowAdminLogin(true)} sx={{ alignSelf: 'flex-end' }}>
+              管理者のログイン
+            </Link>
+          )}
+          <SiteContactNote />
+        </Box>
+      </Container>
+    );
+  }
+
   return (
     <Container maxWidth="xs">
       <Box sx={{ mt: 8, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
@@ -207,44 +303,7 @@ const LoginPage = () => {
 
         <Divider sx={{ width: '100%', my: 2 }}>または ユーザー名で</Divider>
 
-        <Box component="form" onSubmit={handlePasswordSubmit} sx={{ mt: 1, width: '100%' }}>
-          <TextField
-            margin="normal"
-            required
-            fullWidth
-            id="username"
-            label="ユーザー名"
-            helperText="以前にメールアドレスで登録した人は、メールアドレスを入れてください"
-            name="username"
-            autoComplete="username"
-            autoCapitalize="none"
-            spellCheck={false}
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-          />
-          <TextField
-            margin="normal"
-            required
-            fullWidth
-            name="password"
-            label="パスワード"
-            type="password"
-            id="password"
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-          />
-          {error && <Alert severity="error" sx={{ mt: 2, mb: 1 }}>{error}</Alert>}
-          <Button type="submit" fullWidth variant="contained" sx={{ mt: 3, mb: 2 }} disabled={submitting}>
-            ログイン
-          </Button>
-          <Typography variant="body2" color="text.secondary">
-            パスワードを忘れたときは、管理者に連絡してください（仮のパスワードを出してもらえます）。
-          </Typography>
-          <Typography variant="body2" sx={{ mt: 2 }}>
-            アカウントがない方は <Link component={RouterLink} to="/register">新規登録</Link>
-          </Typography>
-        </Box>
+        {passwordForm}
 
         <AuroraHomePicker onStart={setAuroraStart} />
         {/* 入れなくなったときの連絡先（この鯖の管理者が設定したとき。Docs/AuroraLoginMove.md 7.2 の 1） */}

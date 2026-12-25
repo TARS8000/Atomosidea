@@ -364,8 +364,20 @@ func main() {
 	if !mfaAvailable() {
 		log.Println("WARNING: MFA_ENCRYPTION_KEY is not set (or shorter than 32 chars); two-factor authentication is disabled.")
 	}
-	if localRegistrationEnabled() {
+	if adminOnlyMode() {
+		log.Println("INFO: LOCAL_LOGIN_MODE=admin_only: only admins and rescued accounts can log in with a password; general users log in via Aurora-Link.")
+		if localRegistrationEnabled() {
+			log.Println("WARNING: LOCAL_REGISTRATION_ENABLED=true is ignored because LOCAL_LOGIN_MODE=admin_only.")
+		}
+		revokeAdminOnlySessions(context.Background())
+	} else if localRegistrationEnabled() {
 		log.Println("INFO: local (username + password) registration is enabled for everyone.")
+	}
+	if d := auroraDefaultHome(); d != "" && !nodeIDRe.MatchString(d) {
+		log.Printf("WARNING: AURORA_LOGIN_DEFAULT_HOME is not a node ID; it matches no home server")
+	}
+	if adminRegistrationDisabled() {
+		log.Println("INFO: ADMIN_REGISTRATION_DISABLED=true: admin registration is closed.")
 	}
 
 	// 6. 用途別の MinIO クライアントを初期化する
@@ -452,7 +464,10 @@ func main() {
 		// Google のクライアント ID とシークレットが両方設定されている場合のみ Google ログインを有効にする
 		googleClientID := os.Getenv("GOOGLE_CLIENT_ID")
 		googleClientSecret := os.Getenv("GOOGLE_CLIENT_SECRET")
-		if googleClientID != "" && googleClientSecret != "" {
+		if googleClientID != "" && googleClientSecret != "" && adminOnlyMode() {
+			// admin_only の作品鯖は Google の口を作らない（設定任せにしない。Docs/AuroraLoginIdServer.md 1.2）
+			log.Println("WARNING: LOCAL_LOGIN_MODE=admin_only: Google OAuth2 is disabled even though GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are set.")
+		} else if googleClientID != "" && googleClientSecret != "" {
 			googleOauthConfig = &oauth2.Config{
 				RedirectURL:  fmt.Sprintf("%s/api/auth/google/callback", appURL),
 				ClientID:     googleClientID,
@@ -747,6 +762,10 @@ func googleCallbackHandler(c *gin.Context) {
 // oauthExchangeHandler: POST /api/auth/oauth/exchange {"code"} → 200 {"token"}（更新用 Cookie も付ける）
 // コードは GETDEL で取り出すため 1 回しか使えない。
 func oauthExchangeHandler(c *gin.Context) {
+	if adminOnlyMode() {
+		c.JSON(http.StatusForbidden, gin.H{"error": adminOnlyMsg, "code": "admin_only"})
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 	}

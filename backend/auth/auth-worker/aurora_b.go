@@ -103,9 +103,15 @@ func homesHandler(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"enabled": true, "homes": []any{}, "unavailable": true})
 		return
 	}
+	// 既定のホーム（ID 鯖）をいちばん上にし、印を付ける（画面が最初から選び、大きく出す。Docs/AuroraLoginIdServer.md 1.5）
 	out := make([]gin.H, 0, len(homes))
 	for _, p := range homes {
-		out = append(out, gin.H{"node_id": p.NodeID, "node_id_display": p.NodeIDDisplay, "name": p.Name, "online": p.Online})
+		h := gin.H{"node_id": p.NodeID, "node_id_display": p.NodeIDDisplay, "name": p.Name, "online": p.Online, "default": isDefaultHome(p.NodeID)}
+		if isDefaultHome(p.NodeID) {
+			out = append([]gin.H{h}, out...)
+		} else {
+			out = append(out, h)
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"enabled": true, "homes": out})
 }
@@ -298,12 +304,16 @@ func startAllowed(ctx context.Context, ipHash, home string, now time.Time) (stri
 	if n > aurora.startIP {
 		return "続けて試しすぎです。10 分ほどしてからお試しください。", nil
 	}
-	n, err = incrWithTTL(ctx, "aurora_start_rate:"+home, time.Hour)
-	if err != nil {
-		return "", err
-	}
-	if n > aurora.startHome {
-		return "その鯖からのログインが混み合っています。しばらくしてからお試しください。", nil
+	// 既定のホーム（ID 鯖）は全員のホームなので、ホームごとの 1 時間の上限は掛けない（Docs/AuroraLoginIdServer.md 1.7）。
+	// IP ごとの上限（上）と待ちの数（下）は残す
+	if !isDefaultHome(home) {
+		n, err = incrWithTTL(ctx, "aurora_start_rate:"+home, time.Hour)
+		if err != nil {
+			return "", err
+		}
+		if n > aurora.startHome {
+			return "その鯖からのログインが混み合っています。しばらくしてからお試しください。", nil
+		}
 	}
 	pending, err := countPending(ctx, bPendingKey(home), now)
 	if err != nil {
@@ -735,7 +745,8 @@ func findOrCreateOnce(ctx context.Context, v bReq, a auroraAssertion, chain *mov
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return sessionUser{}, false, err
 	}
-	if total >= aurora.maxAccts || today >= aurora.newDay {
+	// 既定のホーム（ID 鯖）の人には数の上限を掛けない（荒らしの登録は ID 鯖の登録の上限で止める。Docs/AuroraLoginIdServer.md 1.7）
+	if !isDefaultHome(v.Home) && (total >= aurora.maxAccts || today >= aurora.newDay) {
 		auroraAudit(ctx, "new_account_limit", v.Home, nil, fmt.Sprintf("total %d today %d", total, today))
 		return sessionUser{}, false, &assertionRefusal{http.StatusForbidden, "この鯖では今、新しいアカウントを作れません。"}
 	}

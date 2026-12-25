@@ -200,7 +200,10 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 
 | 変数 | 既定 | 内容 |
 |---|---|---|
-| `LOCAL_REGISTRATION_ENABLED` | `false` | `true` で一般ユーザーのユーザー名での登録を受け付ける |
+| `LOCAL_REGISTRATION_ENABLED` | `false` | `true` で一般ユーザーのユーザー名での登録を受け付ける（`LOCAL_LOGIN_MODE=admin_only` なら無視して断る） |
+| `LOCAL_LOGIN_MODE` | `all` | `admin_only` で、パスワードで入れるのを管理者と救済した人だけにする（作品鯖を ID 鯖に任せるとき。下の「作品鯖を ID 鯖に任せる」）。知らない値は `admin_only` として扱う |
+| `ADMIN_REGISTRATION_DISABLED` | `false` | `true` で管理者コードの登録も断る（管理者を作り終えた鯖）。このとき `ADMIN_REGISTRATION_CODE` は空でもよい（`secret-check` が通す） |
+| `AURORA_LOGIN_DEFAULT_HOME` | 空 | ID 鯖のノード ID。ログイン画面で最初から選び、この鯖の人には共通ログインの数の上限（`AURORA_LOGIN_MAX_NEW_PER_DAY`・`AURORA_LOGIN_MAX_ACCOUNTS`・`AURORA_LOGIN_START_PER_HOME`）を掛けない（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.7） |
 | `REGISTER_LIMIT_PER_HOUR` | `10` | IP ごとの 1 時間あたりの登録数 |
 | `REGISTER_GLOBAL_LIMIT_PER_HOUR` | `50` | サイト全体の 1 時間あたりの登録数 |
 | `MFA_ENCRYPTION_KEY` | 空 | 二段階認証の鍵の暗号化と予備コードの HMAC に使う鍵。32 文字以上のランダムな値。空なら二段階認証は使えない。**替えると今の二段階認証の設定と予備コードが全部使えなくなる** |
@@ -226,6 +229,21 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 3. 起動ログに `INFO: local (username + password) registration is enabled for everyone.` が出る。新規登録の画面にユーザー名の欄が出る。
 
 止めても、もう作ったアカウントはそのまま使える。サイト全体の上限に届くと、auth-service のログに `WARN: site-wide registration limit reached` が出る。
+
+### 作品鯖を ID 鯖に任せる（`LOCAL_LOGIN_MODE=admin_only`）
+
+設計は [AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.2・1.5。一般の人は ID 鯖のアカウントで「ID 鯖でログイン」から入り、この鯖ではパスワードを持たない。
+
+1. ID 鯖と招待でつなぎ、両方の管理画面で相手の「ログイン共有」をオンにする。
+2. `.env` に `AURORA_LOGIN_ENABLED=true`・`LOCAL_LOGIN_MODE=admin_only`・`AURORA_LOGIN_DEFAULT_HOME=<ID 鯖のノード ID>` を書き、`docker compose up -d`。
+3. 起動ログに `INFO: LOCAL_LOGIN_MODE=admin_only: ...` が出る。このとき、一般のローカル・Google の人のセッションを全部消す（出してあるアクセストークンもブロックリストへ）。
+4. ログイン画面は「ID 鯖でログイン」が大きく出て、パスワードの欄は「管理者のログイン」の小さいリンクの先になる。Google・新規登録は出ない。
+
+- 断る口：`/login`（2 段階認証のある人は 2 段目のあとで）・`/login/mfa`・`/refresh`・`/register`（管理者コードの付いたものだけ通す）・`/oauth/exchange`。Google の口は作らない。断るときは 403 `{"code": "admin_only"}`（`/refresh` は 401）。
+- 通すのは管理者と、救済した人（`auth_aurora_accounts.home_state = 'rescued'`）。救済した人の仮パスワードの出し直しは `/admin/temp-password`。
+- **ID 鯖とのつながりは止めない**（止める・消す・ログイン共有を切る・Aurora-Link 全体を止める・孤立する・まとめて止めると、一般の人が全員 15 分ほどで切れる。管理画面は打ち込みの確かめを出す）。
+- **管理者は共通ログインの対象外**。オーナー（管理者）自身がほかの作品鯖を一般の人として使うときは、ID 鯖に一般のアカウントを別に作る（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 11 章の L-3）。
+- 管理者を作り終えたら `ADMIN_REGISTRATION_DISABLED=true` にすると、管理者コードの登録も止まる（コードを長い値に替えて渡さない運用でもよい）。
 
 ### 今ある環境に `MFA_ENCRYPTION_KEY` を入れる
 
