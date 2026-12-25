@@ -315,7 +315,9 @@ func cleanDisplayText(s string, maxRunes int) string {
 		b.WriteRune(r)
 		n++
 	}
-	return strings.TrimSpace(b.String())
+	// maxRunes で切ると、最後に絵文字のつなぎ U+200D だけが残ることがある（つなぐ先の絵文字が切れた）。
+	// 見えない文字が名前の最後に残らないよう落とす（PR #53 3 回目の見直し 1）
+	return strings.TrimSpace(strings.TrimRightFunc(b.String(), func(r rune) bool { return r == 0x200D || unicode.IsSpace(r) }))
 }
 
 // auroraDisplayName は鯖B でのひもづいたアカウントの表示名：<鯖A での表示名>@<鯖B が付けた鯖A の名前>。

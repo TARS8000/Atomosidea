@@ -72,6 +72,16 @@ func TestNameKeyAndPlain(t *testing.T) {
 			t.Errorf("usernameProblem(%q) accepted", bad)
 		}
 	}
+	// 30 文字で切ってつなぎだけが最後に残るときは落とす（字形を選ぶ印は数えない）。切ったあとも表示名の決まりに合う
+	for _, in := range []string{strings.Repeat("あ", 29) + "🔥\u200d🔥", strings.Repeat("あ", 28) + "🔥\ufe0f\u200d🔥", strings.Repeat("あ", 29) + "👨\u200d👩\u200d👧"} {
+		got := cleanDisplayText(in, displayUserNameRunes)
+		if strings.HasSuffix(got, "\u200d") || usernameProblem(got) != "" || plainDisplayName(in) != got {
+			t.Errorf("cleanDisplayText(%q) = %q (problem %q)", in, got, usernameProblem(got))
+		}
+	}
+	if got := cleanDisplayText(strings.Repeat("あ", 27)+"👨\u200d👩\u200d👧", displayUserNameRunes); got != strings.Repeat("あ", 27)+"👨\u200d👩" {
+		t.Errorf("cut in the middle of a sequence: %q", got)
+	}
 	if nameKey("❤\u200d🔥") != nameKey("❤🔥") {
 		t.Error("ZWJ not folded in the comparison")
 	}

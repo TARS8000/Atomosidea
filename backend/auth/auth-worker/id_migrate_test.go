@@ -472,6 +472,7 @@ func TestMigNameMarks(t *testing.T) {
 		"じ\u034fろう\u2800":    "じろう",
 		"オー\u200dナー":         "オーナー",
 		"\u2800\ufe0f\u3164": "user_89abcdef", // 空になれば最後の手
+		strings.Repeat("あ", 28) + "🔥\ufe0f\u200d🔥": strings.Repeat("あ", 28) + "🔥", // 30 文字で切れてつなぎだけ残るときは落とす
 	} {
 		got, _ := migName(in, "", "login", id)
 		if got != want {
