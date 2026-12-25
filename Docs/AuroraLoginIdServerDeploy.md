@@ -78,6 +78,11 @@ deskmini の VM はふつう Tailscale からしか届かない（[vms の READM
 | 弱いところ | ID 鯖は `tailscale/setup.sh`・`run.sh` を使わず、コマンドを手で流す（2 章・4 章に書いた数行） | コードと試験が増える | deskmini のホストに ID 鯖の大事な道が乗る。UPS・OpenStack と同じホストの設定を増やす |
 
 **案 1 にする。** ID 鯖の `AURORA_PUBLIC_ENDPOINTS` は空（つなぎに来てもらわない）、本番の `AURORA_PUBLIC_ENDPOINTS` に本番のサイドカーの `tcp://100.x.y.z:7443` を足す。
+
+> 2026-12-25 の追記：手元の作品鯖（NAT の後ろ）も ID 鯖に入れるようにするため、Funnel の https の中の WebSocket（`wss://`）で Aurora-Link をつなぐ道を足した
+> （[AuroraLink.md](AuroraLink.md) 4.3.1、[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.8）。手元の作品鯖を受けるなら、ID 鯖の `AURORA_PUBLIC_ENDPOINTS` に
+> `wss://atomosidea-id.<tailnet>.ts.net/aurora-link/v1/tunnel` を書く（空にしない）。本番も同じ `wss://` へつなぎに行く形にすれば、上の grant と本番の `--aurora-tcp` は
+> 要らなくなる（ホストの tailscale は Funnel のために残る）。案 1 を変えるかはオーナーが決める（まだ変えていない）。
 本番のサイドカーを VM でどう動かすかは 4.1 の 9 の前提（別の PR）。
 
 #### ポリシーは手で書く（見直し 1）

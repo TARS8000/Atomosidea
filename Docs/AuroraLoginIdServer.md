@@ -241,7 +241,7 @@ ID 鯖では全員が `taro@ID鯖` になり、名前を変える場所も無く
 | | 今の道（I1〜I5） | 足りないところ |
 |---|---|---|
 | どちらからつなぐか | WireGuard は片方が相手の接続先を知っていればよい。NAT の後ろの作品鯖は `AURORA_PUBLIC_ENDPOINTS` を空にして、相手の招待の接続先へ**こちらからつなぎに行き**、相手はその接続で答える（keepalive 25 秒で NAT の対応表を保つ） | 作品鯖からつなぐには、**ID 鯖に外から届く受け口**が要る |
-| ID 鯖の受け口 | ID 鯖は Tailscale Funnel の https だけで外に出す（I6 の案、PR #57）。Funnel は TLS の名前で振り分ける https の入口 | WireGuard の UDP も `tcp://` も Funnel を通らない。**ID 鯖にも作品鯖にも受け口が無く、つながらない**（PR #57 の案は「ID 鯖から本番へつなぎに行く」で、相手が NAT の後ろだと使えない） |
+| ID 鯖の受け口 | ID 鯖は Tailscale Funnel の https だけで外に出す（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1 章）。Funnel は TLS の名前で振り分ける https の入口 | WireGuard の UDP も `tcp://` も Funnel を通らない。**ID 鯖にも作品鯖にも受け口が無く、つながらない**（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.3 は「ID 鯖から本番へつなぎに行く」で、相手が NAT の後ろだと使えない） |
 | UDP が通らない網 | 招待に接続先が複数あれば、ハンドシェイクが無いまま 90 秒試して次の接続先に替える | `tcp://`（7443）が通らない網（外向きは 443 だけ）では、受け口があってもつながらない |
 | 作品鯖が増えたとき | ID 鯖が待ち受け側。edge の受け付けの上限は全体 256 本・同じ送信元から 8 本・5 本/秒、相手は 64 件まで | 下の「残っていること」 |
 
@@ -280,11 +280,11 @@ ID 鯖（`compose.id.yml`）を「外」の網に置き、前に Funnel の代�
 
 **残っていること**（この版では直していない）
 - **Funnel の接続元**：Funnel の後ろでは作品鯖が全部同じ送信元に見える（試験でも A・B は入口の IP に見えた）。edge の送信元ごとの上限（8 本・5 本/秒）と
-  nginx の上限が鯖全体の上限になり、**作品鯖が 8 台を超えるとつながらない**。I6 の「本当の接続元を使う」小さい PR（PR #57 の 1.4）が済むまで 8 台まで。
+  nginx の上限が鯖全体の上限になり、**作品鯖が 8 台を超えるとつながらない**。I6 の「本当の接続元を使う」小さい PR（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.4。本番に出す前に要るもの）が済むまで 8 台まで。
 - **相手の数**：edge の相手は 64 件まで。ID 鯖に作品鯖が 64 台を超えて集まるなら、上限と心拍の重さを見直す。
 - **招待を両方から貼る手間**：作品鯖が増えると、ID 鯖の管理者が作品鯖ごとに招待を貼る。数が増えたら「作品鯖からの申し込みを ID 鯖の管理者が 1 回押して受ける」形を考える（設計が要る）。
 - **古い edge**：この版より古い作品鯖は `wss://` の入った招待を取り込めない。ID 鯖の招待に `tcp://` も載せるか、作品鯖を新しくする。
-- **PR #57（I6）の本番とのつなぎ方**：本番も ID 鯖の `wss://` へつなぎに行けば、ID 鯖の VM にホストの tailscale と ACL の 1 行を足す案（1.3 の案 1）は要らなくなる。どちらにするかは PR #57 の見直しで決める。
+- **本番とのつなぎ方（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.3）**：本番も ID 鯖の `wss://` へつなぎに行く形にすれば、ポリシーの grant（`tag:atomosidea-id` → `tag:atomosidea` の `tcp:7443`）と本番の `--aurora-tcp` は要らなくなる（ID 鯖のホストの tailscale は Funnel のために残る）。今の決定（案 1）を変えるかはオーナーが決める。
 
 ## 2. 落ちたとき
 

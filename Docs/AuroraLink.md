@@ -295,7 +295,7 @@ compose は edge・core に `GOMEMLIMIT=200MiB`（コンテナの上限 256m よ
 - `.env` の `AURORA_PUBLIC_ENDPOINTS=wss://atomosidea-id.<tailnet>.ts.net/aurora-link/v1/tunnel`（`APP_URL` の名前と同じ）。
 - **注意（Funnel の接続元）**：Funnel の後ろでは、nginx から見た接続元が全員 tailscaled になる。nginx の IP ごとの上限と、edge の送信元ごとの上限
   （同じ送信元から 8 本・5 本/秒）が鯖全体の上限になり、**作品鯖が 8 台を超えるとつながらない**。ID 鯖を出す前に、nginx で本当の接続元を
-  使う（I6 の案＝PR #57 の `Docs/AuroraLoginIdServerDeploy.md` 1.4 の `set_real_ip_from`・`real_ip_header X-Forwarded-For`）か、それができるまで作品鯖を 8 台までにする。
+  使う（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.4 の `set_real_ip_from`・`real_ip_header X-Forwarded-For`）か、それができるまで作品鯖を 8 台までにする。
 
 **試験**：`internal/tcpbind/ws_test.go`（形・往復・証明書を確かめる・宛先の決まり・形の違う依頼・マスクの無いフレーム・X-Real-IP を信じる／信じない・開け直し）、
 `internal/tunnel/ws_test.go`（https の入口の後ろの WebSocket だけで待ち受ける鯖に、待ち受けない鯖がつなぎ、両方向に HTTP が届く・外すと切れる・Down で閉じる）。
