@@ -69,9 +69,13 @@ type TCPStatus struct {
 	DoorAccepted uint64 `json:"door_accepted"`
 	DoorRefused  uint64 `json:"door_refused"`
 	DoorLimited  uint64 `json:"door_limited"`
-	Inbound      int    `json:"inbound"`
-	Pending      int    `json:"pending"`
-	Outbound     int    `json:"outbound"`
+	// WebSocket の道（4.3.1）
+	WSAccepted  uint64 `json:"ws_accepted"`
+	WSRefused   uint64 `json:"ws_refused"`
+	WSBadFrames uint64 `json:"ws_bad_frames"`
+	Inbound     int    `json:"inbound"`
+	Pending     int    `json:"pending"`
+	Outbound    int    `json:"outbound"`
 }
 
 // tcpCounters はトンネルが TCP の数を出せるとき（本物の *tunnel.Tunnel）だけ使う。
@@ -85,6 +89,7 @@ func tcpStatus(c tcpbind.Counters) *TCPStatus {
 		BadFrames: c.BadFrames, DialFailures: c.DialFailures, DialRefused: c.DialRefused, Evicted: c.Evicted,
 		PreAuthHeld: c.PreAuthHeld, Throttled: c.Throttled, SendIdle: c.SendIdle, Disconnected: c.Disconnected, RateLimited: c.RateLimited,
 		DoorRequests: c.DoorRequests, DoorAccepted: c.DoorAccepted, DoorRefused: c.DoorRefused, DoorLimited: c.DoorLimited,
+		WSAccepted: c.WSAccepted, WSRefused: c.WSRefused, WSBadFrames: c.WSBadFrames,
 		Inbound: c.Inbound, Pending: c.Pending, Outbound: c.Outbound,
 	}
 }

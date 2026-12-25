@@ -176,8 +176,13 @@ EXIT_CODE=0
 
 ### Aurora-Link
 
-- 鯖どうしのトンネルは WireGuard（UDP 51820 か TCP 7443）。**Funnel では運べません**（Funnel は TLS の SNI で振り分けるので、
+- 鯖どうしのトンネルは WireGuard（UDP 51820 か TCP 7443）。**そのままでは Funnel で運べません**（Funnel は TLS の SNI で振り分けるので、
   WireGuard の TCP は通らない。UDP は serve にも無い）。インターネットの相手とは今までどおり `AURORA_PUBLIC_ENDPOINTS` とポートの公開でつなぐ。
+- **Funnel の https の中の WebSocket（`wss://`）なら運べます**（[AuroraLink.md](AuroraLink.md) 4.3.1）。ID 鯖の compose はこの形で、
+  `https://<名前>.<tailnet>.ts.net/aurora-link/v1/tunnel` を nginx が aurora-edge へ渡す。NAT の後ろの作品鯖も外向きの 443 だけでつなげる。
+  作品鯖の compose（`docker-compose.yml`）では待ち受けていない（つなぎに行くことはできる）。
+  **本番と ID 鯖も、本番が ID 鯖の `wss://` へつなぎに行く形にした**（2026-12-25 のオーナーの決定。[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.3）。
+  ID 鯖のための tailnet の中の grant や、本番の `--aurora-tcp` は使わない。ID 鯖のホストの tailscale は Funnel のためだけに置く。
 - **同じ tailnet（か、このノードを共有した tailnet）の相手**には、`--aurora-tcp` で TCP 7443 を tailnet の中だけに出せる
   （サイドカーと aurora-edge だけの internal のネットワーク `tailscale-aurora` で `7443 → aurora-edge:7443`）。`tailscale-aurora` の宣言と aurora-edge の参加は
   `docker-compose.yml` にあるので、素の `docker compose up -d` でも aurora-edge は作り直されず、トンネルは切れません（この版のあと最初の起動で 1 回だけ作り直される）。

@@ -358,9 +358,32 @@ func isB64URL(s string) bool {
 // 利用者情報・パス・クエリ・フラグメント・IPv6 のゾーンは誤り。宛先にならないアドレス
 // （0.0.0.0・::・マルチキャスト・255.255.255.255）も誤り。ホスト名のいちばん右のラベルは英字で始まること
 // （"127.1" や "1.0x1" のように、解決器によって IP と読まれる名前を弾く）。
+//
+// "wss://host[:port]/path" も受ける（https の入口の後ろの WebSocket。Docs/AuroraLink.md 4.3.1）。port の既定は 443、
+// path は "/" で始まる 128 文字までで、区切りごとに英数字と "-" "." "_" "~"（空の区切り・"."・".."・末尾の "/"・クエリなし）。
+// host と port の決まりは上と同じ。
 func ValidateEndpoint(ep string) error {
 	if len(ep) > MaxEndpointLen {
 		return invalid("endpoint too long")
+	}
+	if rest, ok := strings.CutPrefix(ep, "wss://"); ok {
+		i := strings.IndexByte(rest, '/')
+		if i <= 0 {
+			return invalid("wss endpoint needs host and path")
+		}
+		hostport, path := rest[:i], rest[i:]
+		if !validWSPath(path) {
+			return invalid("bad wss path")
+		}
+		switch {
+		case strings.HasPrefix(hostport, "["):
+			if strings.HasSuffix(hostport, "]") {
+				hostport += ":443"
+			}
+		case strings.IndexByte(hostport, ':') < 0:
+			hostport += ":443"
+		}
+		return ValidateEndpoint("tcp://" + hostport)
 	}
 	var hostport string
 	switch {
@@ -369,7 +392,7 @@ func ValidateEndpoint(ep string) error {
 	case strings.HasPrefix(ep, "tcp://"):
 		hostport = ep[len("tcp://"):]
 	default:
-		return invalid("endpoint scheme must be udp:// or tcp://")
+		return invalid("endpoint scheme must be udp://, tcp:// or wss://")
 	}
 	if strings.ContainsAny(hostport, "/?#@%\\ ") {
 		return invalid("endpoint must be host:port only")
@@ -453,4 +476,23 @@ func validHostname(h string) bool {
 	}
 	top := labels[len(labels)-1][0]
 	return top >= 'a' && top <= 'z' || top >= 'A' && top <= 'Z'
+}
+
+// validWSPath は wss の接続先のパスの形（tcpbind.ValidWSPath と同じ決まり）。
+func validWSPath(p string) bool {
+	if len(p) < 2 || len(p) > 128 || p[0] != '/' {
+		return false
+	}
+	for _, seg := range strings.Split(p[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~') {
+				return false
+			}
+		}
+	}
+	return true
 }

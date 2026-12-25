@@ -13,6 +13,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -118,7 +120,77 @@ func idSitesHandler(c *gin.Context) {
 	wg.Wait()
 	out := make([]gin.H, 0, len(peers))
 	for i, p := range peers {
-		out = append(out, gin.H{"node_id": p.NodeID, "node_id_display": p.NodeIDDisplay, "name": p.Name, "online": p.Online, "url": urls[i]})
+		u, local := urls[i], false
+		if localOrigin(u) {
+			// 手元の網の中でしか開けない鯖（NAT の後ろの PC など。Docs/AuroraLoginIdServer.md 1.4）の URL は、
+			// ほかの人には自分の PC・家の網を指すことになるので出さない
+			u, local = "", true
+		}
+		out = append(out, gin.H{"node_id": p.NodeID, "node_id_display": p.NodeIDDisplay, "name": p.Name, "online": p.Online, "url": u, "local": local})
 	}
 	c.JSON(http.StatusOK, gin.H{"enabled": true, "sites": out})
+}
+
+// localOrigin は、作品鯖の画面の URL（cleanOrigin を通したもの）が、その鯖の手元の網の中でしか開けない形か：
+// ループバック・プライベート（RFC 1918・ULA）・リンクローカル・CGNAT（100.64.0.0/10。Tailscale の 100.x もここ）の IP、
+// 数字だけの名前（127.1・10.1 のような略した IPv4。解決器しだいでその IP になる）、
+// 名前の中の IP を引く公開の DNS（nip.io・sslip.io）で上の IP を指すもの、
+// localhost・点のない名前・.localhost・.local・.localdomain・.lan・.home・.home.arpa・.internal・.intranet・.corp・.box（fritz.box）・
+// .test・.invalid。
+// *.ts.net は隠さない（Funnel で外に出している鯖が多い。Funnel なしの名前は tailnet の外からは引けないので、出しても
+// 開けないだけ。Docs/AuroraLoginIdServer.md 1.8）。
+func localOrigin(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return localIP(ip)
+	}
+	if !strings.Contains(host, ".") || strings.Trim(host, "0123456789.") == "" {
+		return true
+	}
+	for _, suf := range []string{".localhost", ".local", ".localdomain", ".lan", ".home", ".home.arpa", ".internal", ".intranet",
+		".corp", ".box", ".test", ".invalid"} {
+		if strings.HasSuffix(host, suf) {
+			return true
+		}
+	}
+	for _, suf := range []string{".nip.io", ".sslip.io"} {
+		if rest, ok := strings.CutSuffix(host, suf); ok && wildcardDNSLocal(rest) {
+			return true
+		}
+	}
+	return false
+}
+
+func localIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() ||
+		netip.MustParsePrefix("100.64.0.0/10").Contains(ip)
+}
+
+// wildcardDNSLocal は nip.io・sslip.io の名前の前の部分（例 "app.192-168-1-5"・"192.168.1.5"・"app-10-0-0-2"）が
+// 手元の IP を指すか。最後の 4 つの区切り（点）か、最後の区切りの後ろの 4 つ（"-"）を IPv4 として読む。
+func wildcardDNSLocal(rest string) bool {
+	labels := strings.Split(rest, ".")
+	if len(labels) >= 4 {
+		if ip, err := netip.ParseAddr(strings.Join(labels[len(labels)-4:], ".")); err == nil && localIP(ip) {
+			return true
+		}
+	}
+	last := strings.Split(labels[len(labels)-1], "-")
+	if len(last) >= 4 {
+		if ip, err := netip.ParseAddr(strings.Join(last[len(last)-4:], ".")); err == nil && localIP(ip) {
+			return true
+		}
+	}
+	return false
 }

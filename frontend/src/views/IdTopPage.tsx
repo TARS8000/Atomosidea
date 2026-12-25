@@ -72,11 +72,12 @@ const SitesSection = () => {
                   <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0 }}>
                     <Typography component="span" sx={{ wordBreak: 'break-word' }}>{s.name || '(名前なし)'}</Typography>
                     {!s.online && <Chip size="small" label="つながっていない" />}
+                    {s.local && <Chip size="small" variant="outlined" label="手元の鯖" />}
                   </Stack>
                 }
                 secondary={
                   <Box component="span" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.75rem', wordBreak: 'break-all' }}>
-                    {s.url || s.node_id_display}
+                    {s.url || (s.local ? `${s.node_id_display}（持ち主の手元の網の中だけで開けます）` : s.node_id_display)}
                   </Box>
                 }
                 sx={{ pr: s.url ? 10 : 0 }}

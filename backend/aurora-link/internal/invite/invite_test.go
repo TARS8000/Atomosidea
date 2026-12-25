@@ -485,6 +485,11 @@ func TestValidateEndpoint(t *testing.T) {
 		"udp://127.0.0.1:51820",
 		"udp://[::1]:51820",
 		"udp://localhost:51820",
+		"wss://atomosidea-id.tail1234.ts.net/aurora-link/v1/tunnel",
+		"wss://example.com:8443/a",
+		"wss://203.0.113.5/x/y_z~1.2-3",
+		"wss://[2001:db8::1]/t",
+		"wss://[2001:db8::1]:9443/t",
 	}
 	for _, ep := range good {
 		if err := ValidateEndpoint(ep); err != nil {
@@ -493,6 +498,21 @@ func TestValidateEndpoint(t *testing.T) {
 	}
 	bad := []string{
 		"",
+		"wss://host",
+		"wss://host/",
+		"wss:///a",
+		"wss://host/a/",
+		"wss://host/a//b",
+		"wss://host/../a",
+		"wss://host/a?b",
+		"wss://host/a#b",
+		"wss://u@host/a",
+		"wss://host:0/a",
+		"wss://2001:db8::1/a",
+		"wss://host/%2e",
+		"wss://0.0.0.0/a",
+		"wss://host/" + strings.Repeat("a", 129),
+		"ws://host/a",
 		"203.0.113.5:51820",
 		"http://203.0.113.5:80",
 		"https://example.com:443",

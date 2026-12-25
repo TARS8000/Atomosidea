@@ -1350,3 +1350,13 @@ func TestPublicCLIStatus(t *testing.T) {
 		t.Fatalf("summary %v\n%s", err, sum)
 	}
 }
+
+// 自動公開モードのカードの接続先に wss:// は使わない（知らない公開の鯖の紹介で https の依頼を出させない）
+func TestCardEndpointsDropWSS(t *testing.T) {
+	fn := newFakeNet()
+	a := newTestNode(t, fn, nodeOpt{name: "A"})
+	got := a.n.cardEndpoints("", []string{"wss://evil.example/aurora-link/v1/tunnel", "tcp://203.0.113.5:7443", "wss://x.example:8443/p"})
+	if len(got) != 1 || got[0] != "tcp://203.0.113.5:7443" {
+		t.Fatalf("got %v", got)
+	}
+}
