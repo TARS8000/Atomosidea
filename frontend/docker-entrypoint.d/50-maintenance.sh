@@ -32,15 +32,11 @@ esac
 
 {
     printf '# 50-maintenance.sh が作ったもの（MAINTENANCE_MODE）。手で書き換えない\n'
-    printf 'map $cookie_atm_maintenance $atm_maintenance_pass {\n'
-    printf '    default 0;\n'
-    [ -n "$token" ] && printf '    "%s" 1;\n' "$token"
-    printf '}\n'
-} >"$out/http-maintenance.conf" && {
-    printf '# 50-maintenance.sh が作ったもの（MAINTENANCE_MODE）。手で書き換えない\n'
     printf 'set $atm_maintenance_block 1;\n'
-    printf 'if ($atm_maintenance_pass) {\n    set $atm_maintenance_block 0;\n}\n'
     if [ -n "$token" ]; then
+        # 合言葉は map のキーにしない（map のハッシュの枠 map_hash_bucket_size を超えると、48 文字以上で nginx が起動しない）。
+        # if の文字列の比較なら 32〜128 文字のどれでも起動する（frontend/test/nginx-maintenance-test.sh）
+        printf 'if ($cookie_atm_maintenance = "%s") {\n    set $atm_maintenance_block 0;\n}\n' "$token"
         printf 'if ($uri = "/__maintenance/%s") {\n    set $atm_maintenance_block 0;\n}\n' "$token"
         printf 'location = /__maintenance/%s {\n' "$token"
         printf '    access_log off;\n'
@@ -59,7 +55,7 @@ esac
     printf '    return 503 "<!doctype html><html lang=\\"ja\\"><meta charset=\\"utf-8\\"><meta name=\\"viewport\\" content=\\"width=device-width\\"><title>メンテナンス中</title><body style=\\"font-family:sans-serif;background:#f5f6f8;margin:0;padding:48px 16px;text-align:center;color:#333\\"><div style=\\"background:#fff;max-width:480px;margin:auto;padding:32px 24px;border-radius:8px\\"><h1 style=\\"font-size:22px\\">メンテナンス中です</h1><p>しばらくお待ちください。終わったらまた使えます。</p></div></body></html>\\n";\n'
     printf '}\n'
 } >"$out/main-maintenance.conf" || {
-    rm -f "$out/http-maintenance.conf" "$out/main-maintenance.conf"
+    rm -f "$out/main-maintenance.conf"
     log "cannot write $out; maintenance mode is NOT on"
     exit 0
 }

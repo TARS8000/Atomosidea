@@ -170,6 +170,7 @@ frontend/
 | `AURORA_CORE_LISTEN` / `AURORA_EXPORT_LISTEN` | core | `:8080` / `:8081` | 利用者・管理者向け／export API（core の `healthcheck` は `AURORA_CORE_LISTEN` のポートを見る） |
 | `AURORA_EDGE_URL` | core | `http://aurora-edge:8080` | edge の内部 API（`http(s)://host[:port]` だけ） |
 | `AURORA_SITE_URL` / `AURORA_SITE_HOST` | core | `http://frontend:80` / `localhost` | この鯖の nginx と、送る Host ヘッダー |
+| `AURORA_ADMIN_CHECK_URL` | core | 空（＝`AURORA_SITE_URL`）。compose は `http://auth-service:8080` | 管理者の確かめ（`/api/auth/me`）だけの行き先。nginx を通すとメンテナンス中（`MAINTENANCE_MODE`）は 503 になるので、auth-service へ直接聞く（[Auth.md](Auth.md) の「ID 鯖へまとめて移す」） |
 | `AURORA_APPS_ORIGIN` | core・frontend（起動スクリプト） | 空 | 相手のゲーム・静的サイトの配信先（`<scheme>://{label}.<suffix>[:<port>]`。4.13.1）。空ならアプリの機能は無い。core は形が違えば起動しない、frontend の起動スクリプトは何も作らない |
 | `AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS` | core・frontend（起動スクリプト） | 空 | ちょうど `true` のときだけ、`AURORA_APPS_ORIGIN` に名前の中の IP を引く公開の DNS（nip.io・sslip.io など。4.13.1）を使ってよい。ほかの値は空と同じ（断る） |
 | `AURORA_APPS_LISTEN` | core | `:8082` | アプリのホストの配信口（nginx の `aurora-apps.conf` だけが使う。4.13.8） |
@@ -178,7 +179,7 @@ frontend/
 
 compose だけが読むもの：`COMPOSE_PROFILES=aurora`（edge・core を動かす）、`AURORA_UDP_PUBLISH` / `AURORA_TCP_PUBLISH`
 （ホスト側のポート。既定 51820 / 7443）、`AURORA_PUBLISH_ADDR`（公開するホストの IPv4 アドレス。既定 `0.0.0.0`。4.11）。`AURORA_DATA_DIR`・`AURORA_INTERNAL_LISTEN`・`AURORA_CORE_EXPORT_URL`・core の
-`*_LISTEN`・`AURORA_EDGE_URL`・`AURORA_SITE_URL` は compose に決めて書いてあり、`.env` では変えない。`AURORA_MAIN_ORIGIN`・
+`*_LISTEN`・`AURORA_EDGE_URL`・`AURORA_SITE_URL`・`AURORA_ADMIN_CHECK_URL` は compose に決めて書いてあり、`.env` では変えない。`AURORA_MAIN_ORIGIN`・
 `AURORA_STATIC_SITE_DOMAIN` も compose が `APP_URL`・`STATIC_SITE_DOMAIN` から渡す（`.env` に書くのは `AURORA_APPS_ORIGIN` と、使うなら
 `AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS` だけ）。
 compose は edge・core に `GOMEMLIMIT=200MiB`（コンテナの上限 256m より下で GC を急がせる）も渡す。

@@ -2,7 +2,9 @@ package core
 
 import (
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -351,5 +353,52 @@ func TestAdminEdgeDown(t *testing.T) {
 	w := serve(h.pub, "GET", "/api/aurora/admin/status", "", bearer("admintoken"))
 	if w.Code != 502 || strings.Contains(w.Body.String(), "127.0.0.1") {
 		t.Fatalf("edge down: %d %s", w.Code, w.Body)
+	}
+}
+
+// メンテナンス中（nginx が /api/auth/me も 503 にする）でも、AdminCheckURL（auth-service へ直接）で管理者を確かめられる。
+// 管理者でない・無効なトークンは、これまでどおり断る。作品の一覧などは SiteURL（nginx）のまま。
+func TestAdminCheckURLDuringMaintenance(t *testing.T) {
+	h := newHarness(t, adminEdge, func(w http.ResponseWriter, r *http.Request) {
+		writeJ(w, 503, `{"error":"maintenance"}`)
+	})
+	path := "/api/aurora/admin/status"
+	// 行き先が SiteURL のまま（nginx）だと、メンテナンスの 503 で確かめられない
+	if w := serve(h.pub, "GET", path, "", bearer("admintoken")); w.Code != 503 {
+		t.Fatalf("via site during maintenance: want 503 got %d %s", w.Code, w.Body)
+	}
+	auth := &recorder{}
+	as := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth.add(r)
+		fakeAuthSite(w, r)
+	}))
+	t.Cleanup(as.Close)
+	s, err := New(Config{EdgeURL: h.s.cfg.EdgeURL, SiteURL: h.s.cfg.SiteURL, AdminCheckURL: as.URL, InternalKey: testKey,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := s.PublicHandler()
+	for _, c := range []struct {
+		tok  string
+		code int
+	}{{"admintoken", 200}, {"usertoken", 403}, {"inactive", 403}, {"nope", 401}} {
+		if w := serve(pub, "GET", path, "", bearer(c.tok)); w.Code != c.code {
+			t.Fatalf("%s: want %d got %d %s", c.tok, c.code, w.Code, w.Body)
+		}
+	}
+	if n := auth.count("/api/auth/me"); n != 4 {
+		t.Fatalf("auth-service /api/auth/me called %d times, want 4", n)
+	}
+	// 作品の一覧（公開の API）は AdminCheckURL へ行かない
+	before := len(auth.list())
+	serve(pub, "GET", "/api/aurora/videos", "", nil)
+	if len(auth.list()) != before {
+		t.Fatal("public lists must not go to AdminCheckURL")
+	}
+	// 形の違う AdminCheckURL は起動しない
+	if _, err := New(Config{InternalKey: testKey, AdminCheckURL: "http://u:p@auth-service:8080",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}); err == nil {
+		t.Fatal("bad AdminCheckURL must be rejected")
 	}
 }

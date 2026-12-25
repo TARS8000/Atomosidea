@@ -56,6 +56,25 @@ func TestConfigHandlerLocalLogin(t *testing.T) {
 	if got["local_login"] != "admin_only" || got["default_home"] != strings.Repeat("a", 32) || got["admin_registration"] != false {
 		t.Fatalf("config: %v", got)
 	}
+	// admin_only では一般の登録を断るので、LOCAL_REGISTRATION_ENABLED=true でも false を返す（I5 の 9）
+	t.Setenv("LOCAL_REGISTRATION_ENABLED", "true")
+	for _, c := range []struct {
+		mode string
+		want bool
+	}{{"admin_only", false}, {"all", true}} {
+		t.Setenv("LOCAL_LOGIN_MODE", c.mode)
+		w := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(w)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+		configHandler(ctx)
+		var got map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got["local_registration"] != c.want {
+			t.Fatalf("%s: local_registration = %v", c.mode, got["local_registration"])
+		}
+	}
 }
 
 // adminOnlyFixture は、管理者・一般・救済した人・2 段階認証のある一般・Google の人を作る。
@@ -150,13 +169,40 @@ func TestAdminOnlyLogin(t *testing.T) {
 
 	t.Setenv("LOCAL_LOGIN_MODE", "admin_only")
 	// 間違ったパスワードは今までどおり 401（admin_only でも「いるかどうか」を漏らさない）
-	if w := login(f.plainID, "wrong-password"); w.Code != http.StatusUnauthorized {
+	w := login(f.plainID, "wrong-password")
+	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong password: %d %s", w.Code, w.Body)
 	}
+	// ID 鯖へ移した人が前のユーザー名で入ろうとしたときのため「ID 鯖でログイン」へ案内する（I5 の 8）。
+	// いるユーザー名・いないユーザー名・移したユーザー名で同じ文（ユーザー名があるかどうかを漏らさない）
+	wrong := w.Body.String()
+	if !strings.Contains(wrong, "「ID 鯖でログイン」") {
+		t.Fatalf("admin_only 401 lacks the ID server hint: %s", wrong)
+	}
+	if w := login("no-such-user-"+uuid.NewString()[:8], "wrong-password"); w.Code != http.StatusUnauthorized || w.Body.String() != wrong {
+		t.Fatalf("unknown user: %d %s", w.Code, w.Body)
+	}
+	var origHash string
+	if err := dbAuth.QueryRow(f.ctx, "SELECT password_hash FROM users WHERE id = $1", f.plain).Scan(&origHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dbAuth.Exec(f.ctx, "UPDATE users SET provider = 'aurora', password_hash = NULL, email = $2 WHERE id = $1", f.plain,
+		strings.Repeat("b", 32)+":"+f.plain.String()); err != nil {
+		t.Fatal(err)
+	}
+	if w := login(f.plainID, adminOnlyTestPassword); w.Code != http.StatusUnauthorized || w.Body.String() != wrong {
+		t.Fatalf("migrated user with the old password: %d %s", w.Code, w.Body)
+	}
+	if _, err := dbAuth.Exec(f.ctx, "UPDATE users SET provider = 'local', password_hash = $2, email = $3 WHERE id = $1", f.plain,
+		origHash, f.plainID); err != nil {
+		t.Fatal(err)
+	}
+	redisClient.Del(f.ctx, loginFailureKey(f.plainID))
+	recordLoginFailure(f.ctx, f.plainID)
 	if n := failureCount(t, f.ctx, f.plainID); n != 1 {
 		t.Fatalf("failures after a wrong password = %d", n)
 	}
-	w := login(f.plainID, adminOnlyTestPassword)
+	w = login(f.plainID, adminOnlyTestPassword)
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `"code":"admin_only"`) || strings.Contains(w.Body.String(), "token") {
 		t.Fatalf("general user in admin_only: %d %s", w.Code, w.Body)
 	}

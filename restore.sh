@@ -16,7 +16,7 @@ set -eu
 cd "$(dirname "$0")"
 
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -110,7 +110,10 @@ if [ "$accounts" -eq 1 ]; then
   auth_db_running || die "auth-db が動いていません。"
   find_db_ips
   stop="auth-service"
-  docker compose ps --services 2>/dev/null | grep -qx profile-service && stop="auth-service profile-service"
+  # ps --services は動いているものしか出さないので、1 回目で止めた profile-service が 2 回目の案内から抜けていた（I5 の 5）。
+  # compose に書いてあるもの（止まっているもの・消したコンテナも）で決める
+  { docker compose config --no-interpolate --services 2>/dev/null; docker compose ps -a --services 2>/dev/null; } |
+    grep -qx profile-service && stop="auth-service profile-service"
   echo "restore: $stop を止めます（戻しているあいだにログイン・書き込みが起きないように）。"
   # shellcheck disable=SC2086
   docker compose stop $stop || die "$stop を止められませんでした。"
