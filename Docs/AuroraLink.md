@@ -286,6 +286,7 @@ compose は edge・core に `GOMEMLIMIT=200MiB`（コンテナの上限 256m よ
   2 台を別の接続先にするため）。入口の nginx は `X-Real-IP` を `$remote_addr` で上書きして渡す。
 - 相手側の動き：NAT の後ろの作品鯖は、ID 鯖の招待の `wss://` へつなぎに行き、PersistentKeepalive（25 秒）で道を保つ。ID 鯖は作品鯖の接続先を
   知らないまま、その接続（ローミング）で答える。切れたら作品鯖が次の keepalive・送信でつなぎ直す。
+  本番の作品鯖も同じく ID 鯖の `wss://` へつなぎに行く（2026-12-25 のオーナーの決定。[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.3）。
 
 **ID 鯖での置き方**（`compose.id.yml`・`frontend/nginx.id.conf`）：
 - aurora-edge は `AURORA_WS_LISTEN=:7444`・`AURORA_WS_TRUSTED_PROXIES=frontend`。frontend と aurora-edge だけの internal の網 `aurora-ws` を足した

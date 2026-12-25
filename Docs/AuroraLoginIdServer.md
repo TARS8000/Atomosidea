@@ -284,7 +284,7 @@ ID 鯖（`compose.id.yml`）を「外」の網に置き、前に Funnel の代�
 - **相手の数**：edge の相手は 64 件まで。ID 鯖に作品鯖が 64 台を超えて集まるなら、上限と心拍の重さを見直す。
 - **招待を両方から貼る手間**：作品鯖が増えると、ID 鯖の管理者が作品鯖ごとに招待を貼る。数が増えたら「作品鯖からの申し込みを ID 鯖の管理者が 1 回押して受ける」形を考える（設計が要る）。
 - **古い edge**：この版より古い作品鯖は `wss://` の入った招待を取り込めない。ID 鯖の招待に `tcp://` も載せるか、作品鯖を新しくする。
-- **本番とのつなぎ方（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.3）**：本番も ID 鯖の `wss://` へつなぎに行く形にすれば、ポリシーの grant（`tag:atomosidea-id` → `tag:atomosidea` の `tcp:7443`）と本番の `--aurora-tcp` は要らなくなる（ID 鯖のホストの tailscale は Funnel のために残る）。今の決定（案 1）を変えるかはオーナーが決める。
+- **本番とのつなぎ方（[AuroraLoginIdServerDeploy.md](AuroraLoginIdServerDeploy.md) 1.3）**：**決まった（2026-12-25、オーナー）。本番も ID 鯖の `wss://` へつなぎに行く**。ポリシーの grant（`tag:atomosidea-id` → `tag:atomosidea` の `tcp:7443`）と本番の `--aurora-tcp` は使わない（ID 鯖のホストの tailscale は Funnel のために残す）。本番も上の「Funnel の接続元」の 8 台に数える。本番の edge を `wss://` の入った版に上げる vms の PR が要る。
 
 ## 2. 落ちたとき
 
