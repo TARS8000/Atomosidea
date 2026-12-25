@@ -485,21 +485,21 @@ func TestRateLimits(t *testing.T) {
 	// コードの間違い：本人ごと 5 回で止まり、ほかの人は止まらない。鯖全体で 8 回で全員止まる
 	u1, u2 := uuid.New(), uuid.New()
 	for i := 0; i < 5; i++ {
-		if locked, _ := codeLockedOut(ctx, u1); locked {
+		if locked, _ := codeLockedOut(ctx, u1, "ip1"); locked {
 			t.Fatalf("locked after %d failures", i)
 		}
-		recordCodeFailure(ctx, u1)
+		recordCodeFailure(ctx, u1, "ip1")
 	}
-	if locked, _ := codeLockedOut(ctx, u1); !locked {
+	if locked, _ := codeLockedOut(ctx, u1, "ip1"); !locked {
 		t.Error("not locked after 5 failures")
 	}
-	if locked, _ := codeLockedOut(ctx, u2); locked {
+	if locked, _ := codeLockedOut(ctx, u2, "ip2"); locked {
 		t.Error("another user locked")
 	}
 	for i := 0; i < 3; i++ {
-		recordCodeFailure(ctx, u2)
+		recordCodeFailure(ctx, u2, "ip2")
 	}
-	if locked, _ := codeLockedOut(ctx, uuid.New()); !locked {
+	if locked, _ := codeLockedOut(ctx, uuid.New(), "ip3"); !locked {
 		t.Error("site-wide limit not applied")
 	}
 	if ttl := redisClient.TTL(ctx, aCodeFailKey(u1.String())).Val(); ttl <= 0 || ttl > 15*time.Minute {

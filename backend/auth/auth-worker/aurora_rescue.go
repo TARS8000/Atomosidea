@@ -561,6 +561,9 @@ func rescuedDisplayName(old, loginID string) string {
 
 // syncProfileName は profile-service の表示名を替える（内部 API。救済と、あとで付け替えでも使う）。
 func syncProfileName(ctx context.Context, userID uuid.UUID, name string) error {
+	if idServer() {
+		return nil // ID 鯖には profile-service が無い
+	}
 	payload, _ := json.Marshal(map[string]string{"username": name})
 	return callInternal(ctx, http.MethodPut, fmt.Sprintf("%s/internal/users/%s/username", profileServiceURL, userID), payload)
 }

@@ -41,6 +41,10 @@ NAME_RE='^atomosidea-([a-z0-9]{8})-([0-9]{8})-[0-9]{6}-(keys|all)\.tar\.enc$'
 EDGE_FILES=(identity.json state.json release-code.txt)
 # --all で増える DB（ホスト名:DB 名）
 EXTRA_DBS=(app-db:app_db profile-db:profile_db team-db:team_db)
+# ID 鯖（ID_SERVER=true。作品を置かない鯖。Docs/AuroraLoginIdServer.md 11 章の L-1-7）：作品の DB と保存場所は無いので探さない
+# （--all でも鍵・.env・auth_db だけ）。Aurora-Link は必須なので、鍵が無いバックアップは置かない
+id_server() { [ "${BACKUP_ID_SERVER:-false}" = true ]; }
+if id_server; then EXTRA_DBS=(); fi
 COUNT_TABLES=(users auth_aurora_grants auth_aurora_accounts)
 
 cleanup() { rm -rf /tmp/pass "$STAGE_MEM" "$STAGE_DISK" 2>/dev/null || true; }
@@ -144,6 +148,7 @@ SQL
 
 # Aurora-Link を使う設定か（COMPOSE_PROFILES に aurora。backup/compose.yml が compose の解いた値を渡す）
 aurora_in_use() {
+  id_server && return 0
   case ",${BACKUP_PROFILES:-}," in
     *,aurora,* | *,\*,*) return 0 ;;
   esac
@@ -183,6 +188,10 @@ wait_db() {
 do_backup() {
   local scope=${BACKUP_SCOPE:-keys}
   case "$scope" in keys | all) ;; *) die "BACKUP_SCOPE は keys か all です。" ;; esac
+  if id_server && [ "$scope" = all ]; then
+    note "ID 鯖なので、作品（app_db など・backend/storage_data）は取りません（鍵・.env・auth_db だけ）。"
+    scope=keys
+  fi
   [ -d /out ] && [ -w /out ] || die "置き場所（BACKUP_DIR）に書けません。"
   [ -f /env/.env ] || die ".env がありません。"
   load_pass
@@ -207,7 +216,7 @@ do_backup() {
     node_id=$(node_id_of "$STAGE/edge/identity.json")
   elif aurora_in_use; then
     # compose のファイル（ボリュームを替える override）を取り違えると、空のボリュームを読むことがある
-    refuse "Aurora-Link を使う設定（COMPOSE_PROFILES に aurora）なのに、鯖の鍵（identity.json）が見つかりません。鍵の入らないバックアップは置きません（compose のファイルと aurora_edge_data のボリュームを確かめてください。edge を一度も起こしていないなら、先に docker compose up -d）。"
+    refuse "Aurora-Link を使う設定（COMPOSE_PROFILES に aurora か ID 鯖）なのに、鯖の鍵（identity.json）が見つかりません。鍵の入らないバックアップは置きません（compose のファイルと aurora_edge_data のボリュームを確かめてください。edge を一度も起こしていないなら、先に docker compose up -d）。"
   else
     note "注意：Aurora-Link の鍵（identity.json）がありません（COMPOSE_PROFILES に aurora が無いので、Aurora-Link を使っていない鯖として取ります）。"
   fi

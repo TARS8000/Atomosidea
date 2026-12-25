@@ -53,7 +53,9 @@ type auroraConfig struct {
 	pendingHome   int64 // AURORA_LOGIN_PENDING_PER_PEER（既定 50）
 	pendingAll    int64 // AURORA_LOGIN_PENDING_TOTAL（既定 500）
 	codeFailUser  int64 // AURORA_LOGIN_CODE_FAILS_PER_USER（15 分あたり、既定 5）
-	codeFailSite  int64 // AURORA_LOGIN_CODE_FAILS_PER_SITE（1 時間あたり、既定 50）
+	codeFailSite  int64 // AURORA_LOGIN_CODE_FAILS_PER_SITE（1 時間あたり、既定 50。ID 鯖では使わない）
+	codeFailIP    int64 // AURORA_LOGIN_CODE_FAILS_PER_IP（ID 鯖だけ。1 時間あたり、既定 20）
+	codeFailAlert int64 // AURORA_LOGIN_CODE_FAILS_ALERT（ID 鯖だけ。鯖全体の 1 時間あたりの知らせのしきい値、既定 200）
 	pollInterval  time.Duration
 	peerPollEvery time.Duration
 }
@@ -94,6 +96,8 @@ func loadAuroraConfig() error {
 		pendingAll:    envInt("AURORA_LOGIN_PENDING_TOTAL", 500),
 		codeFailUser:  envInt("AURORA_LOGIN_CODE_FAILS_PER_USER", 5),
 		codeFailSite:  envInt("AURORA_LOGIN_CODE_FAILS_PER_SITE", 50),
+		codeFailIP:    envInt("AURORA_LOGIN_CODE_FAILS_PER_IP", 20),
+		codeFailAlert: envInt("AURORA_LOGIN_CODE_FAILS_ALERT", 200),
 		pollInterval:  time.Second,
 		peerPollEvery: 2 * time.Second,
 	}
@@ -800,12 +804,22 @@ func peerGrantStatus(w http.ResponseWriter, r *http.Request, peer string) {
 
 // ---- 鯖A の利用者向け（ほかの鯖へのログインを許可する） ----
 
-// codeFailures はこの人とこの鯖全体のコードの間違いが上限に届いているか。
-func codeLockedOut(ctx context.Context, userID uuid.UUID) (bool, error) {
-	for _, l := range []struct {
+// codeLockedOut はこの人と、この鯖全体（ID 鯖では接続元 IP ごと）のコードの間違いが上限に届いているか。
+// ipHash は接続元 IP のハッシュ。
+func codeLockedOut(ctx context.Context, userID uuid.UUID, ipHash string) (bool, error) {
+	type limit struct {
 		key string
 		max int64
-	}{{aCodeFailKey(userID.String()), aurora.codeFailUser}, {aCodeFailSiteKey(), aurora.codeFailSite}} {
+	}
+	limits := []limit{{aCodeFailKey(userID.String()), aurora.codeFailUser}}
+	if idServer() {
+		// ID 鯖は全員のホームなので、鯖全体の数で全員を止めない（1 人がアカウントを作って全部の作品鯖へのログインを止められないように。
+		// Docs/AuroraLoginIdServer.md 1.7）。代わりに接続元 IP ごとに止める
+		limits = append(limits, limit{aCodeFailIPKey(ipHash), aurora.codeFailIP})
+	} else {
+		limits = append(limits, limit{aCodeFailSiteKey(), aurora.codeFailSite})
+	}
+	for _, l := range limits {
 		n, err := redisClient.Get(ctx, l.key).Int64()
 		if err != nil && !errors.Is(err, redis.Nil) {
 			return false, err
@@ -817,11 +831,22 @@ func codeLockedOut(ctx context.Context, userID uuid.UUID) (bool, error) {
 	return false, nil
 }
 
-func recordCodeFailure(ctx context.Context, userID uuid.UUID) {
+func recordCodeFailure(ctx context.Context, userID uuid.UUID, ipHash string) {
 	if _, err := incrWithTTL(ctx, aCodeFailKey(userID.String()), 15*time.Minute); err != nil {
 		log.Printf("WARN: aurora code failure count: %v", err)
 	}
 	n, err := incrWithTTL(ctx, aCodeFailSiteKey(), time.Hour)
+	if idServer() {
+		if _, err := incrWithTTL(ctx, aCodeFailIPKey(ipHash), time.Hour); err != nil {
+			log.Printf("WARN: aurora code failure count (ip): %v", err)
+		}
+		// 鯖全体の数は止めずに知らせる（記録は管理画面の「ほかの鯖へのログインの記録」に出る）
+		if err == nil && n == aurora.codeFailAlert {
+			log.Printf("WARN: Aurora-Link login: %d wrong codes on this ID server within an hour (not pausing everyone; per-user and per-IP limits apply)", n)
+			auroraAudit(ctx, "code_fail_alert", "", nil, fmt.Sprintf("%d wrong codes within an hour", n))
+		}
+		return
+	}
 	if err == nil && n == aurora.codeFailSite {
 		log.Printf("WARN: Aurora-Link login: too many wrong codes on this site; code entry is paused for up to an hour")
 		auroraAudit(ctx, "code_lockout_site", "", nil, "")
@@ -869,7 +894,8 @@ func lookupApprove(c *gin.Context, userID uuid.UUID, rawCode string) (approveTar
 		c.JSON(http.StatusForbidden, gin.H{"error": movedAwayText(st), "moved": true})
 		return t, false
 	}
-	locked, err := codeLockedOut(ctx, userID)
+	ipHash := fmt.Sprintf("%x", hashSecret(clientIP(c)))
+	locked, err := codeLockedOut(ctx, userID, ipHash)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは受け付けられません。しばらくしてからお試しください。"})
 		return t, false
@@ -893,7 +919,7 @@ func lookupApprove(c *gin.Context, userID uuid.UUID, rawCode string) (approveTar
 		return t, false
 	}
 	notFound := func() {
-		recordCodeFailure(ctx, userID)
+		recordCodeFailure(ctx, userID, ipHash)
 		auroraAudit(ctx, "code_failed", "", &userID, "")
 		c.JSON(http.StatusNotFound, gin.H{"error": "そのコードの要求は見つかりません。期限（10 分）が切れたか、コードが違います。"})
 	}

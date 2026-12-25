@@ -33,11 +33,13 @@ import AuroraSitePage from './views/AuroraSitePage';
 import AuroraAdminPage from './views/AuroraAdminPage';
 import AuroraLoginApprovePage from './views/AuroraLoginApprovePage';
 import AuroraChoosePage from './views/AuroraChoosePage';
+import IdTopPage from './views/IdTopPage';
+import { isIdServer, useAuthConfig } from './api/authConfig';
 import AuroraAppDocumentGuard from './components/AuroraAppDocumentGuard';
 import { BackupBanner } from './components/BackupNotice';
 import { AuroraMoveBanner } from './components/AuroraMoveNotice';
 import { SiteClosingBanner } from './components/SiteNotice';
-import { Box, Container, CssBaseline, ThemeProvider } from '@mui/material';
+import { Box, CircularProgress, Container, CssBaseline, ThemeProvider } from '@mui/material';
 import theme from './theme';
 
 /**
@@ -89,12 +91,41 @@ function AppShell({ children, bare = false }: { children?: ReactNode; bare?: boo
 function TopPage() {
   // ログイン状態は localStorage のトークンからすぐ決まる（読み込み中でもログイン済みの人を /about へ飛ばさない）
   const { isAuthenticated } = useAuth();
+  const config = useAuthConfig();
+  // ID 鯖か作品鯖かは設定を読むまで分からない（作品の一覧を一瞬でも読まないように待つ）
+  if (!config) {
+    return (
+      <Box sx={{ pt: 16, display: 'flex', justifyContent: 'center' }}>
+        <CircularProgress />
+      </Box>
+    );
+  }
+  // ID 鯖のトップは、コードの欄・作品鯖の一覧・許可した鯖の一覧（Docs/AuroraLoginIdServer.md 1.4）。紹介ページは無い
+  if (isIdServer(config)) {
+    if (!isAuthenticated) return <Navigate replace to="/login" />;
+    return (
+      <AppShell>
+        <IdTopPage />
+      </AppShell>
+    );
+  }
   if (!isAuthenticated) return <Navigate replace to="/about" />;
   return (
     <AppShell>
       <HomePage />
     </AppShell>
   );
+}
+
+/**
+ * 作品の画面（作品・プロフィール・チーム・マイページ・紹介・ほかの鯖の作品）。ID 鯖ではルートごと外し、トップへ移す
+ * （Docs/AuroraLoginIdServer.md 1.4。ログインのあとの /mypage などもトップへ来る）。設定を読むまでは何も描かない。
+ */
+function WorkOnly() {
+  const config = useAuthConfig();
+  if (!config) return null;
+  if (isIdServer(config)) return <Navigate replace to="/" />;
+  return <Outlet />;
 }
 
 /**
@@ -115,16 +146,27 @@ function App() {
               {/* メインページ（作品一覧）。ログインしていない人は紹介ページ /about へ移す（URL も /about になる） */}
               <Route path="/" element={<TopPage />} />
               {/* 紹介ページ。ログインしていない人の / はここへ来る（ログイン済みはユーザーメニューの「Atmosidea について」から開く） */}
-              <Route path="/about" element={<AppShell bare><LandingPage /></AppShell>} />
+              <Route element={<WorkOnly />}>
+                <Route path="/about" element={<AppShell bare><LandingPage /></AppShell>} />
+              </Route>
               <Route element={<AppShell />}>
+                {/* ID 鯖でも使う画面：ログイン・登録・セキュリティ設定・ほかの鯖へのログインの許可・Aurora-Link の設定（Docs/AuroraLoginIdServer.md 1.4） */}
+                <Route path="/login" element={<LoginPage />} />
+                <Route path="/register" element={<RegisterPage />} />
+                {/* Google ログイン後のコールバック（ワンタイムコードをトークンに交換する） */}
+                <Route path="/login/success" element={<LoginSuccessPage />} />
+                <Route path="/settings/security" element={<SecuritySettingsPage />} />
+                <Route path="/aurora/login-approve" element={<AuroraLoginApprovePage />} />
+                <Route path="/aurora/choose" element={<AuroraChoosePage />} />
+                <Route path="/admin/aurora" element={<AuroraAdminPage />} />
+                {/* ここから下は作品の画面（ID 鯖では出さない） */}
+                <Route element={<WorkOnly />}>
                 {/* 作品一覧（ログインしていなくても見られる。ログイン済みの / と同じ中身） */}
                 <Route path="/explore" element={<HomePage />} />
   {/* 投稿画面は /upload に統一し、旧 URL は type クエリ付きの /upload へリダイレクトする */}
   <Route path="/upload" element={<UnifiedUploadPage />} />
   <Route path="/upload-game" element={<Navigate replace to="/upload?type=game" />} />
   <Route path="/upload-static-site" element={<Navigate replace to="/upload?type=site" />} />
-                <Route path="/login" element={<LoginPage />} />
-                <Route path="/register" element={<RegisterPage />} />
                 <Route path="/videos/:id" element={<VideoDetailPage />} />
                 <Route path="/games/:id" element={<GameDetailPage />} />
                 <Route path="/static-sites/:id" element={<StaticSiteDetailPage />} />
@@ -135,23 +177,18 @@ function App() {
                 {/* 音楽の詳細（プレイヤー）と編集（Docs/Music.md 10 章） */}
                 <Route path="/music/:id" element={<MusicDetailPage />} />
                 <Route path="/edit-music/:id" element={<EditMusicPage />} />
-                {/* Google ログイン後のコールバック（ワンタイムコードをトークンに交換する） */}
-                <Route path="/login/success" element={<LoginSuccessPage />} />
                 <Route path="/mypage" element={<MyPage />} />
                 <Route path="/edit-profile" element={<EditProfilePage />} />
-                <Route path="/settings/security" element={<SecuritySettingsPage />} />
                 <Route path="/teams" element={<TeamListPage />} />
                 <Route path="/teams/:token" element={<TeamDetailPage />} />
                 {/* Aurora-Link（つながっている他の鯖の動画と、管理者の設定） */}
                 <Route path="/aurora" element={<AuroraPage />} />
-                <Route path="/aurora/login-approve" element={<AuroraLoginApprovePage />} />
-                <Route path="/aurora/choose" element={<AuroraChoosePage />} />
                 <Route path="/aurora/:node/videos/:id" element={<AuroraVideoPage />} />
                 <Route path="/aurora/:node/music/:id" element={<AuroraMusicPage />} />
                 <Route path="/aurora/:node/games/:id" element={<AuroraGamePage />} />
                 <Route path="/aurora/:node/sites/:id" element={<AuroraSitePage />} />
                 <Route path="/aurora/:node/teams/:token" element={<AuroraTeamPage />} />
-                <Route path="/admin/aurora" element={<AuroraAdminPage />} />
+                </Route>
               </Route>
             </Routes>
             {/* 再生中の曲のバー（画面の下） */}

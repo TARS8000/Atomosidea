@@ -294,10 +294,14 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
         // プロフィール（/api/profile/me）と、認証方式 provider を持つ auth-db の情報（/api/auth/me）を並行取得する。
         // /api/auth/me は 401（トークン無効）のときだけ失敗扱いにし、それ以外の失敗では provider 不明のまま続行する。
+        // プロフィールが 404 のとき（ID 鯖には profile-service が無い。Docs/AuroraLoginIdServer.md 1.4）は、/api/auth/me の名前で続ける
         const [profileRes, authMe] = await Promise.all([
-          axios.get('/api/profile/me'),
+          axios.get('/api/profile/me').catch((err: unknown) => {
+            if (axios.isAxiosError(err) && err.response?.status === 404) return null;
+            throw err;
+          }),
           axios
-            .get<{ provider?: string; home?: AuthHome | null; aurora_can_approve?: boolean }>('/api/auth/me')
+            .get<{ provider?: string; username?: string | null; home?: AuthHome | null; aurora_can_approve?: boolean }>('/api/auth/me')
             .then((res) => res.data)
             .catch((err: unknown) => {
               if (axios.isAxiosError(err) && err.response?.status === 401) throw err;
@@ -305,7 +309,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
               return null;
             }),
         ]);
-        const profile = profileRes.data;
+        if (!profileRes && !authMe) throw new Error('no user info');
+        const profile = profileRes?.data ?? { username: authMe?.username ?? '' };
 
         // ユーザー ID はプロフィールの id を優先し、管理者フラグは JWT のクレームから取る
         const currentUser: User = {

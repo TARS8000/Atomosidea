@@ -5,6 +5,8 @@
 > 見直しで出た決め直すことは 10 章。**D-1〜D-4 は全部オーナーが決めた（2026-12-25）。**
 > あとでよいもの（L-1〜L-5 と 2 回目・3 回目のもの）は 11 章に、作る段の課題として残した。
 > **作る段：I1（作品鯖の `admin_only`）を作った（2026-12-25）。** 設計書と違えたところは無い。決めたこと：L-2-3 は印を足した（11 章）、知らない `LOCAL_LOGIN_MODE` の値は `admin_only` に倒す、`admin_only` に切り替えたときのセッションの掃除は auth-service の起動のたびに行う。
+> **I2（ID 鯖の起こし方と画面）を作った（2026-12-25）。** 設計書と違えたところ：`compose.id.yml` は `extends` を使わず単独のファイルにした（L-1-3 を確かめた結果。11 章）。
+> ID 鯖のトップの作品鯖の一覧のために `GET /api/auth/aurora/sites` を足した（相手の画面の URL は相手の `login/key` の `web_origin`）。ID 鯖では Aurora-Link が必須なので `compose.id.yml` の aurora-* に profiles を付けない。
 >
 > オーナーの指摘（2026-12-25）「どの鯖も自分でパスワードを持つと、管理者それぞれにバックアップ・救済・引っ越しの面倒が要る。各自管理は厳しい。
 > 認証情報は別の鯖で持っておいたほうがいいのでは」を受けた設計。**本番に出すのは、この設計を決めてから**（オーナーの決定）。
@@ -561,13 +563,13 @@ sequenceDiagram
 
 | # | 課題 | 段 |
 |---|---|---|
-| L-1-1 | `db-role-init`（`sync-role-passwords.sh`）を auth-db だけにする形（`TEAM_SERVICE_DB_PASSWORD`・`SFSP_WORKER_DB_PASSWORD` を要らなくする） | I2 |
-| L-1-2 | `secret-check` の ID 鯖用の一覧（ダミーの値を入れさせない） | I2 |
-| L-1-3 | `auth-service` の `depends_on`（`app-db`・`profile-service`・`minio`・`minio-init`・`db-role-init`）を `extends` でどう上書きするかを `docker compose -f compose.id.yml config` で確かめる手順 | I2 |
-| L-1-4 | `frontend`（nginx）の `depends_on` を ID 鯖用の定義で外す（nginx の設定を替えるだけでは足りない） | I2 |
-| L-1-5 | `ID_SERVER=true` でアカウントを消したとき、作品鯖にあるその人の作品は作品鯖の `gone` の扱いに任せる、と手順と画面に書く | I2 |
-| L-1-6 | 画面（Next.js）の OGP の取得など、作品の API を読む所を `site_role=id` で止める | I2 |
-| L-1-7 | バックアップの道具（`backup/tool.sh`）が ID 鯖で作品の DB・MinIO を探さないこと | I2 |
+| L-1-1 | （I2 で作った）`ID_SERVER=true` の db-role-init は auth-db のロールだけ合わせ、`TEAM_SERVICE_DB_PASSWORD`・`SFSP_WORKER_DB_PASSWORD` を求めない | I2 |
+| L-1-2 | （I2 で作った）`ID_SERVER=true` の secret-check は auth の秘密値と共通ログインの鍵・`MFA_ENCRYPTION_KEY` だけを求める（SFSP・MinIO は求めない） | I2 |
+| L-1-3 | （I2 で確かめた）`extends` は元のファイル全体の `${VAR:?}` を読むので作品の秘密値が無いと止まり、`depends_on` も外せない。なので `compose.id.yml` は単独のファイルにした。確かめ方は `docker compose -f compose.id.yml config --quiet` と `config --format json` の `depends_on`（[Auth.md](Auth.md) の「ID 鯖を起こす」） | I2 |
+| L-1-4 | （I2 で作った）`compose.id.yml` の frontend は auth-service と frontend-web だけを待つ | I2 |
+| L-1-5 | （I2 で書いた）[Auth.md](Auth.md) の「ID 鯖を起こす」と、削除の画面（`AccountDeletionModal`）に書いた | I2 |
+| L-1-6 | （I2 で作った）Next.js の OGP は `SITE_ROLE=id` で作品の API を読まない。画面は `site_role=id` で作品のルートとメニューを外し、プロフィールが無くても `/api/auth/me` の名前で動く | I2 |
+| L-1-7 | （I2 で作った）`backup/tool.sh` は `BACKUP_ID_SERVER=true`（`.env` の `ID_SERVER`）で作品の DB と保存場所を探さず、`--all` でも鍵・`.env`・auth_db だけ。鍵が無ければ置かない | I2 |
 | L-2-1 | （決めた。1.2 の表）2 段階認証のある人は 2 段目のあとで断り、403 のときは失敗の数を消さない。2 段階認証の無い一般のローカルの人には、パスワードが合っていれば 403 で「合っている」と分かるが、`admin_only` の鯖にはそういう人がいない（移したあとは管理者と救済した人だけ）ので受け入れる。I1 の試験で順番を確かめる | I1 |
 | L-2-2 | 管理者のログインの小さいリンクが `admin_only` でも出ることを試験に入れる | I1 |
 | L-2-3 | （I1 で足した）`ADMIN_REGISTRATION_DISABLED=true` で auth-service が管理者コードの登録を断り、`secret-check` は空の `ADMIN_REGISTRATION_CODE` を通す（入れたなら今までどおり確かめる）。コードを長い値に替えて渡さない運用も使える | I1 |
@@ -576,7 +578,7 @@ sequenceDiagram
 | L-5 | (b) 本人が 1 人ずつつなぐ道・ID 鯖 2 台。2 台にするときは 1.7 の上限と 1.6 の「既定のホームは 1 つ」を見直す | I7・あとで |
 | 2-1 | 表示名を合わせるのに失敗したとき（profile-service の内部 API が落ちていた）、auth の `users.username` だけ替わり profile_db が古いまま残る。「auth と比べて同じなら何もしない」だと二度と直らないので、救済の `profile_synced` と同じく合わせ終わった印を持つか、比べる先を profile_db にする | I3 |
 | 2-2 | D-2 の札を OGP など札を出せないところでどう見分けるか（名前に「（管理者）」を足すか） | I3 |
-| 2-3 | `GOOGLE_CREATE_ACCOUNTS`（知らない Google の人を作らない）の画面の文（「この鯖では今、新しいアカウントを作れません」） | I2 |
+| 2-3 | （I2 で作った）`GOOGLE_CREATE_ACCOUNTS=false` で知らない Google の人は `/login?error=no_new_accounts` に戻り、「この鯖では今、新しいアカウントを作れません。」と出す | I2 |
 | 2-4 | `AURORA_LOGIN_CODE_FAILS_ALERT`（ID 鯖の鯖全体の知らせ）のしきい値 200 が人数に合うか、動かしてから見直す | I2 のあと |
 | 3-1 | 「一般ユーザーが 0 人」の数え方：ID 鯖で Google の人を消しても行は `deleted_data` で残る（ローカルは行ごと消える）。数えるときに `deleted_data` を除く（テスト用の人が本番にいなければぶつからない）。Google の確かめは試しの環境に寄せたほうが手順が短い | I4 |
 | 3-2 | 消した Google の人が ID 鯖で作り直せる：本番の `deleted_data` の Google の行は運ばないので、`GOOGLE_CREATE_ACCOUNTS=true` のあと同じ Google で別の UUID のアカウントができる（今は断る）。今の決まりを変えてよいか、`deleted_data` の Google の行（`provider_id` だけ）も運ぶかを決める | I4 |

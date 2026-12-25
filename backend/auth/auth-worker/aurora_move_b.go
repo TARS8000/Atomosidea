@@ -585,6 +585,9 @@ func recordHomeMoved(ctx context.Context, userID uuid.UUID, movedTo string) {
 // syncLinkedProfileName は profile-service の表示名を、ほかの鯖のアカウントの形（名前@鯖。「@」は 1 つだけ）に替える
 // （内部 API。linked: true のときだけ「@」を 1 つ認める）。
 func syncLinkedProfileName(ctx context.Context, userID uuid.UUID, name string) error {
+	if idServer() {
+		return nil // ID 鯖には profile-service が無い（表示名は auth の users.username だけ）
+	}
 	payload, _ := json.Marshal(map[string]any{"username": name, "linked": true})
 	return callInternal(ctx, http.MethodPut, fmt.Sprintf("%s/internal/users/%s/username", profileServiceURL, userID), payload)
 }

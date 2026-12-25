@@ -6,7 +6,7 @@ import { setMustChangePassword } from '../api/session';
 import { AuroraStartResult } from '../api/auroraLogin';
 import { AuroraHomePicker, AuroraLoginWait } from '../components/AuroraLoginPanel';
 import { SiteContactNote } from '../components/SiteNotice';
-import { isAdminOnly, useAuthConfig } from '../api/authConfig';
+import { isAdminOnly, isIdServer, useAuthConfig } from '../api/authConfig';
 import {
   Container,
   Button,
@@ -24,6 +24,8 @@ const oauthErrorMessages: Record<string, string> = {
   account_disabled: 'このアカウントは削除済みのため、ログインできません。',
   state_mismatch: 'ログイン処理の有効期限が切れたか、不正なリクエストです。もう一度お試しください。',
   code_exchange_failed: 'ログイン処理の有効期限が切れました。もう一度お試しください。',
+  // GOOGLE_CREATE_ACCOUNTS=false の鯖で、まだアカウントの無い Google の人（Docs/AuroraLoginIdServer.md 11 章の 2-3）
+  no_new_accounts: 'この鯖では今、新しいアカウントを作れません。',
 };
 
 interface LoginResponse {
@@ -75,6 +77,8 @@ const LoginPage = () => {
   const { login } = useAuth();
   const config = useAuthConfig();
   const adminOnly = isAdminOnly(config);
+  // ID 鯖：ほかの鯖のアカウントで入る欄は出さず、ログインしたらトップ（コードの欄）へ（Docs/AuroraLoginIdServer.md 1.4）
+  const idServer = isIdServer(config);
   // admin_only のとき、パスワードの欄を開いたか（?admin=1 でも開く）
   const [showAdminLogin, setShowAdminLogin] = useState(searchParams.get('admin') === '1');
 
@@ -96,7 +100,7 @@ const LoginPage = () => {
     } else if (data.used_recovery_code) {
       navigate('/settings/security?recovery=1');
     } else {
-      navigate('/mypage');
+      navigate(idServer ? '/' : '/mypage');
     }
   };
 
@@ -305,7 +309,7 @@ const LoginPage = () => {
 
         {passwordForm}
 
-        <AuroraHomePicker onStart={setAuroraStart} />
+        {!idServer && <AuroraHomePicker onStart={setAuroraStart} />}
         {/* 入れなくなったときの連絡先（この鯖の管理者が設定したとき。Docs/AuroraLoginMove.md 7.2 の 1） */}
         <SiteContactNote />
       </Box>

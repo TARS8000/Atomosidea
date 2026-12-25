@@ -29,7 +29,11 @@ const agoText = (unix: number): string => {
   return `${Math.floor(sec / 60)} 分前に`;
 };
 
-const AuroraLoginApprovePage = () => {
+/**
+ * 許可の欄（題と白いカード）。ページ（/aurora/login-approve）と、ID 鯖のトップ（Docs/AuroraLoginIdServer.md 1.4）で使う。
+ * embedded：ID 鯖のトップに置くとき（題を小さくする）。onDecided：許可・拒否が決まったとき（トップの許可した鯖の一覧を読み直す）。
+ */
+export const AuroraLoginApprovePanel = ({ embedded = false, onDecided }: { embedded?: boolean; onDecided?: () => void }) => {
   const { isAuthenticated, isLoading, user } = useAuth();
   const navigate = useNavigate();
   const [code, setCode] = useState('');
@@ -94,6 +98,7 @@ const AuroraLoginApprovePage = () => {
         at: r.effective_at,
         addHome: isAddHome,
       });
+      onDecided?.();
     } catch (err) {
       setError(loginErrorText(err, decision === 'allow' ? '許可できませんでした。' : '拒否できませんでした。'));
       // 要求がもう無い・決まったなら、コードの入力に戻す
@@ -338,9 +343,9 @@ const AuroraLoginApprovePage = () => {
   }
 
   return (
-    <Container maxWidth="sm" sx={{ py: { xs: 2, sm: 4 } }}>
-      <Typography variant="h4" component="h1" gutterBottom>
-        {isMove ? '引っ越しの確かめ' : isAddHome ? 'ホームを増やす確かめ' : 'ほかの鯖へのログインを許可'}
+    <>
+      <Typography variant={embedded ? 'h6' : 'h4'} component={embedded ? 'h2' : 'h1'} gutterBottom>
+        {isMove ? '引っ越しの確かめ' : isAddHome ? 'ホームを増やす確かめ' : embedded ? 'コードを入れる' : 'ほかの鯖へのログインを許可'}
       </Typography>
       <Paper sx={{ p: { xs: 2, sm: 3 } }}>
         {body}
@@ -353,8 +358,14 @@ const AuroraLoginApprovePage = () => {
           </>
         )}
       </Paper>
-    </Container>
+    </>
   );
 };
+
+const AuroraLoginApprovePage = () => (
+  <Container maxWidth="sm" sx={{ py: { xs: 2, sm: 4 } }}>
+    <AuroraLoginApprovePanel />
+  </Container>
+);
 
 export default AuroraLoginApprovePage;

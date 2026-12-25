@@ -204,6 +204,10 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 | `LOCAL_LOGIN_MODE` | `all` | `admin_only` で、パスワードで入れるのを管理者と救済した人だけにする（作品鯖を ID 鯖に任せるとき。下の「作品鯖を ID 鯖に任せる」）。知らない値は `admin_only` として扱う |
 | `ADMIN_REGISTRATION_DISABLED` | `false` | `true` で管理者コードの登録も断る（管理者を作り終えた鯖）。このとき `ADMIN_REGISTRATION_CODE` は空でもよい（`secret-check` が通す） |
 | `AURORA_LOGIN_DEFAULT_HOME` | 空 | ID 鯖のノード ID。ログイン画面で最初から選び、この鯖の人には共通ログインの数の上限（`AURORA_LOGIN_MAX_NEW_PER_DAY`・`AURORA_LOGIN_MAX_ACCOUNTS`・`AURORA_LOGIN_START_PER_HOME`）を掛けない（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.7） |
+| `ID_SERVER` | `false` | `true` で ID 鯖（作品を置かない、ログイン専用の鯖）として動く。app-db・profile・team・MinIO に触らず、`/config` の `site_role` が `id` になる（下の「ID 鯖を起こす」）。`COMPOSE_FILE=compose.id.yml` と一緒に使う |
+| `GOOGLE_CREATE_ACCOUNTS` | `true` | `false` で、知らない Google の人を新しく作らない（`/login?error=no_new_accounts` に戻す）。ID 鯖は移し終わるまで `false` |
+| `AURORA_LOGIN_CODE_FAILS_PER_IP` | `20` | ID 鯖だけ。共通ログインのコードの間違いを接続元 IP ごとに 1 時間この回数で止める（ID 鯖は鯖全体の数で全員を止めない。[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.7） |
+| `AURORA_LOGIN_CODE_FAILS_ALERT` | `200` | ID 鯖だけ。鯖全体のコードの間違いが 1 時間にこの数に届いたら WARN と記録（`code_fail_alert`）を出す。止めはしない |
 | `REGISTER_LIMIT_PER_HOUR` | `10` | IP ごとの 1 時間あたりの登録数 |
 | `REGISTER_GLOBAL_LIMIT_PER_HOUR` | `50` | サイト全体の 1 時間あたりの登録数 |
 | `MFA_ENCRYPTION_KEY` | 空 | 二段階認証の鍵の暗号化と予備コードの HMAC に使う鍵。32 文字以上のランダムな値。空なら二段階認証は使えない。**替えると今の二段階認証の設定と予備コードが全部使えなくなる** |
@@ -244,6 +248,29 @@ nginx は `/api/auth/login`・`/login/mfa`・`/register`・`/oauth/exchange` を
 - **ID 鯖とのつながりは止めない**（止める・消す・ログイン共有を切る・Aurora-Link 全体を止める・孤立する・まとめて止めると、一般の人が全員 15 分ほどで切れる。管理画面は打ち込みの確かめを出す）。
 - **管理者は共通ログインの対象外**。オーナー（管理者）自身がほかの作品鯖を一般の人として使うときは、ID 鯖に一般のアカウントを別に作る（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 11 章の L-3）。
 - 管理者を作り終えたら `ADMIN_REGISTRATION_DISABLED=true` にすると、管理者コードの登録も止まる（コードを長い値に替えて渡さない運用でもよい）。
+
+### ID 鯖を起こす（`ID_SERVER=true`）
+
+設計は [AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.3・1.4。作品を置かず、アカウント・パスワード・2 段階認証と、ほかの鯖へのログインの許可だけを持つ鯖。
+
+1. 新しい場所で `./setup.sh --id`（Windows は `setup.bat --id`）。`.env` に `ID_SERVER=true`・`COMPOSE_FILE=compose.id.yml` が入り、
+   新しく作るときは `AURORA_LOGIN_ENABLED=true`・`LOCAL_REGISTRATION_ENABLED=false`・`GOOGLE_CREATE_ACCOUNTS=false`（移し終わるまで一般の人を作らない）も入る。
+   以後の `docker compose up -d`・`ps`・`logs` と `backup.sh`・`restore.sh` は `compose.id.yml` を使う。
+2. 動くのは auth-db・redis・auth-service・frontend-web・frontend（nginx は `frontend/nginx.id.conf`）・aurora-edge・aurora-core（と、起動のたびに終わる secret-check・db-role-init）。
+   secret-check は作品の秘密値（SFSP・MinIO）を求めず、共通ログインの鍵（`AURORA_LINK_KEY`・`AURORA_AUTH_KEY`・`AURORA_LOGIN_SIGNING_KEY`）と `MFA_ENCRYPTION_KEY` を必ず求める。
+   db-role-init は auth-db のロールだけ合わせる。
+3. 設定の確かめ：`docker compose -f compose.id.yml config --quiet`（`.env` が要る）。`config --format json` の `depends_on` に作品の部品（app-db・profile-service・minio）が無いこと。
+   `compose.id.yml` は `docker-compose.yml` を `extends` しない（extends は元のファイル全体の `${VAR:?}` を読み、作品の秘密値が無いと止まり、`depends_on` も外せないため）。
+   `docker-compose.yml` の auth-service・frontend・aurora-* の守りや値を変えたら、`compose.id.yml` も合わせる。
+4. 作品鯖とつなぐ：招待でつなぎ、両方の管理画面で相手の「ログイン共有」をオンにする。作品鯖の側は上の「作品鯖を ID 鯖に任せる」。
+
+- 画面：作品・プロフィール・チーム・マイページ・紹介の画面とメニューは出さない（ルートごと外し、トップへ移す）。
+  ログインしたあとのトップは「コードを入れる」「作品鯖（ログイン共有がオンの相手と開くリンク。`GET /api/auth/aurora/sites`）」「許可した鯖」の 3 つ。
+  作品の一覧の API（`/api/videos` など 6 つ）は nginx が空の `[]` を返し、ほかの作品の API は 404。
+- **アカウントを消したとき**：ID 鯖には作品が無いので、作品の後始末はしない。作品鯖に置いたその人の作品は作品鯖に残り、
+  作品鯖の「許可の確かめで `gone`」の扱いに任せる（作品鯖のそのアカウントには入れなくなる）。削除の画面にもそう出す（11 章の L-1-5）。
+- コードの間違いの上限：本人ごと（15 分 `AURORA_LOGIN_CODE_FAILS_PER_USER` 回）と接続元 IP ごと（1 時間 `AURORA_LOGIN_CODE_FAILS_PER_IP` 回）。鯖全体では止めず、`AURORA_LOGIN_CODE_FAILS_ALERT` 回で知らせる。
+- バックアップ：`backup.sh` は ID 鯖では作品の DB と `backend/storage_data` を探さない（`--all` でも鍵・`.env`・auth_db だけ）。Aurora-Link は必須なので、鍵（`identity.json`）が無ければ置かない。
 
 ### 今ある環境に `MFA_ENCRYPTION_KEY` を入れる
 

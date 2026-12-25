@@ -9,12 +9,14 @@ interface AccountDeletionModalProps {
   open: boolean;
   onClose: () => void;
   userProvider: string; // 'local' または 'google'
+  /** ID 鯖（作品を置かない鯖）で開いたとき。作品鯖の作品の扱いを書き添える（Docs/AuroraLoginIdServer.md 11 章の L-1-5） */
+  idServer?: boolean;
 }
 
 /**
  * アカウント管理（削除）ダイアログ。認証方式に応じた説明を表示し、DELETE /api/auth/me でアカウントを削除する。
  */
-const AccountDeletionModal = ({ open, onClose, userProvider }: AccountDeletionModalProps) => {
+const AccountDeletionModal = ({ open, onClose, userProvider, idServer = false }: AccountDeletionModalProps) => {
   const { token, logout } = useAuth();
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
@@ -72,6 +74,13 @@ const AccountDeletionModal = ({ open, onClose, userProvider }: AccountDeletionMo
             </>
           )}
         </DialogContentText>
+        {idServer && (
+          <Alert severity="warning" sx={{ mt: 2 }}>
+            この ID 鯖のアカウントを消すと、このアカウントで入っていた作品鯖にも入れなくなります。
+            作品鯖に置いた作品は、この ID 鯖からは消せません（作品鯖に残り、その作品鯖の決まりで扱われます）。
+            作品も消したいときは、先にそれぞれの作品鯖で消してください。
+          </Alert>
+        )}
         {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
       </DialogContent>
       <DialogActions>

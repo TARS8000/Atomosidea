@@ -178,6 +178,9 @@ func configHandler(c *gin.Context) {
 		"local_login":        localLoginMode(),
 		"default_home":       auroraDefaultHome(),
 		"admin_registration": !adminRegistrationDisabled(),
+		// Docs/AuroraLoginIdServer.md 1.4：id なら画面は作品の画面・メニューを出さない
+		"site_role":     siteRole(),
+		"google_create": googleCreateAccounts(),
 	})
 }
 
