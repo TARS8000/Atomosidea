@@ -17,6 +17,10 @@ export interface AuthConfig {
   default_home?: string;
   /** false なら管理者コードの登録も止めている（ADMIN_REGISTRATION_DISABLED） */
   admin_registration?: boolean;
+  /** "id" なら ID 鯖（作品を置かない。作品の画面・メニューを出さない。Docs/AuroraLoginIdServer.md 1.4）。古い auth-service は返さない（work と同じ） */
+  site_role?: 'id' | 'work';
+  /** false なら知らない Google の人を作らない（GOOGLE_CREATE_ACCOUNTS） */
+  google_create?: boolean;
 }
 
 let cached: Promise<AuthConfig> | null = null;
@@ -34,6 +38,8 @@ export const fetchAuthConfig = (): Promise<AuthConfig> => {
   }
   return cached;
 };
+
+export const isIdServer = (c: AuthConfig | null | undefined): boolean => c?.site_role === 'id';
 
 export const isAdminOnly = (c: AuthConfig | null | undefined): boolean => c?.local_login === 'admin_only';
 

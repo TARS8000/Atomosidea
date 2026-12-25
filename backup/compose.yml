@@ -39,6 +39,8 @@ services:
       BACKUP_DB_IPS: ${BACKUP_DB_IPS:-}
       # Aurora-Link を使う設定なら、鍵（identity.json）が無いバックアップは置かない
       BACKUP_PROFILES: ${COMPOSE_PROFILES:-}
+      # ID 鯖（作品の DB・保存場所を探さない。Docs/AuroraLoginIdServer.md 11 章の L-1-7）
+      BACKUP_ID_SERVER: ${ID_SERVER:-false}
       HOST_UID: ${BACKUP_HOST_UID:-0}
       HOST_GID: ${BACKUP_HOST_GID:-0}
     volumes:

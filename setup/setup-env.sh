@@ -8,6 +8,9 @@
 #
 # 環境変数 GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET を渡すと、それを書く（聞かれない）。
 # 引数 --yes（-y）で何も聞かない。端末につながっていないときも聞かない。
+# 引数 --id で ID 鯖（作品を置かない、ログイン専用の鯖。Docs/AuroraLoginIdServer.md 1.3）の .env にする：
+#   ID_SERVER=true・COMPOSE_FILE=compose.id.yml は必ず書く。AURORA_LOGIN_ENABLED=true・LOCAL_REGISTRATION_ENABLED=false・
+#   GOOGLE_CREATE_ACCOUNTS=false（移し終わるまで一般の人を作らない。4.3 の 2）は、新しく作るときと、値が空のときだけ書く。
 set -eu
 umask 077
 export LC_ALL=C
@@ -19,10 +22,12 @@ die() {
 }
 
 yes=0
+id_server=0
 for a in "$@"; do
   case "$a" in
     -y | --yes) yes=1 ;;
-    *) die "知らない引数です: $a（使えるのは --yes）" ;;
+    --id) id_server=1 ;;
+    *) die "知らない引数です: $a（使えるのは --yes・--id）" ;;
   esac
 done
 interactive=0
@@ -108,7 +113,7 @@ fi
 [ -z "$google_id" ] || check_google GOOGLE_CLIENT_ID "$google_id"
 [ -z "$google_secret" ] || check_google GOOGLE_CLIENT_SECRET "$google_secret"
 
-if [ "$new" -eq 1 ] && [ "$interactive" -eq 1 ]; then
+if [ "$new" -eq 1 ] && [ "$interactive" -eq 1 ] && [ "$id_server" -eq 0 ]; then
   echo
   echo "一般の人がユーザー名とパスワードで登録できるようにしますか？"
   echo "（いいえでも、管理者は登録できます。Google ログインを入れたなら Google でも登録できます）"
@@ -133,6 +138,14 @@ decide() {
     GOOGLE_CLIENT_SECRET) [ -z "$google_secret" ] || nv=$google_secret ;;
     LOCAL_REGISTRATION_ENABLED) [ -z "$local_reg" ] || nv=$local_reg ;;
   esac
+  if [ "$id_server" -eq 1 ]; then
+    case "$1" in
+      ID_SERVER) nv=true ;;
+      COMPOSE_FILE) nv=compose.id.yml ;;
+      AURORA_LOGIN_ENABLED) { [ "$new" -eq 1 ] || [ -z "$nv" ]; } && nv=true ;;
+      LOCAL_REGISTRATION_ENABLED | GOOGLE_CREATE_ACCOUNTS) { [ "$new" -eq 1 ] || [ -z "$nv" ]; } && nv=false ;;
+    esac
+  fi
   if is_secret "$1"; then
     if [ -z "$nv" ]; then
       nv=$(rand_hex)
@@ -198,6 +211,25 @@ if [ "$new" -eq 0 ]; then
   done <.env.example
 fi
 
+# ID 鯖：.env.example に（コメントでしか）無い項目を足す
+if [ "$id_server" -eq 1 ]; then
+  header=0
+  for key in ID_SERVER COMPOSE_FILE AURORA_LOGIN_ENABLED GOOGLE_CREATE_ACCOUNTS; do
+    case "$seen" in *" $key "*) continue ;; esac
+    if [ "$header" -eq 0 ]; then
+      printf '\n# --- ID 鯖（setup --id。Docs/AuroraLoginIdServer.md 1.3） ---\n' >>"$tmp"
+      header=1
+    fi
+    seen="$seen$key "
+    new_save=$new
+    new=1 # 無かった項目は新しく書く
+    decide "$key" ""
+    new=$new_save
+    printf '%s=%s\n' "$key" "$nv" >>"$tmp"
+    added="$added $key"
+  done
+fi
+
 if [ "$new" -eq 1 ]; then
   mv "$tmp" .env
   echo "setup: .env を作りました（ランダムに作った秘密値 $(echo $filled | wc -w) 個）。"
@@ -220,6 +252,8 @@ if [ -n "$samples" ]; then
   echo "setup: 注意: 次の秘密値が、公開されている見本の値のままです。このままでは起動しません:$samples" >&2
   echo "setup: データを残したまま替える手順は README の「秘密値を替える」にあります（DB のパスワードは .env を書き換えるだけでは替わりません）。" >&2
 fi
+
+[ "$id_server" -eq 0 ] || echo "setup: ID 鯖の .env にしました（ID_SERVER=true・COMPOSE_FILE=compose.id.yml）。"
 
 # 動画の変換の作業ディレクトリ（video-upload-api / video-worker が /storage にマウントする）
 mkdir -p backend/video-service/upload_workdir/videos backend/video-service/upload_workdir/thumbnails

@@ -625,6 +625,8 @@ services:
       LOGIN_LOCKOUT_MINUTES: ${LOGIN_LOCKOUT_MINUTES:-15}
       # 一般ユーザーのユーザー名＋パスワードでの登録（true で受け付ける。メールアドレスは使わない）
       LOCAL_REGISTRATION_ENABLED: ${LOCAL_REGISTRATION_ENABLED:-false}
+      # 知らない Google の人を作るか（既定 true。Docs/AuroraLoginIdServer.md 4.3 の 2）
+      GOOGLE_CREATE_ACCOUNTS: ${GOOGLE_CREATE_ACCOUNTS:-true}
       # all（既定）／admin_only。admin_only はパスワードで入れるのを管理者と救済した人だけにする（作品鯖。Docs/AuroraLoginIdServer.md 1.2）
       LOCAL_LOGIN_MODE: ${LOCAL_LOGIN_MODE:-all}
       # 接続元 IP ごとの 1 時間あたりの登録数（Tailscale のあいだは全員が同じ IP なのでサイト全体の上限）

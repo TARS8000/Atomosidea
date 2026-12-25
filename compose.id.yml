@@ -1,0 +1,388 @@
+# ID 鯖（作品を置かない、ログイン専用の鯖）の compose（Docs/AuroraLoginIdServer.md 1.3）。
+#
+# 起こし方：./setup.sh --id（Windows は setup.bat --id）。.env に ID_SERVER=true・COMPOSE_FILE=compose.id.yml が入り、
+# 以後は素の docker compose（up・ps・logs）とバックアップ（backup.sh）がこのファイルを使う。
+#
+# 動くのは次の 8 つ（と、起動のたびに終わる secret-check・db-role-init）。作品の部品（app-db・profile・team・MinIO・
+# 動画・音楽・ゲーム・静的サイト・sfsp・mypage）は無い：
+#   auth-db・redis・auth-service（ID_SERVER=true）・frontend-web（画面）・frontend（nginx。frontend/nginx.id.conf）・
+#   aurora-edge・aurora-core（作品鯖とのトンネルと共通ログインの中継）
+#
+# docker-compose.yml を extends しない（11 章の L-1-3 を確かめた結果）：extends は元のファイル全体の ${VAR:?} を読むので、
+# 作品の秘密値（SFSP_API_KEY など）が .env に無いと止まる。作品の部品を待つ depends_on も外せない。なのでこのファイルは単独で読める形にした。
+# 守り（read_only・cap_drop・seccomp など）と値は docker-compose.yml と同じにしてある。docker-compose.yml の同じサービスを変えたら、ここも合わせる。
+# 確かめ方：docker compose -f compose.id.yml config --quiet（.env が要る）。
+#
+# ネットワークの名前は固定しない（docker-compose.yml は固定している）。同じ機械で作品鯖と ID 鯖を試すときに、
+# ほかの環境のネットワークに入らないように（コンテナ名も固定しない。docker compose ps / exec で扱う）。
+
+x-redis-env: &redis-env
+  REDIS_ADDR: redis:6379
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+  REDIS_DB: 0
+
+x-limits-small: &limits-small
+  resources:
+    limits:
+      memory: 512m
+
+x-postgres-healthcheck: &postgres-healthcheck
+  test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+  interval: 5s
+  timeout: 5s
+  retries: 30
+  start_period: 30s
+
+# docker-compose.yml の x-aurora-hardening と同じ。ただし ID 鯖では Aurora-Link は必須なので profiles を付けない（いつも動く）
+x-aurora-hardening: &aurora-hardening
+  restart: always
+  read_only: true
+  user: "65532:65532"
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+    - seccomp=./backend/aurora-link/seccomp/aurora.json
+  pids_limit: 64
+  ipc: none
+  tmpfs:
+    - /dev/mqueue:ro,size=4k,mode=0555
+  deploy:
+    resources:
+      limits:
+        cpus: "1.0"
+        memory: 256m
+        pids: 64
+  ulimits:
+    nofile:
+      soft: 4096
+      hard: 4096
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  # 秘密値の確認（ID 鯖の一覧。backend/secret-check/check-secrets.sh の ID_SERVER=true）
+  secret-check:
+    image: postgres:16
+    restart: "no"
+    network_mode: none
+    read_only: true
+    user: "65534:65534"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["sh", "/secret-check/check-secrets.sh"]
+    environment:
+      ID_SERVER: "true"
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      AUTH_SERVICE_DB_PASSWORD: ${AUTH_SERVICE_DB_PASSWORD:-}
+      JWT_SECRET: ${JWT_SECRET:-}
+      ADMIN_REGISTRATION_CODE: ${ADMIN_REGISTRATION_CODE:-}
+      ADMIN_REGISTRATION_DISABLED: ${ADMIN_REGISTRATION_DISABLED:-false}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      MONITOR_PASSWORD: ${MONITOR_PASSWORD:-}
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
+      AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
+      AURORA_AUTH_KEY: ${AURORA_AUTH_KEY:-}
+      AURORA_LOGIN_SIGNING_KEY: ${AURORA_LOGIN_SIGNING_KEY:-}
+      AURORA_LOGIN_ENABLED: ${AURORA_LOGIN_ENABLED:-false}
+    volumes:
+      - ./backend/secret-check/check-secrets.sh:/secret-check/check-secrets.sh:ro
+
+  auth-db:
+    image: postgres:16
+    restart: always
+    depends_on:
+      secret-check:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: auth_db
+    volumes:
+      - auth_db_data:/var/lib/postgresql/data
+      - ./backend/auth/auth-datebase/auth-db/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck: *postgres-healthcheck
+    networks:
+      - backend-db-network
+
+  # auth-db のロールのパスワードだけを合わせる（ID_SERVER=true。11 章の L-1-1）
+  db-role-init:
+    image: postgres:16
+    restart: "no"
+    entrypoint: ["sh", "/db-init/sync-role-passwords.sh"]
+    environment:
+      ID_SERVER: "true"
+      PGUSER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      AUTH_SERVICE_DB_PASSWORD: ${AUTH_SERVICE_DB_PASSWORD:?AUTH_SERVICE_DB_PASSWORD must be set in .env}
+    volumes:
+      - ./backend/db-init/sync-role-passwords.sh:/db-init/sync-role-passwords.sh:ro
+    depends_on:
+      auth-db:
+        condition: service_healthy
+    networks:
+      - backend-db-network
+
+  redis:
+    image: redis:7.4.12-alpine
+    restart: always
+    depends_on:
+      secret-check:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+    command: ["sh", "-c", "exec docker-entrypoint.sh redis-server --requirepass \"$$REDIS_PASSWORD\""]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - redis-net
+
+  # 画面（Next.js）。SITE_ROLE=id で作品の画面を出さず、OGP のために作品の API を読まない（11 章の L-1-6）
+  frontend-web:
+    build:
+      context: ./frontend
+      target: web
+      args:
+        CACHE_BUSTER: ${CACHE_BUSTER:-}
+        VITE_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}
+    restart: always
+    read_only: true
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ipc: none
+    tmpfs:
+      - /app/.next/cache:size=64m,uid=1000,gid=1000,mode=0700
+      - /tmp:size=16m,mode=1777
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 384m
+          pids: 128
+    environment:
+      APP_URL: ${APP_URL:-http://localhost:3001}
+      SITE_ROLE: id
+      NODE_OPTIONS: --max-old-space-size=256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - frontend-web-net
+
+  # nginx（ID 鯖用の frontend/nginx.id.conf。作品の部品の upstream は無いので、作品の部品を待たない。11 章の L-1-4）
+  frontend:
+    build:
+      context: ./frontend
+      target: nginx
+      args:
+        CACHE_BUSTER: ${CACHE_BUSTER:-}
+    restart: always
+    deploy: *limits-small
+    ports:
+      - "${ID_HTTP_PUBLISH:-3001}:80"
+    volumes:
+      - ./frontend/nginx.id.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      auth-service:
+        condition: service_started
+      frontend-web:
+        condition: service_started
+    networks:
+      - atmosidea-network
+      - aurora-site
+      - frontend-web-net
+      - tailscale-net
+
+  auth-service:
+    build:
+      context: .
+      dockerfile: backend/auth/auth-worker/Dockerfile
+    restart: always
+    deploy: *limits-small
+    # 作品の部品（app-db・profile-service・minio）は待たない（11 章の L-1-3）
+    depends_on:
+      auth-db:
+        condition: service_started
+      redis:
+        condition: service_started
+      db-role-init:
+        condition: service_completed_successfully
+    environment:
+      # ID 鯖（app-db・profile-service・team-service・MinIO に触らない。Docs/AuroraLoginIdServer.md 1.3）
+      ID_SERVER: "true"
+      LOGIN_MAX_FAILURES: ${LOGIN_MAX_FAILURES:-10}
+      LOGIN_LOCKOUT_MINUTES: ${LOGIN_LOCKOUT_MINUTES:-15}
+      # ID 鯖は登録を受ける（決めたこと 9）。ただし今あるアカウントを移し終わるまでは false（4.3 の 2）
+      LOCAL_REGISTRATION_ENABLED: ${LOCAL_REGISTRATION_ENABLED:-false}
+      REGISTER_LIMIT_PER_HOUR: ${REGISTER_LIMIT_PER_HOUR:-10}
+      REGISTER_GLOBAL_LIMIT_PER_HOUR: ${REGISTER_GLOBAL_LIMIT_PER_HOUR:-50}
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
+      ACCESS_TOKEN_TTL_MINUTES: ${ACCESS_TOKEN_TTL_MINUTES:-15}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-30}
+      SESSION_MAX_DAYS: ${SESSION_MAX_DAYS:-90}
+      DATABASE_URL: "postgres://auth_service_user:${AUTH_SERVICE_DB_PASSWORD}@auth-db:5432/auth_db?sslmode=disable"
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      # 知らない Google の人を作るか（移し終わるまでは false。4.3 の 2）
+      GOOGLE_CREATE_ACCOUNTS: ${GOOGLE_CREATE_ACCOUNTS:-false}
+      APP_URL: ${APP_URL:-http://localhost:3001}
+      ADMIN_REGISTRATION_CODE: ${ADMIN_REGISTRATION_CODE:-}
+      ADMIN_REGISTRATION_DISABLED: ${ADMIN_REGISTRATION_DISABLED:-false}
+      <<: *redis-env
+      # ID 鯖は全員のホーム（共通ログインは必須）
+      AURORA_LOGIN_ENABLED: ${AURORA_LOGIN_ENABLED:-true}
+      AURORA_AUTH_KEY: ${AURORA_AUTH_KEY:-}
+      AURORA_LOGIN_SIGNING_KEY: ${AURORA_LOGIN_SIGNING_KEY:-}
+      AURORA_CORE_AUTH_URL: http://aurora-core:8083
+      AURORA_LOGIN_LISTEN: ":8090"
+      AURORA_LOGIN_CODE_TTL_MINUTES: ${AURORA_LOGIN_CODE_TTL_MINUTES:-10}
+      AURORA_LOGIN_ASSERTION_TTL_SECONDS: ${AURORA_LOGIN_ASSERTION_TTL_SECONDS:-120}
+      AURORA_LOGIN_REAUTH_MINUTES: ${AURORA_LOGIN_REAUTH_MINUTES:-10}
+      AURORA_LOGIN_SESSION_MAX_DAYS: ${AURORA_LOGIN_SESSION_MAX_DAYS:-30}
+      AURORA_LOGIN_OFFLINE_GRACE_DAYS: ${AURORA_LOGIN_OFFLINE_GRACE_DAYS:-7}
+      AURORA_LOGIN_GRANT_CACHE_SECONDS: ${AURORA_LOGIN_GRANT_CACHE_SECONDS:-60}
+      # 1.7：ID 鯖の待ちの数（相手ごと 200・全体 1000 を勧める）とコードの間違い（本人ごと・接続元 IP ごと。鯖全体は知らせだけ）
+      AURORA_LOGIN_PENDING_PER_PEER: ${AURORA_LOGIN_PENDING_PER_PEER:-200}
+      AURORA_LOGIN_PENDING_TOTAL: ${AURORA_LOGIN_PENDING_TOTAL:-1000}
+      AURORA_LOGIN_CODE_FAILS_PER_USER: ${AURORA_LOGIN_CODE_FAILS_PER_USER:-5}
+      AURORA_LOGIN_CODE_FAILS_PER_IP: ${AURORA_LOGIN_CODE_FAILS_PER_IP:-20}
+      AURORA_LOGIN_CODE_FAILS_ALERT: ${AURORA_LOGIN_CODE_FAILS_ALERT:-200}
+      AURORA_MOVE_DELAY_HOURS: ${AURORA_MOVE_DELAY_HOURS:-72}
+      BACKUP_WARN_DAYS: ${BACKUP_WARN_DAYS:-2}
+      BACKUP_ALERT_DAYS: ${BACKUP_ALERT_DAYS:-7}
+      BACKUP_CHECK_DAYS: ${BACKUP_CHECK_DAYS:-90}
+    networks:
+      - atmosidea-network # Google（OAuth）へ出る
+      - backend-db-network
+      - redis-net
+      - aurora-auth
+
+  aurora-edge:
+    <<: *aurora-hardening
+    build:
+      context: ./backend/aurora-link
+      target: edge
+    environment:
+      AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
+      AURORA_NODE_NAME: ${AURORA_NODE_NAME:-Atomosidea ID}
+      AURORA_PUBLIC_ENDPOINTS: ${AURORA_PUBLIC_ENDPOINTS:-}
+      AURORA_PUBLIC_SEEDS: ${AURORA_PUBLIC_SEEDS:-}
+      AURORA_UDP_PORT: ${AURORA_UDP_PORT:-51820}
+      AURORA_TCP_PORT: ${AURORA_TCP_PORT:-7443}
+      AURORA_HEARTBEAT: ${AURORA_HEARTBEAT:-30s}
+      AURORA_TRIPWIRES: ${AURORA_TRIPWIRES:-internal_auth,core_violation,file}
+      AURORA_MTU: ${AURORA_MTU:-1280}
+      AURORA_DATA_DIR: /data
+      AURORA_INTERNAL_LISTEN: ":8080"
+      AURORA_INTERNAL_CLIENTS: ${AURORA_INTERNAL_CLIENTS:-aurora-core}
+      AURORA_PEER_MAX_BYTES_PER_SEC: ${AURORA_PEER_MAX_BYTES_PER_SEC:-8388608}
+      AURORA_CORE_EXPORT_URL: http://aurora-core:8081
+      GOMEMLIMIT: 200MiB
+      AURORA_LANDLOCK: ${AURORA_LANDLOCK:-required}
+    ports:
+      - "${AURORA_PUBLISH_ADDR:-0.0.0.0}:${AURORA_UDP_PUBLISH:-51820}:51820/udp"
+      - "${AURORA_PUBLISH_ADDR:-0.0.0.0}:${AURORA_TCP_PUBLISH:-7443}:7443/tcp"
+    volumes:
+      - aurora_edge_data:/data
+    healthcheck:
+      test: ["CMD", "/aurora-edge", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - aurora-edge-net
+      - aurora-internal
+      - tailscale-aurora
+
+  aurora-core:
+    <<: *aurora-hardening
+    build:
+      context: ./backend/aurora-link
+      target: core
+    depends_on:
+      aurora-edge:
+        condition: service_started
+    environment:
+      AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
+      AURORA_CORE_LISTEN: ":8080"
+      AURORA_EXPORT_LISTEN: ":8081"
+      AURORA_EDGE_URL: http://aurora-edge:8080
+      # この鯖の nginx。作品の一覧の API は空の一覧を返す（nginx.id.conf。2.4）
+      AURORA_SITE_URL: http://frontend:80
+      AURORA_SITE_HOST: ${AURORA_SITE_HOST:-localhost}
+      # ほかの鯖のアプリは出さない（ID 鯖には作品の画面が無い）
+      AURORA_APPS_LISTEN: ":8082"
+      AURORA_APPS_ORIGIN: ""
+      AURORA_MAIN_ORIGIN: ${APP_URL:-http://localhost:3001}
+      AURORA_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}
+      AURORA_AUTH_KEY: ${AURORA_AUTH_KEY:-}
+      AURORA_AUTH_LISTEN: ":8083"
+      AURORA_AUTH_URL: http://auth-service:8090
+      GOMEMLIMIT: 200MiB
+      AURORA_LANDLOCK: ${AURORA_LANDLOCK:-required}
+    healthcheck:
+      test: ["CMD", "/aurora-core", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - aurora-internal
+      - aurora-site
+      - aurora-auth
+
+# 名前は固定しない（上の説明）。internal の考えは docker-compose.yml と同じ
+networks:
+  # 外へ出られる：frontend（ポートを公開）と auth-service（Google の OAuth）
+  atmosidea-network:
+    driver: bridge
+  backend-db-network:
+    driver: bridge
+    internal: true
+  # redis と auth-service だけ
+  redis-net:
+    driver: bridge
+    internal: true
+  aurora-edge-net:
+    driver: bridge
+  aurora-internal:
+    driver: bridge
+    internal: true
+  aurora-site:
+    driver: bridge
+    internal: true
+  aurora-auth:
+    driver: bridge
+    internal: true
+  frontend-web-net:
+    driver: bridge
+    internal: true
+  tailscale-net:
+    driver: bridge
+    internal: true
+  tailscale-aurora:
+    driver: bridge
+    internal: true
+
+volumes:
+  auth_db_data:
+  aurora_edge_data:

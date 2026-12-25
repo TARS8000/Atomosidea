@@ -195,6 +195,7 @@ nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログイン�
 | A | POST `/api/auth/aurora/approve/lookup` | JWT | `{"code"}` → 200 `{"node_id", "node_id_display", "name", "requested_at", "already_granted": bool, "reauth_required": bool}` / 400（形）/ 404（無い・期限切れ。数える）/ 403（管理者は `"admin": true` 付き・止めたアカウント・ほかの鯖のアカウントで入っている・この鯖はホームになれない・その鯖との共有をやめた）/ 409（もう決めた）/ 429（間違いが多い）/ 502（edge に届かない） |
 | A | POST `/api/auth/aurora/approve` | JWT | `{"code", "decision": "allow"\|"deny", "password"?, "mfa_code"?}` → 200 `{"state": "approved"\|"denied", "name"?}` / 400（パスワード・コードが違う。`mfa_required`）/ 403（`reauth_required`：Google のアカウントでログインから 10 分を過ぎた・管理者など lookup と同じ）/ 404 / 409 / 429 |
 | A | GET `/api/auth/aurora/grants` | JWT | `{"enabled": bool, "grants": [{"id", "node_id", "node_id_display", "name", "created_at", "last_used_at"}]}`（取り消したものは出さない。時刻は Unix 秒） |
+| A | GET `/api/auth/aurora/sites` | JWT | ID 鯖だけ（ほかは `{"enabled": false, "sites": []}`）。`{"enabled": true, "sites": [{"node_id", "node_id_display", "name", "online", "url"}], "unavailable"?: true}`。ID 鯖のトップの作品鯖の一覧（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.4）。相手は `/homes` と同じ決まり。`url` は相手の `login/key` の `web_origin`（10 分覚える。聞けなければ空） |
 | A | DELETE `/api/auth/aurora/grants/:id` | JWT | 204。鯖B のセッションは次の確かめ（最長 約 16 分）で切れる |
 | B | `/api/auth/admin/aurora/...` | JWT（管理者。DB の `is_admin` で確かめる） | 3.5 |
 | 両方 | GET `/api/auth/config` | — | `"aurora_login": {"enabled", "home"}` を足した |

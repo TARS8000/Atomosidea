@@ -443,6 +443,15 @@ export interface AuroraLoginEvent {
   detail: string;
 }
 
+/** ID 鯖から入れる作品鯖（ログイン共有がオンの相手）。url は相手の画面（聞けなければ空） */
+export interface AuroraSite {
+  node_id: string;
+  node_id_display: string;
+  name: string;
+  online: boolean;
+  url: string;
+}
+
 export interface AuroraLoginInfo {
   enabled: boolean;
   home: boolean;
@@ -483,6 +492,9 @@ export const auroraLoginApi = {
   approve: async (body: { code: string; decision: 'allow' | 'deny'; password?: string; mfa_code?: string; confirm?: string }) =>
     (await axios.post<{ state: string; name?: string; effective_at?: number }>('/api/auth/aurora/approve', body)).data,
   grants: async (): Promise<{ enabled: boolean; grants: AuroraGrant[] }> => (await axios.get('/api/auth/aurora/grants')).data,
+  /** ID 鯖のトップの作品鯖の一覧（Docs/AuroraLoginIdServer.md 1.4。ID 鯖でなければ空） */
+  sites: async (): Promise<{ enabled: boolean; sites: AuroraSite[]; unavailable?: boolean }> =>
+    (await axios.get('/api/auth/aurora/sites')).data,
   revokeGrant: async (id: string): Promise<void> => {
     await axios.delete(`/api/auth/aurora/grants/${encodeURIComponent(id)}`);
   },
@@ -604,6 +616,7 @@ export const LOGIN_EVENT_LABELS: Record<string, string> = {
   request_limited: '要求が多すぎて断った',
   code_failed: 'コードの間違い',
   code_lockout_site: 'コードの間違いが多く入力を止めた',
+  code_fail_alert: 'コードの間違いが鯖全体で多い（知らせだけ。入力は止めていない）',
   approved: '許可した',
   denied: '拒否した',
   grant_revoked: '許可を取り消した',

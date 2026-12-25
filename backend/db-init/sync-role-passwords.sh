@@ -12,8 +12,13 @@ set -eu
 : "${PGUSER:?PGUSER (POSTGRES_USER) must be set}"
 : "${PGPASSWORD:?PGPASSWORD (POSTGRES_PASSWORD) must be set}"
 : "${AUTH_SERVICE_DB_PASSWORD:?AUTH_SERVICE_DB_PASSWORD must be set}"
-: "${TEAM_SERVICE_DB_PASSWORD:?TEAM_SERVICE_DB_PASSWORD must be set}"
-: "${SFSP_WORKER_DB_PASSWORD:?SFSP_WORKER_DB_PASSWORD must be set}"
+# ID 鯖（ID_SERVER=true。compose.id.yml）は auth-db しか無い（Docs/AuroraLoginIdServer.md 1.3 の 4・11 章の L-1-1）
+id_server=0
+[ "${ID_SERVER:-false}" = "true" ] && id_server=1
+if [ "$id_server" -eq 0 ]; then
+  : "${TEAM_SERVICE_DB_PASSWORD:?TEAM_SERVICE_DB_PASSWORD must be set}"
+  : "${SFSP_WORKER_DB_PASSWORD:?SFSP_WORKER_DB_PASSWORD must be set}"
+fi
 
 wait_for() {
   host="$1"
@@ -51,6 +56,10 @@ SQL
 }
 
 set_password auth-db auth_db auth_service_user "$AUTH_SERVICE_DB_PASSWORD"
+if [ "$id_server" -eq 1 ]; then
+  echo "db-role-init: ID server: auth-db only"
+  exit 0
+fi
 set_password team-db team_db team_service_user "$TEAM_SERVICE_DB_PASSWORD"
 set_password app-db app_db sfsp_worker "$SFSP_WORKER_DB_PASSWORD"
 

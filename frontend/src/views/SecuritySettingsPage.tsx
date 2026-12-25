@@ -428,8 +428,11 @@ const SessionsSection = ({ sessions, reload }: { sessions: SessionItem[]; reload
 
 const formatUnixDate = (unix: number) => new Date(unix * 1000).toLocaleDateString('ja-JP');
 
-/** ほかの鯖へのログイン（共通ログインで許可した鯖）。取り消すと、その鯖のログインは 15 分ほどで切れる。 */
-const AuroraGrantsSection = () => {
+/**
+ * ほかの鯖へのログイン（共通ログインで許可した鯖）。取り消すと、その鯖のログインは 15 分ほどで切れる。
+ * ID 鯖のトップにも出す（Docs/AuroraLoginIdServer.md 1.4）。reloadKey が変わると読み直す。
+ */
+export const AuroraGrantsSection = ({ reloadKey = 0 }: { reloadKey?: number }) => {
   const [grants, setGrants] = useState<AuroraGrant[] | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
@@ -444,7 +447,7 @@ const AuroraGrantsSection = () => {
   }, []);
   useEffect(() => {
     load();
-  }, [load]);
+  }, [load, reloadKey]);
 
   const revoke = async (g: AuroraGrant) => {
     setError('');
