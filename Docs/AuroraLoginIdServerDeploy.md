@@ -151,17 +151,28 @@ Funnel は本物の接続元を `X-Forwarded-For` に入れて渡す（外の報
 
 - **作り（PR #58 で入れた）**：nginx の起動のたびに `frontend/docker-entrypoint.d/45-real-ip.sh` が、`NGINX_REAL_IP_FROM` の IP（1 つずつ、4 つまで。CIDR・`0.0.0.0`・`::` は断る）を
   `set_real_ip_from` に、`NGINX_REAL_IP_HEADER`（既定 `X-Forwarded-For`）を `real_ip_header` に書き、`real_ip_recursive off`（いちばん後ろの 1 つだけを使う）にする。
-  値が違えば何も書かない（ヘッダーを信じない側に倒す）。読むのは `nginx.id.conf` だけ（作品鯖の `nginx.conf` は変わらない）。
+  値が違えば何も書かない（ヘッダーを信じない側に倒す）。IPv6 は組の数・`::` の回数まで確かめ（`1:::2` のような壊れた形は断る）、書いたあとに `nginx -t` でその部分だけを確かめて、通らなければ消す（nginx の起動は止めない。PR #58 の見直し 2 のあとで 2）。
+  読むのは `nginx.id.conf` だけ（作品鯖の `nginx.conf` は変わらない）。`ID_REAL_IP_FROM` が空で WebSocket の道がある（ID 鯖の）ときは、nginx の起動の記録に `real-ip: WARN: NGINX_REAL_IP_FROM ... is empty` を出す（同 5）。
   `compose.id.yml` では `.env` の `ID_REAL_IP_FROM`・`ID_REAL_IP_HEADER` から渡す（空なら今までどおり）。
   edge へ渡す `X-Real-IP` も nginx の接続元（`$remote_addr`）なので、edge の送信元ごとの上限も作品鯖ごとになる。
-  試験：`frontend/test/nginx-id-test.sh`（決まった入口からだけ使う・いちばん後ろだけ・ほかの入口・CIDR・`0.0.0.0`・空）。
+  nginx の IP ごとの上限（ログイン・登録・トンネルなど）は、IPv4 はアドレスごと、**IPv6 は /64 ごと**に数える（`map $remote_addr $ip_limit_key`。edge の数え方と同じ。アドレスを替えるだけで上限を逃れられないように。同 3）。
+  本当の接続元に替えると、ログインの IP ごとの上限は「全員で 20 回/分」から「1 人（1 つの送信元）20 回/分」になる（設計どおり。アカウントごとのロックアウトはある）。
+  試験：`frontend/test/nginx-id-test.sh`（決まった入口からだけ使う・いちばん後ろだけ・ほかの入口・CIDR・`0.0.0.0`・空・壊れた IPv6・空のときの WARN・IPv6 を /64 で数える）。
 - **VM での値**（3.3）：ID 鯖では frontend の公開を `127.0.0.1:3001` だけにし（`make-compose.py` で決め打ち）、**`atmosidea-network`**（frontend がいる網のうち、internal でない唯一のもの）の
   サブネットを固定する。`127.0.0.1:3001` → docker-proxy の送信元はこのゲートウェイになる見込みなので、`ID_REAL_IP_FROM` はそのゲートウェイの 1 つだけ（例：サブネット `172.31.250.0/24` ならゲートウェイ `172.31.250.1`。見直しのあとで 2）。
   本番（サイドカー）は [Tailscale.md](Tailscale.md) 5 章の「サイドカーの IP を固定して `set_real_ip_from`」と同じ考え（本番の nginx.conf は別の PR）。
+  - **手元で `compose.id.yml` を使うとき**：既定の公開 `${ID_HTTP_PUBLISH:-3001}` は全部のアドレスで待ち受け、docker-proxy を通る接続（IPv6 など）もゲートウェイから来る。そのままだと外の人もゲートウェイの IP として来てヘッダーで偽れるので、**`ID_REAL_IP_FROM` を入れるなら `ID_HTTP_PUBLISH=127.0.0.1:3001` にする**（VM では `make-compose.py` が決め打ちするので要らない。同 6）。
+  - **同じ送信元で上限を分け合うもの**：本番の edge と、家の中の手元の作品鯖・オーナーのブラウザーは、ID 鯖から見て同じ送信元（家の回線のグローバル IP）になる。同じ送信元の上限（edge の 8 本・5 本/秒、nginx のトンネルの 60 回/分・16 本、ログインの 20 回/分）を分け合う。今の台数なら足りる（同 6）。
 - **確かめ（作る段。4.1 の 7）**：
   1. ID 鯖の VM で、nginx のアクセスログの接続元（先頭）を見ながら、スマホのモバイル回線から `https://atomosidea-id.<tailnet>.ts.net/` を開く → 接続元がスマホの IP になる。
   2. スマホ（か tailnet の外の機械）から `curl -H 'X-Forwarded-For: 1.2.3.4' https://atomosidea-id.<tailnet>.ts.net/api/auth/config` → 接続元が `1.2.3.4` にならない（tailscaled が後ろに本物を足し、いちばん後ろだけを使うので）。
+     **WebSocket の Upgrade でも同じことを見る**（Upgrade は別の道で中継されることがあるため。PR #58 の見直し 2 のあとで 1）：
+     `curl -i -H 'X-Forwarded-For: 1.2.3.4' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'Sec-WebSocket-Protocol: aurora-link.v1' https://atomosidea-id.<tailnet>.ts.net/aurora-link/v1/tunnel`
+     → nginx のアクセスログの `/aurora-link/v1/tunnel` の行の接続元が `1.2.3.4` にならない（スマホの IP になる。101 のあとは何も送らずに切れてよい）。
+     作りは全部「tailscaled が `X-Forwarded-For` のいちばん後ろに本物を足す（か上書きする）」にかかっている。どちらかで `1.2.3.4` になったら `ID_REAL_IP_FROM` を空に戻し、下の「確かめられなかったとき」にする。
+     **`ID_REAL_IP_HEADER` を tailscaled が付けないヘッダーに変えると、外の人がそのヘッダーを書いて接続元を偽れるようになる**（入口が必ず付ける・上書きするヘッダーだけを書く）。
   3. VM の中から `curl -H 'X-Forwarded-For: 1.2.3.4' http://127.0.0.1:3001/api/auth/config` → **接続元が `1.2.3.4` になる**（ゲートウェイを信じているので、VM の中の人は偽れる。VM の中にいる人は ID 鯖の全部を触れるので、これは受け入れる）。
+     ssh のポート転送（`ssh -L 3001:127.0.0.1:3001`）で画面を開く管理者も、同じゲートウェイから来る（接続元はゲートウェイか、ヘッダーに書いた値になる）。ssh で入れる人は VM の中の人と同じなので、これも受け入れる（同 6）。
   4. `.env` に `ID_REAL_IP_FROM` が入ったまま、ゲートウェイの IP が変わっていないか（`docker network inspect` の Gateway）。nginx のログに `real-ip: trusting ...` が出る。
   5. edge の状態（管理画面の Aurora-Link の詳しい数、`tcp.rejected`・`tcp.rate_limited`）が、作品鯖ごとに別の送信元で数えられている（作品鯖 2 台をつないで、edge のログの接続元が別々）。
 - **確かめられなかったとき**（Funnel がヘッダーを付けない・偽れる。**オーナーの決定：5 章の 10**）：`ID_REAL_IP_FROM` は空のままにし、

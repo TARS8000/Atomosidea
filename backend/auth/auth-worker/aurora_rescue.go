@@ -61,7 +61,26 @@ var (
 	errWatchNoInternet = errors.New("no handshake with the only Aurora-Link peer (or no peer) and none of AURORA_WATCH_NET_URLS answered (this server may be offline)")
 	errWatchIsolated   = errors.New("the Aurora-Link edge of this server is isolated")
 	errWatchOldEdge    = errors.New("the Aurora-Link edge is too old to tell automatic quarantines (no \"quarantined\" in login peers)")
+	errWatchNewEdge    = errors.New("the node ID of the Aurora-Link edge changed (its data was lost or replaced) and it has no handshake with any peer yet; exchange invitations again")
 )
+
+// edgeSelfChanged は、edge のノード ID（self）が、見回りが最後に成功したときと違うか（覚えていない・self が空なら偽）。
+// edge のデータ（state.json）を失って空から起きると、新しいノード ID・相手無しで起きる。そのまま見回ると peer_count が 0 になり、
+// インターネットで見張れている扱いになって全部のホーム鯖に removed_at が付き、管理者が決めていないのに 7 日を数え始めてしまう。
+// そこで、新しい edge がどれかの相手と握手できる（net_ok。管理者が招待を交わし直した）までは見張りを止める（PR #56 見直し 2 のあとで 2）。
+func edgeSelfChanged(ctx context.Context, self string) (bool, error) {
+	if self == "" {
+		return false, nil
+	}
+	var prev *string
+	if err := dbAuth.QueryRow(ctx, "SELECT edge_self FROM auth_aurora_watch WHERE id = 1").Scan(&prev); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return prev != nil && *prev != "" && *prev != self, nil
+}
 
 // observeAuroraHomes は edge の一覧を 1 回見て、オンラインの相手に「届いた」を書き、
 // 一覧に無いホーム鯖（この鯖の管理者がつながりを消した・止めた・ログイン共有をやめた・手で隔離した）に消えた時刻を書く。
@@ -79,6 +98,16 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 	// 見張れているとみなす（I5 の 2。オーナー決定 2026-12-25。0 を含めるのは PR #56 見直し M-1：止めた・消したホームは removed_at から
 	// 数えるので、数え始めは管理者が自分で決めたことのまま）。相手が 2 つ以上なら今までどおり（どれかの相手と握手できていなければ見張れていない）。
 	// AURORA_WATCH_NET_URLS=off なら今までどおり（no_net）。
+	changed, err := edgeSelfChanged(ctx, lp.Self)
+	if err != nil {
+		return err
+	}
+	if changed {
+		if !*lp.NetOK {
+			return errWatchNewEdge
+		}
+		log.Printf("WARN: aurora watch homes: the node ID of the Aurora-Link edge changed to %s; watching again from now", lp.Self)
+	}
 	mode := "peer"
 	if !*lp.NetOK {
 		if lp.PeerCount == nil || *lp.PeerCount > 1 || !watchNetEnabled() {
@@ -129,9 +158,10 @@ func observeAuroraHomes(ctx context.Context, lp loginPeers) error {
 		{`INSERT INTO auth_aurora_home_status AS h (node_id, removed_at)
 			SELECT DISTINCT home_node_id, now() FROM auth_aurora_account_homes WHERE NOT (home_node_id = ANY($1))
 			ON CONFLICT (node_id) DO UPDATE SET removed_at = now() WHERE h.removed_at IS NULL`, []any{seen}},
-		// 見回りの成功。前の成功から watchGap より長くあいていたら（初めても）、戻った時刻を書く
-		{`UPDATE auth_aurora_watch SET resumed_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < now() - $1::interval
-			THEN now() ELSE resumed_at END, last_seen_at = now(), fail_reason = NULL, watch_mode = $2 WHERE id = 1`, []any{fmt.Sprintf("%d seconds", int(watchGap.Seconds())), mode}},
+		// 見回りの成功。前の成功から watchGap より長くあいていたら（初めても）、edge のノード ID が変わったら、戻った時刻を書く
+		{`UPDATE auth_aurora_watch SET resumed_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < now() - $1::interval OR $3
+			THEN now() ELSE resumed_at END, last_seen_at = now(), fail_reason = NULL, watch_mode = $2,
+			edge_self = COALESCE(NULLIF($4, ''), edge_self) WHERE id = 1`, []any{fmt.Sprintf("%d seconds", int(watchGap.Seconds())), mode, changed, lp.Self}},
 	}
 	for _, st := range steps {
 		if _, err := tx.Exec(ctx, st.sql, st.args...); err != nil {
@@ -152,6 +182,8 @@ func watchFailReason(err error) string {
 		return "isolated"
 	case errors.Is(err, errWatchOldEdge):
 		return "old_edge"
+	case errors.Is(err, errWatchNewEdge):
+		return "new_edge"
 	}
 	return "unreachable"
 }
@@ -167,6 +199,8 @@ func watchFailText(code string) string {
 		return "この鯖の Aurora-Link が孤立している"
 	case "old_edge":
 		return "aurora-edge が古い（新しくしてください）"
+	case "new_edge":
+		return "aurora-edge のノード ID が変わった（データを失った・入れ替えた）。どれかの相手と招待を交わし直して握手できるまで見張りを止めています（ホーム鯖とも交わし直してください。交わし直していないホーム鯖は、最初に握手した時刻から日数を数えます。ホーム鯖が落ちていて交わし直せないときは、管理画面の「見張りを始め直す」を使います）"
 	case "unreachable":
 		return "Aurora-Link（edge・core）に届かない"
 	}
@@ -846,4 +880,92 @@ func adminAuroraRescueHandler(c *gin.Context) {
 		resp["warning"] = "プロフィールの表示名を替えられませんでした。本人がプロフィールの画面で直せます。"
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+// adminAuroraWatchRestartHandler: POST /api/auth/admin/aurora/watch/restart {node_id, admin_password, admin_code}
+// edge のノード ID が変わって見張りが止まっている（new_edge）ときに、管理者が「今の edge のノード ID で見張りを始め直す」
+// （PR #59 見直しのあとで 1。オーナー決定 2026-12-26）。ただ 1 つの相手（ID 鯖＝ホーム）が落ちたまま edge のデータも失うと、
+// 交わし直す相手がいないので、握手で解けるのを待つと救済がずっと開かない。そのための手の道。
+// edge_self を今の self にし、戻った時刻（resumed_at）を押した時刻にする。すぐ一度見回るので、相手 0 ならインターネットで見張り、
+// 一覧に無いホーム鯖の removed_at も押した時刻になる（数え始めは管理者が決めたこと）。node_id は画面に出した今の self
+// （読み込んだあとで edge が替わっていたら断る）。救済と同じく管理者の打ち直し（パスワード・2 段階認証）を求める。
+func adminAuroraWatchRestartHandler(c *gin.Context) {
+	if !requireAdmin(c) {
+		return
+	}
+	var req struct {
+		NodeID        string `json:"node_id"`
+		AdminPassword string `json:"admin_password"`
+		AdminCode     string `json:"admin_code"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || !nodeIDRe.MatchString(req.NodeID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "入力の形式が正しくありません。"})
+		return
+	}
+	ctx := c.Request.Context()
+	var fail *string
+	if err := dbAuth.QueryRow(ctx, "SELECT fail_reason FROM auth_aurora_watch WHERE id = 1").Scan(&fail); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return
+	}
+	if fail == nil || *fail != "new_edge" {
+		c.JSON(http.StatusConflict, gin.H{"error": "見張りは edge のノード ID が変わったことでは止まっていません。読み込み直してください。"})
+		return
+	}
+	lp, err := auroraLoginPeers(ctx)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "Aurora-Link（edge・core）に届きません。"})
+		return
+	}
+	if lp.Self != req.NodeID {
+		c.JSON(http.StatusConflict, gin.H{"error": "edge のノード ID が画面に出したものと違います。読み込み直してください。"})
+		return
+	}
+	admin := c.MustGet("userUUID").(uuid.UUID)
+	if !reauthenticate(c, admin, req.AdminPassword, req.AdminCode) {
+		return
+	}
+	tag, err := dbAuth.Exec(ctx, `UPDATE auth_aurora_watch SET edge_self = $1, resumed_at = now(), fail_reason = NULL
+		WHERE id = 1 AND fail_reason = 'new_edge'`, lp.Self)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "見張りはもう始まっています。読み込み直してください。"})
+		return
+	}
+	auroraAudit(ctx, "watch_restarted", lp.Self, nil, "by "+admin.String())
+	log.Printf("WARN: aurora watch homes: restarted by admin %s with the edge node ID %s", admin, lp.Self)
+	// すぐ一度見回る（失敗しても始め直しは済んでいる。次の見回りで続ける）
+	if err := observeAuroraHomes(ctx, lp); err != nil {
+		code := watchFailReason(err)
+		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_watch SET fail_reason = $1 WHERE id = 1", code)
+		c.JSON(http.StatusOK, gin.H{"watching": false, "watch_fail_reason": watchFailText(code)})
+		return
+	}
+	var mode *string
+	_ = dbAuth.QueryRow(ctx, "SELECT watch_mode FROM auth_aurora_watch WHERE id = 1").Scan(&mode)
+	out := gin.H{"watching": true}
+	if mode != nil {
+		out["watch_mode"] = *mode
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+// watchNewEdgeInfo は、見張りが new_edge で止まっているとき、画面に出す今と前の edge のノード ID（止まっていなければ nil）。
+func watchNewEdgeInfo(ctx context.Context) gin.H {
+	var fail, prev *string
+	if err := dbAuth.QueryRow(ctx, "SELECT fail_reason, edge_self FROM auth_aurora_watch WHERE id = 1").Scan(&fail, &prev); err != nil ||
+		fail == nil || *fail != "new_edge" {
+		return nil
+	}
+	out := gin.H{}
+	if prev != nil {
+		out["prev"] = *prev
+	}
+	if lp, err := auroraLoginPeers(ctx); err == nil {
+		out["self"] = lp.Self
+	}
+	return out
 }

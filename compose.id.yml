@@ -201,7 +201,9 @@ services:
       - ./frontend/nginx.id.conf:/etc/nginx/nginx.conf:ro
     environment:
       # 本当の接続元（Docs/AuroraLoginIdServerDeploy.md 1.4）。Funnel の後ろでは、tailscaled から来る経路の IP（VM では
-      # atmosidea-network のゲートウェイ。サブネットを固定して決める）を 1 つだけ書く。空なら今までどおり（接続元は nginx から見た相手）
+      # atmosidea-network のゲートウェイ。サブネットを固定して決める）を 1 つだけ書く。空なら今までどおり（接続元は nginx から見た相手。
+      # 起動の記録に WARN が出る。外に出す ID 鯖では空のまま使わない）。手元で入れるなら ID_HTTP_PUBLISH=127.0.0.1:3001 にする
+      # （全部のアドレスで待ち受けると、外からの接続もゲートウェイから来て偽れる）
       NGINX_REAL_IP_FROM: ${ID_REAL_IP_FROM:-}
       NGINX_REAL_IP_HEADER: ${ID_REAL_IP_HEADER:-X-Forwarded-For}
     depends_on:

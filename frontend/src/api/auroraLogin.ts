@@ -563,7 +563,16 @@ export const auroraLoginAdminApi = {
     blocked_homes: string[];
     homes?: AuroraHomeWatch[];
     rescue_wait_days?: number;
+    /** edge のノード ID が変わって見張りが止まっている（new_edge）ときだけ。self は今の edge（読めなければ無い）、prev は前の edge */
+    watch_new_edge?: { self?: string; prev?: string };
   }> => (await axios.get('/api/auth/admin/aurora/accounts')).data,
+  /** 見張りを今の edge のノード ID で始め直す（new_edge のときだけ。Docs/AuroraLoginMove.md 7.1） */
+  restartWatch: async (body: {
+    node_id: string;
+    admin_password: string;
+    admin_code: string;
+  }): Promise<{ watching: boolean; watch_mode?: 'peer' | 'net'; watch_fail_reason?: string }> =>
+    (await axios.post('/api/auth/admin/aurora/watch/restart', body)).data,
   rescue: async (
     id: string,
     body: { login_id: string; note: string; confirm_name: string; admin_password: string; admin_code: string },

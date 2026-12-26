@@ -294,8 +294,13 @@ func adminAuroraAccountsHandler(c *gin.Context) {
 	if blocked == nil {
 		blocked = []string{}
 	}
-	c.JSON(http.StatusOK, gin.H{"accounts": out, "blocked_homes": blocked, "homes": homesOut,
-		"rescue_wait_days": int(rescueWait() / (24 * time.Hour))})
+	resp := gin.H{"accounts": out, "blocked_homes": blocked, "homes": homesOut,
+		"rescue_wait_days": int(rescueWait() / (24 * time.Hour))}
+	// edge のノード ID が変わって見張りが止まっている：画面に「始め直す」を出す
+	if ne := watchNewEdgeInfo(ctx); ne != nil {
+		resp["watch_new_edge"] = ne
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // auroraAccountOf は id がひもづいたアカウントか確かめる（ほかのアカウントをこの API で止めさせない）。

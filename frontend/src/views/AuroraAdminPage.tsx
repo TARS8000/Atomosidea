@@ -2105,6 +2105,115 @@ const LoginWatchNotice = () => {
 };
 
 /**
+ * 見張りを今の edge のノード ID で始め直す（Docs/AuroraLoginMove.md 7.1 の「edge のノード ID が変わったとき」。PR #59 見直しのあとで 1）。
+ * edge のデータを失って見張りが止まり（new_edge）、ホーム鯖が落ちていて招待を交わし直せないときに使う。管理者のパスワードで確かめる。
+ */
+const WatchRestartDialog = ({
+  self,
+  prev,
+  days,
+  isLocalAdmin,
+  onClose,
+  onDone,
+}: {
+  self: string;
+  prev?: string;
+  days: number;
+  isLocalAdmin: boolean;
+  onClose: () => void;
+  onDone: (r: { watching: boolean; watch_mode?: 'peer' | 'net'; watch_fail_reason?: string }) => void;
+}) => {
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminCode, setAdminCode] = useState('');
+  const [needCode, setNeedCode] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const submit = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      const r = await auroraLoginAdminApi.restartWatch({ node_id: self, admin_password: adminPassword, admin_code: adminCode });
+      onDone(r);
+      onClose();
+    } catch (err) {
+      const data = (err as { response?: { data?: { mfa_required?: boolean } } }).response?.data;
+      if (data?.mfa_required) setNeedCode(true);
+      setError(loginErrorText(err));
+    } finally {
+      setAdminPassword('');
+      setAdminCode('');
+      setBusy(false);
+    }
+  };
+  return (
+    <ConfirmDialog
+      open
+      title="見張りを始め直す"
+      confirmLabel="始め直す"
+      color="warning"
+      busy={busy}
+      error={error}
+      disabled={isLocalAdmin && adminPassword === ''}
+      onConfirm={submit}
+      onClose={onClose}
+    >
+      <Typography variant="body2" sx={{ mb: 1 }}>
+        この鯖の Aurora-Link（edge）のノード ID が変わったため、ホーム鯖の見張りを止めています。今の edge のノード ID で見張りを始め直します。
+      </Typography>
+      <Box sx={{ mb: 1.5, p: 1.5, bgcolor: 'grey.50', borderRadius: 1, border: 1, borderColor: 'divider' }}>
+        <Typography variant="body2" color="text.secondary">
+          今の edge
+        </Typography>
+        <Typography variant="body2" sx={{ fontFamily: 'monospace', wordBreak: 'break-all', mb: prev ? 1 : 0 }}>
+          {formatNodeId(self)}
+        </Typography>
+        {prev && (
+          <>
+            <Typography variant="body2" color="text.secondary">
+              前の edge
+            </Typography>
+            <Typography variant="body2" sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
+              {formatNodeId(prev)}
+            </Typography>
+          </>
+        )}
+      </Box>
+      <Typography variant="body2" sx={{ mb: 1 }}>
+        {`始め直すと、いま一覧に無いホーム鯖は「つながりを消した」扱いになり、救済までの ${days} 日は押した時刻から数えます。Aurora-Link の相手が無ければ、この鯖がインターネットに届いているかで見張ります。`}
+      </Typography>
+      <Alert severity="info" sx={{ mb: 1 }}>
+        ホーム鯖が動いているなら、押さずにホーム鯖と招待を交わし直してください（握手できれば自動で始まります）。ホーム鯖が落ちていて交わし直せないときだけ使います。
+      </Alert>
+      {isLocalAdmin && (
+        <Stack spacing={1.5} sx={{ mt: 1 }}>
+          <TextField
+            label="あなた（管理者）のパスワード"
+            type="password"
+            value={adminPassword}
+            onChange={(e) => setAdminPassword(e.target.value)}
+            size="small"
+            fullWidth
+            required
+            autoComplete="current-password"
+          />
+          {needCode && (
+            <TextField
+              label="あなたの 6 桁のコード または 予備コード"
+              value={adminCode}
+              onChange={(e) => setAdminCode(e.target.value)}
+              size="small"
+              fullWidth
+              required
+              autoComplete="one-time-code"
+            />
+          )}
+        </Stack>
+      )}
+    </ConfirmDialog>
+  );
+};
+
+/**
  * 救済（ほかの鯖のアカウントを、この鯖のふつうのアカウントに切り替える）のダイアログ。Docs/AuroraLoginMove.md 7.2〜7.4。
  * 本人確認の手引きを出し、新しいユーザー名・確かめたことのメモ・表示名の打ち込み・管理者のパスワードを入れさせる。
  * 仮パスワードは 1 回だけ出す。
@@ -2853,6 +2962,8 @@ const LoginSharingSection = ({
   const [accounts, setAccounts] = useState<AuroraLinkedAccount[]>([]);
   const [homeWatch, setHomeWatch] = useState<AuroraHomeWatch[]>([]);
   const [rescueWaitDays, setRescueWaitDays] = useState(7);
+  const [newEdge, setNewEdge] = useState<{ self?: string; prev?: string } | null>(null);
+  const [restartOpen, setRestartOpen] = useState(false);
   const [rescueTarget, setRescueTarget] = useState<AuroraLinkedAccount | null>(null);
   const [revertTarget, setRevertTarget] = useState<{ kind: 'undo' | 'rechoose'; account: AuroraLinkedAccount } | null>(null);
   const [blocked, setBlocked] = useState<string[]>([]);
@@ -2882,6 +2993,7 @@ const LoginSharingSection = ({
       setBlocked(a.blocked_homes);
       setHomeWatch(a.homes ?? []);
       setRescueWaitDays(a.rescue_wait_days ?? 7);
+      setNewEdge(a.watch_new_edge ?? null);
       setKeys(k.keys);
       setEvents(e.events);
       setError('');
@@ -3049,6 +3161,21 @@ const LoginSharingSection = ({
       {staleWatch && (
         <Alert severity="warning" sx={{ mb: 1.5 }}>
           {`この鯖は、いまホーム鯖を${watchStaleText(staleWatch)}。そのあいだは救済できず、見張れるようになった時刻から ${rescueWaitDays} 日を数え直します。Aurora-Link（edge・core）が動いているか確かめてください。`}
+        </Alert>
+      )}
+      {newEdge && (
+        <Alert
+          severity="warning"
+          sx={{ mb: 1.5 }}
+          action={
+            <Button color="warning" size="small" variant="outlined" disabled={!newEdge.self} onClick={() => setRestartOpen(true)} sx={{ whiteSpace: 'nowrap' }}>
+              見張りを始め直す
+            </Button>
+          }
+        >
+          {newEdge.self
+            ? 'この鯖の Aurora-Link（edge）のノード ID が変わったため、見張りを止めています。ホーム鯖とも招待を交わし直してください（交わし直していないホーム鯖は、どれかの相手と最初に握手した時刻から日数を数えます）。ホーム鯖が落ちていて交わし直せないときは「見張りを始め直す」を使います。'
+            : 'この鯖の Aurora-Link（edge）のノード ID が変わったため、見張りを止めています。edge に届かないので、今のノード ID を読めません。'}
         </Alert>
       )}
       {homes.length > 0 && (
@@ -3486,6 +3613,20 @@ const LoginSharingSection = ({
           onClose={() => setRelinkTarget(null)}
           onDone={() => {
             notify('success', '付け替えました。本人は付け替え先の鯖から入れます。');
+            load();
+          }}
+        />
+      )}
+      {restartOpen && newEdge?.self && (
+        <WatchRestartDialog
+          self={newEdge.self}
+          prev={newEdge.prev}
+          days={rescueWaitDays}
+          isLocalAdmin={isLocalAdmin}
+          onClose={() => setRestartOpen(false)}
+          onDone={(r) => {
+            if (r.watching) notify('success', r.watch_mode === 'net' ? '見張りを始め直しました（インターネットで見張っています）。' : '見張りを始め直しました。');
+            else notify('warning', `見張りを始め直しましたが、まだ見張れていません：${r.watch_fail_reason ?? ''}`);
             load();
           }}
         />

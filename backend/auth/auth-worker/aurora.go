@@ -226,6 +226,8 @@ ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS resumed_at TIMESTAMPTZ;
 ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS fail_reason TEXT;
 -- 最後に成功した見回りが何で見張っていたか（peer：相手との握手／net：相手が 1 つで、インターネットに届いていた。I5 の 2）
 ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS watch_mode TEXT;
+-- 見回りが最後に成功したときの edge のノード ID（self）。edge のデータを失って別のノード ID で起きたら、相手と握手できるまで見張りを止める（PR #56 見直し 2 のあとで 2）
+ALTER TABLE auth_aurora_watch ADD COLUMN IF NOT EXISTS edge_self TEXT;
 INSERT INTO auth_aurora_watch (id) VALUES (1) ON CONFLICT DO NOTHING;
 -- 救済（ふつうのアカウントへの切り替え）の記録。消さない（Docs/AuroraLoginMove.md 7 章）
 CREATE TABLE IF NOT EXISTS auth_aurora_rescues (

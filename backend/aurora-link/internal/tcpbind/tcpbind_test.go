@@ -742,6 +742,54 @@ func TestPendingConnsEvictOldest(t *testing.T) {
 	}
 }
 
+// 未認証の枠が埋まったときは、ハンドシェイクの始まり（種類 1）をまだ送っていない接続から先に追い出す
+// （device が負荷の高いときに cookie で答えて未認証のままの正しい相手を、黙っている接続より後に回す）。
+// 黙っている接続が無くなれば、種類 1 を送った接続でもいちばん古いものを追い出す。
+func TestPendingEvictsSilentFirst(t *testing.T) {
+	b, fn, port := openBind(t, Options{ListenPort: -1, MaxConns: 16, MaxPendingConns: 3, MaxConnsPerIP: 16, AuthTimeout: 10 * time.Second})
+	startReceiver(t, b, fn, nil) // device は答えない（未認証のまま）
+	hello := dialRaw(t, port)
+	if _, err := hello.Write(frame(msg(1, 148, 0))); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "pending", func() bool { return b.Counters().Pending == 1 })
+	time.Sleep(100 * time.Millisecond) // 種類 1 を読み終えるまで
+	var silent []net.Conn
+	for i := 0; i < 4; i++ {
+		silent = append(silent, dialRaw(t, port))
+		want := min(i+2, 3)
+		waitFor(t, 2*time.Second, "pending", func() bool { return b.Counters().Pending == want })
+	}
+	// 黙っている 4 本のうち古い 2 本が追い出され、種類 1 を送った hello は残る
+	for i, c := range silent[:2] {
+		if n, took := waitClosed(t, c, 3*time.Second); n != 0 || took > time.Second {
+			t.Fatalf("silent %d must be evicted: n=%d took=%v", i, n, took)
+		}
+	}
+	stillOpen(t, hello, 50*time.Millisecond)
+	for _, c := range silent[2:] {
+		stillOpen(t, c, 50*time.Millisecond)
+	}
+	// 残りの黙っている接続も種類 1 を送れば、いちばん古い hello から追い出される
+	for _, c := range silent[2:] {
+		if _, err := c.Write(frame(msg(1, 148, 1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	last := dialRaw(t, port)
+	if n, took := waitClosed(t, hello, 3*time.Second); n != 0 || took > time.Second {
+		t.Fatalf("hello must be evicted when no silent conn is left: n=%d took=%v", n, took)
+	}
+	for _, c := range silent[2:] {
+		stillOpen(t, c, 50*time.Millisecond)
+	}
+	stillOpen(t, last, 50*time.Millisecond)
+	if c := b.Counters(); c.Evicted != 3 || c.Pending != 3 {
+		t.Fatalf("counters %+v", c)
+	}
+}
+
 // 認証したあとでも、device が SendIdleTimeout のあいだ送らなければ切る（相手が送り続けても延びない）。
 // device が送り続けている接続は残る。
 func TestSendIdleClosesAuthenticatedConn(t *testing.T) {
