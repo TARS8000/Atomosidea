@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // 1. 中の先・特別な範囲・短い形の IP・中の接尾辞は捨てる。外の先は通す。
@@ -205,5 +208,102 @@ func TestRescueWatchAuroraLinkDisabled(t *testing.T) {
 	two.PeerCount = peerCount(2)
 	if err := observeAuroraHomes(ctx, two); !errors.Is(err, errWatchNoNet) {
 		t.Fatalf("disabled with two peers: %v", err)
+	}
+}
+
+// setPeersCache は edge の一覧の答えを覚えさせる（auroraLoginPeers が core に問い合わせない）。
+func setPeersCache(t *testing.T, lp loginPeers) {
+	t.Helper()
+	peersCache.Lock()
+	peersCache.at, peersCache.val = time.Now().Add(time.Hour), lp
+	peersCache.Unlock()
+	t.Cleanup(func() {
+		peersCache.Lock()
+		peersCache.at, peersCache.val = time.Time{}, loginPeers{}
+		peersCache.Unlock()
+	})
+}
+
+// PR #59 見直しのあとで 1：ただ 1 つの相手（ID 鯖＝ホーム）が落ちたまま edge のデータも失った（new_edge・相手 0）。
+// 管理者が「見張りを始め直す」を押すと new_edge が解け、インターネットで見張り、7 日の数え始めは押した時刻になる。
+// 管理者でない人・打ち直しの違う人・画面と違うノード ID・止まっていないときは断る。
+func TestRescueWatchRestartByAdmin(t *testing.T) {
+	ctx := testDB(t)
+	aurora = auroraConfig{grace: 7 * 24 * time.Hour}
+	setWatchStarted(t, ctx, 30*24*time.Hour)
+	newFakeInternet(t)
+	f := newAuroraAccount(t, ctx, randomNodeID(t), "restart@ID")
+	t.Cleanup(func() { f.exec("UPDATE auth_aurora_watch SET edge_self = NULL, fail_reason = NULL WHERE id = 1") })
+	adminID := uuid.New()
+	hash, _ := bcrypt.GenerateFromPassword([]byte("admin-password"), bcrypt.MinCost)
+	f.exec(`INSERT INTO users (id, username, email, password_hash, provider, is_admin) VALUES ($1, 'admin', $2, $3, 'local', TRUE)`,
+		adminID, randomLoginID(t, "admin"), string(hash))
+	pw := "admin-password"
+
+	// 前の edge でホームを見張っていた。ホームは 30 日前に落ち、そのまま
+	observe(t, ctx, loginPeers{Quarantined: held(), PeerCount: peerCount(1), Peers: []loginPeer{{NodeID: f.home, Online: false}}})
+	f.exec("INSERT INTO auth_aurora_home_status (node_id, last_ok_at) VALUES ($1, now() - interval '30 days') ON CONFLICT (node_id) DO UPDATE SET last_ok_at = EXCLUDED.last_ok_at", f.home)
+	// 止まっていないときは押せない
+	fresh := randomNodeID(t)
+	lost := loginPeers{Self: fresh, Quarantined: held(), NetOK: netNo(), PeerCount: peerCount(0)}
+	setPeersCache(t, lost)
+	if w := callH(adminAuroraWatchRestartHandler, adminID, map[string]string{"node_id": fresh, "admin_password": pw}); w.Code != 409 {
+		t.Fatalf("not stopped: %d %s", w.Code, w.Body)
+	}
+	// edge のデータを失って空から起きた：new_edge で止まる
+	err := observeAuroraHomes(ctx, lost)
+	if !errors.Is(err, errWatchNewEdge) {
+		t.Fatalf("lost edge: %v", err)
+	}
+	f.exec("UPDATE auth_aurora_watch SET fail_reason = 'new_edge', last_seen_at = now() - interval '2 days' WHERE id = 1")
+	// 画面の一覧に今と前のノード ID が出る
+	w := callAs(adminAuroraAccountsHandler, adminID, uuid.Nil, nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"watch_new_edge":{`) || !strings.Contains(w.Body.String(), fresh) || !strings.Contains(w.Body.String(), testSelf) {
+		t.Fatalf("accounts must show watch_new_edge: %d %s", w.Code, w.Body)
+	}
+
+	// 管理者でない人は呼べない（ホームのアカウント本人でも）
+	if w := callH(adminAuroraWatchRestartHandler, f.userID, map[string]string{"node_id": fresh, "admin_password": pw}); w.Code != 403 {
+		t.Fatalf("non-admin: %d %s", w.Code, w.Body)
+	}
+	// 打ち直しが違う・画面と違うノード ID
+	if w := callH(adminAuroraWatchRestartHandler, adminID, map[string]string{"node_id": fresh, "admin_password": "wrong"}); w.Code == 200 {
+		t.Fatalf("wrong password: %d", w.Code)
+	}
+	if w := callH(adminAuroraWatchRestartHandler, adminID, map[string]string{"node_id": randomNodeID(t), "admin_password": pw}); w.Code != 409 {
+		t.Fatalf("other node id: %d %s", w.Code, w.Body)
+	}
+	if h := watchOf(t, ctx, f.home); h.FailReason != "new_edge" || h.Removed != nil {
+		t.Fatalf("refused calls changed the watch: %+v", h)
+	}
+
+	// 押す
+	pressed := time.Now()
+	w = callH(adminAuroraWatchRestartHandler, adminID, map[string]string{"node_id": fresh, "admin_password": pw})
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"watching":true`) || !strings.Contains(w.Body.String(), `"watch_mode":"net"`) {
+		t.Fatalf("restart: %d %s", w.Code, w.Body)
+	}
+	h := watchOf(t, ctx, f.home)
+	if h.FailReason != "" || h.WatchMode != "net" || h.watchStale(time.Now()) || h.Removed == nil || h.Resumed == nil ||
+		h.Removed.Sub(pressed).Abs() > 10*time.Second || h.Resumed.Sub(pressed).Abs() > 10*time.Second ||
+		h.ClockFrom.Sub(pressed).Abs() > 10*time.Second || h.problem(time.Now()) != "home_recent" {
+		t.Fatalf("after restart: %+v %s", h, h.problem(time.Now()))
+	}
+	var self *string
+	if err := dbAuth.QueryRow(ctx, "SELECT edge_self FROM auth_aurora_watch WHERE id = 1").Scan(&self); err != nil || self == nil || *self != fresh {
+		t.Fatalf("edge_self: %v %v", self, err)
+	}
+	// そのあとの見回りも new_edge にならない。押した時刻から 7 日たてば救済できる
+	if err := observeAuroraHomes(ctx, lost); err != nil {
+		t.Fatalf("next watch: %v", err)
+	}
+	f.exec("UPDATE auth_aurora_watch SET resumed_at = resumed_at - interval '8 days' WHERE id = 1")
+	f.exec("UPDATE auth_aurora_home_status SET removed_at = removed_at - interval '8 days' WHERE node_id = $1", f.home)
+	if p := watchOf(t, ctx, f.home).problem(time.Now()); p != "" {
+		t.Fatalf("8 days after the restart: %s", p)
+	}
+	// もう止まっていないので、もう一度は押せない
+	if w := callH(adminAuroraWatchRestartHandler, adminID, map[string]string{"node_id": fresh, "admin_password": pw}); w.Code != 409 {
+		t.Fatalf("second restart: %d", w.Code)
 	}
 }

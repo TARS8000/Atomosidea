@@ -200,7 +200,7 @@ func watchFailText(code string) string {
 	case "old_edge":
 		return "aurora-edge が古い（新しくしてください）"
 	case "new_edge":
-		return "aurora-edge のノード ID が変わった（データを失った・入れ替えた）。どれかの相手と招待を交わし直して握手できるまで見張りを止めています"
+		return "aurora-edge のノード ID が変わった（データを失った・入れ替えた）。どれかの相手と招待を交わし直して握手できるまで見張りを止めています（ホーム鯖とも交わし直してください。交わし直していないホーム鯖は、最初に握手した時刻から日数を数えます。ホーム鯖が落ちていて交わし直せないときは、管理画面の「見張りを始め直す」を使います）"
 	case "unreachable":
 		return "Aurora-Link（edge・core）に届かない"
 	}
@@ -880,4 +880,92 @@ func adminAuroraRescueHandler(c *gin.Context) {
 		resp["warning"] = "プロフィールの表示名を替えられませんでした。本人がプロフィールの画面で直せます。"
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+// adminAuroraWatchRestartHandler: POST /api/auth/admin/aurora/watch/restart {node_id, admin_password, admin_code}
+// edge のノード ID が変わって見張りが止まっている（new_edge）ときに、管理者が「今の edge のノード ID で見張りを始め直す」
+// （PR #59 見直しのあとで 1。オーナー決定 2026-12-26）。ただ 1 つの相手（ID 鯖＝ホーム）が落ちたまま edge のデータも失うと、
+// 交わし直す相手がいないので、握手で解けるのを待つと救済がずっと開かない。そのための手の道。
+// edge_self を今の self にし、戻った時刻（resumed_at）を押した時刻にする。すぐ一度見回るので、相手 0 ならインターネットで見張り、
+// 一覧に無いホーム鯖の removed_at も押した時刻になる（数え始めは管理者が決めたこと）。node_id は画面に出した今の self
+// （読み込んだあとで edge が替わっていたら断る）。救済と同じく管理者の打ち直し（パスワード・2 段階認証）を求める。
+func adminAuroraWatchRestartHandler(c *gin.Context) {
+	if !requireAdmin(c) {
+		return
+	}
+	var req struct {
+		NodeID        string `json:"node_id"`
+		AdminPassword string `json:"admin_password"`
+		AdminCode     string `json:"admin_code"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || !nodeIDRe.MatchString(req.NodeID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "入力の形式が正しくありません。"})
+		return
+	}
+	ctx := c.Request.Context()
+	var fail *string
+	if err := dbAuth.QueryRow(ctx, "SELECT fail_reason FROM auth_aurora_watch WHERE id = 1").Scan(&fail); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return
+	}
+	if fail == nil || *fail != "new_edge" {
+		c.JSON(http.StatusConflict, gin.H{"error": "見張りは edge のノード ID が変わったことでは止まっていません。読み込み直してください。"})
+		return
+	}
+	lp, err := auroraLoginPeers(ctx)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "Aurora-Link（edge・core）に届きません。"})
+		return
+	}
+	if lp.Self != req.NodeID {
+		c.JSON(http.StatusConflict, gin.H{"error": "edge のノード ID が画面に出したものと違います。読み込み直してください。"})
+		return
+	}
+	admin := c.MustGet("userUUID").(uuid.UUID)
+	if !reauthenticate(c, admin, req.AdminPassword, req.AdminCode) {
+		return
+	}
+	tag, err := dbAuth.Exec(ctx, `UPDATE auth_aurora_watch SET edge_self = $1, resumed_at = now(), fail_reason = NULL
+		WHERE id = 1 AND fail_reason = 'new_edge'`, lp.Self)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "見張りはもう始まっています。読み込み直してください。"})
+		return
+	}
+	auroraAudit(ctx, "watch_restarted", lp.Self, nil, "by "+admin.String())
+	log.Printf("WARN: aurora watch homes: restarted by admin %s with the edge node ID %s", admin, lp.Self)
+	// すぐ一度見回る（失敗しても始め直しは済んでいる。次の見回りで続ける）
+	if err := observeAuroraHomes(ctx, lp); err != nil {
+		code := watchFailReason(err)
+		_, _ = dbAuth.Exec(ctx, "UPDATE auth_aurora_watch SET fail_reason = $1 WHERE id = 1", code)
+		c.JSON(http.StatusOK, gin.H{"watching": false, "watch_fail_reason": watchFailText(code)})
+		return
+	}
+	var mode *string
+	_ = dbAuth.QueryRow(ctx, "SELECT watch_mode FROM auth_aurora_watch WHERE id = 1").Scan(&mode)
+	out := gin.H{"watching": true}
+	if mode != nil {
+		out["watch_mode"] = *mode
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+// watchNewEdgeInfo は、見張りが new_edge で止まっているとき、画面に出す今と前の edge のノード ID（止まっていなければ nil）。
+func watchNewEdgeInfo(ctx context.Context) gin.H {
+	var fail, prev *string
+	if err := dbAuth.QueryRow(ctx, "SELECT fail_reason, edge_self FROM auth_aurora_watch WHERE id = 1").Scan(&fail, &prev); err != nil ||
+		fail == nil || *fail != "new_edge" {
+		return nil
+	}
+	out := gin.H{}
+	if prev != nil {
+		out["prev"] = *prev
+	}
+	if lp, err := auroraLoginPeers(ctx); err == nil {
+		out["self"] = lp.Self
+	}
+	return out
 }

@@ -91,14 +91,13 @@ tmp=$(mktemp -d 2>/dev/null) || tmp=""
 if [ -n "$tmp" ] && command -v nginx >/dev/null 2>&1; then
     printf 'pid %s/nginx.pid;\nerror_log stderr;\nevents {}\nhttp {\n    access_log off;\n    include %s/real-ip.conf;\n}\n' "$tmp" "$out" > "$tmp/test.conf"
     if ! err=$(nginx -e stderr -t -q -c "$tmp/test.conf" 2>&1); then
-        rm -f "$out/real-ip.conf" "$tmp/test.conf"
-        rmdir "$tmp" 2>/dev/null
+        rm -f "$out/real-ip.conf"
+        rm -rf "$tmp"
         log "nginx -t refused the generated settings (check NGINX_REAL_IP_FROM): $(printf '%s' "$err" | head -n 3 | tr '\n' ' ')"
         log "real client address is off"
         exit 0
     fi
-    rm -f "$tmp/test.conf"
-    rmdir "$tmp" 2>/dev/null
 fi
+[ -n "$tmp" ] && rm -rf "$tmp"
 log "trusting $header from: $(printf '%s' "$from" | tr ',' ' ')"
 exit 0

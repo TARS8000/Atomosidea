@@ -82,6 +82,9 @@ docker run -d --name "$name-v6" --network none -e NGINX_REAL_IP_FROM=127.0.0.1 \
   --add-host auth-service:127.0.0.1 --add-host frontend-web:127.0.0.1 --add-host aurora-core:127.0.0.1 --add-host aurora-edge:127.0.0.1 \
   -v "$PWD/frontend/nginx.id.conf:/etc/nginx/nginx.conf:ro" "$tag" >/dev/null
 sleep 1
+# 45-real-ip.sh の nginx -t の一時ディレクトリが残らない
+left=$(docker exec "$name-v6" sh -c 'ls -d /tmp/tmp.* 2>/dev/null | wc -l')
+if [ "$left" = 0 ]; then echo "ok   real-ip leaves no temp dir"; else echo "FAIL real-ip temp dirs left: $left"; fail=1; fi
 # login <X-Forwarded-For の並び（空白区切り）>：429 の数を出す
 login() {
   docker run --rm --network "container:$name-v6" --entrypoint sh "$curl" -c '

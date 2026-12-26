@@ -584,6 +584,7 @@ func startHTTP() {
 		authRoutes.POST("/admin/aurora/accounts/:id/homes/restore", authMiddleware(), adminAuroraHomeRestoreHandler)
 		authRoutes.GET("/admin/aurora/homes/:node/added", authMiddleware(), adminAuroraAddedViaHandler)
 		authRoutes.POST("/admin/aurora/accounts/:id/rescue", authMiddleware(), adminAuroraRescueHandler)
+		authRoutes.POST("/admin/aurora/watch/restart", authMiddleware(), adminAuroraWatchRestartHandler)
 		authRoutes.POST("/admin/aurora/homes/:node/block", authMiddleware(), adminAuroraHomeBlockHandler(true))
 		authRoutes.POST("/admin/aurora/homes/:node/unblock", authMiddleware(), adminAuroraHomeBlockHandler(false))
 		authRoutes.GET("/admin/aurora/keys", authMiddleware(), adminAuroraKeysHandler)
