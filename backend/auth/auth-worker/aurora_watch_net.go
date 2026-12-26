@@ -15,6 +15,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -85,8 +87,9 @@ func warnWatchNetURLOnce(s string) {
 	}
 }
 
-// publicWatchHost は、外の先らしい名前か。中の鯖・自分の鯖（ループバック・私用の IP・点の無い名前・localhost・.local など）を書くと、
-// 回線が切れても「届いている」になってしまうので断る（PR #56 見直し）。名前を引いた先の IP までは確かめない（設定するのは管理者だけ）。
+// publicWatchHost は、外の先らしい名前か。中の鯖・自分の鯖（ループバック・私用の IP・CGNAT（Tailscale の 100.x）・点の無い名前・
+// localhost・.local など）を書くと、回線が切れても「届いている」になってしまうので断る（PR #56 見直し）。
+// 名前を引いた先の IP は、つなぐときに watchNetDialControl で確かめる（PR #56 見直し 2 のあとで 1）。
 func publicWatchHost(h string) bool {
 	if watchNetAllowLocal {
 		return true
@@ -96,18 +99,85 @@ func publicWatchHost(h string) bool {
 		return false
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
-			ip.IsMulticast() || ip.IsInterfaceLocalMulticast())
+		return publicWatchIP(ip)
 	}
 	if !strings.Contains(h, ".") || h == "localhost" {
 		return false
 	}
-	for _, suf := range []string{".localhost", ".local", ".internal", ".lan", ".home.arpa", ".ts.net"} {
+	// 最後の区切りが数字だけ（127.1・0x7f.1 のような短い形の IP。数字だけの TLD は無い）
+	last := h[strings.LastIndex(h, ".")+1:]
+	if strings.Trim(last, "0123456789") == "" || strings.HasPrefix(last, "0x") {
+		return false
+	}
+	for _, suf := range []string{".localhost", ".local", ".localdomain", ".internal", ".lan", ".home", ".corp", ".arpa", ".ts.net"} {
 		if strings.HasSuffix(h, suf) {
 			return false
 		}
 	}
 	return true
+}
+
+// watchNetBlockedNets は、確かめの先に使わない IP の範囲（net.IP の Is… で分からないもの）。
+var watchNetBlockedNets = func() []*net.IPNet {
+	var out []*net.IPNet
+	for _, c := range []string{
+		"0.0.0.0/8",      // 「この網」
+		"100.64.0.0/10",  // CGNAT（Tailscale の 100.x も）
+		"192.0.0.0/24",   // IETF の決まりごと用
+		"198.18.0.0/15",  // 性能試験用
+		"240.0.0.0/4",    // 予約（255.255.255.255 も）
+		"64:ff9b::/96",   // NAT64（中に IPv4 を埋める。127.0.0.1 も書ける）
+		"64:ff9b:1::/48", // 手元の NAT64
+		"2001:db8::/32",  // 文書用
+	} {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, n)
+	}
+	return out
+}()
+
+// publicWatchIP は、確かめの先として使ってよい IP か（ループバック・私用・リンクローカル・CGNAT・NAT64 などは断る）。
+func publicWatchIP(ip net.IP) bool {
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
+		ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return false
+	}
+	for _, n := range watchNetBlockedNets {
+		if n.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// watchNetDialControl は、つなぐ直前に、名前を引いた先の IP が外のものかを確かめる（localtest.me・127.0.0.1.nip.io のように、
+// 公開の名前を引くとループバックになる先や、スプリット DNS で中の鯖へ向く先を断る）。
+// プロキシを通すとき（HTTPS_PROXY など）はつなぐ先がプロキシになるので確かめない（プロキシは管理者が決めた中の鯖でもよい）。
+func watchNetDialControl(_, address string, _ syscall.RawConn) error {
+	if watchNetAllowLocal || watchNetProxyConfigured() {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !publicWatchIP(ip) {
+		return fmt.Errorf("watch net: refusing to connect to %s (not a public address)", host)
+	}
+	return nil
+}
+
+func watchNetProxyConfigured() bool {
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy"} {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // watchNetClient は確かめに使う HTTP の口（試験で差し替える）。リダイレクトを追わず（3xx も「届いた」）、クッキーを持たない。
@@ -117,7 +187,7 @@ var watchNetClient = &http.Client{
 	Timeout: watchNetTimeout,
 	Transport: &http.Transport{
 		Proxy:                  http.ProxyFromEnvironment,
-		DialContext:            (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		DialContext:            (&net.Dialer{Timeout: 5 * time.Second, Control: watchNetDialControl}).DialContext,
 		TLSHandshakeTimeout:    5 * time.Second,
 		ResponseHeaderTimeout:  5 * time.Second,
 		DisableKeepAlives:      true,

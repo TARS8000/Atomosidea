@@ -1020,10 +1020,12 @@ func allowFrom(m map[netip.Addr]*rateLimiter, limit int, key netip.Addr, now tim
 	return l.allow(now)
 }
 
-// oldestPendingLocked はいちばん古い未認証の受け付けた接続（なければ nil）。byIP なら送信元 key のものだけから選ぶ。
-// s.mu を持って呼ぶ。
+// oldestPendingLocked は追い出す未認証の受け付けた接続（なければ nil）。byIP なら送信元 key のものだけから選ぶ。
+// ハンドシェイクの始まり（種類 1）をまだ 1 つも送ってきていない接続のうち、いちばん古いものを先に選ぶ。
+// 無ければ、いちばん古い未認証の接続（PR #58 見直し 2 のあとで 4：正しい相手は 101 のあとすぐ種類 1 を送るので、
+// device が負荷の高いときに cookie で答えて未認証のままでも、黙っている接続より後に回す）。s.mu を持って呼ぶ。
 func (s *session) oldestPendingLocked(key netip.Addr, byIP bool) *tcpConn {
-	var old *tcpConn
+	var silent, old *tcpConn
 	for c := range s.pending {
 		if byIP && c.ip != key {
 			continue
@@ -1031,6 +1033,12 @@ func (s *session) oldestPendingLocked(key netip.Addr, byIP bool) *tcpConn {
 		if old == nil || c.seq < old.seq {
 			old = c
 		}
+		if !c.gotInit.Load() && (silent == nil || c.seq < silent.seq) {
+			silent = c
+		}
+	}
+	if silent != nil {
+		return silent
 	}
 	return old
 }
@@ -1130,6 +1138,8 @@ type tcpConn struct {
 	once     sync.Once
 	// gotMsg はつなぎに行った接続で、相手から WireGuard のメッセージを 1 つでも受け取った印
 	gotMsg atomic.Bool
+	// gotInit は受け付けた接続で、相手からハンドシェイクの始まり（種類 1）を 1 つでも受け取った印（未認証の接続を追い出す順に使う）
+	gotInit atomic.Bool
 	// door は扉の接続の印（最初のフレームが扉の依頼だった。Send はこの接続へ書かない）
 	door atomic.Bool
 	// final は扉の答え（2 バイトの長さ＋本体）。writeLoop がこれを書いたら閉じる。受け付けた接続だけ（つなぎに行く側は nil）
@@ -1338,6 +1348,9 @@ func (c *tcpConn) readLoop(nc net.Conn) {
 		if !c.authed.Load() {
 			preFrames++
 			preBytes += n
+			if c.inbound && (*buf)[0] == messageInitiation {
+				c.gotInit.Store(true)
+			}
 		}
 		select {
 		case c.s.recv <- packet{buf: buf, n: n, ep: c.ep}:
