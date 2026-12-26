@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import axios from 'axios';
+import { fetchAuthConfig, isIdServer } from '../api/authConfig';
 
 // Google ログイン後のコールバック画面。
 // auth-service は JWT を URL に載せず、60 秒・1 回限りのコード（?code=...）を渡す。
@@ -46,6 +47,12 @@ const LoginSuccessPage = () => {
 
       // 1. AuthContext & localStorage にトークンを保存
       login(token);
+
+      // ID 鯖にはプロフィールが無い。トップ（コードの欄）へ（Docs/AuroraLoginIdServer.md 1.4）
+      if (isIdServer(await fetchAuthConfig().catch(() => null))) {
+        navigate('/', { replace: true });
+        return;
+      }
 
       try {
         // 2. トークンを明示的に Authorization ヘッダーにセットしてステータスを取得

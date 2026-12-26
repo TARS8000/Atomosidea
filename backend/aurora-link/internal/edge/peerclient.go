@@ -150,8 +150,8 @@ func (n *Node) peerGet(ctx context.Context, p store.Peer, route protocol.Route, 
 		return nil, err
 	}
 	u := peerURL(p, route)
-	// 一覧の検索語（動画・ゲーム・静的サイト。core と edge で CleanQuery 済み）
-	if (route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList) && q != "" {
+	// 一覧の検索語（動画・ゲーム・静的サイト・チーム・音楽。core と edge で CleanQuery 済み）
+	if hasQuery(route.Kind) && q != "" {
 		u += "?q=" + url.QueryEscape(q)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -203,21 +203,38 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 		Version: peerVersion(n.cfg.Version),
 		Time:    n.now().Unix(),
 		Reports: n.ownReports(snap),
+		// 自動公開モードか（4.14.5。全員に同じ）
+		Public: snap.Settings.PublicMode,
+		// この版は引っ越しの形を知っている（Docs/AuroraLoginMove.md 6.6。全員に同じ）
+		LoginMove: true,
+		// 閉鎖の予告（closing_at）も知っている（Docs/AuroraLoginMove.md 6.4）
+		LoginClose: true,
+		// ホームを増やす（add_home・homes・login/homes）も知っている（Docs/AuroraLoginMultiHome.md 7.7）
+		LoginMultiHome: true,
+		// 許可の確かめの name（ホームでの表示名）も知っている（Docs/AuroraLoginIdServer.md 1.6）
+		LoginName: true,
 	}
-	body, err := json.Marshal(sig)
-	if err != nil {
-		return
-	}
-	// アプリを見せる相手には apps を付けた心拍（相手ごとに違う。4.13.1）
-	sig.Apps = true
-	appsBody, err := json.Marshal(sig)
-	if err != nil {
-		return
+	// アプリ・チーム・音楽を見せる相手には apps・teams・music を付けた心拍（相手ごとに違う。4.13.1・4.15.1・4.16.1）。
+	// ログイン共有（login。Docs/AuroraLogin.md）も相手ごと。bodies[apps][teams][music][login] の 16 通りを先に作る
+	var bodies [2][2][2][2][]byte
+	for i, a := range []bool{false, true} {
+		for j, t := range []bool{false, true} {
+			for k, m := range []bool{false, true} {
+				for l, lg := range []bool{false, true} {
+					sig.Apps, sig.Teams, sig.Music, sig.Login = a, t, m, lg
+					b, err := json.Marshal(sig)
+					if err != nil {
+						return
+					}
+					bodies[i][j][k][l] = b
+				}
+			}
+		}
 	}
 	sem := make(chan struct{}, heartbeatParallel)
 	var wg sync.WaitGroup
 	for _, p := range snap.Peers {
-		if !n.peerActive(p) {
+		if !n.peerActive(snap, p) {
 			continue
 		}
 		select {
@@ -226,10 +243,7 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 			wg.Wait()
 			return
 		}
-		b := body
-		if n.appsShared(snap, p) {
-			b = appsBody
-		}
+		b := bodies[b2i(n.appsShared(snap, p))][b2i(n.teamsShared(snap, p))][b2i(n.musicShared(snap, p))][b2i(n.loginShared(snap, p))]
 		wg.Add(1)
 		go func(p store.Peer, b []byte) {
 			defer wg.Done()
@@ -338,7 +352,7 @@ func (n *Node) broadcastIsolating(snap store.State, source string) {
 	}
 	var wg sync.WaitGroup
 	for _, p := range snap.Peers {
-		if !n.peerActive(p) {
+		if !n.peerActive(snap, p) {
 			continue
 		}
 		wg.Add(1)
@@ -350,4 +364,12 @@ func (n *Node) broadcastIsolating(snap store.State, source string) {
 		}(p)
 	}
 	wg.Wait()
+}
+
+// b2i は false を 0、true を 1 にする（心拍の本文の表を引く）。
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

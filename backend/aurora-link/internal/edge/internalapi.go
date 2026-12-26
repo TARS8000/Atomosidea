@@ -159,6 +159,16 @@ func (n *Node) routeInternal(w http.ResponseWriter, r *http.Request, rest string
 			n.handleReleaseIsolation(w, r)
 			return
 		}
+	case rest == "public/join":
+		if want = http.MethodPost; m == want {
+			n.handlePublicJoin(w, r)
+			return
+		}
+	case strings.HasPrefix(rest, "public/blocked/") && !strings.Contains(rest[len("public/blocked/"):], "/"):
+		if want = http.MethodDelete; m == want {
+			n.handleUnblock(w, rest[len("public/blocked/"):])
+			return
+		}
 	case strings.HasPrefix(rest, "peers/"):
 		parts := strings.Split(rest[len("peers/"):], "/")
 		switch {
@@ -183,6 +193,15 @@ func (n *Node) routeInternal(w http.ResponseWriter, r *http.Request, rest string
 			n.handleFetch(w, r, rest[len("fetch/"):])
 			return
 		}
+	case rest == "login/peers":
+		if want = http.MethodGet; m == want {
+			n.handleLoginPeers(w)
+			return
+		}
+	case strings.HasPrefix(rest, "login/"):
+		// 共通ログインの取り次ぎ（login.go）。形・メソッドの違いは中でトリップワイヤーに数える
+		n.handleLoginRelay(w, r, rest[len("login/"):])
+		return
 	}
 	if want != "" {
 		n.coreViolation(fmt.Sprintf("bad method %s for %s", m, rest))
@@ -294,6 +313,9 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 		// ゲーム・静的サイト（4.13.1）は省けば OFF
 		AllowAppsView  *bool `json:"allow_apps_view"`
 		AllowAppsShare *bool `json:"allow_apps_share"`
+		// チーム（4.15.1）も省けば OFF
+		AllowTeamsView  *bool `json:"allow_teams_view"`
+		AllowTeamsShare *bool `json:"allow_teams_share"`
 		// ExpectedNodeID は管理者が相手と確かめたノード ID（画面が inspect の結果から送る）。違えば断る
 		ExpectedNodeID string `json:"expected_node_id"`
 	}
@@ -320,12 +342,16 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 	p.AllowShare = req.AllowShare == nil || *req.AllowShare
 	p.AllowAppsView = req.AllowAppsView != nil && *req.AllowAppsView
 	p.AllowAppsShare = req.AllowAppsShare != nil && *req.AllowAppsShare
+	p.AllowTeamsView = req.AllowTeamsView != nil && *req.AllowTeamsView
+	p.AllowTeamsShare = req.AllowTeamsShare != nil && *req.AllowTeamsShare
 	p.AddedAt = now.Unix()
 	newIP, _, _ := n.tunnelIPOf(p.WGPub)
+	// 相手の合計が埋まっていれば自動の相手を 1 つ追い出す（4.14.3 の 4・4.14.9）ための材料
+	snap := n.st.Snapshot()
+	mq, seen := n.memQuarSet(), n.lastSeenMap(snap)
+	var removed []removedPeer
 	err = n.st.Update(func(s *store.State) error {
-		if len(s.Peers) >= MaxPeers {
-			return addPeerError("too many peers")
-		}
+		removed = removed[:0]
 		for _, q := range s.Peers {
 			if q.NodeID == p.NodeID || q.EdPub == p.EdPub {
 				return addPeerError("peer already registered")
@@ -335,6 +361,17 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 				return collisionError(q)
 			}
 		}
+		if len(s.Peers) >= MaxPeers {
+			// 招待の相手は自動の相手より先：隔離中（ブロックする）→ 一度もつながっていない → 最後にオンラインだった
+			// 時刻の古い順に 1 つ追い出す。自動の相手がいなければ断る
+			e, ok := pickEvictee(s, mq, now, 0, seen)
+			if !ok {
+				return addPeerError("too many peers")
+			}
+			removed = append(removed, evictLocked(s, e, max(now.Unix(), 0)))
+		}
+		// 自動公開モードのブロックの一覧にあっても、招待で足すのは管理者の判断（一覧から外す。4.14.6）
+		s.Unblock(p.NodeID)
 		s.Peers = append(s.Peers, p)
 		return nil
 	})
@@ -348,6 +385,7 @@ func (n *Node) handleAddPeer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid peer")
 		return
 	}
+	n.afterRemoved(removed, now)
 	n.mon.Log(p.NodeID, monitor.KindInfo, "peer added: "+p.Name)
 	n.log.Info("peer added", "peer", p.NodeID, "name", p.Name, "endpoints", p.Endpoints)
 	n.applyAfterAdmin()
@@ -510,6 +548,13 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		// ゲーム・静的サイト（4.13.1）
 		AllowAppsView  *bool `json:"allow_apps_view"`
 		AllowAppsShare *bool `json:"allow_apps_share"`
+		// チーム（4.15.1）
+		AllowTeamsView  *bool `json:"allow_teams_view"`
+		AllowTeamsShare *bool `json:"allow_teams_share"`
+		// Origin は "invite" だけ（自動の相手を「残す」＝招待の相手にする。4.14.8。招待の相手を自動にはできない）
+		Origin *string `json:"origin"`
+		// AllowLogin はログイン共有（Docs/AuroraLogin.md）。招待の相手だけ
+		AllowLogin *bool `json:"allow_login"`
 	}
 	if err := decodeBody(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -523,6 +568,28 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 			return
 		}
 	}
+	if req.Origin != nil && *req.Origin != originInvite {
+		writeError(w, http.StatusBadRequest, "origin can only be set to invite")
+		return
+	}
+	kept := false
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：停止するなら、外す前に相手へ知らせる（少し待つことがある）。
+	// ログイン共有をオフにするなら、この鯖にいる相手の人のログインをその場で切る
+	var plan loginEndPlan
+	if cur, ok := n.st.Peer(nodeID); ok && n.peerActive(n.st.Snapshot(), cur) {
+		switch {
+		case req.Enabled != nil && !*req.Enabled:
+			plan = n.planLoginEnd(cur)
+		case req.AllowLogin != nil && !*req.AllowLogin && cur.AllowLogin:
+			plan = loginEndPlan{peer: cur, local: true}
+		}
+	}
+	// 管理者が画面を閉じても（依頼の ctx が取り消されても）知らせと切断は続ける（削除と同じく n.ctx）
+	if plan.remote {
+		n.endPeerLogins(n.ctx, plan.peer, "停止")
+		plan.remote = false
+	}
+	errLoginPublic := errors.New("login sharing requires an invited peer")
 	err := n.st.Update(func(s *store.State) error {
 		for i := range s.Peers {
 			if s.Peers[i].NodeID != nodeID {
@@ -546,6 +613,24 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 			if req.AllowAppsShare != nil {
 				s.Peers[i].AllowAppsShare = *req.AllowAppsShare
 			}
+			if req.AllowTeamsView != nil {
+				s.Peers[i].AllowTeamsView = *req.AllowTeamsView
+			}
+			if req.AllowTeamsShare != nil {
+				s.Peers[i].AllowTeamsShare = *req.AllowTeamsShare
+			}
+			if req.Origin != nil && s.Peers[i].IsPublic() {
+				// 紹介元も消す（招待の相手は前の版の state.json と同じ形になり、前の版の edge に戻せる）
+				s.Peers[i].Origin = ""
+				s.Peers[i].IntroducedBy = ""
+				kept = true
+			}
+			if req.AllowLogin != nil {
+				if *req.AllowLogin && s.Peers[i].IsPublic() {
+					return errLoginPublic
+				}
+				s.Peers[i].AllowLogin = *req.AllowLogin
+			}
 			return nil
 		}
 		return errNotFound
@@ -554,15 +639,30 @@ func (n *Node) handlePatchPeer(w http.ResponseWriter, r *http.Request, nodeID st
 		writeError(w, http.StatusNotFound, "peer not found")
 		return
 	}
+	if errors.Is(err, errLoginPublic) {
+		writeError(w, http.StatusBadRequest, errLoginPublic.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid change")
 		return
 	}
+	if plan.local {
+		why := "停止"
+		if req.Enabled == nil || *req.Enabled {
+			why = "ログイン共有をオフ"
+		}
+		plan.run(n.ctx, n, why)
+	}
 	if req.Enabled != nil && !*req.Enabled {
 		n.dropClient(nodeID)
 		n.forgetVotesBy(nodeID)
-		// 無効にした相手の「見せている」は忘れる（つなぎ直したら次の心拍・hello で知る）
-		n.setRemoteApps(nodeID, false)
+		// 無効にした相手の「見せている」（アプリ・チーム）は忘れる（つなぎ直したら次の心拍・hello で知る）
+		n.forgetRemoteShares(nodeID)
+	}
+	if kept {
+		n.mon.Log(nodeID, monitor.KindInfo, "public peer kept (now an invite peer)")
+		n.log.Info("public peer kept", "peer", nodeID)
 	}
 	n.applyAfterAdmin()
 	n.writePeerStatus(w, nodeID)
@@ -573,10 +673,25 @@ func (n *Node) handleDeletePeer(w http.ResponseWriter, nodeID string) {
 		writeError(w, http.StatusBadRequest, "bad node id")
 		return
 	}
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：消す前に相手へ知らせる（少し待つことがある）
+	var plan loginEndPlan
+	if cur, ok := n.st.Peer(nodeID); ok && n.peerActive(n.st.Snapshot(), cur) {
+		plan = n.planLoginEnd(cur)
+		if plan.remote {
+			n.endPeerLogins(n.ctx, plan.peer, "削除")
+			plan.remote = false
+		}
+	}
+	at := max(n.now().Unix(), 0)
 	err := n.st.Update(func(s *store.State) error {
 		for i := range s.Peers {
 			if s.Peers[i].NodeID == nodeID {
+				public := s.Peers[i].IsPublic()
 				s.Peers = append(s.Peers[:i], s.Peers[i+1:]...)
+				if public {
+					// 管理者が消した自動の相手は、扉でも紹介でも足し直さない（4.14.6）
+					s.Block(nodeID, reasonAdminDeleted, at)
+				}
 				return nil
 			}
 		}
@@ -591,6 +706,7 @@ func (n *Node) handleDeletePeer(w http.ResponseWriter, nodeID string) {
 		return
 	}
 	n.forgetPeer(nodeID)
+	plan.run(n.ctx, n, "削除")
 	n.mon.Log(nodeID, monitor.KindInfo, "peer deleted")
 	n.log.Info("peer deleted", "peer", nodeID)
 	n.applyAfterAdmin()
@@ -617,14 +733,21 @@ func (n *Node) handleReleasePeer(w http.ResponseWriter, nodeID string) {
 
 func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Enabled             *bool    `json:"enabled"`
-		ShareEnabled        *bool    `json:"share_enabled"`
-		AppsViewEnabled     *bool    `json:"apps_view_enabled"`
-		AppsShareEnabled    *bool    `json:"apps_share_enabled"`
+		Enabled           *bool `json:"enabled"`
+		ShareEnabled      *bool `json:"share_enabled"`
+		AppsViewEnabled   *bool `json:"apps_view_enabled"`
+		AppsShareEnabled  *bool `json:"apps_share_enabled"`
+		TeamsViewEnabled  *bool `json:"teams_view_enabled"`
+		TeamsShareEnabled *bool `json:"teams_share_enabled"`
+		// 音楽・静的サイト（4.17。前の版では動画・ゲームと 1 つの切り替え）
+		MusicShareEnabled   *bool    `json:"music_share_enabled"`
+		SitesShareEnabled   *bool    `json:"sites_share_enabled"`
 		NodeName            *string  `json:"node_name"`
 		AlertPolicy         *string  `json:"alert_policy"`
 		AlertThreshold      *int     `json:"alert_threshold"`
 		QuarantineThreshold *float64 `json:"quarantine_threshold"`
+		// PublicMode は自動公開モード（4.14）
+		PublicMode *bool `json:"public_mode"`
 	}
 	if err := decodeBody(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -654,9 +777,25 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "quarantine_threshold must be 10-10000")
 		return
 	}
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：Aurora-Link 全体をオフにするなら、外す前に相手全員へ知らせ、
+	// あとでこの鯖にいる相手の人のログインも切る
+	before := n.st.Snapshot()
+	turningOff := req.Enabled != nil && !*req.Enabled && before.Settings.Enabled && !n.isIsolated(before)
+	if turningOff {
+		n.endAllLogins(n.ctx, before, "Aurora-Link をオフ", true, false)
+	}
 	err := n.st.Update(func(s *store.State) error {
 		if req.Enabled != nil {
 			s.Settings.Enabled = *req.Enabled
+		}
+		// 音楽・静的サイトは送られたときだけ書く（ポインターは作り直す。Snapshot の写しと分け合わない）
+		if req.MusicShareEnabled != nil {
+			v := *req.MusicShareEnabled
+			s.Settings.MusicShareEnabled = &v
+		}
+		if req.SitesShareEnabled != nil {
+			v := *req.SitesShareEnabled
+			s.Settings.SitesShareEnabled = &v
 		}
 		if req.ShareEnabled != nil {
 			s.Settings.ShareEnabled = *req.ShareEnabled
@@ -666,6 +805,12 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.AppsShareEnabled != nil {
 			s.Settings.AppsShareEnabled = *req.AppsShareEnabled
+		}
+		if req.TeamsViewEnabled != nil {
+			s.Settings.TeamsViewEnabled = *req.TeamsViewEnabled
+		}
+		if req.TeamsShareEnabled != nil {
+			s.Settings.TeamsShareEnabled = *req.TeamsShareEnabled
 		}
 		if req.NodeName != nil {
 			s.Settings.NodeName = name
@@ -679,6 +824,9 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if req.QuarantineThreshold != nil {
 			s.Settings.QuarantineThreshold = *req.QuarantineThreshold
 		}
+		if req.PublicMode != nil {
+			s.Settings.PublicMode = *req.PublicMode
+		}
 		return nil
 	})
 	if err != nil {
@@ -690,6 +838,9 @@ func (n *Node) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	n.mon.Log("", monitor.KindInfo, "settings changed")
 	n.applyAfterAdmin()
+	if turningOff {
+		n.endAllLogins(n.ctx, before, "Aurora-Link をオフ", false, true)
+	}
 	writeJSON(w, http.StatusOK, n.status())
 }
 
@@ -742,11 +893,11 @@ func (n *Node) writePeerStatus(w http.ResponseWriter, nodeID string) {
 		writeError(w, http.StatusNotFound, "peer not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, n.peerStatus(p, n.statsByKey(), n.now()))
+	writeJSON(w, http.StatusOK, n.peerStatus(n.st.Snapshot(), p, n.statsByKey(), n.now()))
 }
 
 // handleFetch は core の依頼を相手の GET /aurora/v1/{rest} に取り次ぎ、応答を検査して返す。
-// 形の違う依頼（ノード ID・パス・signals）は core_violation。未登録・無効・隔離中・見ないは 403/404 だけ。
+// 形の違う依頼（ノード ID・パス・signals・public/peers）は core_violation。未登録・無効・隔離中・見ないは 403/404 だけ。
 // 相手に送る依頼は相手ごとの回数・同時の数（limits.go）の中だけ。超えた分は送らずにすぐ 503 busy を返す
 // （この鯖の利用者がどれだけ依頼しても、相手にこの鯖を「回数の上限を超えた」と数えさせない）。
 func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) {
@@ -757,13 +908,14 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		return
 	}
 	route, ok := protocol.ParsePeerPath(prest)
-	if !ok || route.Kind == protocol.KindSignals {
+	// signals と紹介（public/peers。4.14.5）は edge どうしのもので、core が取り次がせることはない
+	if !ok || route.Kind == protocol.KindSignals || route.Kind == protocol.KindPublicPeers {
 		n.coreViolation("fetch: bad path: " + prest)
 		writeError(w, http.StatusBadRequest, "bad path")
 		return
 	}
 	q := ""
-	if route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList {
+	if hasQuery(route.Kind) {
 		vals, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "bad query")
@@ -791,7 +943,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 	if route.Kind.IsApp() {
 		// ゲーム・静的サイトは動画の「見る」とは別の条件（4.13.1・4.13.5）。相手が「見せている」と知らせてきて
 		// いなければ送らない（古い版の相手に送ると unknown_path の点数にされる）
-		if !n.peerActive(peer) {
+		if !n.peerActive(snap, peer) {
 			writeError(w, http.StatusForbidden, "peer not available")
 			return
 		}
@@ -804,7 +956,29 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 			writeError(w, http.StatusForbidden, "app too large")
 			return
 		}
-	} else if !n.peerActive(peer) || !peer.AllowView {
+	} else if route.Kind.IsTeam() {
+		// チームも動画の「見る」とは別の条件（4.15.1・4.15.3）。相手が「見せている」と知らせてきていなければ送らない
+		// （古い版の相手に送ると unknown_path の点数にされる）
+		if !n.peerActive(snap, peer) {
+			writeError(w, http.StatusForbidden, "peer not available")
+			return
+		}
+		if !n.teamsViewable(snap, peer) {
+			writeError(w, http.StatusForbidden, "teams not shared")
+			return
+		}
+	} else if route.Kind.IsMusic() {
+		// 音楽は動画の「見る」に従うが、相手が「見せている」（音楽の口がある）と知らせてきていなければ送らない
+		// （音楽を知らない古い版の相手に送ると unknown_path の点数にされる。4.16.1）
+		if !n.peerActive(snap, peer) || !peer.AllowView {
+			writeError(w, http.StatusForbidden, "peer not available")
+			return
+		}
+		if !n.musicViewable(snap, peer) {
+			writeError(w, http.StatusForbidden, "music not shared")
+			return
+		}
+	} else if !n.peerActive(snap, peer) || !peer.AllowView {
 		writeError(w, http.StatusForbidden, "peer not available")
 		return
 	}
@@ -854,7 +1028,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		return
 	}
 	defer relOut()
-	if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail || route.Kind == protocol.KindAppThumbnail {
+	if isMediaKind(route.Kind) {
 		// 動画は相手の受ける上限（peerMediaConcurrency）より少なく
 		relMedia, ok := n.outMedia.acquire(r.Context(), node, outInflightWait)
 		if !ok {
@@ -911,8 +1085,7 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		writeError(w, http.StatusBadGateway, "bad response from peer")
 		return
 	}
-	if route.Kind == protocol.KindHello || route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist ||
-		route.Kind == protocol.KindAppList || route.Kind == protocol.KindAppDetail {
+	if bufferedJSON(route.Kind) {
 		// 本文を溜める枠は、相手が応答を返し始めてから取る（応答の遅い相手に枠を持たせない）
 		rel, ok := n.outBuf.acquire(r.Context(), node, bufWait)
 		if !ok {
@@ -943,6 +1116,14 @@ func (n *Node) handleFetch(w http.ResponseWriter, r *http.Request, rest string) 
 		rt.remoteStatus = hello.Status
 		rt.remoteVersion = hello.Version
 		rt.remoteApps = hello.Apps
+		rt.remoteTeams = hello.Teams
+		rt.remoteMusic = hello.Music
+		rt.remotePublic = hello.Public
+		rt.remoteLogin = hello.Login
+		rt.remoteLoginMove = hello.LoginMove
+		rt.remoteLoginClose = hello.LoginClose
+		rt.remoteLoginMultiHome = hello.LoginMultiHome
+		rt.remoteLoginName = hello.LoginName
 		n.mu.Unlock()
 		if hello.Status == protocol.StatusIsolating {
 			n.mon.Log(node, monitor.KindPeerIsolating, "hello status isolating")
@@ -960,7 +1141,7 @@ func busy(w http.ResponseWriter) {
 // fetchTimeout は相手への取り次ぎの時間の上限（JSON は core の一覧の待ち時間（8 秒）に合わせる）。
 func fetchTimeout(k protocol.Kind) time.Duration {
 	switch k {
-	case protocol.KindSegment, protocol.KindThumbnail, protocol.KindAppThumbnail:
+	case protocol.KindSegment, protocol.KindThumbnail, protocol.KindAppThumbnail, protocol.KindMusicSegment, protocol.KindMusicCover:
 		return upstreamTimeout(k)
 	case protocol.KindAppFile:
 		return 300 * time.Second

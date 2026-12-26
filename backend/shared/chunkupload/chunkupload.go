@@ -47,7 +47,7 @@ var (
 // Store は分割アップロードのセッションを保存する場所。
 type Store struct {
 	Dir                string        // 一時ファイルの置き場所
-	Kind               string        // "game" / "static-site" / "video"（別のサービスのセッションを取り違えないため）
+	Kind               string        // "game" / "static-site" / "video" / "music"（別のサービスのセッションを取り違えないため）
 	ChunkSize          int64         // 1 回に送る大きさ
 	MaxSize            int64         // 1 ファイルの上限
 	MaxSessionsPerUser int           // 1 人が同時に開けるセッション数

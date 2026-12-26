@@ -1,9 +1,10 @@
 // Package siteclient は、この鯖の Atomosidea の「誰でも見られる」API だけを使って、公開動画を読む。
 //
 // aurora-core は DB・MinIO・Redis の鍵を持たない。frontend（nginx）の公開 API に匿名で問い合わせるので、
-// Aurora-Link で外に出せるのは「ログインしていない人に見えるもの」だけになる。
-//   - 一覧：GET /api/videos?q=        （video-worker が status='public' かつ team_id IS NULL だけを返す）
-//   - 詳細：GET /api/videos/<id>      （匿名なら public かつチームなしだけ。違えば 404）
+// Aurora-Link で外に出せるのは「ログインしていない人に見えるもの」だけになる。どのジャンルを出すかは edge の設定
+// （公開するコンテンツ。Docs/AuroraLink.md 4.17）で決め、作品ごとの印（aurora_share）は見ない。
+//   - 一覧：GET /api/videos?q=（video-worker が status='public' かつ team_id IS NULL かつリンク限定でないものだけを返す）
+//   - 詳細：GET /api/videos/<id>      （匿名なら public かつチームなし・リンク限定でないものだけ。違えば 404）
 //   - HLS ：GET /api/videos/<id>/stream/<path>（nginx → MinIO。ID を知っていれば読めてしまうので、必ず先に詳細で公開を確かめる）
 //   - サムネイル：thumbnail_path（"/videos/thumbnails/<id>" の形だけ）
 //   - 管理者の確認：GET /api/auth/me（利用者の Authorization ヘッダーをそのまま付ける）
@@ -85,8 +86,10 @@ type SiteVideo struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
-// IsPublic はログインしていない人に見える動画か（公開・チームなし）。
-func (v SiteVideo) IsPublic() bool { return v.Status == StatusPublic && v.TeamID == "" }
+// IsPublic はほかの鯖に見せてよい動画か（公開・チームなし）。
+func (v SiteVideo) IsPublic() bool {
+	return v.Status == StatusPublic && v.TeamID == ""
+}
 
 // HasThumbnail は外に出してよい形のサムネイルがあるか。
 func (v SiteVideo) HasThumbnail() bool { return ValidThumbnailPath(v.ThumbnailPath) }
@@ -175,14 +178,14 @@ func validHostHeader(h string) bool {
 	return true
 }
 
-// ListPublic は公開動画の一覧（protocol.Video に詰め直し、status と team_id をもう一度確かめる）。
+// ListPublic はほかの鯖に見せてよい動画の一覧（protocol.Video に詰め直し、status・team_id をもう一度確かめる）。
 func (c *Client) ListPublic(ctx context.Context, q string) ([]protocol.Video, error) {
 	if len(q) > protocol.MaxQueryRunes*4 || utf8.RuneCountInString(q) > protocol.MaxQueryRunes {
 		return nil, errors.New("siteclient: query too long")
 	}
-	var vals url.Values
+	vals := url.Values{}
 	if q != "" {
-		vals = url.Values{"q": {q}}
+		vals.Set("q", q)
 	}
 	var raw []SiteVideo
 	if err := c.getJSON(ctx, "/api/videos", vals, "", MaxSiteJSONBytes, &raw); err != nil {
@@ -207,7 +210,7 @@ func (c *Client) ListPublic(ctx context.Context, q string) ([]protocol.Video, er
 	return out, nil
 }
 
-// PublicVideo は公開動画 1 本（公開でなければ ErrNotFound）。
+// PublicVideo はほかの鯖に見せてよい動画 1 本（公開でない・印が無ければ ErrNotFound）。
 func (c *Client) PublicVideo(ctx context.Context, id string) (SiteVideo, error) {
 	if !protocol.VideoIDRe.MatchString(id) {
 		return SiteVideo{}, ErrNotFound

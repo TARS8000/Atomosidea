@@ -34,6 +34,8 @@ const (
 	VideoThumbnailCompletionQueue = "sfsp:completed:video-thumbnail"
 	GameThumbnailCompletionQueue  = "sfsp:completed:game-thumbnail"
 	SiteThumbnailCompletionQueue  = "sfsp:completed:site-thumbnail"
+	MusicCompletionQueue          = "sfsp:completed:music"
+	MusicCoverCompletionQueue     = "sfsp:completed:music-cover"
 )
 
 // ConnectRedis は Redis クライアントを初期化し、Ping が通るまでリトライしてから
@@ -127,6 +129,10 @@ func EnqueueScanCompletionEvent(ctx context.Context, e event.ScanCompletionEvent
 		queueName = GameThumbnailCompletionQueue
 	case "site-thumbnail":
 		queueName = SiteThumbnailCompletionQueue
+	case "music":
+		queueName = MusicCompletionQueue
+	case "music-cover":
+		queueName = MusicCoverCompletionQueue
 	default:
 		Logger.Warnw("Event discarded: unknown target_service",
 			"job_id", e.JobID,

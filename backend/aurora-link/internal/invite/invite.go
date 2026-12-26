@@ -5,6 +5,11 @@
 // 招待は「相手を自分の側に登録してよい」という意思表示で、両方が相手の招待を取り込んだときだけトンネルがつながる。
 // 秘密は含まない（漏れても、こちらが相手を登録しない限り何もできない）が、取り込む側は表示されたノード ID を
 // 別の手段（電話・対面など）で確かめるのが望ましい。
+//
+// 公開カード（自動公開モード）は同じ中身を別の頭と別の署名の文脈で作る。
+// 形：  "auroracard1." + base64url(JSON) + "." + base64url(Ed25519 署名)
+// 署名の対象は "aurora-link/card/v1\n" + base64url(JSON)。文脈が違うので、カードを招待として、
+// 招待をカードとして読ませることはできない。期限は 24 時間ちょうど（CardTTL）。
 package invite
 
 import (
@@ -43,6 +48,26 @@ const (
 	MaxEndpointLen = 270
 	// MaxHostnameLen はホスト名の長さの上限（RFC 1123）。
 	MaxHostnameLen = 253
+
+	// CardPrefix は公開カードの頭。
+	CardPrefix = "auroracard1."
+	// CardSignContext は公開カードの署名の対象の前につける文字列（招待の SignContext とは別）。
+	CardSignContext = "aurora-link/card/v1\n"
+	// CardTTL は公開カードの期限（作るときはちょうどこの長さ。読むときはこれより長いものを断る）。
+	CardTTL = 24 * time.Hour
+)
+
+// codeKind は招待と公開カードの違い（頭・署名の文脈・期限の幅）。ほかの決まりは同じ。
+type codeKind struct {
+	prefix      string
+	signContext string
+	minTTL      time.Duration
+	maxTTL      time.Duration
+}
+
+var (
+	inviteKind = codeKind{prefix: Prefix, signContext: SignContext, minTTL: MinTTL, maxTTL: MaxTTL}
+	cardKind   = codeKind{prefix: CardPrefix, signContext: CardSignContext, minTTL: CardTTL, maxTTL: CardTTL}
 )
 
 // ErrInvalid は招待コード・接続先の形が違うときの誤り（errors.Is で判定する）。
@@ -67,6 +92,18 @@ type Invite struct {
 // Create は招待コードを作る。name は SanitizeText で整え、endpoints は ValidateEndpoint で確かめる。
 // ttl が 0 なら DefaultTTL、MaxTTL を超えれば誤り（MinTTL 未満・負も誤り）。同じ接続先が重なれば 1 つにまとめる。
 func Create(id *identity.Identity, name string, endpoints []string, ttl time.Duration, now time.Time) (string, error) {
+	if ttl == 0 {
+		ttl = DefaultTTL
+	}
+	return create(inviteKind, id, name, endpoints, ttl, now)
+}
+
+// CreateCard は公開カードを作る（期限は CardTTL ちょうど。ほかは Create と同じ）。
+func CreateCard(id *identity.Identity, name string, endpoints []string, now time.Time) (string, error) {
+	return create(cardKind, id, name, endpoints, CardTTL, now)
+}
+
+func create(k codeKind, id *identity.Identity, name string, endpoints []string, ttl time.Duration, now time.Time) (string, error) {
 	if id == nil || len(id.EdPriv) != ed25519.PrivateKeySize || len(id.EdPub) != ed25519.PublicKeySize {
 		return "", errors.New("invite: no identity")
 	}
@@ -79,11 +116,8 @@ func Create(id *identity.Identity, name string, endpoints []string, ttl time.Dur
 	if id.WGPub == [32]byte{} {
 		return "", errors.New("invite: zero wireguard key")
 	}
-	if ttl == 0 {
-		ttl = DefaultTTL
-	}
-	if ttl < MinTTL || ttl > MaxTTL {
-		return "", fmt.Errorf("invite: ttl must be between %s and %s", MinTTL, MaxTTL)
+	if ttl < k.minTTL || ttl > k.maxTTL {
+		return "", fmt.Errorf("invite: ttl must be between %s and %s", k.minTTL, k.maxTTL)
 	}
 	clean := protocol.SanitizeText(name, protocol.MaxNameRunes, false)
 	if clean == "" {
@@ -122,8 +156,8 @@ func Create(id *identity.Identity, name string, endpoints []string, ttl time.Dur
 		return "", fmt.Errorf("invite: encode: %w", err)
 	}
 	payloadB64 := base64.RawURLEncoding.EncodeToString(payload)
-	sig := ed25519.Sign(id.EdPriv, []byte(SignContext+payloadB64))
-	code := Prefix + payloadB64 + "." + base64.RawURLEncoding.EncodeToString(sig)
+	sig := ed25519.Sign(id.EdPriv, []byte(k.signContext+payloadB64))
+	code := k.prefix + payloadB64 + "." + base64.RawURLEncoding.EncodeToString(sig)
 	if len(code) > MaxCodeLen {
 		return "", errors.New("invite: code too long")
 	}
@@ -133,14 +167,24 @@ func Create(id *identity.Identity, name string, endpoints []string, ttl time.Dur
 // Parse は招待コードを読み、署名・ノード ID と鍵の一致・期限・各項目の形を確かめる。
 // 前後の空白・改行（貼り付けたときに付くもの）は無視する。返す Invite の Name は SanitizeText 済み。
 func Parse(code string, now time.Time) (*Invite, error) {
+	return parse(inviteKind, code, now)
+}
+
+// ParseCard は公開カードを読む。確かめることは Parse と同じで、期限の幅は CardTTL まで。
+// 招待コードはカードとして読めない（頭と署名の文脈が違う）。
+func ParseCard(code string, now time.Time) (*Invite, error) {
+	return parse(cardKind, code, now)
+}
+
+func parse(k codeKind, code string, now time.Time) (*Invite, error) {
 	if len(code) > MaxCodeLen {
 		return nil, invalid("code too long")
 	}
 	code = strings.Trim(code, " \t\r\n")
-	if !strings.HasPrefix(code, Prefix) {
-		return nil, invalid("missing %q prefix", Prefix)
+	if !strings.HasPrefix(code, k.prefix) {
+		return nil, invalid("missing %q prefix", k.prefix)
 	}
-	parts := strings.Split(code[len(Prefix):], ".")
+	parts := strings.Split(code[len(k.prefix):], ".")
 	if len(parts) != 2 {
 		return nil, invalid("code must have 3 dot-separated parts")
 	}
@@ -181,7 +225,7 @@ func Parse(code string, now time.Time) (*Invite, error) {
 	if err != nil || identity.EncodeKey(ed) != inv.EdPub {
 		return nil, invalid("bad ed25519 key")
 	}
-	if !ed25519.Verify(ed, []byte(SignContext+payloadB64), sig) {
+	if !ed25519.Verify(ed, []byte(k.signContext+payloadB64), sig) {
 		return nil, invalid("bad signature")
 	}
 	if !identity.ValidNodeID(inv.NodeID) || identity.NodeIDFromEdPub(ed) != inv.NodeID {
@@ -227,7 +271,7 @@ func Parse(code string, now time.Time) (*Invite, error) {
 	if inv.ExpiresAt <= nowUnix {
 		return nil, invalid("expired")
 	}
-	if inv.ExpiresAt <= inv.IssuedAt || inv.ExpiresAt-inv.IssuedAt > int64(MaxTTL/time.Second) {
+	if inv.ExpiresAt <= inv.IssuedAt || inv.ExpiresAt-inv.IssuedAt > int64(k.maxTTL/time.Second) {
 		return nil, invalid("bad validity period")
 	}
 	return &inv, nil
@@ -314,9 +358,32 @@ func isB64URL(s string) bool {
 // 利用者情報・パス・クエリ・フラグメント・IPv6 のゾーンは誤り。宛先にならないアドレス
 // （0.0.0.0・::・マルチキャスト・255.255.255.255）も誤り。ホスト名のいちばん右のラベルは英字で始まること
 // （"127.1" や "1.0x1" のように、解決器によって IP と読まれる名前を弾く）。
+//
+// "wss://host[:port]/path" も受ける（https の入口の後ろの WebSocket。Docs/AuroraLink.md 4.3.1）。port の既定は 443、
+// path は "/" で始まる 128 文字までで、区切りごとに英数字と "-" "." "_" "~"（空の区切り・"."・".."・末尾の "/"・クエリなし）。
+// host と port の決まりは上と同じ。
 func ValidateEndpoint(ep string) error {
 	if len(ep) > MaxEndpointLen {
 		return invalid("endpoint too long")
+	}
+	if rest, ok := strings.CutPrefix(ep, "wss://"); ok {
+		i := strings.IndexByte(rest, '/')
+		if i <= 0 {
+			return invalid("wss endpoint needs host and path")
+		}
+		hostport, path := rest[:i], rest[i:]
+		if !validWSPath(path) {
+			return invalid("bad wss path")
+		}
+		switch {
+		case strings.HasPrefix(hostport, "["):
+			if strings.HasSuffix(hostport, "]") {
+				hostport += ":443"
+			}
+		case strings.IndexByte(hostport, ':') < 0:
+			hostport += ":443"
+		}
+		return ValidateEndpoint("tcp://" + hostport)
 	}
 	var hostport string
 	switch {
@@ -325,7 +392,7 @@ func ValidateEndpoint(ep string) error {
 	case strings.HasPrefix(ep, "tcp://"):
 		hostport = ep[len("tcp://"):]
 	default:
-		return invalid("endpoint scheme must be udp:// or tcp://")
+		return invalid("endpoint scheme must be udp://, tcp:// or wss://")
 	}
 	if strings.ContainsAny(hostport, "/?#@%\\ ") {
 		return invalid("endpoint must be host:port only")
@@ -409,4 +476,23 @@ func validHostname(h string) bool {
 	}
 	top := labels[len(labels)-1][0]
 	return top >= 'a' && top <= 'z' || top >= 'A' && top <= 'Z'
+}
+
+// validWSPath は wss の接続先のパスの形（tcpbind.ValidWSPath と同じ決まり）。
+func validWSPath(p string) bool {
+	if len(p) < 2 || len(p) > 128 || p[0] != '/' {
+		return false
+	}
+	for _, seg := range strings.Split(p[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~') {
+				return false
+			}
+		}
+	}
+	return true
 }

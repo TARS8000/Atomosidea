@@ -27,10 +27,10 @@ x-sfsp-client-env: &sfsp-client-env
   SFSP_API_KEY: ${SFSP_API_KEY:?SFSP_API_KEY must be set in .env}
 
 # アップロードの DoS 対策（backend/shared の ratelimit / uploadguard。0 で無効。管理者は本数・保存量の対象外）
-# アップロードを受ける game-upload-api / static-site-upload-api / video-upload-api と、
+# アップロードを受ける game-upload-api / static-site-upload-api / video-upload-api / music-api と、
 # 画像を差し替える profile-service / video-worker が読む（使わない値は無視される）
 x-upload-limit-env: &upload-limit-env
-  # ユーザーごとの本数（ゲーム・静的サイト・動画の合計）と同時数
+  # ユーザーごとの本数（ゲーム・静的サイト・動画・音楽の合計）と同時数
   UPLOAD_LIMIT_PER_HOUR: ${UPLOAD_LIMIT_PER_HOUR:-20}
   UPLOAD_LIMIT_PER_DAY: ${UPLOAD_LIMIT_PER_DAY:-50}
   UPLOAD_LIMIT_CONCURRENT: ${UPLOAD_LIMIT_CONCURRENT:-2}
@@ -133,6 +133,7 @@ services:
       SFSP_WORKER_DB_PASSWORD: ${SFSP_WORKER_DB_PASSWORD:-}
       JWT_SECRET: ${JWT_SECRET:-}
       ADMIN_REGISTRATION_CODE: ${ADMIN_REGISTRATION_CODE:-}
+      ADMIN_REGISTRATION_DISABLED: ${ADMIN_REGISTRATION_DISABLED:-false}
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
       GAME_MINIO_ACCESS_KEY_ID: ${GAME_MINIO_ACCESS_KEY_ID:-}
@@ -159,10 +160,17 @@ services:
       SFSP_PROFILE_WORKER_SECRET_KEY: ${SFSP_PROFILE_WORKER_SECRET_KEY:-}
       SFSP_VIDEO_WORKER_ACCESS_KEY: ${SFSP_VIDEO_WORKER_ACCESS_KEY:-}
       SFSP_VIDEO_WORKER_SECRET_KEY: ${SFSP_VIDEO_WORKER_SECRET_KEY:-}
+      MUSIC_MINIO_ACCESS_KEY_ID: ${MUSIC_MINIO_ACCESS_KEY_ID:-}
+      MUSIC_MINIO_SECRET_ACCESS_KEY: ${MUSIC_MINIO_SECRET_ACCESS_KEY:-}
+      SFSP_MUSIC_WORKER_ACCESS_KEY: ${SFSP_MUSIC_WORKER_ACCESS_KEY:-}
+      SFSP_MUSIC_WORKER_SECRET_KEY: ${SFSP_MUSIC_WORKER_SECRET_KEY:-}
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
       MONITOR_PASSWORD: ${MONITOR_PASSWORD:-}
       MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
       AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
+      AURORA_AUTH_KEY: ${AURORA_AUTH_KEY:-}
+      AURORA_LOGIN_SIGNING_KEY: ${AURORA_LOGIN_SIGNING_KEY:-}
+      AURORA_LOGIN_ENABLED: ${AURORA_LOGIN_ENABLED:-false}
     volumes:
       - ./backend/secret-check/check-secrets.sh:/secret-check/check-secrets.sh:ro
 
@@ -368,6 +376,8 @@ services:
       SFSP_PROFILE_WORKER_SECRET_KEY: ${SFSP_PROFILE_WORKER_SECRET_KEY}
       SFSP_VIDEO_WORKER_ACCESS_KEY: ${SFSP_VIDEO_WORKER_ACCESS_KEY}
       SFSP_VIDEO_WORKER_SECRET_KEY: ${SFSP_VIDEO_WORKER_SECRET_KEY}
+      SFSP_MUSIC_WORKER_ACCESS_KEY: ${SFSP_MUSIC_WORKER_ACCESS_KEY}
+      SFSP_MUSIC_WORKER_SECRET_KEY: ${SFSP_MUSIC_WORKER_SECRET_KEY}
       SFSP_WORKER_RAW_ACCESS_KEY: ${SFSP_WORKER_RAW_ACCESS_KEY}
       SFSP_WORKER_RAW_SECRET_KEY: ${SFSP_WORKER_RAW_SECRET_KEY}
       SFSP_WORKER_CLEAN_ACCESS_KEY: ${SFSP_WORKER_CLEAN_ACCESS_KEY}
@@ -380,6 +390,8 @@ services:
       STATIC_SITE_MINIO_SECRET_ACCESS_KEY: ${STATIC_SITE_MINIO_SECRET_ACCESS_KEY}
       VIDEO_MINIO_ACCESS_KEY_ID: ${VIDEO_MINIO_ACCESS_KEY_ID}
       VIDEO_MINIO_SECRET_ACCESS_KEY: ${VIDEO_MINIO_SECRET_ACCESS_KEY}
+      MUSIC_MINIO_ACCESS_KEY_ID: ${MUSIC_MINIO_ACCESS_KEY_ID}
+      MUSIC_MINIO_SECRET_ACCESS_KEY: ${MUSIC_MINIO_SECRET_ACCESS_KEY}
     depends_on:
       minio:
         condition: service_healthy
@@ -398,6 +410,8 @@ services:
       mc anonymous set download myminio/static-sites;
       mc mb --ignore-existing myminio/videos;
       mc anonymous set download myminio/videos;
+      mc mb --ignore-existing myminio/music;
+      mc anonymous set download myminio/music;
       mc mb --ignore-existing myminio/games;
       mc anonymous set download myminio/games;
       mc mb --ignore-existing myminio/raw-files;
@@ -410,12 +424,14 @@ services:
       mc admin policy create myminio sfsp-static-site-worker-policy /tmp/sfsp-static-site-worker-policy.json;
       mc admin policy create myminio sfsp-profile-worker-policy /tmp/sfsp-profile-worker-policy.json;
       mc admin policy create myminio sfsp-video-worker-policy /tmp/sfsp-video-worker-policy.json;
+      mc admin policy create myminio sfsp-music-worker-policy /tmp/sfsp-music-worker-policy.json;
       mc admin policy create myminio sfsp-worker-raw-policy /tmp/sfsp-worker-raw-policy.json;
       mc admin policy create myminio sfsp-worker-clean-policy /tmp/sfsp-worker-clean-policy.json;
       mc admin policy create myminio app-game-policy /tmp/app-game-policy.json;
       mc admin policy create myminio app-profile-policy /tmp/app-profile-policy.json;
       mc admin policy create myminio app-static-site-policy /tmp/app-static-site-policy.json;
       mc admin policy create myminio app-video-policy /tmp/app-video-policy.json;
+      mc admin policy create myminio app-music-policy /tmp/app-music-policy.json;
 
       echo 'Creating users and attaching policies...';
       mc admin user add myminio \"$SFSP_API_ACCESS_KEY\" \"$SFSP_API_SECRET_KEY\" || true;
@@ -432,6 +448,9 @@ services:
 
       mc admin user add myminio \"$SFSP_VIDEO_WORKER_ACCESS_KEY\" \"$SFSP_VIDEO_WORKER_SECRET_KEY\" || true;
       mc admin policy attach myminio sfsp-video-worker-policy --user=\"$SFSP_VIDEO_WORKER_ACCESS_KEY\" || true;
+
+      mc admin user add myminio \"$SFSP_MUSIC_WORKER_ACCESS_KEY\" \"$SFSP_MUSIC_WORKER_SECRET_KEY\" || true;
+      mc admin policy attach myminio sfsp-music-worker-policy --user=\"$SFSP_MUSIC_WORKER_ACCESS_KEY\" || true;
 
       mc admin user add myminio \"$SFSP_WORKER_RAW_ACCESS_KEY\" \"$SFSP_WORKER_RAW_SECRET_KEY\" || true;
       mc admin policy attach myminio sfsp-worker-raw-policy --user=\"$SFSP_WORKER_RAW_ACCESS_KEY\" || true;
@@ -452,6 +471,9 @@ services:
       mc admin user add myminio \"$VIDEO_MINIO_ACCESS_KEY_ID\" \"$VIDEO_MINIO_SECRET_ACCESS_KEY\" || true;
       mc admin policy attach myminio app-video-policy --user=\"$VIDEO_MINIO_ACCESS_KEY_ID\" || true;
 
+      mc admin user add myminio \"$MUSIC_MINIO_ACCESS_KEY_ID\" \"$MUSIC_MINIO_SECRET_ACCESS_KEY\" || true;
+      mc admin policy attach myminio app-music-policy --user=\"$MUSIC_MINIO_ACCESS_KEY_ID\" || true;
+
       echo 'All MinIO buckets and SFSP policies/users initialized successfully!';
       "
     volumes:
@@ -460,12 +482,14 @@ services:
       - ./backend/minio-init/sfsp-static-site-worker-policy.json:/tmp/sfsp-static-site-worker-policy.json:ro
       - ./backend/minio-init/sfsp-profile-worker-policy.json:/tmp/sfsp-profile-worker-policy.json:ro
       - ./backend/minio-init/sfsp-video-worker-policy.json:/tmp/sfsp-video-worker-policy.json:ro
+      - ./backend/minio-init/sfsp-music-worker-policy.json:/tmp/sfsp-music-worker-policy.json:ro
       - ./backend/minio-init/sfsp-worker-raw-policy.json:/tmp/sfsp-worker-raw-policy.json:ro
       - ./backend/minio-init/sfsp-worker-clean-policy.json:/tmp/sfsp-worker-clean-policy.json:ro
       - ./backend/minio-init/app-game-policy.json:/tmp/app-game-policy.json:ro
       - ./backend/minio-init/app-profile-policy.json:/tmp/app-profile-policy.json:ro
       - ./backend/minio-init/app-static-site-policy.json:/tmp/app-static-site-policy.json:ro
       - ./backend/minio-init/app-video-policy.json:/tmp/app-video-policy.json:ro
+      - ./backend/minio-init/app-music-policy.json:/tmp/app-music-policy.json:ro
     networks:
       - atmosidea-network
       - sfsp-isolated-net
@@ -534,6 +558,9 @@ services:
       AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS: ${AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS:-}
       AURORA_MAIN_ORIGIN: ${APP_URL:-http://localhost:3001}
       AURORA_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}
+      # メンテナンス中の 503（ID 鯖へまとめて移す日。オーナーは <APP_URL>/__maintenance/<合言葉> で通る。Docs/Auth.md）
+      MAINTENANCE_MODE: ${MAINTENANCE_MODE:-false}
+      MAINTENANCE_BYPASS_TOKEN: ${MAINTENANCE_BYPASS_TOKEN:-}
     volumes:
       - ./frontend/nginx.conf:/etc/nginx/nginx.conf:ro
       # Aurora-Link のアプリのホストの server（nginx.conf が include する。Docs/AuroraLink.md 4.13.9）
@@ -544,6 +571,8 @@ services:
       video-upload-api:
         condition: service_started
       video-worker:
+        condition: service_started
+      music-api:
         condition: service_started
       game-upload-api:
         condition: service_started
@@ -567,6 +596,9 @@ services:
       - aurora-site
       # 画面の Next.js（frontend-web）とだけ
       - frontend-web-net
+      # Tailscale のサイドカー（tailscale/compose.tailscale.yml）とだけ。使わない鯖では frontend しかいない空のネットワーク。
+      # ここで入れておくと、素の docker compose up -d で作り直しても、サイドカーから frontend に届く（Docs/Tailscale.md）
+      - tailscale-net
 
   auth-service:
     build:
@@ -596,6 +628,10 @@ services:
       LOGIN_LOCKOUT_MINUTES: ${LOGIN_LOCKOUT_MINUTES:-15}
       # 一般ユーザーのユーザー名＋パスワードでの登録（true で受け付ける。メールアドレスは使わない）
       LOCAL_REGISTRATION_ENABLED: ${LOCAL_REGISTRATION_ENABLED:-false}
+      # 知らない Google の人を作るか（既定 true。Docs/AuroraLoginIdServer.md 4.3 の 2）
+      GOOGLE_CREATE_ACCOUNTS: ${GOOGLE_CREATE_ACCOUNTS:-true}
+      # all（既定）／admin_only。admin_only はパスワードで入れるのを管理者と救済した人だけにする（作品鯖。Docs/AuroraLoginIdServer.md 1.2）
+      LOCAL_LOGIN_MODE: ${LOCAL_LOGIN_MODE:-all}
       # 接続元 IP ごとの 1 時間あたりの登録数（Tailscale のあいだは全員が同じ IP なのでサイト全体の上限）
       REGISTER_LIMIT_PER_HOUR: ${REGISTER_LIMIT_PER_HOUR:-10}
       # サイト全体の 1 時間あたりの登録数（IP を変えて数を増やされても、ここで止まる）
@@ -614,6 +650,8 @@ services:
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET}
       APP_URL: ${APP_URL}
       ADMIN_REGISTRATION_CODE: ${ADMIN_REGISTRATION_CODE}
+      # true にすると管理者コードの登録も断る（管理者を作り終えた鯖。空の ADMIN_REGISTRATION_CODE も secret-check が通す）
+      ADMIN_REGISTRATION_DISABLED: ${ADMIN_REGISTRATION_DISABLED:-false}
       MINIO_ENDPOINT: minio:9000
       PROFILE_MINIO_ACCESS_KEY_ID: ${PROFILE_MINIO_ACCESS_KEY_ID}
       PROFILE_MINIO_SECRET_ACCESS_KEY: ${PROFILE_MINIO_SECRET_ACCESS_KEY}
@@ -626,12 +664,48 @@ services:
       # VIDEO_MINIO_ENDPOINT は未指定なら MINIO_ENDPOINT を使う
       VIDEO_MINIO_ACCESS_KEY_ID: ${VIDEO_MINIO_ACCESS_KEY_ID}
       VIDEO_MINIO_SECRET_ACCESS_KEY: ${VIDEO_MINIO_SECRET_ACCESS_KEY}
+      # MUSIC_MINIO_ENDPOINT は未指定なら MINIO_ENDPOINT を使う
+      MUSIC_MINIO_ACCESS_KEY_ID: ${MUSIC_MINIO_ACCESS_KEY_ID}
+      MUSIC_MINIO_SECRET_ACCESS_KEY: ${MUSIC_MINIO_SECRET_ACCESS_KEY}
       MINIO_USE_SSL: ${MINIO_USE_SSL}
       <<: [*redis-env, *internal-api-env]
       TEAM_SERVICE_URL: http://team-service:8080
+      # Aurora-Link の共通ログイン（Docs/AuroraLogin.md）。true にすると、ログイン共有をオンにした相手の鯖のアカウントで
+      # この鯖に入れる（と、この鯖のアカウントでほかの鯖に入るのを許可できる）。COMPOSE_PROFILES=aurora も要る
+      AURORA_LOGIN_ENABLED: ${AURORA_LOGIN_ENABLED:-false}
+      # aurora-core との鍵（32 文字以上。AURORA_LINK_KEY と違う値）と、ログインの証明に署名する鍵（16 進 64 文字の種）
+      AURORA_AUTH_KEY: ${AURORA_AUTH_KEY:-}
+      AURORA_LOGIN_SIGNING_KEY: ${AURORA_LOGIN_SIGNING_KEY:-}
+      AURORA_CORE_AUTH_URL: http://aurora-core:8083
+      AURORA_LOGIN_LISTEN: ":8090"
+      AURORA_LOGIN_CODE_TTL_MINUTES: ${AURORA_LOGIN_CODE_TTL_MINUTES:-10}
+      AURORA_LOGIN_ASSERTION_TTL_SECONDS: ${AURORA_LOGIN_ASSERTION_TTL_SECONDS:-120}
+      AURORA_LOGIN_REAUTH_MINUTES: ${AURORA_LOGIN_REAUTH_MINUTES:-10}
+      AURORA_LOGIN_SESSION_MAX_DAYS: ${AURORA_LOGIN_SESSION_MAX_DAYS:-30}
+      AURORA_LOGIN_OFFLINE_GRACE_DAYS: ${AURORA_LOGIN_OFFLINE_GRACE_DAYS:-7}
+      # 救済の見張り：Aurora-Link の相手が 1 つだけで、その相手と握手できないとき、インターネットに届くかを確かめる先
+      # （https の URL をカンマ区切り。空なら既定の 4 つ。off で使わない。Docs/AuroraLoginMove.md 7.1）
+      AURORA_WATCH_NET_URLS: ${AURORA_WATCH_NET_URLS:-}
+      AURORA_LOGIN_GRANT_CACHE_SECONDS: ${AURORA_LOGIN_GRANT_CACHE_SECONDS:-60}
+      AURORA_LOGIN_MAX_NEW_PER_DAY: ${AURORA_LOGIN_MAX_NEW_PER_DAY:-20}
+      AURORA_LOGIN_MAX_ACCOUNTS: ${AURORA_LOGIN_MAX_ACCOUNTS:-1000}
+      # ID 鯖のノード ID（Docs/AuroraLoginIdServer.md 1.5・1.7）。ログイン画面で最初から選び、上の 2 つと 1 時間の上限を掛けない
+      AURORA_LOGIN_DEFAULT_HOME: ${AURORA_LOGIN_DEFAULT_HOME:-}
+      AURORA_LOGIN_START_PER_IP: ${AURORA_LOGIN_START_PER_IP:-10}
+      AURORA_LOGIN_START_PER_HOME: ${AURORA_LOGIN_START_PER_HOME:-120}
+      AURORA_LOGIN_PENDING_PER_PEER: ${AURORA_LOGIN_PENDING_PER_PEER:-50}
+      AURORA_LOGIN_PENDING_TOTAL: ${AURORA_LOGIN_PENDING_TOTAL:-500}
+      # 引っ越し（Docs/AuroraLoginMove.md 4 章）：許可してから決まるまでの時間（720 時間まで）
+      AURORA_MOVE_DELAY_HOURS: ${AURORA_MOVE_DELAY_HOURS:-72}
+      # バックアップの知らせ（Docs/AuroraLoginMove.md 3.6）：最後のバックアップからこの日数で黄・赤、
+      # 戻せるかの確かめ（restore.sh --check）がこの日数無ければ黄
+      BACKUP_WARN_DAYS: ${BACKUP_WARN_DAYS:-2}
+      BACKUP_ALERT_DAYS: ${BACKUP_ALERT_DAYS:-7}
+      BACKUP_CHECK_DAYS: ${BACKUP_CHECK_DAYS:-90}
     networks:
       - atmosidea-network
       - backend-db-network
+      - aurora-auth # aurora-core だけ（共通ログインの中継。:8090 は core からだけ使う。core は管理者の確かめに :8080 の /api/auth/me も使う）
 
   profile-service:
     build:
@@ -698,10 +772,11 @@ services:
       dockerfile: backend/video-service/video-upload-api/Dockerfile
     container_name: atmosidea-video-upload-api
     restart: always
+    # 動画の変換（ffmpeg）がいちばん CPU を使う。4 vCPU の VM で 3 まで使わせ、残り 1 をほかのサービスに残す
     deploy:
       resources:
         limits:
-          cpus: "2.0"
+          cpus: "3.0"
           memory: 4g
     depends_on:
       app-db:
@@ -764,6 +839,55 @@ services:
       SFSP_CLEAN_MINIO_ACCESS_KEY_ID: ${SFSP_VIDEO_WORKER_ACCESS_KEY}
       SFSP_CLEAN_MINIO_SECRET_ACCESS_KEY: ${SFSP_VIDEO_WORKER_SECRET_KEY}
       SFSP_CLEAN_MINIO_USE_SSL: "false"
+    networks:
+      - atmosidea-network
+      - backend-db-network
+      - sfsp-isolated-net
+
+  # 音楽（Docs/Music.md）。受け付け・変換（ffmpeg で音声だけの HLS）・参照・更新・削除を 1 つのサービスで行う（:8086）
+  music-api:
+    build:
+      context: .
+      dockerfile: backend/music-service/music-api/Dockerfile
+    container_name: atmosidea-music-api
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 2g
+    depends_on:
+      app-db:
+        condition: service_started
+      redis:
+        condition: service_started
+      minio:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
+      sfsp-api:
+        condition: service_started
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@app-db:5432/app_db?sslmode=disable"
+      JWT_SECRET: ${JWT_SECRET}
+      UPLOAD_DIR: /storage/music
+      MUSIC_MINIO_ENDPOINT: minio:9000
+      MUSIC_MINIO_ACCESS_KEY_ID: ${MUSIC_MINIO_ACCESS_KEY_ID}
+      MUSIC_MINIO_SECRET_ACCESS_KEY: ${MUSIC_MINIO_SECRET_ACCESS_KEY}
+      MUSIC_MINIO_USE_SSL: "false"
+      # clean-files の読み取り専用（GetObject だけ。sfsp-music-worker-policy）
+      SFSP_CLEAN_MINIO_ENDPOINT: minio:9000
+      SFSP_CLEAN_MINIO_ACCESS_KEY_ID: ${SFSP_MUSIC_WORKER_ACCESS_KEY}
+      SFSP_CLEAN_MINIO_SECRET_ACCESS_KEY: ${SFSP_MUSIC_WORKER_SECRET_KEY}
+      SFSP_CLEAN_MINIO_USE_SSL: "false"
+      <<: [*redis-env, *sfsp-client-env, *upload-limit-env]
+      TEAM_SERVICE_URL: http://team-service:8080
+      MAX_MUSIC_UPLOAD_BYTES: ${MAX_MUSIC_UPLOAD_BYTES:-524288000}
+      MAX_IMAGE_UPLOAD_BYTES: ${MAX_IMAGE_UPLOAD_BYTES:-10485760}
+      MUSIC_FFMPEG_MAX_CONCURRENCY: ${MUSIC_FFMPEG_MAX_CONCURRENCY:-2}
+      MUSIC_FFMPEG_TIMEOUT: ${MUSIC_FFMPEG_TIMEOUT:-1h}
+    volumes:
+      - ./backend/music-service/upload_workdir:/storage
     networks:
       - atmosidea-network
       - backend-db-network
@@ -1224,12 +1348,15 @@ services:
       target: edge
     container_name: atmosidea-aurora-edge
     environment:
-      # 内部 API の鍵（32 文字以上。setup.bat がランダムに作る）。空・短いと edge・core は起動しない
+      # 内部 API の鍵（32 文字以上。setup.sh / setup.bat がランダムに作る）。空・短いと edge・core は起動しない
       AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
       # 最初の状態のノード名（あとで画面の「Aurora-Link の設定」から変えられる）
       AURORA_NODE_NAME: ${AURORA_NODE_NAME:-Atomosidea}
       # 招待コードに載せる接続先（相手がつなぎに来る先。カンマ区切り、udp://host:port か tcp://host:port。NAT の内側なら空）
       AURORA_PUBLIC_ENDPOINTS: ${AURORA_PUBLIC_ENDPOINTS:-}
+      # 自動公開モード（既定 OFF。画面で ON にする）のときに、つながる公開の鯖が無ければつなぎに行く先
+      # （カンマ区切り、tcp://host:port だけ、8 つまで。形が違えば起動しない。空なら使わない）
+      AURORA_PUBLIC_SEEDS: ${AURORA_PUBLIC_SEEDS:-}
       # コンテナの中の待ち受け（0 でその方式を使わない。ほかの番号にはしない。ホスト側の番号は AURORA_*_PUBLISH で変える）
       AURORA_UDP_PORT: ${AURORA_UDP_PORT:-51820}
       AURORA_TCP_PORT: ${AURORA_TCP_PORT:-7443}
@@ -1268,6 +1395,9 @@ services:
     networks:
       - aurora-edge-net # 外の鯖とのトンネル（ポートを公開する）
       - aurora-internal # aurora-core だけ
+      # Tailscale のサイドカー（--aurora-tcp のとき）とだけ。internal なので既定の経路は aurora-edge-net のまま。
+      # ここで入れておくと、素の docker compose up -d でも外れない（作り直されず、トンネルが切れない）
+      - tailscale-aurora
 
   aurora-core:
     <<: *aurora-hardening
@@ -1287,6 +1417,9 @@ services:
       # この鯖の nginx（公開 API を匿名で読む。管理者の確認は利用者のトークンで /api/auth/me）
       AURORA_SITE_URL: http://frontend:80
       AURORA_SITE_HOST: ${AURORA_SITE_HOST:-localhost}
+      # 管理者の確かめ（/api/auth/me）だけは auth-service へ直接聞く。nginx を通すとメンテナンス中（MAINTENANCE_MODE）は 503 になり、
+      # 合言葉で通ったオーナーでも /admin/aurora が使えないため。/api/aurora/admin/ への依頼そのものは nginx のメンテナンスの門を通る
+      AURORA_ADMIN_CHECK_URL: http://auth-service:8080
       # ほかの鯖のゲーム・静的サイト（Docs/AuroraLink.md 4.13）。:8082 は nginx のアプリのホストからだけ。
       # AURORA_APPS_ORIGIN が空なら機能は無い（:8082 は 404・auth は 403 で答える）
       AURORA_APPS_LISTEN: ":8082"
@@ -1294,6 +1427,10 @@ services:
       AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS: ${AURORA_APPS_ALLOW_PUBLIC_WILDCARD_DNS:-}
       AURORA_MAIN_ORIGIN: ${APP_URL:-http://localhost:3001}
       AURORA_STATIC_SITE_DOMAIN: ${STATIC_SITE_DOMAIN:-localhost}
+      # 共通ログイン（Docs/AuroraLogin.md）の中継。:8083 は auth-service からだけ。AURORA_AUTH_KEY が空なら無い
+      AURORA_AUTH_KEY: ${AURORA_AUTH_KEY:-}
+      AURORA_AUTH_LISTEN: ":8083"
+      AURORA_AUTH_URL: http://auth-service:8090
       GOMEMLIMIT: 200MiB
       # 起動の直後に自分を Landlock で閉じ込める（どこにも書けない・何も実行できない）
       AURORA_LANDLOCK: ${AURORA_LANDLOCK:-required}
@@ -1308,6 +1445,7 @@ services:
     networks:
       - aurora-internal # aurora-edge
       - aurora-site # frontend（nginx）だけ
+      - aurora-auth # auth-service だけ（共通ログイン）
 
 # ==========================================
 # Networks & Volumes
@@ -1360,10 +1498,25 @@ networks:
     driver: bridge
     name: aurora-site
     internal: true
+  # Aurora-Link の共通ログイン：auth-service と aurora-core だけ（Docs/AuroraLogin.md 2.2）
+  aurora-auth:
+    driver: bridge
+    name: aurora-auth
+    internal: true
   # 画面の Next.js（frontend-web）と nginx（frontend）だけ。frontend-web は外へ出られず、ほかのサービスにも届かない
   frontend-web-net:
     driver: bridge
     name: frontend-web-net
+    internal: true
+  # Tailscale のサイドカーと nginx（frontend）だけ（tailscale/compose.tailscale.yml）。名前は固定しない（プロジェクトごとに別）。
+  # internal にして、frontend の既定の経路（外への出口）が変わらないようにする。サイドカーが外へ出るのは別の tailscale-egress
+  tailscale-net:
+    driver: bridge
+    internal: true
+  # Tailscale のサイドカーと aurora-edge だけ（tailscale/compose.tailscale-aurora.yml。--aurora-tcp のとき）。名前は固定しない。
+  # aurora-edge は COMPOSE_PROFILES=aurora のときだけ動くので、そのときだけ作られる
+  tailscale-aurora:
+    driver: bridge
     internal: true
 
 volumes:

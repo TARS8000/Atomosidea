@@ -13,8 +13,11 @@ const (
 	adminCacheMax  = 256
 	adminCacheTTL  = 30 * time.Second
 	publicCacheMax = 1024
-	publicOKTTL    = 60 * time.Second
-	publicNGTTL    = 10 * time.Second
+	// publicOKTTL・publicNGTTL は「ほかの鯖に見せてよいか」を覚える長さ（4.17.2）。投稿者が印（aurora_share）を外したら、
+	// HLS・サムネイル・ジャケット・アプリのファイルもこの長さのうちに 404 になる。短いほど早く消えるが、そのぶん
+	// この鯖の詳細の API に問い合わせる回数が増える（相手が再生しているあいだ、1 つの作品につきこの長さに 1 回）。
+	publicOKTTL = 5 * time.Second
+	publicNGTTL = 5 * time.Second
 )
 
 // authCache は管理者と確かめたトークン（の SHA-256）を少しだけ覚える。数に上限がある。
@@ -82,7 +85,7 @@ func evict[K comparable, V any](m map[K]V, now time.Time, expiry func(V) time.Ti
 	}
 }
 
-// publicCache は動画・ゲーム・静的サイトが公開かどうかを覚える（公開 60 秒・非公開 10 秒、数に上限）。
+// publicCache は動画・ゲーム・静的サイト・チーム・曲をほかの鯖に見せてよいかを覚える（publicOKTTL・publicNGTTL、数に上限）。
 type publicCache struct {
 	mu  sync.Mutex
 	m   map[string]pubEntry
@@ -94,7 +97,9 @@ type pubEntry struct {
 	exp    time.Time
 	public bool
 	video  siteclient.SiteVideo
-	app    siteclient.SiteApp // ゲーム・静的サイト（キーは "g:<id>"・"s:<id>"）
+	app    siteclient.SiteApp   // ゲーム・静的サイト（キーは "g:<id>"・"s:<id>"）
+	team   siteclient.SiteTeam  // チーム（キーは "t:<token>"）
+	music  siteclient.SiteMusic // 曲（キーは "m:<id>"）
 }
 
 func newPublicCache(max int, now func() time.Time) *publicCache {

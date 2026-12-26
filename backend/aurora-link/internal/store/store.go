@@ -36,7 +36,11 @@ const (
 	MinQuarantineThresh = 10.0 // Settings.QuarantineThreshold の範囲
 	MaxQuarantineThresh = 10000.0
 	DefaultNodeName     = "Atomosidea"
+	MaxBlocked          = 256 // State.PublicBlocked の件数（超えたら古いものから落とす）
 )
+
+// OriginPublic は自動公開モードで自動で足した相手（Peer.Origin。空は招待で足した相手。Docs/AuroraLink.md 4.14）。
+const OriginPublic = "public"
 
 // アラート方針（他の鯖から「このノードを隔離した」と知らされたとき）。
 const (
@@ -48,7 +52,7 @@ const (
 // Settings は管理者が画面で変えられる設定。
 type Settings struct {
 	Enabled             bool    `json:"enabled"`              // false なら Aurora-Link 全体を止める（ポートも閉じる）
-	ShareEnabled        bool    `json:"share_enabled"`        // false ならどの相手にも自分の動画を見せない
+	ShareEnabled        bool    `json:"share_enabled"`        // false ならどの相手にも自分の動画を見せない（音楽は MusicShared）
 	NodeName            string  `json:"node_name"`            // 相手に見せる名前（64 文字まで）
 	AlertPolicy         string  `json:"alert_policy"`         // AlertOff / AlertWarn / AlertAuto
 	AlertThreshold      int     `json:"alert_threshold"`      // 1〜10
@@ -56,7 +60,34 @@ type Settings struct {
 	// ゲーム・静的サイト（アプリ。Docs/AuroraLink.md 4.13.1）。既定は OFF。omitempty なので、OFF のあいだは
 	// 保存する中身が前の版と同じ（前の版の edge に戻せる。ON にしたまま戻すと知らない項目で起動しない）
 	AppsViewEnabled  bool `json:"apps_view_enabled,omitempty"`  // この鯖の利用者が、ほかの鯖のアプリを見る（全体）
-	AppsShareEnabled bool `json:"apps_share_enabled,omitempty"` // この鯖のアプリを相手に見せる（全体）
+	AppsShareEnabled bool `json:"apps_share_enabled,omitempty"` // この鯖のゲームを相手に見せる（全体。静的サイトは SitesShared）
+	// チーム（team-service。4.15.1）。既定は OFF。omitempty なので OFF のあいだは前の版と同じ中身
+	TeamsViewEnabled  bool `json:"teams_view_enabled,omitempty"`  // この鯖の利用者が、ほかの鯖のチームを見る（全体）
+	TeamsShareEnabled bool `json:"teams_share_enabled,omitempty"` // この鯖のチームを相手に見せる（全体）
+	// PublicMode は自動公開モード（4.14）。既定は OFF。omitempty なので OFF のあいだは前の版と同じ中身
+	PublicMode bool `json:"public_mode,omitempty"`
+	// 公開するコンテンツのジャンル（4.17）。ShareEnabled は動画、AppsShareEnabled はゲーム、TeamsShareEnabled はチーム。
+	// 音楽と静的サイトは、前の版ではそれぞれ動画・ゲームと 1 つの切り替えだった。nil（前の版の state.json・まだ別に決めていない）の
+	// あいだは動画・ゲームの値に従う（MusicShared・SitesShared。前の版の画面・API で動画・ゲームを変えると一緒に変わる）。
+	// 設定の API で値を送ったら、それからは別々（画面は保存のたびに 2 つとも送る）。
+	MusicShareEnabled *bool `json:"music_share_enabled,omitempty"` // この鯖の音楽を相手に見せる（全体）
+	SitesShareEnabled *bool `json:"sites_share_enabled,omitempty"` // この鯖の静的サイトを相手に見せる（全体）
+}
+
+// MusicShared はこの鯖の音楽を見せるか（決めていなければ動画と同じ）。
+func (s Settings) MusicShared() bool {
+	if s.MusicShareEnabled != nil {
+		return *s.MusicShareEnabled
+	}
+	return s.ShareEnabled
+}
+
+// SitesShared はこの鯖の静的サイトを見せるか（決めていなければゲームと同じ）。
+func (s Settings) SitesShared() bool {
+	if s.SitesShareEnabled != nil {
+		return *s.SitesShareEnabled
+	}
+	return s.AppsShareEnabled
 }
 
 // Peer は登録した相手。
@@ -72,7 +103,11 @@ type Peer struct {
 	// AllowAppsView はこちらの利用者が相手のゲーム・静的サイトを見るか（既定 OFF。4.13.1）
 	AllowAppsView bool `json:"allow_apps_view,omitempty"`
 	// AllowAppsShare は相手にこちらのゲーム・静的サイトを見せるか（既定 OFF。4.13.1）
-	AllowAppsShare   bool   `json:"allow_apps_share,omitempty"`
+	AllowAppsShare bool `json:"allow_apps_share,omitempty"`
+	// AllowTeamsView はこちらの利用者が相手の公開チームを見るか（既定 OFF。4.15.1）
+	AllowTeamsView bool `json:"allow_teams_view,omitempty"`
+	// AllowTeamsShare は相手にこちらの公開チームを見せるか（既定 OFF。4.15.1）
+	AllowTeamsShare  bool   `json:"allow_teams_share,omitempty"`
 	Quarantined      bool   `json:"quarantined"`
 	QuarantineReason string `json:"quarantine_reason,omitempty"`
 	QuarantinedAt    int64  `json:"quarantined_at,omitempty"`
@@ -85,7 +120,17 @@ type Peer struct {
 	// VerifiedAt は、この相手と鍵のピン留めの mTLS が初めて通った時刻（0 ならまだ一度も通っていない）
 	VerifiedAt int64 `json:"verified_at,omitempty"`
 	AddedAt    int64 `json:"added_at"`
+	// Origin は相手を足した方法（空＝招待、OriginPublic＝自動公開モードで自動で足した。4.14）
+	Origin string `json:"origin,omitempty"`
+	// IntroducedBy はこの相手のカードを教えてくれた相手のノード ID（紹介で足したとき。扉・アドレスで繋いだときは空）
+	IntroducedBy string `json:"introduced_by,omitempty"`
+	// AllowLogin は相手とのログイン共有（Docs/AuroraLogin.md）をこちらでオンにしているか（既定 OFF。招待の相手だけ）。
+	// 相手の利用者がこの鯖に入ること・この鯖の利用者が相手に入ることの両方に要る（相手の側でもオンが要る）
+	AllowLogin bool `json:"allow_login,omitempty"`
 }
+
+// IsPublic は自動公開モードで自動で足した相手（自動の相手）か。
+func (p *Peer) IsPublic() bool { return p.Origin == OriginPublic }
 
 // Active は WireGuard に載せてよい相手か（有効・未隔離）。自分の孤立・全体停止は呼び出し側が別に見る。
 func (p *Peer) Active() bool { return p.Enabled && !p.Quarantined }
@@ -126,12 +171,59 @@ type Isolation struct {
 	ReleaseCodeHash string `json:"release_code_hash,omitempty"` // 解除コードの SHA-256（16 進）
 }
 
+// BlockedNode は自動公開モードのブロックの一覧の 1 件（扉でも紹介でも足さない鯖。4.14.6）。
+type BlockedNode struct {
+	NodeID string `json:"node_id"`
+	Reason string `json:"reason,omitempty"`
+	At     int64  `json:"at"`
+}
+
 // State は state.json の中身。
 type State struct {
 	Version   int       `json:"v"` // 1
 	Settings  Settings  `json:"settings"`
 	Peers     []Peer    `json:"peers"`
 	Isolation Isolation `json:"isolation"`
+	// PublicBlocked は自動公開モードのブロックの一覧（足した順。MaxBlocked 件まで。空のあいだは保存しない）
+	PublicBlocked []BlockedNode `json:"public_blocked,omitempty"`
+}
+
+// Block は nodeID をブロックの一覧に入れる（理由は CleanReason で整える）。すでにあれば理由と時刻を
+// 新しくして末尾に移す。MaxBlocked を超えたら古いもの（先頭）から落とす。
+func (st *State) Block(nodeID, reason string, at int64) {
+	if at < 0 {
+		at = 0
+	}
+	b := BlockedNode{NodeID: nodeID, Reason: CleanReason(reason), At: at}
+	st.Unblock(nodeID)
+	st.PublicBlocked = append(st.PublicBlocked, b)
+	if n := len(st.PublicBlocked) - MaxBlocked; n > 0 {
+		st.PublicBlocked = append(st.PublicBlocked[:0:0], st.PublicBlocked[n:]...)
+	}
+}
+
+// Unblock は nodeID をブロックの一覧から外す。無ければ false。
+func (st *State) Unblock(nodeID string) bool {
+	for i := range st.PublicBlocked {
+		if st.PublicBlocked[i].NodeID == nodeID {
+			st.PublicBlocked = append(st.PublicBlocked[:i:i], st.PublicBlocked[i+1:]...)
+			if len(st.PublicBlocked) == 0 {
+				st.PublicBlocked = nil
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// IsBlocked は nodeID がブロックの一覧にあるか。
+func (st *State) IsBlocked(nodeID string) bool {
+	for i := range st.PublicBlocked {
+		if st.PublicBlocked[i].NodeID == nodeID {
+			return true
+		}
+	}
+	return false
 }
 
 // FindPeer は nodeID の相手へのポインタ（State の中を直接指す）を返す。Update の fn の中で使う。
@@ -360,6 +452,9 @@ func (st State) Clone() State {
 			out.Peers[i] = st.Peers[i].Clone()
 		}
 	}
+	if st.PublicBlocked != nil {
+		out.PublicBlocked = append(make([]BlockedNode, 0, len(st.PublicBlocked)), st.PublicBlocked...)
+	}
 	return out
 }
 
@@ -407,7 +502,35 @@ func (st *State) Validate() error {
 		}
 		tunnelIPs[ip] = true
 	}
+	if err := validateBlocked(st.PublicBlocked); err != nil {
+		return err
+	}
 	return st.Isolation.Validate()
+}
+
+// validateBlocked はブロックの一覧を確かめる（件数・ノード ID の形と重複・理由・時刻）。
+func validateBlocked(bs []BlockedNode) error {
+	if len(bs) > MaxBlocked {
+		return fmt.Errorf("store: too many public_blocked (max %d)", MaxBlocked)
+	}
+	seen := make(map[string]bool, len(bs))
+	for i := range bs {
+		b := &bs[i]
+		if !protocol.NodeIDRe.MatchString(b.NodeID) {
+			return fmt.Errorf("store: public_blocked %d: bad node id", i)
+		}
+		if seen[b.NodeID] {
+			return fmt.Errorf("store: public_blocked %d: duplicate node id %s", i, b.NodeID)
+		}
+		seen[b.NodeID] = true
+		if b.Reason != CleanReason(b.Reason) {
+			return fmt.Errorf("store: public_blocked %s: bad reason", b.NodeID)
+		}
+		if b.At < 0 {
+			return fmt.Errorf("store: public_blocked %s: negative time", b.NodeID)
+		}
+	}
+	return nil
 }
 
 // Validate は設定の範囲を確かめる。
@@ -476,6 +599,15 @@ func (p *Peer) validate() ([32]byte, error) {
 	}
 	if p.QuarantinedAt < 0 || p.AddedAt < 0 || p.ReleasedAt < 0 || p.VerifiedAt < 0 {
 		return zero, fmt.Errorf("%s: negative time", p.NodeID)
+	}
+	if p.Origin != "" && p.Origin != OriginPublic {
+		return zero, fmt.Errorf("%s: bad origin", p.NodeID)
+	}
+	if p.IntroducedBy != "" && (!protocol.NodeIDRe.MatchString(p.IntroducedBy) || p.IntroducedBy == p.NodeID) {
+		return zero, fmt.Errorf("%s: bad introduced_by", p.NodeID)
+	}
+	if p.AllowLogin && p.Origin != "" {
+		return zero, fmt.Errorf("%s: login sharing requires an invited peer", p.NodeID)
 	}
 	return wg, nil
 }

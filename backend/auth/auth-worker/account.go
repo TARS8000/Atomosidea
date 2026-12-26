@@ -115,9 +115,19 @@ func usernameProblem(name string) string {
 	if n > maxUsernameRunes {
 		return fmt.Sprintf("表示名は %d 文字までにしてください。", maxUsernameRunes)
 	}
-	for _, r := range name {
-		// 制御文字・書式文字（ゼロ幅スペース、文字の向きを変える U+202E、BOM など）・行区切り・私用領域は使えない
-		if r == utf8.RuneError || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs, unicode.Zl, unicode.Zp) {
+	// 「@」はほかの鯖のアカウント（名前@鯖の名前）と見分けるために使わせない（Docs/AuroraLogin.md 4.3）
+	if strings.ContainsAny(name, "@＠") {
+		return "表示名に「@」は使えません。"
+	}
+	rs := []rune(name)
+	for i, r := range rs {
+		if emojiJoinerAt(rs, i) {
+			continue // 絵文字どうしのつなぎ（「❤‍🔥」など）は使える
+		}
+		// 字形を選ぶ印（U+FE0E・U+FE0F）は受け取るところで stripEmojiSelectors が先に消す。
+		// 制御文字・見えない文字（ゼロ幅スペース、文字の向きを変える U+202E、BOM、字形を選ぶ U+FE0F、ハングルの埋め字など）・
+		// 行区切り・私用領域は使えない
+		if r == utf8.RuneError || invisibleRune(r) || unicode.In(r, unicode.Cc, unicode.Co, unicode.Cs, unicode.Zl, unicode.Zp) {
 			return "表示名に使えない文字（見えない文字など）が入っています。"
 		}
 	}
@@ -166,9 +176,18 @@ func allowRegistration(ctx context.Context, ip string) (bool, time.Duration) {
 // configHandler: GET /api/auth/config → 画面の出し分けに使う（ログイン不要）
 func configHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
-		"local_registration": localRegistrationEnabled(),
+		// admin_only では一般の登録を LOCAL_REGISTRATION_ENABLED に関係なく断るので、画面にも false で返す（I5 の 9）
+		"local_registration": localRegistrationEnabled() && !adminOnlyMode(),
 		"google_login":       googleOauthConfig != nil,
 		"mfa_available":      mfaAvailable(),
+		"aurora_login":       auroraConfigInfo(),
+		// Docs/AuroraLoginIdServer.md 1.2：admin_only ならログイン画面は「ID 鯖でログイン」を大きく出し、管理者のログインは小さいリンクにする
+		"local_login":        localLoginMode(),
+		"default_home":       auroraDefaultHome(),
+		"admin_registration": !adminRegistrationDisabled(),
+		// Docs/AuroraLoginIdServer.md 1.4：id なら画面は作品の画面・メニューを出さない
+		"site_role":     siteRole(),
+		"google_create": googleCreateAccounts(),
 	})
 }
 
@@ -213,6 +232,15 @@ func registerHandler(c *gin.Context) {
 	}
 
 	wantsAdmin := req.AdminCode != ""
+	if wantsAdmin && adminRegistrationDisabled() {
+		c.JSON(http.StatusForbidden, gin.H{"error": "この鯖では管理者の登録を止めています。"})
+		return
+	}
+	// admin_only の作品鯖は、一般の登録を LOCAL_REGISTRATION_ENABLED に関係なく断る（Docs/AuroraLoginIdServer.md 1.2）
+	if !wantsAdmin && adminOnlyMode() {
+		c.JSON(http.StatusForbidden, gin.H{"error": "この鯖では登録を受け付けていません。ID 鯖でアカウントを作り、「ID 鯖でログイン」から入ってください。", "code": "admin_only"})
+		return
+	}
 	if !wantsAdmin && !localRegistrationEnabled() {
 		c.JSON(http.StatusForbidden, gin.H{"error": "ユーザー名での登録は今は受け付けていません。"})
 		return
@@ -228,7 +256,7 @@ func registerHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
-	username := strings.TrimSpace(req.DisplayName)
+	username := stripEmojiSelectors(req.DisplayName)
 	if username == "" {
 		username = loginID
 	}
@@ -300,6 +328,17 @@ func registerHandler(c *gin.Context) {
 	respondWithLogin(c, http.StatusCreated, sessionUser{ID: newID, Username: username, IsAdmin: isAdmin, CreatedAt: createdAt}, gin.H{"userID": newID.String()})
 }
 
+// wrongPasswordMsg はパスワードのログインが合わなかったときの文。
+// admin_only の作品鯖では、ID 鯖へ移した人が前のユーザー名とパスワードを入れることがある（移すとこの鯖のパスワードは消える。I5 の 8）。
+// そのユーザー名が移した人のものかどうかは、パスワードを確かめられないので言わない（ユーザー名があるかどうかを漏らさない）。
+// どのユーザー名でも同じ文で「ID 鯖でログイン」へ案内する。
+func wrongPasswordMsg() string {
+	if adminOnlyMode() {
+		return "ユーザー名かパスワードが違います。この鯖の一般のアカウントは ID 鯖へ移りました。管理者でなければ、「ID 鯖でログイン」から ID 鯖のユーザー名とパスワードで入ってください。"
+	}
+	return "ユーザー名かパスワードが違います。"
+}
+
 // loginHandler: POST /api/auth/login {username, password}
 // username にはユーザー名か、以前に登録したメールアドレスを入れる（古い画面のため "email" でも受け付ける）。
 // → 200 {token, must_change_password}、二段階認証が有効なら 200 {mfa_required: true, mfa_token}
@@ -356,7 +395,7 @@ func loginHandler(c *gin.Context) {
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil || err != nil || passwordHash.String == "" ||
 		len(req.Password) > maxPasswordBytes {
 		recordLoginFailure(c.Request.Context(), loginID)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "ユーザー名かパスワードが違います。"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": wrongPasswordMsg()})
 		return
 	}
 
@@ -372,6 +411,20 @@ func loginHandler(c *gin.Context) {
 		log.Printf("ERROR: mfa lookup on login: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログインの処理に失敗しました。"})
 		return
+	}
+	// admin_only で管理者でも救済した人でもない：2 段階認証のある人は 2 段目のあとで断る
+	// （先に断ると、2 段階認証を知らない人にも「パスワードは合っている」が分かるため）。断るときは失敗の数を消さない
+	if !enabled {
+		allowed, err := localSessionAllowed(c.Request.Context(), dbAuth, userID, isAdmin)
+		if err != nil {
+			log.Printf("ERROR: admin_only check on login: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "ログインの処理に失敗しました。"})
+			return
+		}
+		if !allowed {
+			c.JSON(http.StatusForbidden, gin.H{"error": adminOnlyMsg, "code": "admin_only"})
+			return
+		}
 	}
 	if enabled {
 		token, err := createMFAChallenge(c.Request.Context(), userID, loginID)
@@ -487,6 +540,7 @@ func changePasswordHandler(c *gin.Context) {
 	if err != nil {
 		log.Printf("WARN: revoke sessions after password change: %v", err)
 	}
+	revokeAuroraGrants(ctx, userID, "password changed")
 	log.Printf("INFO: password changed for %s (other sessions revoked: %d)", userID, n)
 	c.JSON(http.StatusOK, gin.H{"message": "パスワードを変えました。", "revoked_sessions": n})
 }
@@ -516,7 +570,26 @@ func setPassword(ctx context.Context, userID uuid.UUID, hash string, mustChange 
 		userID, mustChange); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	// 予約中の引っ越しも同じトランザクションで取り消す（Docs/AuroraLoginMove.md 4.5。接続が切れても、予約と同時でも残さない。見直し S-2）
+	by := "password"
+	if mustChange {
+		by = "temp_password"
+	}
+	cancelled, err := cancelMovesIn(ctx, tx, "user_id = $1", by, userID)
+	if err != nil {
+		return err
+	}
+	// ホームを増やす要求・予約も同じトランザクションで（Docs/AuroraLoginMultiHome.md 3.6）
+	cancelledLinks, err := cancelHomeLinksIn(ctx, tx, "user_id = $1", by, userID)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	auditMoveCancels(ctx, cancelled, by)
+	auditHomeLinkCancels(ctx, cancelledLinks, by)
+	return nil
 }
 
 // requireAdmin は DB 上で今も管理者かを確かめる（JWT の isAdmin だけに頼らない）。
@@ -627,6 +700,8 @@ func adminTempPasswordHandler(c *gin.Context) {
 	if !requireAdmin(c) {
 		return
 	}
+	// 仮パスワードを返すので、どこにも控えさせない
+	c.Header("Cache-Control", "no-store")
 	var req struct {
 		Username      string `json:"username"`
 		Email         string `json:"email"` // 古い画面のため
@@ -690,6 +765,7 @@ func adminTempPasswordHandler(c *gin.Context) {
 	if _, err := revokeSessions(ctx, "user_id = $1", target); err != nil {
 		log.Printf("WARN: revoke sessions after temp password: %v", err)
 	}
+	revokeAuroraGrants(ctx, target, "temp password")
 	if req.ResetMFA {
 		if err := disableMFA(ctx, target); err != nil {
 			log.Printf("ERROR: reset mfa: %v", err)

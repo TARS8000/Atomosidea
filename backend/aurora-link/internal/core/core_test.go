@@ -479,7 +479,7 @@ func TestStatusAndPeers(t *testing.T) {
 func TestStatusEdgeDown(t *testing.T) {
 	h := newHarness(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }, nil)
 	w := serve(h.pub, "GET", "/api/aurora/status", "", nil)
-	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"available":false,"enabled":false,"apps":{"configured":false,"enabled":false,"peers_online":0}}` {
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"available":false,"enabled":false,"apps":{"configured":false,"enabled":false,"peers_online":0},"teams":{"enabled":false,"peers_online":0},"music":{"enabled":false,"peers_online":0}}` {
 		t.Fatalf("status when edge down: %d %s", w.Code, w.Body)
 	}
 	w = serve(h.pub, "GET", "/api/aurora/videos", "", nil)
@@ -799,7 +799,7 @@ func TestHeaderHygieneUser(t *testing.T) {
 		!strings.Contains(w.Body.String(), "360p/playlist.m3u8") {
 		t.Fatalf("playlist: %d %v %q", w.Code, w.Header(), w.Body)
 	}
-	assertMedia(t, w)
+	assertMasterPlaylist(t, w)
 	w = serve(h.pub, "GET", base+"abc0000001/hls/playlist.m3u8", "", client)
 	if w.Code != 502 || strings.Contains(w.Body.String(), "evil") {
 		t.Fatalf("bad playlist: want 502, got %d %s", w.Code, w.Body)
@@ -835,8 +835,19 @@ func TestHeaderHygieneUser(t *testing.T) {
 
 func assertMedia(t *testing.T, w *httptest.ResponseRecorder) {
 	t.Helper()
+	assertMediaCache(t, w, "private, max-age=300")
+}
+
+// assertMasterPlaylist はマスタープレイリストの応答のヘッダーを確かめる（覚えさせない no-cache）。
+func assertMasterPlaylist(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	assertMediaCache(t, w, "no-cache")
+}
+
+func assertMediaCache(t *testing.T, w *httptest.ResponseRecorder, cacheControl string) {
+	t.Helper()
 	hd := w.Header()
-	if hd.Get("Content-Security-Policy") != mediaCSP || hd.Get("X-Content-Type-Options") != "nosniff" || hd.Get("Cache-Control") != "private, max-age=300" {
+	if hd.Get("Content-Security-Policy") != mediaCSP || hd.Get("X-Content-Type-Options") != "nosniff" || hd.Get("Cache-Control") != cacheControl {
 		t.Fatalf("media headers: %v", hd)
 	}
 	assertNoJunk(t, hd)

@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -463,23 +462,21 @@ func TestTCPMaxConnsPerIP(t *testing.T) {
 		conns = append(conns, c)
 	}
 	waitFor(t, 2*time.Second, "2 inbound", func() bool { return a.tun.TCPCounters().Inbound == 2 })
-	// 断る側は SetLinger(0) で RST を返すので、遅い環境（-race）では dial そのものが ECONNRESET になることがある
-	// （connect の結果を確かめる前に RST が届く）。それも「すぐ閉じられた」として扱う。
+	// 3 本目は、同じ送信元のいちばん古い未認証の接続（1 本目）を追い出して受け付ける
 	c3, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(a.tcp), time.Second)
-	if err != nil && !errors.Is(err, syscall.ECONNRESET) {
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err == nil {
-		defer c3.Close()
-		_ = c3.SetReadDeadline(time.Now().Add(2 * time.Second))
-		start := time.Now()
-		n, err := io.Copy(io.Discard, c3)
-		var ne net.Error
-		if (errors.As(err, &ne) && ne.Timeout()) || n != 0 || time.Since(start) > time.Second {
-			t.Fatalf("third connection must be closed at once: n=%d err=%v", n, err)
-		}
+	defer c3.Close()
+	_ = conns[0].SetReadDeadline(time.Now().Add(2 * time.Second))
+	start := time.Now()
+	n, err := io.Copy(io.Discard, conns[0])
+	var ne net.Error
+	if (errors.As(err, &ne) && ne.Timeout()) || n != 0 || time.Since(start) > time.Second {
+		t.Fatalf("oldest pending connection must be evicted at once: n=%d err=%v", n, err)
 	}
-	if c := a.tun.TCPCounters(); c.Rejected != 1 || c.Inbound != 2 {
+	waitFor(t, 2*time.Second, "evicted", func() bool { c := a.tun.TCPCounters(); return c.Evicted == 1 && c.Inbound == 2 })
+	if c := a.tun.TCPCounters(); c.Rejected != 0 {
 		t.Fatalf("counters %+v", c)
 	}
 }

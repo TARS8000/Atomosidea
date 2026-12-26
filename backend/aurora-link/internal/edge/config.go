@@ -4,13 +4,19 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"aurora-link/internal/invite"
 	"aurora-link/internal/protocol"
+	"aurora-link/internal/tcpbind"
+	"aurora-link/internal/tunnel"
 )
 
 // 設定の範囲。
@@ -20,6 +26,9 @@ const (
 	minMTU       = 1280
 	maxMTU       = 9000
 	maxEndpoints = 4 // invite.MaxEndpoints と同じ
+
+	minPublicExchange = 10 * time.Second
+	maxPublicExchange = time.Hour
 )
 
 // ValidateKey は AURORA_LINK_KEY を確かめる（32 文字以上、空白・制御文字・ASCII 以外を含まない）。
@@ -92,6 +101,14 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("edge: AURORA_TCP_PORT: %w", err)
 	}
 	cfg.PublicEndpoints = SplitEndpoints(getenv("AURORA_PUBLIC_ENDPOINTS"))
+	cfg.PublicSeeds = SplitEndpoints(getenv("AURORA_PUBLIC_SEEDS"))
+	if cfg.PublicExchange, err = time.ParseDuration(get("AURORA_PUBLIC_EXCHANGE", DefaultPublicExchange.String())); err != nil {
+		return Config{}, fmt.Errorf("edge: AURORA_PUBLIC_EXCHANGE: %w", err)
+	}
+	if cfg.PublicExchange <= 0 {
+		// 0 は normalized で既定に戻るので、ここで断る（範囲の外は起動しない）
+		return Config{}, fmt.Errorf("edge: AURORA_PUBLIC_EXCHANGE must be %s-%s", minPublicExchange, maxPublicExchange)
+	}
 	cfg.DataDir = get("AURORA_DATA_DIR", DefaultDataDir)
 	cfg.InternalListen = get("AURORA_INTERNAL_LISTEN", DefaultInternalListen)
 	cfg.CoreExportURL = get("AURORA_CORE_EXPORT_URL", DefaultCoreExportURL)
@@ -105,6 +122,9 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("edge: AURORA_MTU: %w", err)
 	}
 	cfg.InternalClients = SplitEndpoints(getenv("AURORA_INTERNAL_CLIENTS"))
+	cfg.WSListen = strings.TrimSpace(getenv("AURORA_WS_LISTEN"))
+	cfg.WSPath = strings.TrimSpace(getenv("AURORA_WS_PATH"))
+	cfg.WSTrustedProxies = SplitEndpoints(getenv("AURORA_WS_TRUSTED_PROXIES"))
 	if v := strings.TrimSpace(getenv("AURORA_PEER_MAX_BYTES_PER_SEC")); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {
@@ -166,12 +186,21 @@ func (c Config) normalized() (Config, error) {
 	eps := make([]string, 0, len(c.PublicEndpoints))
 	for _, ep := range c.PublicEndpoints {
 		ep = strings.TrimSpace(ep)
-		if !strings.HasPrefix(ep, "udp://") && !strings.HasPrefix(ep, "tcp://") {
-			return Config{}, fmt.Errorf("edge: AURORA_PUBLIC_ENDPOINTS: %q must start with udp:// or tcp://", protocol.SanitizeText(ep, 80, false))
+		if !strings.HasPrefix(ep, "udp://") && !strings.HasPrefix(ep, "tcp://") && !strings.HasPrefix(ep, tcpbind.WSScheme) {
+			return Config{}, fmt.Errorf("edge: AURORA_PUBLIC_ENDPOINTS: %q must start with udp://, tcp:// or wss://", protocol.SanitizeText(ep, 80, false))
 		}
 		eps = append(eps, ep)
 	}
 	c.PublicEndpoints = eps
+	if err := c.normalizeSeeds(); err != nil {
+		return Config{}, err
+	}
+	if c.PublicExchange == 0 {
+		c.PublicExchange = DefaultPublicExchange
+	}
+	if c.PublicExchange < minPublicExchange || c.PublicExchange > maxPublicExchange {
+		return Config{}, fmt.Errorf("edge: AURORA_PUBLIC_EXCHANGE must be %s-%s", minPublicExchange, maxPublicExchange)
+	}
 	if c.InternalListen == "" {
 		c.InternalListen = DefaultInternalListen
 	}
@@ -210,6 +239,9 @@ func (c Config) normalized() (Config, error) {
 			return Config{}, fmt.Errorf("edge: AURORA_INTERNAL_CLIENTS: %w", err)
 		}
 	}
+	if err := c.normalizeWS(); err != nil {
+		return Config{}, err
+	}
 	if c.PeerMaxBytesPerSec == 0 {
 		c.PeerMaxBytesPerSec = DefaultPeerMaxBytesPerSec
 	}
@@ -242,4 +274,66 @@ func parseCoreURL(s string) (*url.URL, error) {
 	u.Path = ""
 	u.RawPath = ""
 	return u, nil
+}
+
+// normalizeSeeds は AURORA_PUBLIC_SEEDS を確かめる（4.14.4）：tcp:// だけ、MaxPublicSeeds 個まで、
+// invite.ValidateEndpoint の形で、IP で書いたものは送るときに断る宛先（ループバック・未指定・マルチキャスト・
+// リンクローカル。tcpbind.CheckDestination、AllowLoopbackEndpoints ならループバックだけ許す）でないこと。
+// 同じものは 1 つにまとめる。どれかが違えば起動しない（黙って使わないより、設定の誤りに気づけるように）。
+func (c *Config) normalizeSeeds() error {
+	if len(c.PublicSeeds) > MaxPublicSeeds {
+		return fmt.Errorf("edge: AURORA_PUBLIC_SEEDS: at most %d seeds", MaxPublicSeeds)
+	}
+	out := make([]string, 0, len(c.PublicSeeds))
+	for _, ep := range c.PublicSeeds {
+		ep = strings.TrimSpace(ep)
+		shown := protocol.SanitizeText(ep, 80, false)
+		if !strings.HasPrefix(ep, "tcp://") {
+			return fmt.Errorf("edge: AURORA_PUBLIC_SEEDS: %q must start with tcp://", shown)
+		}
+		if err := invite.ValidateEndpoint(ep); err != nil {
+			return fmt.Errorf("edge: AURORA_PUBLIC_SEEDS: %q: %w", shown, err)
+		}
+		_, host, _, err := tunnel.ParseEndpoint(ep)
+		if err != nil {
+			return fmt.Errorf("edge: AURORA_PUBLIC_SEEDS: %q: %w", shown, err)
+		}
+		if ip, err := netip.ParseAddr(host); err == nil && tcpbind.CheckDestination(ip, c.AllowLoopbackEndpoints) != nil {
+			return fmt.Errorf("edge: AURORA_PUBLIC_SEEDS: %q is not allowed (loopback, unspecified, multicast and link-local addresses are refused)", shown)
+		}
+		if !slices.Contains(out, ep) {
+			out = append(out, ep)
+		}
+	}
+	c.PublicSeeds = out
+	return nil
+}
+
+// normalizeWS は WebSocket の待ち受けの設定（AURORA_WS_LISTEN・AURORA_WS_PATH・AURORA_WS_TRUSTED_PROXIES。
+// Docs/AuroraLink.md 4.3.1）を確かめる。形が違えば起動しない。
+func (c *Config) normalizeWS() error {
+	if c.WSPath == "" {
+		c.WSPath = tcpbind.DefaultWSPath
+	}
+	if !tcpbind.ValidWSPath(c.WSPath) {
+		return errors.New("edge: AURORA_WS_PATH must look like /aurora-link/v1/tunnel (letters, digits, - . _ ~ between slashes)")
+	}
+	if c.WSListen != "" {
+		_, port, err := net.SplitHostPort(c.WSListen)
+		if err != nil {
+			return errors.New("edge: AURORA_WS_LISTEN must be [host]:port")
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return errors.New("edge: AURORA_WS_LISTEN: bad port")
+		}
+	}
+	if len(c.WSTrustedProxies) > maxInternalClients {
+		return fmt.Errorf("edge: AURORA_WS_TRUSTED_PROXIES: at most %d entries", maxInternalClients)
+	}
+	for _, p := range c.WSTrustedProxies {
+		if _, err := parseInternalClient(p); err != nil {
+			return fmt.Errorf("edge: AURORA_WS_TRUSTED_PROXIES: %w", err)
+		}
+	}
+	return nil
 }

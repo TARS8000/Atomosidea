@@ -267,6 +267,7 @@ func mfaEnableHandler(c *gin.Context) {
 	if err != nil {
 		log.Printf("WARN: revoke sessions after enabling mfa: %v", err)
 	}
+	revokeAuroraGrants(ctx, userID, "mfa enabled")
 	log.Printf("INFO: mfa enabled for %s (other sessions revoked: %d)", userID, n)
 	c.JSON(http.StatusOK, gin.H{"enabled": true, "recovery_codes": codes, "revoked_sessions": n})
 }
@@ -429,6 +430,15 @@ func loginMFAHandler(c *gin.Context) {
 		Scan(&username, &isAdmin, &status, &createdAt)
 	if err != nil || !isLoginAllowedStatus(status) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "このアカウントは使えません（削除済みか、止められています）。"})
+		return
+	}
+	// admin_only：コードが通ったあとで断る（切り替えの前に出た引換券でも入れないように）。失敗の数は消さない
+	if allowed, err := localSessionAllowed(ctx, dbAuth, userID, isAdmin); err != nil {
+		log.Printf("ERROR: admin_only check on login mfa: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ログインの処理に失敗しました。"})
+		return
+	} else if !allowed {
+		c.JSON(http.StatusForbidden, gin.H{"error": adminOnlyMsg, "code": "admin_only"})
 		return
 	}
 	clearLoginFailures(ctx, email)

@@ -19,6 +19,7 @@ import (
 	"aurora-link/internal/apps"
 	"aurora-link/internal/identity"
 	"aurora-link/internal/monitor"
+	"aurora-link/internal/protocol"
 	"aurora-link/internal/store"
 	"aurora-link/internal/tunnel"
 )
@@ -62,6 +63,8 @@ type nodeOptions struct {
 	Now       func() time.Time
 	// SignalLimiter は相手ごとの心拍・孤立の知らせの回数制限（nil なら signalRate・signalBurst の実物）
 	SignalLimiter limiter
+	// DoorDial は相手の扉に依頼を送る（自動公開モード。nil なら扉につなぎに行けない）
+	DoorDial doorDialer
 }
 
 // Node は動いている edge。
@@ -99,22 +102,23 @@ type Node struct {
 	forceIsolated atomic.Bool // 状態を保存できなくても孤立を続けるための印（閉じる側に倒す）
 
 	// 同時の数・回数（limits.go）
-	inBuf      *slotPool            // 相手から受けた依頼の、本文を溜める取り次ぎ（JSON・再生リスト）
-	outBuf     *slotPool            // 相手へ送る依頼の、本文を溜める取り次ぎ
-	fetchPool  *slotPool            // 内部 API の取り次ぎ（相手ごと・全体）
-	ctrlSem    chan struct{}        // 内部 API の管理の依頼
-	outInfl    *slotPool            // 相手ごとの送っている依頼（全体の枠は fetchPool が持つ）
-	outRL      *monitor.RateLimiter // 相手ごとの送る回数（アプリのファイルは appRateReserve 回分を残して使う）
-	sigRL      limiter              // 相手ごとの知らせの回数
-	mediaPool  *slotPool            // 相手から受けた動画の依頼（相手ごと）
-	outMedia   *slotPool            // 相手へ送る動画の依頼（相手ごと）
-	appPool    *slotPool            // 相手から受けたアプリのファイルの依頼（相手ごと）
-	outApps    *slotPool            // 相手へ送るアプリのファイルの依頼（相手ごと）
-	budget     *apps.Budget         // 取り込む側の 1 アプリの予算（4.13.5）
-	clients4in *clientGuard         // 内部 API の接続元
-	connRL     limiter              // トンネルの中の接続の作り方（相手のアドレスごと）
-	conns      sync.Map             // net.Conn → *connTrack（読めない依頼を数える）
-	quarMu     sync.Mutex           // 隔離と解除を順に（解除の直後に古い点数で隔離し直さない）
+	inBuf      *slotPool                      // 相手から受けた依頼の、本文を溜める取り次ぎ（JSON・再生リスト）
+	outBuf     *slotPool                      // 相手へ送る依頼の、本文を溜める取り次ぎ
+	fetchPool  *slotPool                      // 内部 API の取り次ぎ（相手ごと・全体）
+	ctrlSem    chan struct{}                  // 内部 API の管理の依頼
+	outInfl    *slotPool                      // 相手ごとの送っている依頼（全体の枠は fetchPool が持つ）
+	outRL      *monitor.RateLimiter           // 相手ごとの送る回数（アプリのファイルは appRateReserve 回分を残して使う）
+	sigRL      limiter                        // 相手ごとの知らせの回数
+	loginRL    map[protocol.LoginKind]limiter // 共通ログインの口ごとの回数（相手ごと。login.go。n.mu）
+	mediaPool  *slotPool                      // 相手から受けた動画の依頼（相手ごと）
+	outMedia   *slotPool                      // 相手へ送る動画の依頼（相手ごと）
+	appPool    *slotPool                      // 相手から受けたアプリのファイルの依頼（相手ごと）
+	outApps    *slotPool                      // 相手へ送るアプリのファイルの依頼（相手ごと）
+	budget     *apps.Budget                   // 取り込む側の 1 アプリの予算（4.13.5）
+	clients4in *clientGuard                   // 内部 API の接続元
+	connRL     limiter                        // トンネルの中の接続の作り方（相手のアドレスごと）
+	conns      sync.Map                       // net.Conn → *connTrack（読めない依頼を数える）
+	quarMu     sync.Mutex                     // 隔離と解除を順に（解除の直後に古い点数で隔離し直さない）
 
 	mu          sync.Mutex
 	rt          map[string]*peerRuntime
@@ -133,6 +137,17 @@ type Node struct {
 	relFails    int
 	relLocked   time.Time
 	tipCache    map[string]netip.Addr
+
+	// 自動公開モード（public.go。Docs/AuroraLink.md 4.14）
+	started      time.Time            // この edge が動き始めた時刻（掃除の「動いてから 24 時間」）
+	doorDial     doorDialer           // 相手の扉に依頼を送る
+	doorOpen     atomic.Bool          // tunnel に扉の関数を置いているか（applyLocked が applyMu の中で替える）
+	doorOpenedAt time.Time            // 最後に扉を開けた時刻（n.mu。掃除・追い出しの時間は扉が閉じていたあいだを数えない）
+	card         cardCache            // 自分の公開カード
+	pruned       map[string]time.Time // 掃除で消したノード ID → 消した時刻（n.mu。紹介では publicPrunedMemory のあいだ足さない）
+	lastExchange atomic.Int64         // 最後に紹介の回りを終えた時刻（Unix 秒）
+	seedKick     chan struct{}        // 扉を開けた（起動・ON にした）：種の回りを publicSeedDelay 後に
+	pexKick      chan struct{}        // 同じく紹介の回りを publicPEXDelay 後に
 }
 
 // peerRuntime は相手ごとの保存しない状態。
@@ -143,6 +158,32 @@ type peerRuntime struct {
 	remoteVersion string
 	// remoteApps は相手が最後の心拍・hello で「この鯖にアプリを見せている」と知らせてきたか（4.13.1。メモリだけ）
 	remoteApps bool
+	// remoteTeams は相手が最後の心拍・hello で「この鯖にチームを見せている」と知らせてきたか（4.15.1。メモリだけ）
+	remoteTeams bool
+	// remotePublic は相手が最後の心拍・hello で「自動公開モードだ」と知らせてきたか（4.14.5。メモリだけ）
+	remotePublic bool
+	// remoteMusic は相手が最後の心拍・hello で「音楽の口を持ち、この鯖に音楽を見せている」と知らせてきたか（4.16.1。メモリだけ）
+	remoteMusic bool
+	// remoteLogin は相手が最後の心拍・hello で「この鯖とのログイン共有をオンにしている」と知らせてきたか（表示だけ。メモリだけ）
+	remoteLogin bool
+	// remoteLoginMove は相手が最後の心拍・hello で「引っ越しの形を知っている」と名乗ったか（Docs/AuroraLoginMove.md 6.6。メモリだけ）。
+	// false の相手には引っ越しの項目・口（purpose・to_sub・login/moves）を送らず、応答から新しい項目を落とす
+	remoteLoginMove bool
+	// remoteLoginClose は相手が最後の心拍・hello で「閉鎖の予告の形を知っている」と名乗ったか（Docs/AuroraLoginMove.md 6.4。メモリだけ）。
+	// false の相手には、許可の確かめの応答から closing_at を落とす
+	remoteLoginClose bool
+	// remoteLoginMultiHome は相手が最後の心拍・hello で「ホームを増やすの形を知っている」と名乗ったか
+	// （Docs/AuroraLoginMultiHome.md 7.7。メモリだけ）。false の相手には増やすの項目・口（add_home・login/homes）を送らず、
+	// 応答からホームの証明・増やす予約の知らせを落とし、理由 left を revoked にする
+	remoteLoginMultiHome bool
+	// remoteLoginName は相手が最後の心拍・hello で「許可の確かめの name を知っている」と名乗ったか
+	// （Docs/AuroraLoginIdServer.md 1.6。メモリだけ）。false の相手には、許可の確かめの応答から name を落とす
+	remoteLoginName bool
+	// card は相手の公開カード（確かめたもの。紹介で相手に渡す。メモリだけ）と、その期限（Unix 秒）
+	card    string
+	cardExp int64
+	// lastOnline はこの edge が最後にこの相手をオンラインと見た時刻（自動の相手の掃除。4.14.7）
+	lastOnline time.Time
 	epIdx      int
 	epSince    time.Time
 }
@@ -228,6 +269,11 @@ func newNode(ctx context.Context, o nodeOptions) (*Node, error) {
 		downAt:      map[string]time.Time{},
 		pacers:      map[string]*bytePacer{},
 		tipCache:    map[string]netip.Addr{},
+		started:     now(),
+		doorDial:    o.DoorDial,
+		pruned:      map[string]time.Time{},
+		seedKick:    make(chan struct{}, 1),
+		pexKick:     make(chan struct{}, 1),
 	}
 	if n.sigRL == nil {
 		n.sigRL = monitor.NewRateLimiter(signalRate, signalBurst)
@@ -322,6 +368,9 @@ func (n *Node) logStartup() {
 	if len(n.cfg.InternalClients) == 0 {
 		n.log.Warn("AURORA_INTERNAL_CLIENTS is empty: any host that reaches the internal API can count toward the internal_auth tripwire (set it to aurora-core)")
 	}
+	if n.cfg.WSListen != "" && len(n.cfg.WSTrustedProxies) == 0 {
+		n.log.Warn("AURORA_WS_LISTEN is set but AURORA_WS_TRUSTED_PROXIES is empty: behind a proxy every peer shares one source address for the per-address connection limits (set it to the proxy, e.g. frontend)")
+	}
 }
 
 // goAsync は ctx に結びついた仕事を別の goroutine で動かす（serve の終わりで待つ）。止め始めたあとは動かさない。
@@ -343,6 +392,8 @@ func (n *Node) startLoops() {
 	n.goAsync(n.heartbeatLoop)
 	n.goAsync(n.filePollLoop)
 	n.goAsync(n.maintenanceLoop)
+	n.goAsync(n.seedLoop)
+	n.goAsync(n.exchangeLoop)
 }
 
 // kick はトンネルへの反映を頼む（待たない）。
@@ -434,9 +485,14 @@ func (n *Node) isIsolated(snap store.State) bool {
 	return snap.Isolation.Isolated || n.forceIsolated.Load()
 }
 
-// peerActive は相手が有効・未隔離か（保存に失敗した隔離も見る）。
-func (n *Node) peerActive(p store.Peer) bool {
+// peerActive は相手が有効・未隔離か（保存に失敗した隔離も見る）。自動の相手（4.14）は自動公開モードが ON の
+// あいだだけ（OFF にすると WireGuard から外し、依頼にも答えず、こちらからも送らない。消さないので ON に戻せばまた載る）。
+// 相手とやりとりしてよいか（WireGuard に載せる・mTLS を受ける・心拍・取り次ぎ・知らせの票）はすべてこれで決める。
+func (n *Node) peerActive(snap store.State, p store.Peer) bool {
 	if !p.Active() {
+		return false
+	}
+	if p.IsPublic() && !snap.Settings.PublicMode {
 		return false
 	}
 	n.mu.Lock()
@@ -445,18 +501,27 @@ func (n *Node) peerActive(p store.Peer) bool {
 	return !q
 }
 
-// appsShared は相手 p にこの鯖のゲーム・静的サイトを見せるか（4.13.1）：全体が有効・孤立していない・相手が有効で未隔離・
-// 全体の「見せる」（apps_share_enabled）・その相手の「アプリを見せる」（allow_apps_share）。
+// appShared は相手 p にこの鯖のゲーム（app=game）・静的サイト（app=site）を見せるか（4.13.1・4.17）：全体が有効・
+// 孤立していない・相手が有効で未隔離・そのジャンルを公開している（apps_share_enabled・sites_share_enabled）・
+// その相手の「アプリを見せる」（allow_apps_share）。
+func (n *Node) appShared(snap store.State, p store.Peer, app string) bool {
+	genre := snap.Settings.AppsShareEnabled
+	if app == protocol.AppSite {
+		genre = snap.Settings.SitesShared()
+	}
+	return genre && snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) && p.AllowAppsShare
+}
+
+// appsShared は相手 p にゲームか静的サイトのどちらかを見せるか（hello・心拍の apps）。
 func (n *Node) appsShared(snap store.State, p store.Peer) bool {
-	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(p) &&
-		snap.Settings.AppsShareEnabled && p.AllowAppsShare
+	return n.appShared(snap, p, protocol.AppGame) || n.appShared(snap, p, protocol.AppSite)
 }
 
 // appsViewable はこの鯖の利用者が相手 p のゲーム・静的サイトを見てよいか（edge の側の条件。4.13.1）：全体が有効・
 // 孤立していない・相手が有効で未隔離・全体の「見る」（apps_view_enabled）・その相手の「アプリを見る」（allow_apps_view）・
 // 相手が見せていると知らせてきた（remote_apps）。AURORA_APPS_ORIGIN があることは core が見る。
 func (n *Node) appsViewable(snap store.State, p store.Peer) bool {
-	if !snap.Settings.Enabled || n.isIsolated(snap) || !n.peerActive(p) || !snap.Settings.AppsViewEnabled || !p.AllowAppsView {
+	if !snap.Settings.Enabled || n.isIsolated(snap) || !n.peerActive(snap, p) || !snap.Settings.AppsViewEnabled || !p.AllowAppsView {
 		return false
 	}
 	return n.remoteApps(p.NodeID)
@@ -475,6 +540,130 @@ func (n *Node) setRemoteApps(nodeID string, v bool) {
 	n.mu.Lock()
 	n.rtLocked(nodeID).remoteApps = v
 	n.mu.Unlock()
+}
+
+// teamsShared は相手 p にこの鯖の公開チームを見せるか（4.15.1）：全体が有効・孤立していない・相手が有効で未隔離・
+// 全体の「見せる」（teams_share_enabled）・その相手の「チームを見せる」（allow_teams_share）。動画・アプリとは独立。
+func (n *Node) teamsShared(snap store.State, p store.Peer) bool {
+	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) &&
+		snap.Settings.TeamsShareEnabled && p.AllowTeamsShare
+}
+
+// teamsViewable はこの鯖の利用者が相手 p の公開チームを見てよいか（edge の側の条件。4.15.1）：全体が有効・
+// 孤立していない・相手が有効で未隔離・全体の「見る」（teams_view_enabled）・その相手の「チームを見る」（allow_teams_view）・
+// 相手が見せていると知らせてきた（remote_teams）。
+func (n *Node) teamsViewable(snap store.State, p store.Peer) bool {
+	if !snap.Settings.Enabled || n.isIsolated(snap) || !n.peerActive(snap, p) || !snap.Settings.TeamsViewEnabled || !p.AllowTeamsView {
+		return false
+	}
+	return n.remoteTeams(p.NodeID)
+}
+
+// remoteTeams は相手が最後に「この鯖にチームを見せている」と知らせてきたか。
+func (n *Node) remoteTeams(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteTeams
+}
+
+// setRemoteTeams は相手の remote_teams を置き換える。
+func (n *Node) setRemoteTeams(nodeID string, v bool) {
+	n.mu.Lock()
+	n.rtLocked(nodeID).remoteTeams = v
+	n.mu.Unlock()
+}
+
+// forgetRemoteShares は相手の「見せている」（remote_apps・remote_teams・remote_music）を忘れる（隔離・無効にしたとき。
+// つなぎ直したら次の心拍・hello で知る）。
+func (n *Node) forgetRemoteShares(nodeID string) {
+	n.mu.Lock()
+	r := n.rtLocked(nodeID)
+	r.remoteApps, r.remoteTeams, r.remoteMusic, r.remoteLogin, r.remoteLoginMove, r.remoteLoginClose = false, false, false, false, false, false
+	r.remoteLoginMultiHome, r.remoteLoginName = false, false
+	// 版も忘れる（次の hello・心拍までは「版を知らない」として、ログインの結果・許可の確かめを 503 にする。
+	// 版だけ残ると、login_move・login_close を名乗らない古い版として項目を落とした答えを返してしまう。M5 の見直し M-1）
+	r.remoteVersion = ""
+	n.mu.Unlock()
+}
+
+// remoteLoginState は、相手から hello・心拍をもう聞いたか（heard）と、そこで login を名乗ったか（on）。
+func (n *Node) remoteLoginState(nodeID string) (heard, on bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	if r == nil {
+		return false, false
+	}
+	return r.remoteVersion != "", r.remoteLogin
+}
+
+// loginShared は相手 p とのログイン共有をこちらでオンにしているか（Docs/AuroraLogin.md）：全体が有効・孤立していない・
+// 相手が有効で未隔離・招待の相手・その相手の「ログイン共有」（allow_login）。相手の側のオンは相手の edge が見る。
+func (n *Node) loginShared(snap store.State, p store.Peer) bool {
+	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) && !p.IsPublic() && p.AllowLogin
+}
+
+// remoteLoginMove は相手が最後の hello・心拍で login_move（引っ越しの形を知っている）を名乗ったか。
+func (n *Node) remoteLoginMove(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteLoginMove
+}
+
+// remoteLoginClose は相手が最後の hello・心拍で login_close（閉鎖の予告の形を知っている）を名乗ったか。
+func (n *Node) remoteLoginClose(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteLoginClose
+}
+
+// remoteLoginName は相手が最後の hello・心拍で login_name（許可の確かめの name を知っている）を名乗ったか。
+func (n *Node) remoteLoginName(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteLoginName
+}
+
+// remoteLoginMultiHome は相手が最後の hello・心拍で login_multihome（ホームを増やすの形を知っている）を名乗ったか。
+// login_multihome は login_move を前提にする（login_move を名乗らない相手は、名乗っても知らないものとして扱う。7.7）。
+func (n *Node) remoteLoginMultiHome(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteLoginMove && r.remoteLoginMultiHome
+}
+
+// remoteLogin は相手が最後に「この鯖とのログイン共有をオンにしている」と知らせてきたか。
+func (n *Node) remoteLogin(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteLogin
+}
+
+// musicShared は相手 p にこの鯖の音楽を見せるか（4.16.1・4.17）：全体が有効・孤立していない・相手が有効で未隔離・
+// 音楽を公開している（music_share_enabled。決めていなければ share_enabled）・その相手の「見せる」（allow_share）。
+// hello・心拍の music はこれ（音楽の口を持つ印も兼ねる）。
+func (n *Node) musicShared(snap store.State, p store.Peer) bool {
+	return snap.Settings.Enabled && !n.isIsolated(snap) && n.peerActive(snap, p) &&
+		snap.Settings.MusicShared() && p.AllowShare
+}
+
+// musicViewable はこの鯖の利用者が相手 p の音楽を見てよいか（4.16.1）：全体が有効・孤立していない・相手が有効で未隔離・
+// その相手の「見る」（allow_view）・相手が音楽を見せていると知らせてきた（remote_music。音楽を知らない古い版の相手は
+// 知らせてこないので、music... を送らない＝unknown_path の点数にされない）。
+func (n *Node) musicViewable(snap store.State, p store.Peer) bool {
+	if !snap.Settings.Enabled || n.isIsolated(snap) || !n.peerActive(snap, p) || !p.AllowView {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[p.NodeID]
+	return r != nil && r.remoteMusic
 }
 
 func (n *Node) peerQuarantined(p store.Peer) bool {
@@ -632,6 +821,8 @@ func (n *Node) applyNow(force bool) error {
 // 全体が無効か孤立中なら相手を全部外してポートを閉じる。そうでなければ有効・未隔離の相手を載せてポートを開ける。
 func (n *Node) applyLocked(force bool) error {
 	snap := n.st.Snapshot()
+	// 扉（4.14.2）は相手を外す・ポートを閉じるより先に閉じる（閉じる側に倒す）
+	n.setDoorLocked(snap)
 	if !snap.Settings.Enabled || n.isIsolated(snap) {
 		var errs []error
 		if force || !n.applied.valid || len(n.applied.peers) > 0 {
@@ -669,7 +860,7 @@ func (n *Node) desiredPeers(snap store.State) []tunnel.PeerConfig {
 	out := []tunnel.PeerConfig{}
 	seen := map[netip.Addr]bool{n.id.TunnelIP: true}
 	for _, p := range snap.Peers {
-		if !n.peerActive(p) {
+		if !n.peerActive(snap, p) {
 			continue
 		}
 		ip, key, ok := n.tunnelIPOf(p.WGPub)
@@ -739,14 +930,23 @@ func (n *Node) maintain() {
 			delete(n.usLogged, by)
 		}
 	}
+	for id, t := range n.pruned {
+		if now.Sub(t) >= publicPrunedMemory || now.Before(t) {
+			delete(n.pruned, id)
+		}
+	}
 	n.mu.Unlock()
 	if !snap.Settings.Enabled || n.isIsolated(snap) {
 		return
 	}
 	stats := n.statsByKey()
+	// 自動の相手の掃除（4.14.7。公開モードが ON のときだけ）
+	if n.prunePublic(snap, stats, now) {
+		snap = n.st.Snapshot() // 消した相手の覚えるもの（rt）を下で作り直さない
+	}
 	changed := false
 	for _, p := range snap.Peers {
-		if len(p.Endpoints) < 2 || !n.peerActive(p) {
+		if len(p.Endpoints) < 2 || !n.peerActive(snap, p) {
 			continue
 		}
 		_, key, ok := n.tunnelIPOf(p.WGPub)

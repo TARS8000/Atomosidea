@@ -40,6 +40,22 @@ func (n *Node) handleSignal(peer store.Peer, sig protocol.Signal) {
 	r.remoteVersion = sig.Version
 	// 心拍ごとに置き換える（apps の無い心拍・孤立の知らせは「見せていない」）
 	r.remoteApps = sig.Type == protocol.SignalHeartbeat && sig.Apps
+	// チームも同じ（teams の無い心拍・孤立の知らせは「見せていない」。4.15.1）
+	r.remoteTeams = sig.Type == protocol.SignalHeartbeat && sig.Teams
+	// 音楽も同じ（music の無い心拍・孤立の知らせは「見せていない」。音楽を知らない古い版の相手も送らない。4.16.1）
+	r.remoteMusic = sig.Type == protocol.SignalHeartbeat && sig.Music
+	// 自動公開モードか（4.14.5。public の無い心拍・孤立の知らせは「公開でない」）
+	r.remotePublic = sig.Type == protocol.SignalHeartbeat && sig.Public
+	// ログイン共有（Docs/AuroraLogin.md。表示だけ）
+	r.remoteLogin = sig.Type == protocol.SignalHeartbeat && sig.Login
+	// 引っ越しの形を知っているか（Docs/AuroraLoginMove.md 6.6。版の印なので、孤立の知らせでも置き換える）
+	r.remoteLoginMove = sig.LoginMove
+	// 閉鎖の予告の形を知っているか（6.4。同じく版の印）
+	r.remoteLoginClose = sig.LoginClose
+	// ホームを増やすの形を知っているか（Docs/AuroraLoginMultiHome.md 7.7。同じく版の印）
+	r.remoteLoginMultiHome = sig.LoginMultiHome
+	// 許可の確かめの name を知っているか（Docs/AuroraLoginIdServer.md 1.6。同じく版の印）
+	r.remoteLoginName = sig.LoginName
 	n.mu.Unlock()
 
 	switch sig.Type {
@@ -113,7 +129,7 @@ func (n *Node) processReports(by string, reports []protocol.Report) {
 	if policy != store.AlertWarn && policy != store.AlertAuto {
 		return
 	}
-	if rp, ok := findPeer(snap, by); !ok || !n.peerActive(rp) {
+	if rp, ok := findPeer(snap, by); !ok || !n.peerActive(snap, rp) {
 		return
 	}
 	current := map[string]bool{}
@@ -173,11 +189,13 @@ func (n *Node) processReports(by string, reports []protocol.Report) {
 	}
 }
 
-// activeReporters は target を知らせてきた鯖のうち、今つないでいる（登録済み・有効・未隔離の）ものの数。
+// activeReporters は target を知らせてきた鯖のうち、今つないでいる（登録済み・有効・未隔離の）招待の相手の数。
+// 自動の相手（4.14.8）の知らせは記録（peer_report）するが票に数えない：鍵はだれでも作れるので、知らない鯖を
+// いくつも作って扉からつなぎ、正しい相手を隔離させられないように。「残す」で招待の相手にしたら数える。
 func (n *Node) activeReporters(snap store.State, target string) int {
 	c := 0
 	for by := range n.mon.Reports(target) {
-		if p, ok := findPeer(snap, by); ok && n.peerActive(p) {
+		if p, ok := findPeer(snap, by); ok && !p.IsPublic() && n.peerActive(snap, p) {
 			c++
 		}
 	}
@@ -249,15 +267,29 @@ func (n *Node) quarantineGen(nodeID, reason, kind string, notify bool, gen uint6
 		n.mu.Unlock()
 	}
 	n.quarMu.Unlock()
-	// 隔離した鯖の票はもう数えない。「アプリを見せている」も忘れる（4.13.1）
+	// 共通ログイン（Docs/AuroraLogin.md 5.1）：外す前に、相手にいるこの鯖の人・この鯖にいる相手の人のログインを切る。
+	// remote_login は下で忘れるので先に読む。相手が自分で孤立化を知らせてきた（もう依頼を受けない）・
+	// 鍵が食い違う（相手が本物か分からない）ときは、相手には送らない
+	var plan loginEndPlan
+	if target.NodeID == nodeID {
+		plan = n.planLoginEnd(target)
+		if kind == kindIsolating || kind == string(monitor.KindIdentityMismatch) {
+			plan.remote = false
+		}
+	}
+	// 隔離した鯖の票はもう数えない。「アプリ・チームを見せている」も忘れる（4.13.1・4.15.1）
 	n.forgetVotesBy(nodeID)
-	n.setRemoteApps(nodeID, false)
+	n.forgetRemoteShares(nodeID)
 	n.mon.Log(nodeID, monitor.KindQuarantine, reason)
 	n.log.Warn("peer quarantined", "peer", nodeID, "reason", reason)
-	if notify && target.NodeID == nodeID {
-		// 知らせが済むまで（最大 3 秒）WireGuard には残すが、依頼にはもう答えない（peerActive が偽）
+	if (notify || plan.remote || plan.local) && target.NodeID == nodeID {
+		// 知らせが済むまで（ログインの知らせは最長 約 12 秒、心拍は最大 3 秒）WireGuard には残すが、
+		// 依頼にはもう答えない（peerActive が偽）
 		n.goAsync(func(ctx context.Context) {
-			n.sendFarewell(ctx, target, reason, at)
+			plan.run(ctx, n, "隔離")
+			if notify {
+				n.sendFarewell(ctx, target, reason, at)
+			}
 			n.dropClient(nodeID)
 			n.kick()
 		})
@@ -280,6 +312,7 @@ func (n *Node) sendFarewell(ctx context.Context, p store.Peer, reason string, at
 		Version: peerVersion(n.cfg.Version),
 		Time:    n.now().Unix(),
 		Reports: []protocol.Report{{NodeID: protocol.ReportTag(p.NodeID, n.id.NodeID), Reason: reason, At: at}},
+		Public:  snap.Settings.PublicMode,
 	})
 	if err != nil {
 		return

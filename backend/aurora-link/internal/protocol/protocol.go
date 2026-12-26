@@ -47,6 +47,13 @@ const (
 	MaxReports        = 32
 	MaxVersionRunes   = 64
 
+	// MaxPublicPeersBytes は public/peers の応答の大きさの上限（4.14.5）。
+	MaxPublicPeersBytes = 256 << 10
+	// MaxPublicCards は public/peers の cards の件数の上限。
+	MaxPublicCards = 32
+	// MaxCardLen は公開カード 1 つの長さの上限（invite.MaxCodeLen と同じ。protocol は invite を読み込めないので別に持つ）。
+	MaxCardLen = 4096
+
 	// MaxFutureSkew は動画の created_at が今より先でもよい幅。これより先の日付の項目は一覧から落とし
 	// （「すべての鯖」の並びの先頭を取らせない）、詳細では今の時刻に直す。
 	MaxFutureSkew = 24 * time.Hour
@@ -84,6 +91,18 @@ const (
 	KindAppDetail
 	KindAppThumbnail
 	KindAppFile
+	// 自動公開モードの紹介（Docs/AuroraLink.md 4.14.5。edge が自分で答え、core には取り次がない）
+	KindPublicPeers
+	// チーム（4.15）
+	KindTeamList
+	KindTeamDetail
+	KindTeamPosts
+	// 音楽（4.16。動画の「見せる・見る」に従う）
+	KindMusicList
+	KindMusicDetail
+	KindMusicCover
+	KindMusicPlaylist
+	KindMusicSegment
 )
 
 func (k Kind) String() string {
@@ -110,6 +129,24 @@ func (k Kind) String() string {
 		return "app_thumbnail"
 	case KindAppFile:
 		return "app_file"
+	case KindPublicPeers:
+		return "public_peers"
+	case KindTeamList:
+		return "team_list"
+	case KindTeamDetail:
+		return "team_detail"
+	case KindTeamPosts:
+		return "team_posts"
+	case KindMusicList:
+		return "music_list"
+	case KindMusicDetail:
+		return "music_detail"
+	case KindMusicCover:
+		return "music_cover"
+	case KindMusicPlaylist:
+		return "music_playlist"
+	case KindMusicSegment:
+		return "music_segment"
 	}
 	return "invalid"
 }
@@ -119,11 +156,18 @@ func (k Kind) IsApp() bool {
 	return k == KindAppList || k == KindAppDetail || k == KindAppThumbnail || k == KindAppFile
 }
 
+// IsTeam はチームの種類か（4.15）。
+func (k Kind) IsTeam() bool {
+	return k == KindTeamList || k == KindTeamDetail || k == KindTeamPosts
+}
+
 // Route は検証済みのノード同士の API の 1 つの依頼先。
 type Route struct {
 	Kind    Kind
 	VideoID string // KindVideoDetail / KindThumbnail / KindPlaylist / KindSegment
-	HLSPath string // KindPlaylist / KindSegment（例 "playlist.m3u8", "360p/segment001.ts"）
+	HLSPath string // KindPlaylist / KindSegment（例 "playlist.m3u8", "360p/segment001.ts"）・KindMusicPlaylist / KindMusicSegment（例 "128k/segment001.ts"）
+	// MusicID は曲の ID（KindMusicDetail / KindMusicCover / KindMusicPlaylist / KindMusicSegment）
+	MusicID string
 	// App は AppGame か AppSite（KindApp* のとき）
 	App string
 	// AppID はアプリの ID（KindAppDetail / KindAppThumbnail / KindAppFile）
@@ -132,6 +176,8 @@ type Route struct {
 	FilePath string
 	// Encoded は FilePath が "<名前>.<内側>.gz|br" で、内側が圧縮の印を付けてよい種類（KindAppFile）
 	Encoded bool
+	// TeamToken はチームのトークン（KindTeamDetail / KindTeamPosts。TeamTokenRe）
+	TeamToken string
 }
 
 // ParsePeerPath は "/aurora/v1/" より後ろ（例 "videos/abc0123456/hls/360p/playlist.m3u8"）を読む。
@@ -151,6 +197,12 @@ func ParsePeerPath(rest string) (Route, bool) {
 		return Route{Kind: KindAppList, App: AppGame}, true
 	case "sites":
 		return Route{Kind: KindAppList, App: AppSite}, true
+	case "public/peers":
+		return Route{Kind: KindPublicPeers}, true
+	case "teams":
+		return Route{Kind: KindTeamList}, true
+	case "music":
+		return Route{Kind: KindMusicList}, true
 	}
 	if r, ok, isApp := parseAppRoute(rest); isApp {
 		return r, ok
@@ -158,6 +210,12 @@ func ParsePeerPath(rest string) (Route, bool) {
 	// files/ の形（parseAppRoute）のほかは今までどおり 128 バイトまで
 	if len(rest) > 128 {
 		return Route{}, false
+	}
+	if r, ok, isTeam := parseTeamRoute(rest); isTeam {
+		return r, ok
+	}
+	if r, ok, isMusic := parseMusicRoute(rest); isMusic {
+		return r, ok
 	}
 	const vp = "videos/"
 	if !strings.HasPrefix(rest, vp) {
@@ -207,6 +265,8 @@ func (r Route) Rest() string {
 		return "videos"
 	case KindSignals:
 		return "signals"
+	case KindPublicPeers:
+		return "public/peers"
 	case KindVideoDetail:
 		return "videos/" + r.VideoID
 	case KindThumbnail:
@@ -221,6 +281,20 @@ func (r Route) Rest() string {
 		return AppPlural(r.App) + "/" + r.AppID + "/thumbnail"
 	case KindAppFile:
 		return AppPlural(r.App) + "/" + r.AppID + "/files/" + r.FilePath
+	case KindTeamList:
+		return "teams"
+	case KindTeamDetail:
+		return "teams/" + r.TeamToken
+	case KindTeamPosts:
+		return "teams/" + r.TeamToken + "/posts"
+	case KindMusicList:
+		return "music"
+	case KindMusicDetail:
+		return "music/" + r.MusicID
+	case KindMusicCover:
+		return "music/" + r.MusicID + "/cover"
+	case KindMusicPlaylist, KindMusicSegment:
+		return "music/" + r.MusicID + "/hls/" + r.HLSPath
 	}
 	return ""
 }
@@ -231,16 +305,19 @@ func (r Route) Path() string { return PathPrefix + r.Rest() }
 // MaxBytes はその種類の応答の大きさの上限。
 func (r Route) MaxBytes() int64 {
 	switch r.Kind {
-	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail:
+	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail, KindTeamList, KindTeamDetail, KindTeamPosts,
+		KindMusicList, KindMusicDetail:
 		return MaxJSONBytes
-	case KindThumbnail, KindAppThumbnail:
+	case KindThumbnail, KindAppThumbnail, KindMusicCover:
 		return MaxThumbnailBytes
 	case KindAppFile:
 		return MaxAppFileBytes
-	case KindPlaylist:
+	case KindPlaylist, KindMusicPlaylist:
 		return MaxPlaylistBytes
-	case KindSegment:
+	case KindSegment, KindMusicSegment:
 		return MaxSegmentBytes
+	case KindPublicPeers:
+		return MaxPublicPeersBytes
 	}
 	return 0
 }
@@ -250,13 +327,14 @@ func (r Route) MaxBytes() int64 {
 // （印のあるときは AppFileType(path, true)）。
 func (r Route) ContentType() string {
 	switch r.Kind {
-	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail:
+	case KindHello, KindVideoList, KindVideoDetail, KindSignals, KindAppList, KindAppDetail, KindPublicPeers, KindTeamList, KindTeamDetail, KindTeamPosts,
+		KindMusicList, KindMusicDetail:
 		return "application/json; charset=utf-8"
 	case KindAppFile:
 		return AppFileType(r.FilePath, false)
-	case KindPlaylist:
+	case KindPlaylist, KindMusicPlaylist:
 		return "application/vnd.apple.mpegurl"
-	case KindSegment:
+	case KindSegment, KindMusicSegment:
 		return "video/mp2t"
 	}
 	return ""
@@ -273,6 +351,26 @@ type Hello struct {
 	Time     int64  `json:"time"`
 	// Apps はいま呼び出し元にゲーム・静的サイトを見せているか（4.13.1。古い版の相手は送らない＝false）
 	Apps bool `json:"apps,omitempty"`
+	// Teams はいま呼び出し元にチームを見せているか（4.15.1。古い版の相手は送らない＝false）
+	Teams bool `json:"teams,omitempty"`
+	// Public はこの鯖が自動公開モードか（4.14.5。古い版の相手は送らない＝false）
+	Public bool `json:"public,omitempty"`
+	// Music はこの鯖が音楽の口（music...）を持ち、いま呼び出し元に音楽を見せているか（4.16.1。古い版の相手は送らない＝false。
+	// false の相手には music... を送らない）
+	Music bool `json:"music,omitempty"`
+	// Login はこの鯖が呼び出し元とのログイン共有をオンにしているか（Docs/AuroraLogin.md。表示だけに使い、守りには使わない）
+	Login bool `json:"login,omitempty"`
+	// LoginMove はこの鯖が引っ越し（Docs/AuroraLoginMove.md 6.6）の形を知っているか。false の相手には引っ越しの項目・口を送らない
+	LoginMove bool `json:"login_move,omitempty"`
+	// LoginClose はこの鯖が閉鎖の予告（Docs/AuroraLoginMove.md 6.4。許可の確かめの closing_at）を知っているか。
+	// false の相手には closing_at を送らない
+	LoginClose bool `json:"login_close,omitempty"`
+	// LoginMultiHome はこの鯖がホームを増やす（Docs/AuroraLoginMultiHome.md 7.7）の形を知っているか。
+	// false の相手（と login_move を名乗らない相手）には、ホームを増やすの項目・口を送らない
+	LoginMultiHome bool `json:"login_multihome,omitempty"`
+	// LoginName はこの鯖が許可の確かめの応答の name（ホームでの表示名。Docs/AuroraLoginIdServer.md 1.6）を知っているか。
+	// false の相手には name を送らない
+	LoginName bool `json:"login_name,omitempty"`
 }
 
 // Video は外に見せてよい動画の項目だけ（投稿者 ID・チーム・ファイル名・処理の詳細は出さない）。
@@ -300,6 +398,29 @@ type Signal struct {
 	Reports []Report `json:"reports,omitempty"` // 送り手が最近隔離した相手
 	// Apps は送り手がこの受け手にゲーム・静的サイトを見せているか（心拍。4.13.1。古い版の相手は送らない＝false）
 	Apps bool `json:"apps,omitempty"`
+	// Teams は送り手がこの受け手にチームを見せているか（心拍。4.15.1。古い版の相手は送らない＝false）
+	Teams bool `json:"teams,omitempty"`
+	// Public は送り手が自動公開モードか（心拍。4.14.5。古い版の相手は送らない＝false）
+	Public bool `json:"public,omitempty"`
+	// Music は送り手が音楽の口を持ち、この受け手に音楽を見せているか（心拍。4.16.1。古い版の相手は送らない＝false）
+	Music bool `json:"music,omitempty"`
+	// Login は送り手がこの受け手とのログイン共有をオンにしているか（心拍。Docs/AuroraLogin.md。表示だけ）
+	Login bool `json:"login,omitempty"`
+	// LoginMove は送り手が引っ越しの形を知っているか（心拍。Docs/AuroraLoginMove.md 6.6）
+	LoginMove bool `json:"login_move,omitempty"`
+	// LoginClose は送り手が閉鎖の予告の形を知っているか（心拍。Docs/AuroraLoginMove.md 6.4）
+	LoginClose bool `json:"login_close,omitempty"`
+	// LoginMultiHome は送り手がホームを増やすの形を知っているか（心拍。Docs/AuroraLoginMultiHome.md 7.7）
+	LoginMultiHome bool `json:"login_multihome,omitempty"`
+	// LoginName は送り手が許可の確かめの name を知っているか（心拍。Docs/AuroraLoginIdServer.md 1.6）
+	LoginName bool `json:"login_name,omitempty"`
+}
+
+// PublicPeers は GET /aurora/v1/public/peers の応答（4.14.5）。Self は答えた鯖の公開カード、
+// Cards はその鯖が知っているほかの公開の鯖のカード（MaxPublicCards 件まで）。カードの中身は edge が invite.ParseCard で確かめる。
+type PublicPeers struct {
+	Self  string   `json:"self"`
+	Cards []string `json:"cards"`
 }
 
 // reportTagEncoding はノード ID と同じ字（小文字 base32、パディングなし）。
@@ -465,19 +586,27 @@ func DecodeVideoList(body []byte) (VideoList, error) {
 // DecodeSignal は signals の本文を読む（reports は 1 つずつ読み、MaxReports を超えたらその場で誤り）。
 func DecodeSignal(body []byte) (Signal, error) {
 	var raw struct {
-		Type    string          `json:"type"`
-		NodeID  string          `json:"node_id"`
-		Status  string          `json:"status"`
-		Reason  string          `json:"reason"`
-		Version string          `json:"version"`
-		Time    int64           `json:"time"`
-		Reports json.RawMessage `json:"reports"`
-		Apps    bool            `json:"apps"`
+		Type       string          `json:"type"`
+		NodeID     string          `json:"node_id"`
+		Status     string          `json:"status"`
+		Reason     string          `json:"reason"`
+		Version    string          `json:"version"`
+		Time       int64           `json:"time"`
+		Reports    json.RawMessage `json:"reports"`
+		Apps       bool            `json:"apps"`
+		Teams      bool            `json:"teams"`
+		Public     bool            `json:"public"`
+		Music      bool            `json:"music"`
+		Login      bool            `json:"login"`
+		LoginMove  bool            `json:"login_move"`
+		LoginClose bool            `json:"login_close"`
+		LoginMulti bool            `json:"login_multihome"`
+		LoginName  bool            `json:"login_name"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return Signal{}, errors.New("protocol: bad json")
 	}
-	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps}
+	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public, Music: raw.Music, Login: raw.Login, LoginMove: raw.LoginMove, LoginClose: raw.LoginClose, LoginMultiHome: raw.LoginMulti, LoginName: raw.LoginName}
 	if r := bytes.TrimSpace(raw.Reports); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(r))
 		reps, err := decodeObjects[Report](dec, MaxReports, "reports")
@@ -490,6 +619,106 @@ func DecodeSignal(body []byte) (Signal, error) {
 		s.Reports = reps
 	}
 	return s, nil
+}
+
+// DecodePublicPeers は public/peers の応答を読む（cards は 1 つずつ読み、MaxPublicCards を超えるか、
+// 文字列でない・MaxCardLen バイトを超える要素があればその場で誤り）。self は空でない MaxCardLen バイトまでの文字列。
+// "self"・"cards" 以外の項目は読み飛ばし、同じ項目が 2 度あれば誤り。cards が無い・null なら空。
+func DecodePublicPeers(body []byte) (PublicPeers, error) {
+	if len(body) > MaxPublicPeersBytes {
+		return PublicPeers{}, errors.New("protocol: public peers too large")
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return PublicPeers{}, errors.New("protocol: public peers is not an object")
+	}
+	var p PublicPeers
+	var haveSelf, haveCards bool
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return PublicPeers{}, errors.New("protocol: bad json")
+		}
+		k, _ := t.(string)
+		switch k {
+		case "self":
+			if haveSelf {
+				return PublicPeers{}, errors.New("protocol: duplicate self")
+			}
+			haveSelf = true
+			t, err := dec.Token()
+			if err != nil {
+				return PublicPeers{}, errors.New("protocol: bad json")
+			}
+			v, ok := t.(string)
+			if !ok || v == "" || len(v) > MaxCardLen {
+				return PublicPeers{}, errors.New("protocol: bad self")
+			}
+			p.Self = v
+		case "cards":
+			if haveCards {
+				return PublicPeers{}, errors.New("protocol: duplicate cards")
+			}
+			haveCards = true
+			cs, err := decodeStrings(dec, MaxPublicCards, MaxCardLen, "cards")
+			if err != nil {
+				return PublicPeers{}, err
+			}
+			p.Cards = cs
+		default:
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return PublicPeers{}, errors.New("protocol: bad json")
+			}
+		}
+	}
+	if err := endObject(dec); err != nil {
+		return PublicPeers{}, err
+	}
+	if !haveSelf {
+		return PublicPeers{}, errors.New("protocol: missing self")
+	}
+	if p.Cards == nil {
+		p.Cards = []string{}
+	}
+	return p, nil
+}
+
+// decodeStrings は dec の次の値（文字列の配列か null）を 1 つずつ読む。max 件を超えるか、文字列でない・
+// maxLen バイトを超える要素があればその場で誤り。
+func decodeStrings(dec *json.Decoder, max, maxLen int, what string) ([]string, error) {
+	t, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("protocol: bad json")
+	}
+	if t == nil {
+		return nil, nil
+	}
+	if t != json.Delim('[') {
+		return nil, fmt.Errorf("protocol: %s is not an array", what)
+	}
+	out := []string{}
+	for dec.More() {
+		if len(out) >= max {
+			return nil, fmt.Errorf("protocol: too many %s", what)
+		}
+		t, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("protocol: bad json")
+		}
+		v, ok := t.(string)
+		if !ok {
+			return nil, fmt.Errorf("protocol: %s item is not a string", what)
+		}
+		if len(v) > maxLen {
+			return nil, fmt.Errorf("protocol: %s item too long", what)
+		}
+		out = append(out, v)
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim(']') {
+		return nil, errors.New("protocol: bad json")
+	}
+	return out, nil
 }
 
 // decodeObjects は dec の次の値（オブジェクトの配列）を 1 つずつ読む。max を超えるか、オブジェクトでない

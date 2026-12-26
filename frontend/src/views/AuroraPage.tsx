@@ -17,20 +17,24 @@ import {
 } from '@mui/material';
 import HubIcon from '@mui/icons-material/Hub';
 import { useAuth } from '../context/AuthContext';
-import AuroraVideoCard from '../components/AuroraVideoCard';
-import AuroraAppCard from '../components/AuroraAppCard';
+import AuroraTimeline, { mergeTimeline } from '../components/AuroraTimeline';
+import AuroraTeamCard from '../components/AuroraTeamCard';
 import {
   AuroraApp,
   AuroraAppKind,
   AuroraPeerError,
   AuroraPeerSummary,
   AuroraPublicStatus,
+  AuroraMusic,
+  AuroraTeam,
   AuroraVideo,
   MAX_QUERY_LEN,
   NOT_IN_USE_TEXT,
   auroraApi,
   auroraAppErrorText,
   auroraErrorText,
+  auroraMusicErrorText,
+  auroraTeamErrorText,
   errorStatus as errorStatusOf,
   formatNodeId,
   isCoreMissing,
@@ -39,12 +43,30 @@ import {
   shortNodeId,
 } from '../api/aurora';
 
-// 一覧の種類（?kind=games・?kind=sites。無ければ動画）
-type ListKind = 'videos' | 'games' | 'sites';
-const APP_KIND: Record<Exclude<ListKind, 'videos'>, AuroraAppKind> = { games: 'game', sites: 'site' };
+// 一覧の種類（?kind=videos・?kind=games・?kind=sites・?kind=music・?kind=teams。無ければ「すべて」＝種類を混ぜた新しい順の一覧）
+// チームは作品ではないので「すべて」には混ぜず、チームのタブだけで出す
+type ListKind = 'all' | 'videos' | 'games' | 'sites' | 'music' | 'teams';
+type AppListKind = 'games' | 'sites';
+type PartKind = 'videos' | AppListKind | 'music';
+const APP_KIND: Record<AppListKind, AuroraAppKind> = { games: 'game', sites: 'site' };
+// 「すべて」で読む順（1 つずつ。core の集めた一覧の枠を 1 人で埋めない）と、読めなかったときの呼び名
+const ALL_PARTS: { kind: PartKind; noun: string }[] = [
+  { kind: 'videos', noun: '動画' },
+  { kind: 'games', noun: 'ゲーム' },
+  { kind: 'sites', noun: '静的サイト' },
+  { kind: 'music', noun: '音楽' },
+];
+const isListKind = (v: string | null): v is Exclude<ListKind, 'all'> =>
+  v === 'videos' || v === 'games' || v === 'sites' || v === 'music' || v === 'teams';
 
 // 種類ごとの説明・空のときの文
 const LIST_TEXT: Record<ListKind, { intro: string; empty: string; failed: string }> = {
+  all: {
+    intro:
+      'Aurora-Link でつながっている他の Atomosidea の鯖で公開されている作品を、新しい順に並べています。ゲーム・静的サイトは相手の鯖の人が作ったもので、この鯖とは別のサイトで動きます。',
+    empty: '見られるものはまだありません。',
+    failed: '一覧を読み込めませんでした。',
+  },
   videos: {
     intro: 'Aurora-Link でつながっている他の Atomosidea の鯖で公開されている動画です。',
     empty: '見られる動画はまだありません。',
@@ -62,12 +84,26 @@ const LIST_TEXT: Record<ListKind, { intro: string; empty: string; failed: string
     empty: '見られる静的サイトはまだありません。',
     failed: '静的サイトを読み込めませんでした。',
   },
+  music: {
+    intro:
+      'Aurora-Link でつながっている他の Atomosidea の鯖で公開されている音楽です。再生すると、ほかのページへ移っても画面の下の再生バーで鳴り続けます。',
+    empty: '聴ける曲はまだありません。',
+    failed: '音楽を読み込めませんでした。',
+  },
+  teams: {
+    intro:
+      'Aurora-Link でつながっている他の Atomosidea の鯖の公開チームです。この鯖からは読むだけで、加入・投稿はできません。',
+    empty: '見られるチームはまだありません。',
+    failed: 'チームを読み込めませんでした。',
+  },
 };
 
 /**
  * Aurora-Link の一覧（/aurora）。Aurora-Link でつながっている他の鯖の公開動画（と、使えるときはゲーム・静的サイト）を、
- * 種類のタブ・鯖ごとの絞り込み・検索で表示する。状態の帯で「使われていない・止まっている・孤立中・オンラインの鯖の数」を知らせる。
+ * 種類のタブ（最初は「すべて」＝種類を混ぜた新しい順。この鯖のトップページと同じ）・鯖ごとの絞り込み・検索で表示する。状態の帯で「使われていない・止まっている・孤立中・オンラインの鯖の数」を知らせる。
  * ゲーム・静的サイトのタブは、この鯖でほかの鯖のアプリを見られるとき（status.apps.enabled）だけ出す（Docs/AuroraLink.md 4.13.10）。
+ * 音楽のタブは、ほかの鯖の音楽を聴けるとき（status.music.enabled）だけ出す。曲はサイト全体のプレイヤー（画面の下の再生バー）で鳴らす。
+ * チームのタブは、ほかの鯖のチームを見られるとき（status.teams.enabled）だけ出す（4.15.6）。
  */
 const AuroraPage = () => {
   const { user } = useAuth();
@@ -75,18 +111,22 @@ const AuroraPage = () => {
   // 絞り込む鯖（?node=）。形が違えば絞り込まない
   const nodeParam = searchParams.get('node') ?? '';
   const node = isNodeId(nodeParam) ? nodeParam : '';
-  // 種類（?kind=）。知らない値は動画
+  // 種類（?kind=）。無い・知らない値は「すべて」
   const kindParam = searchParams.get('kind');
-  const wantedKind: ListKind = kindParam === 'games' || kindParam === 'sites' ? kindParam : 'videos';
+  const wantedKind: ListKind = isListKind(kindParam) ? kindParam : 'all';
 
   const [status, setStatus] = useState<AuroraPublicStatus | null>(null);
   const [statusError, setStatusError] = useState('');
   const [peers, setPeers] = useState<AuroraPeerSummary[]>([]);
   const [videos, setVideos] = useState<AuroraVideo[]>([]);
   const [apps, setApps] = useState<AuroraApp[]>([]);
+  const [teams, setTeams] = useState<AuroraTeam[]>([]);
+  const [music, setMusic] = useState<AuroraMusic[]>([]);
   const [peerErrors, setPeerErrors] = useState<AuroraPeerError[]>([]);
   const [videosLoading, setVideosLoading] = useState(false);
   const [videosError, setVideosError] = useState('');
+  // 「すべて」で読めなかった種類（ほかの種類は出す）
+  const [failedParts, setFailedParts] = useState<string[]>([]);
   const [searchTerm, setSearchTerm] = useState('');
   // 入力が 500ms 止まった時点で確定する検索語
   const [query, setQuery] = useState('');
@@ -131,62 +171,138 @@ const AuroraPage = () => {
 
   const usable = !!status && status.available && status.enabled && !status.isolated;
   const appsUsable = usable && !!status?.apps.enabled;
-  // ゲーム・静的サイトを見られないのに ?kind= が付いていれば動画を出す
-  const kind: ListKind = appsUsable ? wantedKind : 'videos';
+  const teamsUsable = usable && !!status?.teams.enabled;
+  const musicUsable = usable && !!status?.music.enabled;
+  // 「すべて」（種類を混ぜた一覧）は、動画のほかにゲーム・静的サイトか音楽を見られるときだけ
+  const mixedUsable = appsUsable || musicUsable;
+  // 見られない種類の ?kind= が付いていれば、「すべて」（混ぜられないときは動画）を出す
+  const fallbackKind: ListKind = mixedUsable ? 'all' : 'videos';
+  const kind: ListKind =
+    wantedKind === 'teams'
+      ? teamsUsable ? 'teams' : fallbackKind
+      : wantedKind === 'music'
+        ? musicUsable ? 'music' : fallbackKind
+        : wantedKind === 'games' || wantedKind === 'sites'
+          ? appsUsable ? wantedKind : fallbackKind
+          : wantedKind === 'all' ? fallbackKind : wantedKind;
+  // 動画のほかに見られる種類が無いときは動画だけ（タブも出さない）
+  const showTabs = appsUsable || teamsUsable || musicUsable;
 
   // 一覧（種類・鯖・検索語が変わるたびに取り直す。前の読み込みは取り消す）
   useEffect(() => {
     setVideos([]);
     setApps([]);
+    setTeams([]);
+    setMusic([]);
     setPeerErrors([]);
+    setFailedParts([]);
     if (!usable) return;
     const ctrl = new AbortController();
     setVideosLoading(true);
     setVideosError('');
-    // 新しい順（1 つの鯖の一覧も同じ並びにする）
-    const byNewest = <T extends { created_at: string }>(xs: T[]): T[] =>
-      [...xs].sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
-    const req: Promise<void> =
-      kind === 'videos'
-        ? (node ? auroraApi.peerVideos(node, query, ctrl.signal) : auroraApi.videos(query, ctrl.signal)).then((res) => {
-            setVideos(byNewest(res.videos));
-            setPeerErrors(res.errors);
-          })
-        : (node
-            ? auroraApi.peerApps(APP_KIND[kind], node, query, ctrl.signal)
-            : auroraApi.apps(APP_KIND[kind], query, ctrl.signal)
-          ).then((res) => {
-            setApps(byNewest(res.apps));
-            setPeerErrors(res.errors);
-          });
-    req
-      .catch((err) => {
-        if (axios.isCancel(err)) return;
-        setVideos([]);
-        setApps([]);
-        setPeerErrors([]);
-        if (isCoreMissing(err)) {
-          setVideosError(NOT_IN_USE_TEXT);
-        } else if (kind === 'videos') {
-          setVideosError(
-            auroraErrorText(err, LIST_TEXT.videos.failed, {
-              403: 'この鯖の動画は今は見られません。',
-              404: node ? 'その鯖は見つからないか、今は見られません。' : '見つかりません。',
-            }),
-          );
-        } else {
-          setVideosError(
-            node && errorStatusOf(err) === 404
-              ? 'その鯖は見つからないか、今は見られません。'
-              : auroraAppErrorText(err, APP_KIND[kind]),
-          );
+    const loadVideos = () =>
+      node ? auroraApi.peerVideos(node, query, ctrl.signal) : auroraApi.videos(query, ctrl.signal);
+    const loadApps = (k: AppListKind) =>
+      node ? auroraApi.peerApps(APP_KIND[k], node, query, ctrl.signal) : auroraApi.apps(APP_KIND[k], query, ctrl.signal);
+    const loadMusic = () => (node ? auroraApi.peerMusic(node, query, ctrl.signal) : auroraApi.music(query, ctrl.signal));
+    // 1 つの種類の読めなかった理由
+    const errorText = (err: unknown, k: Exclude<ListKind, 'all'>) => {
+      if (isCoreMissing(err)) return NOT_IN_USE_TEXT;
+      if (k === 'music') {
+        return node && errorStatusOf(err) === 404 ? 'その鯖は見つからないか、今は聴けません。' : auroraMusicErrorText(err);
+      }
+      if (k === 'teams') {
+        return node && errorStatusOf(err) === 404 ? 'その鯖は見つからないか、今は見られません。' : auroraTeamErrorText(err);
+      }
+      if (k === 'videos') {
+        return auroraErrorText(err, LIST_TEXT.videos.failed, {
+          403: 'この鯖の動画は今は見られません。',
+          404: node ? 'その鯖は見つからないか、今は見られません。' : '見つかりません。',
+        });
+      }
+      return node && errorStatusOf(err) === 404
+        ? 'その鯖は見つからないか、今は見られません。'
+        : auroraAppErrorText(err, APP_KIND[k]);
+    };
+    // 読めなかった鯖（種類をまたいで同じ鯖は 1 度だけ）
+    const addPeerErrors = (errs: AuroraPeerError[]) =>
+      setPeerErrors((prev) => [...prev, ...errs.filter((e) => !prev.some((p) => p.node_id === e.node_id))]);
+
+    (async () => {
+      if (kind !== 'all') {
+        try {
+          if (kind === 'videos') {
+            const res = await loadVideos();
+            setVideos(res.videos);
+            addPeerErrors(res.errors);
+          } else if (kind === 'teams') {
+            const res = await (node ? auroraApi.peerTeams(node, query, ctrl.signal) : auroraApi.teams(query, ctrl.signal));
+            // 新しい順（1 つの鯖の一覧も同じ並びにする）
+            setTeams([...res.teams].sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0)));
+            addPeerErrors(res.errors);
+          } else if (kind === 'music') {
+            const res = await loadMusic();
+            setMusic(res.music);
+            addPeerErrors(res.errors);
+          } else {
+            const res = await loadApps(kind);
+            setApps(res.apps);
+            addPeerErrors(res.errors);
+          }
+        } catch (err) {
+          if (axios.isCancel(err) || ctrl.signal.aborted) return;
+          setVideosError(errorText(err, kind));
         }
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setVideosLoading(false);
-      });
+      } else {
+        // 「すべて」：動画 → ゲーム → 静的サイト → 音楽の順に 1 つずつ読み、読めた分から混ぜて出す（見られない種類は読まない）。
+        // 1 つの種類が読めなくてもほかは出す（その鯖が見せていない種類の 403・404 は、鯖を絞っているときは何も言わない）
+        const failed: string[] = [];
+        let firstError: unknown = null;
+        const parts = ALL_PARTS.filter((p) => (p.kind === 'music' ? musicUsable : p.kind === 'videos' || appsUsable));
+        for (const part of parts) {
+          if (ctrl.signal.aborted) return;
+          try {
+            if (part.kind === 'videos') {
+              const res = await loadVideos();
+              if (ctrl.signal.aborted) return;
+              setVideos(res.videos);
+              addPeerErrors(res.errors);
+            } else if (part.kind === 'music') {
+              const res = await loadMusic();
+              if (ctrl.signal.aborted) return;
+              setMusic(res.music);
+              addPeerErrors(res.errors);
+            } else {
+              const res = await loadApps(part.kind);
+              if (ctrl.signal.aborted) return;
+              setApps((prev) => [...prev, ...res.apps]);
+              addPeerErrors(res.errors);
+            }
+          } catch (err) {
+            if (axios.isCancel(err) || ctrl.signal.aborted) return;
+            if (isCoreMissing(err)) {
+              setVideosError(NOT_IN_USE_TEXT);
+              break;
+            }
+            const st = errorStatusOf(err);
+            if (node && (st === 403 || st === 404)) continue;
+            // 音楽を知らない古い core（/api/aurora/music が 404）では、音楽が無いだけとして何も言わない
+            if (part.kind === 'music' && st === 404) continue;
+            failed.push(part.noun);
+            firstError ??= err;
+          }
+        }
+        if (ctrl.signal.aborted) return;
+        if (failed.length === parts.length && firstError) {
+          setVideosError(errorText(firstError, 'videos'));
+        } else {
+          setFailedParts(failed);
+        }
+      }
+      if (!ctrl.signal.aborted) setVideosLoading(false);
+    })();
     return () => ctrl.abort();
-  }, [usable, kind, node, query, reloadKey]);
+  }, [usable, appsUsable, musicUsable, kind, node, query, reloadKey]);
 
   // 表示名（ほかの鯖・この鯖と同じ名前なら、ノード ID の頭を添える）
   const displayNames = useMemo(() => peerDisplayNames(peers, status?.name ? [status.name] : []), [peers, status?.name]);
@@ -201,13 +317,29 @@ const AuroraPage = () => {
 
   const selectKind = (k: ListKind) => {
     const next = new URLSearchParams(searchParams);
-    if (k === 'videos') next.delete('kind');
+    if (k === 'all') next.delete('kind');
     else next.set('kind', k);
     setSearchParams(next, { replace: true });
   };
 
-  // 鯖のチップは、その種類を見てよい鯖だけ（動画は videos、ゲーム・静的サイトは apps）
-  const kindPeers = useMemo(() => peers.filter((p) => (kind === 'videos' ? p.videos : p.apps)), [peers, kind]);
+  // 鯖のチップは、その種類を見てよい鯖だけ（動画は videos、ゲーム・静的サイトは apps、音楽は music、すべてはどれか）
+  const kindPeers = useMemo(
+    () =>
+      peers.filter((p) =>
+        kind === 'all'
+          ? p.videos || (appsUsable && p.apps) || (musicUsable && p.music)
+          : kind === 'videos'
+            ? p.videos
+            : kind === 'teams'
+              ? p.teams
+              : kind === 'music'
+                ? p.music
+                : p.apps,
+      ),
+    [peers, kind, appsUsable, musicUsable],
+  );
+  // 混ぜて新しい順に（1 つの種類だけのときも同じ並び）
+  const items = useMemo(() => mergeTimeline(videos, apps, music), [videos, apps, music]);
 
   const failedNames = useMemo(() => peerErrors.map((e) => peerName(e.node_id)).join('、'), [peerErrors, peerName]);
 
@@ -234,8 +366,17 @@ const AuroraPage = () => {
         </Alert>
       );
     }
-    // ゲーム・静的サイトのタブでは、アプリを見られる鯖の数
-    const online = kind === 'videos' ? status.peers_online : status.apps.peers_online;
+    // ゲーム・静的サイトのタブではアプリを、チームのタブではチームを、音楽のタブでは音楽を見られる鯖の数（すべては多いもの）
+    const online =
+      kind === 'videos'
+        ? status.peers_online
+        : kind === 'all'
+          ? Math.max(status.peers_online, status.apps.peers_online, status.music.peers_online)
+          : kind === 'teams'
+            ? status.teams.peers_online
+            : kind === 'music'
+              ? status.music.peers_online
+              : status.apps.peers_online;
     return (
       <Alert
         severity={online > 0 ? 'success' : 'info'}
@@ -264,16 +405,21 @@ const AuroraPage = () => {
             </Button>
           )}
         </Stack>
-        {appsUsable && (
+        {showTabs && (
           <Tabs
             value={kind}
             onChange={(_e, v: ListKind) => selectKind(v)}
             aria-label="Aurora の一覧の種類"
-            sx={{ mb: 2, borderBottom: 1, borderColor: 'divider' }}
+            variant="scrollable"
+            scrollButtons={false}
+            sx={{ mb: 2, borderBottom: 1, borderColor: 'divider', '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}
           >
+            {mixedUsable && <Tab label="すべて" value="all" />}
             <Tab label="動画" value="videos" />
-            <Tab label="ゲーム" value="games" />
-            <Tab label="静的サイト" value="sites" />
+            {appsUsable && <Tab label="ゲーム" value="games" />}
+            {appsUsable && <Tab label="静的サイト" value="sites" />}
+            {musicUsable && <Tab label="音楽" value="music" />}
+            {teamsUsable && <Tab label="チーム" value="teams" />}
           </Tabs>
         )}
         <Typography color="text.secondary" sx={{ mb: 2 }}>
@@ -326,28 +472,35 @@ const AuroraPage = () => {
               </Alert>
             )}
 
-            {videosLoading ? (
+            {failedParts.length > 0 && (
+              <Alert severity="warning" sx={{ mb: 2 }}>
+                いまは{failedParts.join('・')}を読み込めませんでした。
+              </Alert>
+            )}
+
+            {videosError ? (
+              <Alert severity="error">{videosError}</Alert>
+            ) : kind === 'teams' ? (
+              teams.length > 0 ? (
+                <Grid container spacing={3}>
+                  {teams.map((t) => (
+                    <Grid item key={`${t.node_id}/${t.token}`} xs={12} sm={6} md={4} lg={3}>
+                      <AuroraTeamCard team={t} peerName={displayNames.get(t.node_id) || t.node_name || peerName(t.node_id)} />
+                    </Grid>
+                  ))}
+                </Grid>
+              ) : videosLoading ? null : (
+                <Typography color="text.secondary">{query ? '見つかりませんでした。' : LIST_TEXT.teams.empty}</Typography>
+              )
+            ) : items.length > 0 ? (
+              <AuroraTimeline items={items} peerName={(x) => displayNames.get(x.node_id) || x.node_name || peerName(x.node_id)} />
+            ) : videosLoading ? null : (
+              <Typography color="text.secondary">{query ? '見つかりませんでした。' : LIST_TEXT[kind].empty}</Typography>
+            )}
+            {videosLoading && !videosError && (
               <Box sx={{ display: 'flex', justifyContent: 'center', my: 4 }}>
                 <CircularProgress />
               </Box>
-            ) : videosError ? (
-              <Alert severity="error">{videosError}</Alert>
-            ) : (kind === 'videos' ? videos.length : apps.length) === 0 ? (
-              <Typography color="text.secondary">{query ? '見つかりませんでした。' : LIST_TEXT[kind].empty}</Typography>
-            ) : (
-              <Grid container spacing={3}>
-                {kind === 'videos'
-                  ? videos.map((v) => (
-                      <Grid item key={`${v.node_id}/${v.id}`} xs={12} sm={6} md={4} lg={3}>
-                        <AuroraVideoCard video={v} peerName={displayNames.get(v.node_id) || v.node_name || peerName(v.node_id)} />
-                      </Grid>
-                    ))
-                  : apps.map((a) => (
-                      <Grid item key={`${a.node_id}/${a.id}`} xs={12} sm={6} md={4} lg={3}>
-                        <AuroraAppCard app={a} peerName={displayNames.get(a.node_id) || a.node_name || peerName(a.node_id)} />
-                      </Grid>
-                    ))}
-              </Grid>
             )}
           </>
         )}

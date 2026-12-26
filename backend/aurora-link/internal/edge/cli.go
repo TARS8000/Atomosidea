@@ -59,6 +59,15 @@ type CLIStatus struct {
 	Settings      store.Settings  `json:"settings"`
 	Isolation     CLIIsolation    `json:"isolation"`
 	Peers         []CLIStatusPeer `json:"peers"`
+	// PublicBlocked は自動公開モードのブロックの一覧（4.14.6）
+	PublicBlocked []CLIBlocked `json:"public_blocked"`
+}
+
+// CLIBlocked はブロックの一覧の 1 件。
+type CLIBlocked struct {
+	NodeID string `json:"node_id"`
+	Reason string `json:"reason"`
+	At     int64  `json:"at"`
 }
 
 // CLIIsolation は自分の孤立。ReleaseCode は release-code.txt が保存したハッシュと合うときだけ入る。
@@ -81,9 +90,14 @@ type CLIStatusPeer struct {
 	AllowShare       bool     `json:"allow_share"`
 	AllowAppsView    bool     `json:"allow_apps_view"`
 	AllowAppsShare   bool     `json:"allow_apps_share"`
+	AllowTeamsView   bool     `json:"allow_teams_view"`
+	AllowTeamsShare  bool     `json:"allow_teams_share"`
 	Quarantined      bool     `json:"quarantined"`
 	QuarantineReason string   `json:"quarantine_reason"`
 	QuarantinedAt    int64    `json:"quarantined_at"`
+	// Origin は "invite"（招待で足した）か "public"（自動公開モードで自動で足した）。IntroducedBy は紹介元
+	Origin       string `json:"origin"`
+	IntroducedBy string `json:"introduced_by"`
 }
 
 // ReadCLIStatus は dataDir の state.json・identity.json・release-code.txt を読む（書き込まない）。
@@ -106,9 +120,15 @@ func ReadCLIStatus(dataDir string) (CLIStatus, error) {
 			Source:   clean(st.Isolation.Source, 64),
 			Since:    st.Isolation.Since,
 		},
-		Peers: []CLIStatusPeer{},
+		Peers:         []CLIStatusPeer{},
+		PublicBlocked: []CLIBlocked{},
 	}
 	out.Settings.NodeName = out.Name
+	for _, b := range st.PublicBlocked {
+		out.PublicBlocked = append(out.PublicBlocked, CLIBlocked{
+			NodeID: clean(b.NodeID, 32), Reason: clean(b.Reason, protocol.MaxReasonRunes), At: b.At,
+		})
+	}
 	out.Settings.AlertPolicy = clean(st.Settings.AlertPolicy, 8)
 	// identity.json があるときだけ読む（無ければ作らない）
 	if _, err := os.Lstat(filepath.Join(dataDir, identity.FileName)); err == nil {
@@ -129,6 +149,10 @@ func ReadCLIStatus(dataDir string) (CLIStatus, error) {
 		if protocol.NodeIDRe.MatchString(id) {
 			disp = identity.FormatNodeID(id)
 		}
+		origin := originInvite
+		if p.IsPublic() {
+			origin = store.OriginPublic
+		}
 		eps := make([]string, 0, len(p.Endpoints))
 		for _, ep := range p.Endpoints {
 			eps = append(eps, clean(ep, 300))
@@ -143,9 +167,13 @@ func ReadCLIStatus(dataDir string) (CLIStatus, error) {
 			AllowShare:       p.AllowShare,
 			AllowAppsView:    p.AllowAppsView,
 			AllowAppsShare:   p.AllowAppsShare,
+			AllowTeamsView:   p.AllowTeamsView,
+			AllowTeamsShare:  p.AllowTeamsShare,
 			Quarantined:      p.Quarantined,
 			QuarantineReason: clean(p.QuarantineReason, protocol.MaxReasonRunes),
 			QuarantinedAt:    p.QuarantinedAt,
+			Origin:           origin,
+			IntroducedBy:     clean(p.IntroducedBy, 32),
 		})
 	}
 	return out, nil
@@ -177,9 +205,10 @@ func StatusSummary(dataDir string) (string, error) {
 	}
 	fmt.Fprintf(&b, "  名前            : %s\n", st.Name)
 	fmt.Fprintf(&b, "  全体            : %s\n", onOff(st.Settings.Enabled))
-	fmt.Fprintf(&b, "  共有            : %s\n", onOff(st.Settings.ShareEnabled))
-	fmt.Fprintf(&b, "  アプリ          : 見る %s・見せる %s", onOff(st.Settings.AppsViewEnabled), onOff(st.Settings.AppsShareEnabled))
-	fmt.Fprintln(&b)
+	fmt.Fprintf(&b, "  公開するもの    : 動画 %s・音楽 %s・ゲーム %s・静的サイト %s・チーム %s\n", onOff(st.Settings.ShareEnabled),
+		onOff(st.Settings.MusicShared()), onOff(st.Settings.AppsShareEnabled), onOff(st.Settings.SitesShared()), onOff(st.Settings.TeamsShareEnabled))
+	fmt.Fprintf(&b, "  見る            : アプリ %s・チーム %s\n", onOff(st.Settings.AppsViewEnabled), onOff(st.Settings.TeamsViewEnabled))
+	fmt.Fprintf(&b, "  自動公開モード  : %s（ブロック %d 件）\n", onOff(st.Settings.PublicMode), len(st.PublicBlocked))
 	fmt.Fprintf(&b, "  知らせの方針    : %s（しきい値 %d）、隔離の点数 %.0f\n",
 		st.Settings.AlertPolicy, st.Settings.AlertThreshold, st.Settings.QuarantineThreshold)
 	if st.Isolation.Isolated {
@@ -204,8 +233,16 @@ func StatusSummary(dataDir string) (string, error) {
 		if p.Quarantined {
 			state = "隔離中（" + p.QuarantineReason + "、" + ts(p.QuarantinedAt) + "）"
 		}
-		fmt.Fprintf(&b, "    - %s [%s] %s  見る:%s 見せる:%s アプリを見る:%s アプリを見せる:%s\n",
-			p.Name, p.NodeIDDisplay, state, onOff(p.AllowView), onOff(p.AllowShare), onOff(p.AllowAppsView), onOff(p.AllowAppsShare))
+		kind := "招待"
+		if p.Origin == store.OriginPublic {
+			kind = "自動"
+			if p.IntroducedBy != "" {
+				kind += "・紹介元 " + p.IntroducedBy
+			}
+		}
+		fmt.Fprintf(&b, "    - %s [%s] %s（%s）  見る:%s 見せる:%s アプリを見る:%s アプリを見せる:%s チームを見る:%s チームを見せる:%s\n",
+			p.Name, p.NodeIDDisplay, state, kind, onOff(p.AllowView), onOff(p.AllowShare), onOff(p.AllowAppsView), onOff(p.AllowAppsShare),
+			onOff(p.AllowTeamsView), onOff(p.AllowTeamsShare))
 		if len(p.Endpoints) > 0 {
 			fmt.Fprintf(&b, "      接続先: %s\n", strings.Join(p.Endpoints, ", "))
 		}

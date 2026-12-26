@@ -20,7 +20,7 @@ func siteVideo(id, status, team, thumb string) string {
 	b, _ := json.Marshal(map[string]any{
 		"id": id, "title": "題 " + id, "description": "説明", "filename": "secret.mp4", "uploader_id": "11111111-2222",
 		"thumbnail_path": thumb, "team_id": team, "status": status, "processing_details": "internal",
-		"created_at": "2026-12-01T10:00:00+09:00",
+		"created_at": "2026-12-01T10:00:00+09:00", "aurora_share": true,
 	})
 	return string(b)
 }
@@ -207,7 +207,7 @@ func TestExportVisibility(t *testing.T) {
 	if w.Code != 200 || w.Header().Get("Content-Type") != "application/vnd.apple.mpegurl" || !strings.Contains(w.Body.String(), "360p/playlist.m3u8") {
 		t.Fatalf("playlist: %d %v %s", w.Code, w.Header(), w.Body)
 	}
-	assertMedia(t, w)
+	assertMasterPlaylist(t, w)
 	w = serve(h.exp, "GET", "/export/v1/videos/pub0000001/hls/360p/segment001.ts", "", hd)
 	if w.Code != 200 || w.Header().Get("Content-Type") != "video/mp2t" || !bytes.Equal(w.Body.Bytes(), seg) {
 		t.Fatalf("segment: %d %v len=%d", w.Code, w.Header(), w.Body.Len())
@@ -234,15 +234,16 @@ func TestExportPublicCache(t *testing.T) {
 	if n := detail(); n != 1 {
 		t.Fatalf("public check should be cached: %d detail calls", n)
 	}
-	h.clock.Advance(59 * time.Second)
+	// 覚えるのは publicOKTTL（5 秒）まで（印を外したらすぐ見えなくなるように。4.17.2）
+	h.clock.Advance(publicOKTTL - time.Second)
 	serve(h.exp, "GET", "/export/v1/videos/pub0000001/hls/360p/segment002.ts", "", hd)
 	if n := detail(); n != 1 {
-		t.Fatalf("still cached at 59s: %d", n)
+		t.Fatalf("still cached at 4s: %d", n)
 	}
 	h.clock.Advance(2 * time.Second)
 	serve(h.exp, "GET", "/export/v1/videos/pub0000001/hls/360p/segment003.ts", "", hd)
 	if n := detail(); n != 2 {
-		t.Fatalf("cache should expire after 60s: %d", n)
+		t.Fatalf("cache should expire after 5s: %d", n)
 	}
 	// 非公開も短く覚える
 	before := h.site.count("/api/videos/priv000001")

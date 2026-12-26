@@ -36,9 +36,9 @@ const (
 // 上流（相手・core）への依頼の時間の上限（種類ごと）。
 func upstreamTimeout(k protocol.Kind) time.Duration {
 	switch k {
-	case protocol.KindSegment:
+	case protocol.KindSegment, protocol.KindMusicSegment:
 		return 110 * time.Second
-	case protocol.KindThumbnail, protocol.KindAppThumbnail:
+	case protocol.KindThumbnail, protocol.KindAppThumbnail, protocol.KindMusicCover:
 		return 30 * time.Second
 	case protocol.KindAppFile:
 		// 相手向けの書き込みの上限（appFileWriteTimeout 300 秒）より少し短く
@@ -132,7 +132,7 @@ func (n *Node) configForClient(hello *tls.ClientHelloInfo) (*tls.Config, error) 
 		return nil, errors.New("edge: not serving")
 	}
 	p, ok := n.peerByTunnelIP(snap, ip)
-	if !ok || !n.peerActive(p) {
+	if !ok || !n.peerActive(snap, p) {
 		return nil, errors.New("edge: unknown peer")
 	}
 	want, err := identity.DecodeEdPub(p.EdPub)
@@ -245,6 +245,11 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
+	if protocol.IsLoginPath(rest) {
+		// 共通ログイン（Docs/AuroraLogin.md。login.go）：POST・DELETE もある別の口
+		n.serveLogin(w, r, peer, rest)
+		return
+	}
 	route, ok := protocol.ParsePeerPath(rest)
 	if !ok {
 		n.score(id, monitor.KindUnknownPath, raw)
@@ -298,10 +303,25 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 		n.serveHello(w, peer, snap)
 	case protocol.KindSignals:
 		n.serveSignals(w, r, peer)
+	case protocol.KindPublicPeers:
+		// 紹介（4.14.5）は edge が自分で答える（core には取り次がない）
+		n.servePublicPeers(w, peer, snap)
 	default:
 		if route.Kind.IsApp() {
-			// ゲーム・静的サイトは動画の「見せる」とは別の条件（4.13.1）。見せていなければ 403（点数なし）
-			if !n.appsShared(snap, peer) {
+			// ゲーム・静的サイトは動画の「見せる」とは別の条件で、ジャンルごと（4.13.1・4.17）。見せていなければ 403（点数なし）
+			if !n.appShared(snap, peer, route.App) {
+				writeError(w, http.StatusForbidden, "not shared")
+				return
+			}
+		} else if route.Kind.IsTeam() {
+			// チームも動画の「見せる」とは別の条件（4.15.1）。見せていなければ 403（点数なし）
+			if !n.teamsShared(snap, peer) {
+				writeError(w, http.StatusForbidden, "not shared")
+				return
+			}
+		} else if route.Kind.IsMusic() {
+			// 音楽は音楽のジャンルの「公開」と、相手ごとの「見せる」に従う（4.16.1・4.17）。見せていなければ 403（点数なし）
+			if !n.musicShared(snap, peer) {
 				writeError(w, http.StatusForbidden, "not shared")
 				return
 			}
@@ -310,7 +330,7 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		q := ""
-		if route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList {
+		if hasQuery(route.Kind) {
 			vals, err := url.ParseQuery(r.URL.RawQuery)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "bad query")
@@ -323,7 +343,7 @@ func (n *Node) servePeer(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail || route.Kind == protocol.KindAppThumbnail {
+		if isMediaKind(route.Kind) {
 			rel, ok := n.mediaPool.acquire(r.Context(), id, 0)
 			if !ok {
 				// 動画は相手ごとに同時 peerMediaConcurrency 本まで（帯域を 1 つの相手に取らせない）。点数にしない
@@ -369,7 +389,7 @@ func (n *Node) peerFromRequest(r *http.Request) (store.Peer, bool) {
 		n.score(p.NodeID, monitor.KindIdentityMismatch, "request tls key differs from registered key")
 		return store.Peer{}, false
 	}
-	if !n.peerActive(p) {
+	if !n.peerActive(snap, p) {
 		return store.Peer{}, false
 	}
 	return p, true
@@ -389,6 +409,18 @@ func (n *Node) serveHello(w http.ResponseWriter, peer store.Peer, snap store.Sta
 		Status:   status,
 		Time:     n.now().Unix(),
 		Apps:     n.appsShared(snap, peer),
+		Teams:    n.teamsShared(snap, peer),
+		Public:   snap.Settings.PublicMode,
+		Music:    n.musicShared(snap, peer),
+		Login:    n.loginShared(snap, peer),
+		// この版は引っ越しの形を知っている（Docs/AuroraLoginMove.md 6.6。版の印なので、だれにでも同じ）
+		LoginMove: true,
+		// 閉鎖の予告（closing_at）も知っている（Docs/AuroraLoginMove.md 6.4）
+		LoginClose: true,
+		// ホームを増やす（add_home・homes・login/homes）も知っている（Docs/AuroraLoginMultiHome.md 7.7）
+		LoginMultiHome: true,
+		// 許可の確かめの name（ホームでの表示名）も知っている（Docs/AuroraLoginIdServer.md 1.6）
+		LoginName: true,
 	})
 }
 
@@ -439,9 +471,7 @@ func (n *Node) serveSignals(w http.ResponseWriter, r *http.Request, peer store.P
 // 503 unavailable（中身が外に出せないものなら 404）で返す。相手の edge は 502 を返されても点数にしないが、
 // 正しい鯖の不調を「不正」に見せる応答は返さない。
 func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Peer, route protocol.Route, q string) {
-	buffered := route.Kind == protocol.KindVideoList || route.Kind == protocol.KindVideoDetail || route.Kind == protocol.KindPlaylist ||
-		route.Kind == protocol.KindAppList || route.Kind == protocol.KindAppDetail
-	if buffered {
+	if bufferedJSON(route.Kind) && route.Kind != protocol.KindHello {
 		rel, ok := n.inBuf.acquire(r.Context(), peer.NodeID, bufWait)
 		if !ok {
 			w.Header().Set("Retry-After", "5")
@@ -454,7 +484,7 @@ func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Pe
 	defer cancel()
 	u := *n.coreURL
 	u.Path = "/export/v1/" + route.Rest()
-	if (route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList) && q != "" {
+	if hasQuery(route.Kind) && q != "" {
 		u.RawQuery = "q=" + url.QueryEscape(q)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -499,11 +529,10 @@ func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Pe
 		n.log.Warn("core export response rejected", "kind", route.Kind.String(), "problem", string(kind), "detail", detail)
 	}
 	exp := expect{videoID: route.VideoID}
-	if route.Kind == protocol.KindVideoList || route.Kind == protocol.KindAppList {
+	if hasQuery(route.Kind) || route.Kind == protocol.KindTeamPosts {
 		exp.maxBytes = coreListMaxBytes // 収まらなければ cleanJSON が後ろの項目を落とす
 	}
-	if route.Kind == protocol.KindSegment || route.Kind == protocol.KindThumbnail ||
-		route.Kind == protocol.KindAppThumbnail || route.Kind == protocol.KindAppFile {
+	if isMediaKind(route.Kind) || route.Kind == protocol.KindAppFile {
 		// ファイル・サムネイルも動画と同じ AURORA_PEER_MAX_BYTES_PER_SEC の速さを分け合う
 		exp.pace = n.pacerFor(r.Context(), peer.NodeID)
 	}
@@ -515,6 +544,15 @@ func (n *Node) proxyToCore(w http.ResponseWriter, r *http.Request, peer store.Pe
 		}
 		unavailable(w)
 	}
+}
+
+// isMediaKind は流す中身（TS・サムネイル・ジャケット）の種類か（相手ごとの同時の数 mediaPool・outMedia と帯域の上限を使う）。
+func isMediaKind(k protocol.Kind) bool {
+	switch k {
+	case protocol.KindSegment, protocol.KindThumbnail, protocol.KindAppThumbnail, protocol.KindMusicSegment, protocol.KindMusicCover:
+		return true
+	}
+	return false
 }
 
 // unavailable は 503 {"error":"unavailable"}（この鯖の側の一時的な不調。Retry-After 付き）。

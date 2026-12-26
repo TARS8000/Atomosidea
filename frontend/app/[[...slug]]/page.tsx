@@ -11,11 +11,12 @@ import { workPageMetadata, type WorkKind } from '../../src/next/ogpFetch';
  * HTTP の状態は旧 SPA（nginx の try_files で何でも index.html）と同じく、どの URL も 200。
  */
 
-/** 作品のページ（旧 App.tsx の /videos/:id・/games/:id・/static-sites/:id）だけ OGP を作品のものにする。 */
+/** 作品のページ（App.tsx の /videos/:id・/games/:id・/static-sites/:id・/music/:id）だけ OGP を作品のものにする。 */
 const WORK_PAGES: Record<string, WorkKind> = {
   videos: 'video',
   games: 'game',
   'static-sites': 'staticSite',
+  music: 'music',
 };
 
 export async function generateMetadata({ params }: { params: Promise<{ slug?: string[] }> }): Promise<Metadata> {
@@ -23,6 +24,8 @@ export async function generateMetadata({ params }: { params: Promise<{ slug?: st
   // 末尾の / で空の部分ができることがあるので除く
   const parts = slug.filter((s) => s !== '');
   if (parts.length !== 2) return {};
+  // ID 鯖（作品を置かない鯖。compose.id.yml の SITE_ROLE=id）は作品の API を読まない（Docs/AuroraLoginIdServer.md 11 章の L-1-6）
+  if (process.env.SITE_ROLE === 'id') return {};
   const kind = WORK_PAGES[parts[0].toLowerCase()];
   if (!kind) return {};
   return workPageMetadata(kind, parts[1]);

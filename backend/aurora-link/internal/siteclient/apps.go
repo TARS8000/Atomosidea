@@ -1,8 +1,8 @@
 package siteclient
 
 // ゲーム・静的サイト（アプリ。Docs/AuroraLink.md 4.13.6）。動画と同じく、この鯖の nginx の匿名の公開 API だけを読む：
-//   - 一覧：GET /api/games?q=・/api/static-sites?q=（匿名なら status='public' かつ team_id IS NULL だけ）
-//   - 詳細：GET /api/games/<id>・/api/static-sites/<id>（匿名。公開でない・チームのものは 403・404）
+//   - 一覧：GET /api/games?q=・/api/static-sites?q=（匿名なら status='public' かつ team_id IS NULL かつリンク限定でない）
+//   - 詳細：GET /api/games/<id>・/api/static-sites/<id>（匿名。公開でない・チーム・リンク限定のものは 403・404）
 //   - サムネイル：thumbnail_url（"/games/thumbnails/<名前>"・"/static-sites/thumbnails/<名前>" の形だけ）
 //   - ファイル：GET /<path> を Host "<id>.<AURORA_STATIC_SITE_DOMAIN>" で（nginx の server 1。呼び出し側が先に公開を確かめる）
 
@@ -72,7 +72,7 @@ type SiteApp struct {
 	CreatedAt     time.Time
 }
 
-// IsPublic はログインしていない人に見えるものか（公開・チームなし）。
+// IsPublic はほかの鯖に見せてよいものか（公開・チームなし）。
 func (a SiteApp) IsPublic() bool { return a.Status == StatusPublic && a.TeamID == "" }
 
 // HasThumbnail は外に出してよい形のサムネイルがあるか。
@@ -166,9 +166,9 @@ func (c *Client) ListApps(ctx context.Context, kind, q string) ([]protocol.App, 
 	if len(q) > protocol.MaxQueryRunes*4 || utf8.RuneCountInString(q) > protocol.MaxQueryRunes {
 		return nil, errors.New("siteclient: query too long")
 	}
-	var vals url.Values
+	vals := url.Values{}
 	if q != "" {
-		vals = url.Values{"q": {q}}
+		vals.Set("q", q)
 	}
 	out := make([]protocol.App, 0, 16)
 	seen := map[string]bool{}
@@ -272,7 +272,7 @@ func (c *Client) streamArray(ctx context.Context, p string, q url.Values, max in
 	return nil
 }
 
-// PublicApp は公開のゲーム・静的サイト 1 つ（公開でない・チームのもの・無いものは ErrNotFound）。
+// PublicApp はほかの鯖に見せてよいゲーム・静的サイト 1 つ（公開でない・チームのもの・印が無い・無いものは ErrNotFound）。
 func (c *Client) PublicApp(ctx context.Context, kind, id string) (SiteApp, error) {
 	p, ok := appAPIPath(kind)
 	if !ok || !protocol.AppIDRe.MatchString(id) {

@@ -1,0 +1,34 @@
+# restore.sh（と .bat）の 1 段目：バックアップを開いて確かめ、.env を置く（Docs/AuroraLoginMove.md 3.4・3.5）。
+# 本体の docker-compose.yml は .env が無いと読み込めないので、setup/compose.yml と同じく別のファイルにしている。
+# ネットワークにはつながない。中身は backup/tool.sh。
+name: atomosidea-backup-check
+
+services:
+  check:
+    image: postgres:16
+    entrypoint: ["bash", "/tool/tool.sh"]
+    network_mode: none
+    user: "0:0"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+      - /stage-mem:size=1g,mode=700
+    environment:
+      BACKUP_FILE_NAME: ${BACKUP_FILE_NAME:?}
+      BACKUP_FORCE: ${BACKUP_FORCE:-0}
+      HOST_UID: ${BACKUP_HOST_UID:-0}
+      HOST_GID: ${BACKUP_HOST_GID:-0}
+    volumes:
+      - .:/tool:ro
+      - ..:/work
+      - ${BACKUP_OUT_DIR:?}:/out:ro
+      - ${BACKUP_PASSPHRASE_FILE:?}:/run/backup-pass:ro
+      - /stage

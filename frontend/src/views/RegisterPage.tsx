@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useState } from 'react';
+import { Link as RouterLink, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
+import { isAdminOnly, useAuthConfig } from '../api/authConfig';
 import {
   Container,
   Button,
@@ -9,6 +10,7 @@ import {
   Box,
   Alert,
   Divider,
+  Link,
   Accordion,
   AccordionSummary,
   AccordionDetails,
@@ -16,10 +18,6 @@ import {
 } from '@mui/material';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 
-interface AuthConfig {
-  local_registration: boolean;
-  google_login: boolean;
-}
 
 const serverError = (err: unknown): string => {
   if (axios.isAxiosError(err) && err.response) {
@@ -32,11 +30,13 @@ const serverError = (err: unknown): string => {
  * 新規登録画面。Google での登録と、ユーザー名とパスワードでの登録（サーバーで有効なときだけ表示）。
  * メールアドレスは使わない。ユーザー名はログインに使う名前（半角英数字と _、あとで変えられない）で、
  * 画面に出す名前（表示名）は別に決められる（省略したらユーザー名。プロフィールであとから変えられる）。
- * 管理者コードを持つ人は、下の欄から管理者アカウントを作れる。
+ * 管理者コードを持つ人は、下の欄から管理者アカウントを作れる（ADMIN_REGISTRATION_DISABLED の鯖では出さない）。
  * 登録できたら、そのままログインした状態になる。
  */
 const RegisterPage = () => {
-  const [config, setConfig] = useState<AuthConfig | null>(null);
+  const config = useAuthConfig();
+  // admin_only の作品鯖（Docs/AuroraLoginIdServer.md 1.2）：一般の登録と Google は出さず、ID 鯖で登録するよう案内する
+  const adminOnly = isAdminOnly(config);
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
@@ -52,13 +52,6 @@ const RegisterPage = () => {
 
   const navigate = useNavigate();
   const { login } = useAuth();
-
-  useEffect(() => {
-    axios
-      .get<AuthConfig>('/api/auth/config')
-      .then((res) => setConfig(res.data))
-      .catch(() => setConfig({ local_registration: false, google_login: true }));
-  }, []);
 
   // Google での登録はログインと同じ OAuth 開始エンドポイントへ遷移する（初回ログイン時にアカウントが作られる）。
   const handleGoogleLogin = () => {
@@ -117,16 +110,23 @@ const RegisterPage = () => {
           新規登録
         </Typography>
 
-        <Button
-          fullWidth
-          variant="outlined"
-          onClick={handleGoogleLogin}
-          sx={{ mt: 2, mb: 2 }}
-        >
-          Googleで登録
-        </Button>
+        {adminOnly ? (
+          <Alert severity="info" sx={{ width: '100%', mt: 2 }}>
+            この鯖では登録を受け付けていません。ID 鯖でアカウントを作り、
+            <Link component={RouterLink} to="/login">ログイン画面</Link>の「ID 鯖でログイン」から入ってください。
+          </Alert>
+        ) : (
+          <Button
+            fullWidth
+            variant="outlined"
+            onClick={handleGoogleLogin}
+            sx={{ mt: 2, mb: 2 }}
+          >
+            Googleで登録
+          </Button>
+        )}
 
-        {config?.local_registration && (
+        {!adminOnly && config?.local_registration && (
           <>
             <Divider sx={{ width: '100%', my: 2 }}>または ユーザー名で</Divider>
             <Box component="form" onSubmit={handleSubmit} sx={{ width: '100%' }}>
@@ -187,6 +187,7 @@ const RegisterPage = () => {
           </>
         )}
 
+        {config?.admin_registration !== false && (
         <Accordion sx={{ width: '100%', mt: 2 }}>
           <AccordionSummary
             expandIcon={<ExpandMoreIcon />}
@@ -239,6 +240,7 @@ const RegisterPage = () => {
             </Box>
           </AccordionDetails>
         </Accordion>
+        )}
       </Box>
     </Container>
   );

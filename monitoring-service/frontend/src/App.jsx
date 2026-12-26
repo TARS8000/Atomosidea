@@ -38,7 +38,7 @@ const getLayer = (c) => {
 };
 
 // 機能（フローチャートの縦の列 = スイムレーン）。サービス名の接頭辞で判定し、どれにも当たらないもの（minio・redis・app-db・init 系）は共通基盤
-const FEATURES = ['auth', 'profile', 'team', 'mypage', 'game', 'video', 'static-site', 'sfsp'];
+const FEATURES = ['auth', 'profile', 'team', 'mypage', 'game', 'video', 'music', 'static-site', 'sfsp'];
 const SHARED_FEATURE = '共通基盤';
 
 // getFeature はコンテナが属する機能名を返す。サービス名が機能名と一致するか「機能名-」で始まれば、その機能とみなす

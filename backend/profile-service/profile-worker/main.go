@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -228,6 +229,9 @@ func main() {
 	{
 		internal.POST("/create", createInternalProfileHandler)
 		internal.DELETE("/users/:userId", deleteInternalUserHandler)
+		internal.PUT("/users/:userId/username", setInternalUsernameHandler)
+		// 管理者の名前を聞く（作品鯖の auth-service が、ID 鯖の人の表示名が管理者と同じかを見る。Docs/AuroraLoginIdServer.md 1.6 の D-2）
+		internal.POST("/users/names", internalUserNamesHandler)
 	}
 
 	// 公開 API。他人のプロフィール取得（GET /:userId）以外は JWT 認証が必要
@@ -308,6 +312,90 @@ func createInternalProfileHandler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, gin.H{"message": "Profile initialized successfully"})
+}
+
+// setInternalUsernameHandler は auth-service から呼ばれ、表示名を書き換える（Docs/AuroraLoginMove.md 7.3：
+// ほかの鯖のアカウントを、この鯖のふつうのアカウントに切り替えたとき「名前@鯖」から「@」以降を落とす）。
+// linked: true は引っ越しの付け替え（4.8）：ほかの鯖のアカウントの表示名「名前@鯖C」に替える。このときだけ半角の「@」を
+// ちょうど 1 つ認める（前後が空でないこと。全角の「＠」は認めない）。
+// 名前の決まりは auth-service が確かめる。行が無ければ作る。冪等で、成功時は 204。
+func internalUsernameOK(name string, linked bool) bool {
+	if strings.ContainsRune(name, '＠') {
+		return false
+	}
+	if !linked {
+		return !strings.ContainsRune(name, '@')
+	}
+	before, after, ok := strings.Cut(name, "@")
+	return ok && strings.TrimSpace(before) != "" && strings.TrimSpace(after) != "" && !strings.ContainsRune(after, '@')
+}
+
+func setInternalUsernameHandler(c *gin.Context) {
+	userID, err := uuid.Parse(c.Param("userId"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid user ID format (UUID required)"})
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		Linked   bool   `json:"linked"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Username) == "" || len(req.Username) > 255 ||
+		!internalUsernameOK(req.Username, req.Linked) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid username"})
+		return
+	}
+	if _, err := db.Exec(c.Request.Context(), `
+		INSERT INTO users (id, username, status, updated_at) VALUES ($1, $2, 'active', NOW())
+		ON CONFLICT (id) DO UPDATE SET username = EXCLUDED.username, updated_at = NOW()`, userID, req.Username); err != nil {
+		log.Printf("Error in internal username update: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update username"})
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+// internalUserNamesHandler は POST /internal/users/names {"ids": [...]}（200 件まで）→ {"names": {"<id>": "<username>"}}。
+// 行の無い人は返さない。
+func internalUserNamesHandler(c *gin.Context) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.IDs) > 200 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ids"})
+		return
+	}
+	ids := make([]uuid.UUID, 0, len(req.IDs))
+	for _, s := range req.IDs {
+		id, err := uuid.Parse(s)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid user ID format (UUID required)"})
+			return
+		}
+		ids = append(ids, id)
+	}
+	names := map[string]string{}
+	if len(ids) > 0 {
+		rows, err := db.Query(c.Request.Context(), "SELECT id, COALESCE(username, '') FROM users WHERE id = ANY($1)", ids)
+		if err != nil {
+			log.Printf("Error in internal user names: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read names"})
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id uuid.UUID
+			var name string
+			if rows.Scan(&id, &name) == nil {
+				names[id.String()] = name
+			}
+		}
+		if rows.Err() != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read names"})
+			return
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"names": names})
 }
 
 // deleteInternalUserHandler はアカウント削除時に auth-service から呼ばれ、
@@ -470,6 +558,25 @@ func updateProfileHandler(c *gin.Context) {
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
 		return
+	}
+
+	// 共通ログイン（Docs/AuroraLogin.md 4.3）：ほかの鯖のアカウント（JWT に home がある）は表示名を変えられない。
+	// ふつうのアカウントは「@」を含む表示名に変えられない（「名前@鯖の名前」のなりすましを防ぐ）。今の名前はそのまま使える
+	var current sql.NullString
+	if err := db.QueryRow(c.Request.Context(), "SELECT username FROM users WHERE id = $1", userID).Scan(&current); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		log.Printf("Error reading profile: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update profile"})
+		return
+	}
+	if req.Username != current.String {
+		if c.GetString("home") != "" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "ほかの鯖のアカウントの表示名は、この鯖では変えられません。"})
+			return
+		}
+		if strings.ContainsAny(req.Username, "@＠") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "表示名に「@」は使えません。"})
+			return
+		}
 	}
 
 	// ユーザー名、bio を更新し、ステータスを 'active' に変更
@@ -1022,6 +1129,10 @@ func authMiddleware() gin.HandlerFunc {
 		c.Set("userID", userID)
 		if username, ok := claims["username"].(string); ok {
 			c.Set("username", username)
+		}
+		// home はほかの鯖のアカウント（共通ログイン）にだけある
+		if home, ok := claims["home"].(string); ok {
+			c.Set("home", home)
 		}
 		c.Next()
 	}

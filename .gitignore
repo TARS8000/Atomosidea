@@ -48,9 +48,15 @@ monitoring-service/frontend/dist/
 
 # Video transcoding scratch directory (bind-mounted into video-upload-api)
 /backend/video-service/upload_workdir/
+# Music transcoding scratch directory (bind-mounted into music-api)
+/backend/music-service/upload_workdir/
 
 # Binaries written by `go build` when run inside a service directory
 /backend/profile-service/mypage-worker/mypage-service
 /backend/profile-service/profile-worker/profile-service
 /backend/video-service/video-upload-api/upload-service
 /backend/video-service/video-worker/stream-service
+/backend/music-service/music-api/music-api
+
+# Tailscale のサイドカーの状態（auth key・設定・ポリシーの控え。tailscale/setup.sh が作る）
+/tailscale/state/

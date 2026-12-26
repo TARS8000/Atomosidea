@@ -60,12 +60,12 @@ func writeJSON(w http.ResponseWriter, s string) {
 }
 
 const listJSON = `[
- {"id":"aaaaaaaaa1","title":"公開‮動画","description":"説明\n2行目","thumbnail_path":"/videos/thumbnails/aaaaaaaaa1","team_id":"","status":"public","created_at":"2026-12-01T10:00:00.123+09:00","uploader_id":"u1","filename":"x.mp4"},
+ {"id":"aaaaaaaaa1","title":"公開‮動画","description":"説明\n2行目","thumbnail_path":"/videos/thumbnails/aaaaaaaaa1","team_id":"","status":"public","aurora_share":true,"created_at":"2026-12-01T10:00:00.123+09:00","uploader_id":"u1","filename":"x.mp4"},
  {"id":"aaaaaaaaa2","title":"非公開","status":"private","team_id":"","created_at":"2026-12-01T10:00:00Z"},
- {"id":"aaaaaaaaa3","title":"チーム","status":"public","team_id":"t1","created_at":"2026-12-01T10:00:00Z"},
- {"id":"BAD","title":"形が違う","status":"public","team_id":"","created_at":"2026-12-01T10:00:00Z"},
- {"id":"aaaaaaaaa4","title":"","thumbnail_path":"http://evil.example/x.png","status":"public","team_id":"","created_at":"2026-11-01T00:00:00Z"},
- {"id":"aaaaaaaaa1","title":"重複","status":"public","team_id":"","created_at":"2026-12-01T10:00:00Z"}
+ {"id":"aaaaaaaaa3","title":"チーム","status":"public","aurora_share":true,"team_id":"t1","created_at":"2026-12-01T10:00:00Z"},
+ {"id":"BAD","title":"形が違う","status":"public","aurora_share":true,"team_id":"","created_at":"2026-12-01T10:00:00Z"},
+ {"id":"aaaaaaaaa4","title":"","thumbnail_path":"http://evil.example/x.png","status":"public","aurora_share":true,"team_id":"","created_at":"2026-11-01T00:00:00Z"},
+ {"id":"aaaaaaaaa1","title":"重複","status":"public","aurora_share":true,"team_id":"","created_at":"2026-12-01T10:00:00Z"}
 ]`
 
 func TestListPublicFiltersAndCleans(t *testing.T) {
@@ -158,13 +158,13 @@ func TestPublicVideo(t *testing.T) {
 	_, c := newSite(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/videos/aaaaaaaaa1":
-			writeJSON(w, `{"id":"aaaaaaaaa1","title":"t","status":"public","team_id":"","thumbnail_path":"/videos/thumbnails/aaaaaaaaa1","created_at":"2026-12-01T10:00:00Z"}`)
+			writeJSON(w, `{"id":"aaaaaaaaa1","title":"t","status":"public","aurora_share":true,"team_id":"","thumbnail_path":"/videos/thumbnails/aaaaaaaaa1","created_at":"2026-12-01T10:00:00Z"}`)
 		case "/api/videos/aaaaaaaaa2":
 			writeJSON(w, `{"id":"aaaaaaaaa2","title":"t","status":"processing","team_id":"","created_at":"2026-12-01T10:00:00Z"}`)
 		case "/api/videos/aaaaaaaaa3":
-			writeJSON(w, `{"id":"aaaaaaaaa3","title":"t","status":"public","team_id":"team","created_at":"2026-12-01T10:00:00Z"}`)
+			writeJSON(w, `{"id":"aaaaaaaaa3","title":"t","status":"public","aurora_share":true,"team_id":"team","created_at":"2026-12-01T10:00:00Z"}`)
 		case "/api/videos/aaaaaaaaa4":
-			writeJSON(w, `{"id":"aaaaaaaaa1","title":"t","status":"public","team_id":"","created_at":"2026-12-01T10:00:00Z"}`)
+			writeJSON(w, `{"id":"aaaaaaaaa1","title":"t","status":"public","aurora_share":true,"team_id":"","created_at":"2026-12-01T10:00:00Z"}`)
 		case "/api/videos/aaaaaaaaa5":
 			http.Error(w, "boom", 500)
 		default:

@@ -1,0 +1,22 @@
+# .env を作るためだけのコンテナ（setup.sh / setup.bat が `docker compose -f setup/compose.yml run --rm setup` で動かす）。
+# 本体の docker-compose.yml は .env が無いと読み込めない（${VAR:?} で止まる）ので、別のファイルにしている。
+# 手元に Docker のほか何も要らないように、処理は全部このコンテナの中（setup/setup-env.sh）でやる。
+name: atomosidea-setup
+
+services:
+  setup:
+    image: postgres:16 # sh・od・sed があればよい。secret-check・DB と同じイメージなので、取り直しが要らない
+    entrypoint: ["sh", "/work/setup/setup-env.sh"]
+    # Linux では setup.sh が自分の UID/GID を渡し、.env が root のものにならないようにする
+    user: "${SETUP_UID:-0}:${SETUP_GID:-0}"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+    volumes:
+      - ..:/work

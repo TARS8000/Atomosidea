@@ -21,6 +21,14 @@ export const HLS_PATH_RE = /^(playlist\.m3u8|[0-9]{3,4}p\/(playlist\.m3u8|segmen
 export const isNodeId = (v: unknown): v is string => typeof v === 'string' && NODE_ID_RE.test(v);
 export const isVideoId = (v: unknown): v is string => typeof v === 'string' && VIDEO_ID_RE.test(v);
 
+// --- 音楽 ---
+
+/** 曲の ID（Atomosidea の music.id。16 進の小文字 10 文字だが、動画と同じく英小文字・数字 10 文字まで受ける）。 */
+export const MUSIC_ID_RE = /^[a-z0-9]{10}$/;
+// 曲の ID の下の HLS のファイル（音質のディレクトリは "64k" のような <kbps>k。backend/music-service の profileDir と同じ）
+export const MUSIC_HLS_PATH_RE = /^(playlist\.m3u8|[0-9]{2,4}k\/(playlist\.m3u8|segment[0-9]{3,6}\.ts))$/;
+export const isMusicId = (v: unknown): v is string => typeof v === 'string' && MUSIC_ID_RE.test(v);
+
 // --- ゲーム・静的サイト（アプリ。Docs/AuroraLink.md 4.13） ---
 
 /** アプリの種類（protocol.AppGame・AppSite）。 */
@@ -30,6 +38,15 @@ export const isAppId = (v: unknown): v is string => typeof v === 'string' && APP
 export const isAppKind = (v: unknown): v is AuroraAppKind => v === 'game' || v === 'site';
 /** API のパスの種類（game → games、site → sites）。 */
 export const appKindPath = (kind: AuroraAppKind): 'games' | 'sites' => (kind === 'game' ? 'games' : 'sites');
+
+// --- チーム（Docs/AuroraLink.md 4.15） ---
+
+/** 公開チームのトークン（URL の識別子。protocol の TeamToken と同じ形）。 */
+export const TEAM_TOKEN_RE = /^[a-z0-9]{24}$/;
+export const isTeamToken = (v: unknown): v is string => typeof v === 'string' && TEAM_TOKEN_RE.test(v);
+/** チームの投稿の ID（UUID の小文字の形）。 */
+export const TEAM_POST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const isTeamPostId = (v: unknown): v is string => typeof v === 'string' && TEAM_POST_ID_RE.test(v);
 
 // アプリのファイルのパスの 1 段（protocol.ParseAppPath と同じ。"." で始まる名前・空の段・%・\・空白・ASCII 以外は書けない）
 const APP_SEGMENT_RE = /^[A-Za-z0-9_@+-][A-Za-z0-9._@+-]*$/;
@@ -250,7 +267,34 @@ type ErrorText = string | ((code: string) => string);
 
 const INVITE_REMAKE = '相手に招待コードを作り直してもらってください。';
 
+const PUBLIC_REFUSED: Record<string, string> = {
+  full: '相手の鯖の自動の相手の枠がいっぱいなので、断られました。しばらくしてからお試しください。',
+  refused:
+    '相手の鯖に断られました（相手のブロックの一覧にこの鯖が入っている・相手の鯖でこの鯖が隔離中か止められている、など）。相手の管理者に確かめてください。',
+  invalid: '相手の鯖が、この鯖の公開カードを正しくないとして断りました（この鯖か相手の鯖の時計が大きくずれている、など）。',
+  busy: '相手の鯖の扉が混み合っています。少し待ってからお試しください。',
+};
+
 const ERROR_TEXTS: [RegExp, ErrorText][] = [
+  // --- 自動公開モード（4.14。「peer refused: <理由>」の理由は相手の鯖が返したものなので、下のあいまいな言い回しより先に見る） ---
+  [/^peer refused: ?(full|refused|invalid|busy)$/i, (code) => PUBLIC_REFUSED[code.replace(/^peer refused: ?/i, '').toLowerCase()]],
+  [/^peer refused:/i, '相手の鯖に断られました。'],
+  [
+    /^no answer\b/i,
+    '相手の鯖から答えがありませんでした。相手が自動公開モードでない・TCP で待ち受けていない・アドレスかポートが違う、などが考えられます。',
+  ],
+  [/^public mode is off$/i, '自動公開モードが OFF です。設定で ON にしてからお試しください。'],
+  [
+    /^too many public peers$/i,
+    '自動の相手の数が上限（32）に達しています。使っていない自動の相手を削除するか、しばらく待ってください（一度もつながらない自動の相手は 10 分ほどで消えます）。',
+  ],
+  [
+    /^invalid endpoint$/i,
+    'アドレスの形が正しくないか、使えないアドレスです（tcp://ホスト:ポート の形にしてください。ループバック・リンクローカルなどは使えません）。',
+  ],
+  [/^invalid card$/i, '相手の鯖の公開カードが正しくありませんでした（署名・期限の誤り、またはこの鯖自身につないだ、など）。'],
+  [/^origin can only be set to invite$/i, '自動の相手を、招待の相手に変えることだけができます。'],
+
   // --- 招待コードの取り込み・下見（相手の名前が入りうるものを先に） ---
   [
     /^tunnel address collides with peer .*has never connected/i,
@@ -318,6 +362,7 @@ const ERROR_TEXTS: [RegExp, ErrorText][] = [
   [/^edge_error$|failed$/i, 'aurora-edge で処理に失敗しました。edge のログを確かめてください。'],
   [/^unauthorized$/i, 'ログインし直してください。'],
   [/^apps not shared$/i, '相手の鯖がゲーム・静的サイトを見せていません。'],
+  [/^teams not shared$/i, '相手の鯖がチームを見せていません。'],
   [/^app too large$/i, 'このゲーム・静的サイトは大きすぎるので、この鯖では開けません。'],
   [/^(forbidden by peer|not shared|peer not available)$/i, '相手の鯖が見せていません。'],
   [/^forbidden$/i, 'この操作は管理者だけができます。'],
@@ -402,15 +447,27 @@ export interface AuroraPublicStatus {
    * （configured・全体が有効・孤立していない・「ほかの鯖のゲーム・静的サイトを見られるようにする」）、peers_online は見られる鯖の数。
    */
   apps: { configured: boolean; enabled: boolean; peers_online: number };
+  /**
+   * ほかの鯖の公開チーム（4.15.5）。enabled はこの鯖の利用者が今見られるか（全体が有効・孤立していない・「チームを見る」）、
+   * peers_online は見られる鯖の数。
+   */
+  teams: { enabled: boolean; peers_online: number };
+  /**
+   * ほかの鯖の音楽。enabled はこの鯖の利用者が今聴けるか、peers_online は聴ける鯖の数。
+   * core が music を返さないときは動画と同じ条件とみなす（音楽は動画と同じ「見る」の扱い）。
+   */
+  music: { enabled: boolean; peers_online: number };
 }
 
-/** GET /api/aurora/peers の 1 件。videos・apps は、その鯖の動画・ゲームと静的サイトを見てよいか。 */
+/** GET /api/aurora/peers の 1 件。videos・apps・teams・music は、その鯖の動画・ゲームと静的サイト・チーム・音楽を見てよいか。 */
 export interface AuroraPeerSummary {
   node_id: string;
   name: string;
   online: boolean;
   videos: boolean;
   apps: boolean;
+  teams: boolean;
+  music: boolean;
 }
 
 /**
@@ -441,6 +498,31 @@ export interface AuroraAppList {
   errors: AuroraPeerError[];
 }
 
+/** 相手の鯖の公開チーム（protocol.Team ＋ どの鯖のものか。4.15）。member_count の 0 は「分からない」を含む。 */
+export interface AuroraTeam {
+  token: string;
+  node_id: string;
+  node_name: string;
+  name: string;
+  description: string;
+  created_at: string;
+  member_count: number;
+}
+
+export interface AuroraTeamList {
+  teams: AuroraTeam[];
+  errors: AuroraPeerError[];
+}
+
+/** 公開チームの投稿（protocol.TeamPost）。body は文字としてだけ出す（HTML にしない・リンクにしない）。 */
+export interface AuroraTeamPost {
+  id: string;
+  title: string;
+  body: string;
+  author_name: string;
+  created_at: string;
+}
+
 /** 相手の鯖の動画（protocol.Video ＋ どの鯖のものか）。 */
 export interface AuroraVideo {
   id: string;
@@ -463,6 +545,24 @@ export interface AuroraVideoList {
   errors: AuroraPeerError[];
 }
 
+/** 相手の鯖の曲（protocol の Music ＋ どの鯖のものか）。duration_seconds の 0 は「分からない」。 */
+export interface AuroraMusic {
+  id: string;
+  node_id: string;
+  node_name: string;
+  title: string;
+  artist: string;
+  description: string;
+  created_at: string;
+  duration_seconds: number;
+  has_cover: boolean;
+}
+
+export interface AuroraMusicList {
+  music: AuroraMusic[];
+  errors: AuroraPeerError[];
+}
+
 const UNAVAILABLE: AuroraPublicStatus = {
   installed: false,
   available: false,
@@ -471,6 +571,8 @@ const UNAVAILABLE: AuroraPublicStatus = {
   name: '',
   peers_online: 0,
   apps: { configured: false, enabled: false, peers_online: 0 },
+  teams: { enabled: false, peers_online: 0 },
+  music: { enabled: false, peers_online: 0 },
 };
 
 const toVideo = (v: unknown, fallbackNode?: string): AuroraVideo | null => {
@@ -504,6 +606,46 @@ const toVideoList = (data: unknown, fallbackNode?: string): AuroraVideoList => {
     .filter((e) => isNodeId(e.node_id))
     .map((e) => ({ node_id: e.node_id as string, error: cleanText(e.error, 200) }));
   return { videos, errors };
+};
+
+// 曲の長さの上限（秒。24 時間。これより長い値は「分からない」とする）
+const MAX_MUSIC_SECONDS = 24 * 60 * 60;
+export const MAX_ARTIST_LEN = 200;
+
+const toMusic = (v: unknown, fallbackNode?: string): AuroraMusic | null => {
+  const o = obj(v);
+  if (!isMusicId(o.id)) return null;
+  const node = isNodeId(o.node_id) ? o.node_id : fallbackNode;
+  if (!isNodeId(node)) return null;
+  const d = num(o.duration_seconds);
+  return {
+    id: o.id,
+    node_id: node,
+    node_name: cleanText(o.node_name, MAX_NAME_LEN),
+    title: cleanText(o.title, MAX_TITLE_LEN) || '(無題)',
+    artist: cleanText(o.artist, MAX_ARTIST_LEN),
+    description: cleanText(o.description, MAX_DESC_LEN, true),
+    created_at: cleanText(o.created_at, 64),
+    duration_seconds: d > 0 && d <= MAX_MUSIC_SECONDS ? d : 0,
+    has_cover: bool(o.has_cover),
+  };
+};
+
+const toMusicList = (data: unknown, fallbackNode?: string): AuroraMusicList => {
+  const o = ensureObject(data);
+  const seen = new Set<string>();
+  const music: AuroraMusic[] = [];
+  for (const item of list(o.music, 2000)) {
+    const m = toMusic(item, fallbackNode);
+    if (!m || seen.has(`${m.node_id}/${m.id}`)) continue;
+    seen.add(`${m.node_id}/${m.id}`);
+    music.push(m);
+  }
+  const errors = list(o.errors, 100)
+    .map((e) => obj(e))
+    .filter((e) => isNodeId(e.node_id))
+    .map((e) => ({ node_id: e.node_id as string, error: cleanText(e.error, 200) }));
+  return { music, errors };
 };
 
 // 数を範囲に収める（範囲の外・数でないものは def。clamp なら端に寄せる）
@@ -555,6 +697,84 @@ const toAppList = (data: unknown, kind: AuroraAppKind, fallbackNode?: string): A
     .map((e) => ({ node_id: e.node_id as string, error: cleanText(e.error, 200) }));
   return { apps, errors };
 };
+
+// チームの上限（protocol/teams.go と同じ値）
+export const MAX_TEAM_NAME_LEN = 255;
+export const MAX_TEAM_DESC_LEN = 5000;
+export const MAX_TEAM_POST_TITLE_LEN = 255;
+export const MAX_TEAM_POST_BODY_LEN = 10000;
+export const MAX_TEAM_MEMBERS = 1000000;
+const MAX_TEAM_POSTS = 50;
+
+const toTeam = (v: unknown, fallbackNode?: string): AuroraTeam | null => {
+  const o = obj(v);
+  if (!isTeamToken(o.token)) return null;
+  const node = isNodeId(o.node_id) ? o.node_id : fallbackNode;
+  if (!isNodeId(node)) return null;
+  return {
+    token: o.token,
+    node_id: node,
+    node_name: cleanText(o.node_name, MAX_NAME_LEN),
+    name: cleanText(o.name, MAX_TEAM_NAME_LEN) || '(無題)',
+    description: cleanText(o.description, MAX_TEAM_DESC_LEN, true),
+    created_at: cleanText(o.created_at, 64),
+    member_count: Math.floor(inRange(o.member_count, 0, MAX_TEAM_MEMBERS, 0)),
+  };
+};
+
+const toTeamList = (data: unknown, fallbackNode?: string): AuroraTeamList => {
+  const o = ensureObject(data);
+  const seen = new Set<string>();
+  const teams: AuroraTeam[] = [];
+  for (const item of list(o.teams, 2000)) {
+    const t = toTeam(item, fallbackNode);
+    if (!t || seen.has(`${t.node_id}/${t.token}`)) continue;
+    seen.add(`${t.node_id}/${t.token}`);
+    teams.push(t);
+  }
+  const errors = list(o.errors, 100)
+    .map((e) => obj(e))
+    .filter((e) => isNodeId(e.node_id))
+    .map((e) => ({ node_id: e.node_id as string, error: cleanText(e.error, 200) }));
+  return { teams, errors };
+};
+
+const toTeamPost = (v: unknown): AuroraTeamPost | null => {
+  const o = obj(v);
+  if (!isTeamPostId(o.id)) return null;
+  return {
+    id: o.id,
+    title: cleanText(o.title, MAX_TEAM_POST_TITLE_LEN) || '(無題)',
+    body: cleanText(o.body, MAX_TEAM_POST_BODY_LEN, true),
+    author_name: cleanText(o.author_name, MAX_NAME_LEN),
+    created_at: cleanText(o.created_at, 64),
+  };
+};
+
+const toTeamPosts = (data: unknown): AuroraTeamPost[] => {
+  const o = ensureObject(data);
+  const seen = new Set<string>();
+  const posts: AuroraTeamPost[] = [];
+  for (const item of list(o.posts, MAX_TEAM_POSTS * 2)) {
+    const p = toTeamPost(item);
+    if (!p || seen.has(p.id)) continue;
+    seen.add(p.id);
+    posts.push(p);
+    if (posts.length >= MAX_TEAM_POSTS) break;
+  }
+  return posts;
+};
+
+/** 相手のチームの API の基点（形が違えば null）。 */
+export const auroraTeamPath = (node: string, token: string): string | null =>
+  isNodeId(node) && isTeamToken(token) ? `/api/aurora/peers/${node}/teams/${token}` : null;
+
+/** チームの誤りの文（4.15.6）。 */
+export const auroraTeamErrorText = (err: unknown): string =>
+  auroraErrorText(err, 'チームを読み込めませんでした。', {
+    403: 'この鯖のチームは今は見られません。',
+    404: 'そのチームは見つからないか、今は見られません。',
+  });
 
 /** 相手のアプリの API の基点（形が違えば null）。 */
 export const auroraAppPath = (kind: AuroraAppKind, node: string, id: string): string | null =>
@@ -632,6 +852,61 @@ export const auroraHlsFetchSetup =
     });
   };
 
+/** 相手の曲の API の基点（ID の形が違えば null）。 */
+export const auroraMusicPath = (node: string, id: string): string | null =>
+  isNodeId(node) && isMusicId(id) ? `/api/aurora/peers/${node}/music/${id}` : null;
+
+/** 曲の再生リスト（マスター）の URL（ID の形が違えば null）。 */
+export const auroraMusicPlaylistUrl = (node: string, id: string): string | null => {
+  const base = auroraMusicPath(node, id);
+  return base ? `${base}/hls/playlist.m3u8` : null;
+};
+
+/** この鯖の画面での、相手の曲の詳細ページのパス（ID の形が違えば null）。 */
+export const auroraMusicPagePath = (node: string, id: string): string | null =>
+  isNodeId(node) && isMusicId(id) ? `/aurora/${node}/music/${id}` : null;
+
+/** hls.js が読もうとしている URL が、この曲の HLS の決まった形か（動画の isAllowedHlsUrl と同じ考え）。 */
+export const isAllowedMusicHlsUrl = (url: string, node: string, id: string): boolean => {
+  const base = auroraMusicPath(node, id);
+  if (!base) return false;
+  try {
+    const u = new URL(url, window.location.origin);
+    if (u.origin !== window.location.origin || u.search || u.hash) return false;
+    const prefix = `${base}/hls/`;
+    return u.pathname.startsWith(prefix) && MUSIC_HLS_PATH_RE.test(u.pathname.slice(prefix.length));
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * 曲の HLS を読む hls.js の FetchLoader の fetchSetup（動画の auroraHlsFetchSetup と同じ決まり）。
+ * この曲の HLS の決まった形の URL だけを、ログインの情報を付けずに、同じオリジンにだけ読みに行く。
+ */
+export const auroraMusicHlsFetchSetup =
+  (node: string, id: string) =>
+  (context: { url: string }, initParams: RequestInit): Request | Promise<Request> => {
+    if (!isAllowedMusicHlsUrl(context.url, node, id)) return Promise.reject(new Error('blocked url'));
+    const headers = new Headers(initParams.headers);
+    headers.delete('Authorization');
+    return new Request(new URL(context.url, window.location.origin).toString(), {
+      ...initParams,
+      headers,
+      mode: 'same-origin',
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+    });
+  };
+
+/** 曲の誤りの文。 */
+export const auroraMusicErrorText = (err: unknown): string =>
+  auroraErrorText(err, '曲を読み込めませんでした。', {
+    403: 'この鯖の音楽は今は聴けません。',
+    404: 'その曲は見つからないか、今は聴けません。',
+  });
+
 // サムネイルとして受け取る画像（core の allowedImageType と同じ。SVG などは受け取らない）
 const THUMBNAIL_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 // core は 5 MiB を超えるサムネイルを返さない
@@ -679,6 +954,22 @@ export const auroraApi = {
             peers_online: enabled ? Math.max(0, Math.floor(num(a.peers_online))) : 0,
           };
         })(),
+        // 古い core は teams を返さない（＝使えない）
+        teams: (() => {
+          const t = obj(d.teams);
+          const enabled = bool(t.enabled);
+          return { enabled, peers_online: enabled ? Math.max(0, Math.floor(num(t.peers_online))) : 0 };
+        })(),
+        // music を返さない core は、動画と同じ条件（全体が有効・孤立していない）とみなす
+        music: (() => {
+          if (!isObject(d.music)) {
+            const on = d.available !== false && bool(d.enabled) && !bool(d.isolated);
+            return { enabled: on, peers_online: on ? Math.max(0, Math.floor(num(d.peers_online))) : 0 };
+          }
+          const m = d.music;
+          const enabled = bool(m.enabled);
+          return { enabled, peers_online: enabled ? Math.max(0, Math.floor(num(m.peers_online))) : 0 };
+        })(),
       };
     } catch (err) {
       if (isCoreMissing(err)) return UNAVAILABLE;
@@ -703,6 +994,9 @@ export const auroraApi = {
         // 古い core（videos を返さない）の一覧は、動画を見てよい鯖だけだった
         videos: p.videos !== false,
         apps: bool(p.apps),
+        teams: bool(p.teams),
+        // music を返さない core は、動画を見てよい鯖を音楽も聴ける鯖とみなす
+        music: p.music === undefined ? p.videos !== false : bool(p.music),
       });
     }
     return out;
@@ -739,6 +1033,38 @@ export const auroraApi = {
     const url = auroraThumbnailUrl(node, id);
     if (!url) throw new Error('bad id');
     return fetchThumbnail(url, signal);
+  },
+
+  // --- 音楽（status().music.enabled のときだけ呼ぶ） ---
+
+  /** つながっている鯖すべての曲（新しい順）。 */
+  music: async (q: string, signal?: AbortSignal): Promise<AuroraMusicList> => {
+    const res = await publicHttp.get('/api/aurora/music', { params: queryParams(q), signal, timeout: 30000 });
+    return toMusicList(res.data);
+  },
+
+  /** 1 つの鯖の曲。 */
+  peerMusic: async (node: string, q: string, signal?: AbortSignal): Promise<AuroraMusicList> => {
+    const res = await publicHttp.get(`/api/aurora/peers/${needNode(node)}/music`, { params: queryParams(q), signal, timeout: 20000 });
+    return toMusicList(res.data, node);
+  },
+
+  /** 曲 1 件。 */
+  musicTrack: async (node: string, id: string, signal?: AbortSignal): Promise<AuroraMusic> => {
+    const base = auroraMusicPath(node, id);
+    if (!base) throw new Error('bad id');
+    const res = await publicHttp.get(base, { signal, timeout: 20000 });
+    const m = toMusic(ensureObject(res.data), node);
+    // 別の曲・別の鯖の曲が返ってきたら使わない
+    if (!m || m.id !== id || m.node_id !== node) throw new AuroraUnavailableError();
+    return m;
+  },
+
+  /** ジャケット画像（Blob）。動画のサムネイルと同じ決まりで、ログインの情報を送らない口で読む。 */
+  musicCover: async (node: string, id: string, signal?: AbortSignal): Promise<Blob> => {
+    const base = auroraMusicPath(node, id);
+    if (!base) throw new Error('bad id');
+    return fetchThumbnail(`${base}/cover`, signal);
   },
 
   // --- ゲーム・静的サイト（4.13.7。status().apps.enabled のときだけ呼ぶ） ---
@@ -778,6 +1104,39 @@ export const auroraApi = {
     if (!base) throw new Error('bad id');
     return fetchThumbnail(`${base}/thumbnail`, signal);
   },
+
+  // --- チーム（4.15.5。status().teams.enabled のときだけ呼ぶ） ---
+
+  /** つながっている鯖すべての公開チーム。 */
+  teams: async (q: string, signal?: AbortSignal): Promise<AuroraTeamList> => {
+    const res = await publicHttp.get('/api/aurora/teams', { params: queryParams(q), signal, timeout: 30000 });
+    return toTeamList(res.data);
+  },
+
+  /** 1 つの鯖の公開チーム。 */
+  peerTeams: async (node: string, q: string, signal?: AbortSignal): Promise<AuroraTeamList> => {
+    const res = await publicHttp.get(`/api/aurora/peers/${needNode(node)}/teams`, { params: queryParams(q), signal, timeout: 20000 });
+    return toTeamList(res.data, node);
+  },
+
+  /** 公開チーム 1 件。 */
+  team: async (node: string, token: string, signal?: AbortSignal): Promise<AuroraTeam> => {
+    const base = auroraTeamPath(node, token);
+    if (!base) throw new Error('bad token');
+    const res = await publicHttp.get(base, { signal, timeout: 20000 });
+    const t = toTeam(ensureObject(res.data), node);
+    // 別のチーム・別の鯖のチームが返ってきたら使わない
+    if (!t || t.token !== token || t.node_id !== node) throw new AuroraUnavailableError();
+    return t;
+  },
+
+  /** 公開チームの投稿（新しい順に 50 件まで）。 */
+  teamPosts: async (node: string, token: string, signal?: AbortSignal): Promise<AuroraTeamPost[]> => {
+    const base = auroraTeamPath(node, token);
+    if (!base) throw new Error('bad token');
+    const res = await publicHttp.get(`${base}/posts`, { signal, timeout: 20000 });
+    return toTeamPosts(res.data);
+  },
 };
 
 // --- 管理者向け（共有の axios。AuthContext の interceptor が Authorization ヘッダーを付ける） ---
@@ -787,11 +1146,24 @@ export type AlertPolicy = 'off' | 'warn' | 'auto';
 /** store.Settings。 */
 export interface AuroraSettings {
   enabled: boolean;
+  /** 公開するコンテンツ：動画（4.17） */
   share_enabled: boolean;
+  /** 公開するコンテンツ：音楽（古い edge は返さない＝動画と同じ値） */
+  music_share_enabled: boolean;
   /** この鯖の利用者が、ほかの鯖のゲーム・静的サイトを見る（全体。4.13.1） */
   apps_view_enabled: boolean;
-  /** この鯖のゲーム・静的サイトを相手に見せる（全体） */
+  /** 公開するコンテンツ：ゲーム */
   apps_share_enabled: boolean;
+  /** 公開するコンテンツ：静的サイト（古い edge は返さない＝ゲームと同じ値） */
+  sites_share_enabled: boolean;
+  /** edge が音楽・静的サイトを動画・ゲームと別に決められるか（music_share_enabled・sites_share_enabled を返したか） */
+  genres_split: boolean;
+  /** この鯖の利用者が、ほかの鯖の公開チームを見る（全体。4.15.1。古い edge は返さない＝ false） */
+  teams_view_enabled: boolean;
+  /** この鯖の公開チームを相手に見せる（全体） */
+  teams_share_enabled: boolean;
+  /** 自動公開モード（4.14。古い edge は返さない＝ false） */
+  public_mode: boolean;
   node_name: string;
   alert_policy: AlertPolicy;
   alert_threshold: number;
@@ -818,6 +1190,8 @@ export interface AuroraPeerStatus {
   name: string;
   endpoints: string[];
   enabled: boolean;
+  /** 今やりとりしてよい相手か（有効・未隔離。自動の相手は公開モードが ON のときだけ。古い edge は返さない） */
+  active?: boolean;
   allow_view: boolean;
   allow_share: boolean;
   /** この相手のゲーム・静的サイトを見る */
@@ -826,6 +1200,16 @@ export interface AuroraPeerStatus {
   allow_apps_share: boolean;
   /** 相手が最後の心拍・hello で「この鯖にアプリを見せている」と知らせてきたか */
   remote_apps: boolean;
+  /** この相手のチームを見る（4.15.1） */
+  allow_teams_view: boolean;
+  /** この相手にこの鯖のチームを見せる */
+  allow_teams_share: boolean;
+  /** 相手が最後の心拍・hello で「この鯖にチームを見せている」と知らせてきたか */
+  remote_teams: boolean;
+  /** この相手とログインを共有する（共通ログイン。招待の相手だけ。Docs/AuroraLogin.md） */
+  allow_login: boolean;
+  /** 相手もこの鯖とのログイン共有をオンにしていると知らせてきたか */
+  remote_login: boolean;
   quarantined: boolean;
   quarantine_reason: string;
   quarantined_at: number;
@@ -840,6 +1224,45 @@ export interface AuroraPeerStatus {
   score: number;
   reports: AuroraReport[];
   added_at: number;
+  /** 初めてつながった時刻（0 は一度もつながっていない） */
+  verified_at: number;
+  /** 招待で足した相手か、自動公開モードで自動に足した相手か（古い edge は返さない＝招待） */
+  origin: AuroraPeerOrigin;
+  /** 紹介元のノード ID（紹介で足した自動の相手だけ。ほかは空） */
+  introduced_by: string;
+  /** 相手が自動公開モードだと知らせてきたか */
+  remote_public: boolean;
+}
+
+export type AuroraPeerOrigin = 'invite' | 'public';
+
+/** ブロックの一覧の 1 件（4.14.6）。 */
+export interface AuroraPublicBlocked {
+  node_id: string;
+  reason: string;
+  at: number;
+}
+
+/** Status.public（4.14.9）。 */
+export interface AuroraPublicState {
+  /** 公開モードが ON で、扉が開いている */
+  enabled: boolean;
+  /** 今の自動の相手の数と上限 */
+  peers: number;
+  max_peers: number;
+  /** AURORA_PUBLIC_SEEDS */
+  seeds: string[];
+  blocked: AuroraPublicBlocked[];
+  /** 最後に紹介を頼んだ時刻（0 はまだ） */
+  last_exchange: number;
+}
+
+/** Status.tcp のうち、扉（4.14.2）の数。 */
+export interface AuroraDoorCounters {
+  door_requests: number;
+  door_accepted: number;
+  door_refused: number;
+  door_limited: number;
 }
 
 /** Status（4.7）。 */
@@ -854,6 +1277,10 @@ export interface AuroraStatus {
   isolation: AuroraIsolation;
   reported_us: AuroraReport[];
   peers: AuroraPeerStatus[];
+  /** 自動公開モードの状態（古い edge は返さない＝ null。そのときは画面に公開モードを出さない） */
+  public: AuroraPublicState | null;
+  /** 扉の数（古い edge・tcp の無い応答は null） */
+  door: AuroraDoorCounters | null;
 }
 
 /** monitor.Event。 */
@@ -893,7 +1320,27 @@ export interface AuroraPeerPatch {
   allow_share?: boolean;
   allow_apps_view?: boolean;
   allow_apps_share?: boolean;
+  allow_teams_view?: boolean;
+  allow_teams_share?: boolean;
+  allow_login?: boolean;
 }
+
+/** 管理者が打ち込む「アドレスで繋ぐ」の接続先の形（tcp://ホスト:ポート。ホストは名前・IPv4・[IPv6]）。細かい確かめは edge が行う。 */
+export const PUBLIC_ENDPOINT_RE = /^tcp:\/\/(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):([0-9]{1,5})$/;
+export const MAX_ENDPOINT_LEN = 300;
+
+/** 「アドレスで繋ぐ」に入れた接続先の形の誤り（よければ空）。 */
+export const publicEndpointProblem = (raw: string): string => {
+  const s = raw.trim();
+  if (!s) return '';
+  if (s.length > MAX_ENDPOINT_LEN) return 'アドレスが長すぎます。';
+  if (!/^tcp:\/\//i.test(s)) return 'tcp:// で始めてください（扉は TCP の待ち受けだけです）。';
+  const m = PUBLIC_ENDPOINT_RE.exec(s);
+  if (!m) return 'tcp://ホスト:ポート の形にしてください（例：tcp://example.com:7443、tcp://[2001:db8::1]:7443）。';
+  const port = Number(m[2]);
+  if (!(port >= 1 && port <= 65535)) return 'ポートは 1〜65535 にしてください。';
+  return '';
+};
 
 const toReport = (v: unknown): AuroraReport | null => {
   const o = obj(v);
@@ -910,8 +1357,14 @@ const toSettings = (v: unknown): AuroraSettings => {
   return {
     enabled: bool(o.enabled),
     share_enabled: bool(o.share_enabled),
+    music_share_enabled: typeof o.music_share_enabled === 'boolean' ? o.music_share_enabled : bool(o.share_enabled),
     apps_view_enabled: bool(o.apps_view_enabled),
     apps_share_enabled: bool(o.apps_share_enabled),
+    sites_share_enabled: typeof o.sites_share_enabled === 'boolean' ? o.sites_share_enabled : bool(o.apps_share_enabled),
+    genres_split: typeof o.music_share_enabled === 'boolean' && typeof o.sites_share_enabled === 'boolean',
+    teams_view_enabled: bool(o.teams_view_enabled),
+    teams_share_enabled: bool(o.teams_share_enabled),
+    public_mode: bool(o.public_mode),
     node_name: cleanText(o.node_name, MAX_NAME_LEN),
     alert_policy: p === 'off' || p === 'warn' || p === 'auto' ? p : 'auto',
     alert_threshold: num(o.alert_threshold, 2),
@@ -932,6 +1385,11 @@ const toPeerStatus = (v: unknown): AuroraPeerStatus | null => {
     allow_apps_view: bool(o.allow_apps_view),
     allow_apps_share: bool(o.allow_apps_share),
     remote_apps: bool(o.remote_apps),
+    allow_teams_view: bool(o.allow_teams_view),
+    allow_teams_share: bool(o.allow_teams_share),
+    remote_teams: bool(o.remote_teams),
+    allow_login: bool(o.allow_login),
+    remote_login: bool(o.remote_login),
     quarantined: bool(o.quarantined),
     quarantine_reason: cleanText(o.quarantine_reason, MAX_REASON_LEN),
     quarantined_at: num(o.quarantined_at),
@@ -946,6 +1404,42 @@ const toPeerStatus = (v: unknown): AuroraPeerStatus | null => {
     score: num(o.score),
     reports: toReports(o.reports),
     added_at: num(o.added_at),
+    verified_at: num(o.verified_at),
+    origin: o.origin === 'public' ? 'public' : 'invite',
+    introduced_by: isNodeId(o.introduced_by) ? o.introduced_by : '',
+    remote_public: bool(o.remote_public),
+  };
+};
+
+const toPublicState = (v: unknown): AuroraPublicState | null => {
+  if (!isObject(v)) return null;
+  const seen = new Set<string>();
+  const blocked: AuroraPublicBlocked[] = [];
+  for (const item of list(v.blocked, 300)) {
+    const b = obj(item);
+    if (!isNodeId(b.node_id) || seen.has(b.node_id)) continue;
+    seen.add(b.node_id);
+    // node_id_display は使わず、確かめたノード ID から画面で作る
+    blocked.push({ node_id: b.node_id, reason: cleanText(b.reason, MAX_REASON_LEN), at: num(b.at) });
+  }
+  return {
+    enabled: bool(v.enabled),
+    peers: Math.max(0, Math.floor(num(v.peers))),
+    max_peers: Math.max(0, Math.floor(num(v.max_peers, 32))),
+    seeds: strings(v.seeds, 8, MAX_ENDPOINT_LEN),
+    blocked,
+    last_exchange: num(v.last_exchange),
+  };
+};
+
+const toDoorCounters = (v: unknown): AuroraDoorCounters | null => {
+  if (!isObject(v) || !('door_requests' in v)) return null;
+  const n = (x: unknown) => Math.max(0, Math.floor(num(x)));
+  return {
+    door_requests: n(v.door_requests),
+    door_accepted: n(v.door_accepted),
+    door_refused: n(v.door_refused),
+    door_limited: n(v.door_limited),
   };
 };
 
@@ -976,6 +1470,8 @@ const toStatus = (data: unknown): AuroraStatus => {
     },
     reported_us: toReports(o.reported_us),
     peers: list(o.peers, 500).map(toPeerStatus).filter((p): p is AuroraPeerStatus => p !== null),
+    public: toPublicState(o.public),
+    door: toDoorCounters(o.tcp),
   };
 };
 
@@ -1052,6 +1548,24 @@ export const auroraAdminApi = {
 
   releasePeer: async (node: string): Promise<AuroraPeerStatus> =>
     needPeerStatus((await axios.post(`/api/aurora/admin/peers/${needNode(node)}/release`, {}, { timeout: ADMIN_TIMEOUT })).data),
+
+  /** 自動の相手を「残す」（招待の相手に変える。4.14.8。戻せない）。 */
+  keepPeer: async (node: string): Promise<AuroraPeerStatus> =>
+    needPeerStatus(
+      (await axios.patch(`/api/aurora/admin/peers/${needNode(node)}`, { origin: 'invite' }, { timeout: ADMIN_TIMEOUT })).data,
+    ),
+
+  /** アドレスで繋ぐ（4.14.4）。扉の往復で最大 10 秒ほどかかる。 */
+  publicJoin: async (endpoint: string): Promise<AuroraPeerStatus> => {
+    const ep = endpoint.trim();
+    if (publicEndpointProblem(ep) || !ep) throw new Error('bad endpoint');
+    return needPeerStatus((await axios.post('/api/aurora/admin/public/join', { endpoint: ep }, { timeout: 30000 })).data);
+  },
+
+  /** ブロックの一覧から外す（4.14.6）。 */
+  unblockPublic: async (node: string): Promise<void> => {
+    await axios.delete(`/api/aurora/admin/public/blocked/${needNode(node)}`, { timeout: ADMIN_TIMEOUT });
+  },
 
   updateSettings: async (settings: Partial<AuroraSettings>): Promise<AuroraStatus> =>
     toStatus((await axios.put('/api/aurora/admin/settings', settings, { timeout: ADMIN_TIMEOUT })).data),

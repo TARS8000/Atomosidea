@@ -576,17 +576,36 @@ func TestBadFrameLengthClosesConn(t *testing.T) {
 	waitFor(t, time.Second, "bad frame counter", func() bool { return b.Counters().BadFrames == 1 })
 }
 
+// 送信元ごとの数を超えたら、その送信元のいちばん古い未認証の接続を追い出して受け付ける（同じ送信元の未認証だけで
+// 枠を埋めて、同じ NAT・入口の後ろの正しい相手を締め出せないように）。認証した接続しかなければ断る。
 func TestMaxConnsPerIP(t *testing.T) {
 	b, fn, port := openBind(t, Options{ListenPort: -1, MaxConnsPerIP: 2, AuthTimeout: 10 * time.Second})
-	startReceiver(t, b, fn, nil)
+	startReceiver(t, b, fn, replyAuth)
 	c1 := dialRaw(t, port)
-	c2 := dialRaw(t, port)
-	waitFor(t, 2*time.Second, "2 inbound", func() bool { return b.Counters().Inbound == 2 })
+	if _, err := c1.Write(frame(msg(1, 148, 1))); err != nil {
+		t.Fatal(err)
+	}
+	readFrame(t, c1, 2*time.Second) // 答え＝認証した
+	c2 := dialRaw(t, port)          // 未認証のまま
+	waitFor(t, 2*time.Second, "2 inbound", func() bool { c := b.Counters(); return c.Inbound == 2 && c.Pending == 1 })
+	c3 := dialRaw(t, port) // c2 を追い出して受け付ける
+	if n, _ := waitClosed(t, c2, 3*time.Second); n != 0 {
+		t.Fatalf("evicted conn got %d bytes", n)
+	}
+	stillOpen(t, c1, 100*time.Millisecond)
+	if _, err := c3.Write(frame(msg(1, 148, 3))); err != nil {
+		t.Fatal(err)
+	}
+	readFrame(t, c3, 2*time.Second)
+	if c := b.Counters(); c.Evicted != 1 || c.Rejected != 0 || c.Inbound != 2 || c.Pending != 0 {
+		t.Fatalf("counters %+v", c)
+	}
+	// 2 本とも認証したので、3 本目は断る
 	if n, took := dialRejected(t, port, 3*time.Second); n != 0 || took > time.Second {
 		t.Fatalf("third conn: n=%d took=%v", n, took)
 	}
 	stillOpen(t, c1, 100*time.Millisecond)
-	stillOpen(t, c2, 100*time.Millisecond)
+	stillOpen(t, c3, 100*time.Millisecond)
 	if c := b.Counters(); c.Rejected != 1 || c.Inbound != 2 {
 		t.Fatalf("counters %+v", c)
 	}
@@ -719,6 +738,54 @@ func TestPendingConnsEvictOldest(t *testing.T) {
 		t.Fatalf("late peer response %d bytes", len(p))
 	}
 	if c := b.Counters(); c.Evicted != 6 || c.Rejected != 0 || c.Inbound != 4 || c.Pending != 2 {
+		t.Fatalf("counters %+v", c)
+	}
+}
+
+// 未認証の枠が埋まったときは、ハンドシェイクの始まり（種類 1）をまだ送っていない接続から先に追い出す
+// （device が負荷の高いときに cookie で答えて未認証のままの正しい相手を、黙っている接続より後に回す）。
+// 黙っている接続が無くなれば、種類 1 を送った接続でもいちばん古いものを追い出す。
+func TestPendingEvictsSilentFirst(t *testing.T) {
+	b, fn, port := openBind(t, Options{ListenPort: -1, MaxConns: 16, MaxPendingConns: 3, MaxConnsPerIP: 16, AuthTimeout: 10 * time.Second})
+	startReceiver(t, b, fn, nil) // device は答えない（未認証のまま）
+	hello := dialRaw(t, port)
+	if _, err := hello.Write(frame(msg(1, 148, 0))); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "pending", func() bool { return b.Counters().Pending == 1 })
+	time.Sleep(100 * time.Millisecond) // 種類 1 を読み終えるまで
+	var silent []net.Conn
+	for i := 0; i < 4; i++ {
+		silent = append(silent, dialRaw(t, port))
+		want := min(i+2, 3)
+		waitFor(t, 2*time.Second, "pending", func() bool { return b.Counters().Pending == want })
+	}
+	// 黙っている 4 本のうち古い 2 本が追い出され、種類 1 を送った hello は残る
+	for i, c := range silent[:2] {
+		if n, took := waitClosed(t, c, 3*time.Second); n != 0 || took > time.Second {
+			t.Fatalf("silent %d must be evicted: n=%d took=%v", i, n, took)
+		}
+	}
+	stillOpen(t, hello, 50*time.Millisecond)
+	for _, c := range silent[2:] {
+		stillOpen(t, c, 50*time.Millisecond)
+	}
+	// 残りの黙っている接続も種類 1 を送れば、いちばん古い hello から追い出される
+	for _, c := range silent[2:] {
+		if _, err := c.Write(frame(msg(1, 148, 1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	last := dialRaw(t, port)
+	if n, took := waitClosed(t, hello, 3*time.Second); n != 0 || took > time.Second {
+		t.Fatalf("hello must be evicted when no silent conn is left: n=%d took=%v", n, took)
+	}
+	for _, c := range silent[2:] {
+		stillOpen(t, c, 50*time.Millisecond)
+	}
+	stillOpen(t, last, 50*time.Millisecond)
+	if c := b.Counters(); c.Evicted != 3 || c.Pending != 3 {
 		t.Fatalf("counters %+v", c)
 	}
 }

@@ -23,6 +23,11 @@
 // つなぐ先は名前を解決したあとのアドレスで確かめる（CheckDestination）。ループバック・未指定・マルチキャスト・
 // リンクローカル（169.254.0.0/16 のクラウドのメタデータ、fe80::/10）にはつながない（AllowLoopback は試験だけ）。
 //
+// 扉（自動公開モード。Docs/AuroraLink.md 4.14.2）：SetDoor で扉の関数を置いているときだけ、受け付けた接続の
+// 最初のフレームが WireGuard の形でなく `AURJ` ＋ カード（表示できる ASCII、本体 MaxDoorBody バイトまで）なら、
+// その関数に渡して答えを 1 フレームだけ書いて閉じる（door.go）。扉の接続は認証せず、device には何も渡さない。
+// 扉が無いとき・2 つ目以降のフレームでは、今までと同じく形の誤りとして何も返さずに切る。
+//
 // 補足：
 //   - 待ち受けで受け付けた接続は 1 本ずつ別の Endpoint になる。その Endpoint への Send はその接続にだけ書く。
 //   - device の負荷が高いときに mac1 だけで返す cookie reply（種類 3）は、相手の鍵を確かめた印にしない。
@@ -34,12 +39,14 @@ package tcpbind
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -73,6 +80,20 @@ type Options struct {
 	ConnBurst     int
 	AllowLoopback bool // ループバック（127.0.0.0/8・::1）へもつなぐ（試験だけ。AURORA_ALLOW_LOOPBACK_ENDPOINTS）
 	Logger        *slog.Logger
+
+	// WSListen は WebSocket（https の入口の後ろ）の待ち受けのアドレス（例 ":7444"。空なら待ち受けない。ws.go）
+	WSListen string
+	// WSPath は WebSocket の待ち受けのパス（既定 DefaultWSPath）
+	WSPath string
+	// WSTrustProxy は、すぐ前の相手がこのアドレスなら X-Real-IP を送信元として使ってよいか（nil なら使わない）
+	WSTrustProxy func(netip.Addr) bool
+	// WSRootCAs はつなぎに行く側が外側の TLS の証明書を確かめる CA（試験だけ。nil ならシステムの CA）
+	WSRootCAs *x509.CertPool
+
+	// 扉の試験だけで変える（0 なら既定。外からは変えられない）
+	doorTimeout     time.Duration // 扉の関数の処理の上限（既定 doorHandlerTimeout）
+	doorGlobalRate  float64       // 全体の扉の回数（件/秒、既定 doorGlobalRate）
+	doorGlobalBurst int           // 全体で続けて受けられる数（既定 doorGlobalBurst）
 }
 
 const (
@@ -109,6 +130,7 @@ const (
 	frameTimeout      = 30 * time.Second // 長さを読んでから本体を読み切るまでの上限
 	readBufferSize    = 16 << 10
 	dialBackoff       = time.Second // つなげなかった宛先へは少し待ってからつなぎ直す
+	maxWSDialBackoff  = time.Minute // wss:// の宛先の待ちの上限（失敗が続くと 1 秒から倍ずつ伸ばす）
 	maxDialFailMemory = 1024
 	smallBufSize      = 2048
 	maxEndpointLen    = 300
@@ -168,6 +190,13 @@ type Counters struct {
 	SendIdle     uint64 // 認証のあと SendIdleTimeout のあいだ device が送らずに切った接続
 	Disconnected uint64 // Disconnect で切った接続
 	RateLimited  uint64 // 送信元ごとの新しい接続の回数（ConnRate）を超えて閉じた接続
+	DoorRequests uint64 // 扉の形の依頼（扉があるときの、最初のフレームの AURJ ＋ ASCII のカード）
+	DoorAccepted uint64 // 扉で AURA を返した数
+	DoorRefused  uint64 // 扉で AURN を返した数（同時の数を超えた busy を含む）
+	DoorLimited  uint64 // 扉の回数（送信元ごと・全体）を超えて、何も返さずに切った数
+	WSAccepted   uint64 // WebSocket の待ち受けで、ハンドシェイクを終えて受け付けに回した接続
+	WSRefused    uint64 // WebSocket の待ち受けで、形の違う依頼（Upgrade・鍵・サブプロトコル）・Origin の付いた依頼を断った数
+	WSBadFrames  uint64 // WebSocket で、相手を確かめる前の ping・pong・空のフレーム、多すぎる制御のフレームで切った数
 	Inbound      int    // 今の受け付けた接続
 	Pending      int    // そのうち未認証のもの
 	Outbound     int    // 今のつなぎに行った接続（つなぎかけを含む）
@@ -195,6 +224,15 @@ type Bind struct {
 	sendIdle     atomic.Uint64
 	disconnected atomic.Uint64
 	rateLimited  atomic.Uint64
+	doorRequests atomic.Uint64
+	doorAccepted atomic.Uint64
+	doorRefused  atomic.Uint64
+	doorLimited  atomic.Uint64
+	wsAccepted   atomic.Uint64
+	wsRefused    atomic.Uint64
+	wsBadFrames  atomic.Uint64
+
+	door atomic.Pointer[DoorFunc] // 扉の関数（nil なら扉は閉じている）。SetDoor で替える
 }
 
 var _ conn.Bind = (*Bind)(nil)
@@ -238,6 +276,18 @@ func New(opts Options) *Bind {
 	if opts.ListenPort > 65535 {
 		opts.ListenPort = 0
 	}
+	if opts.WSPath == "" {
+		opts.WSPath = DefaultWSPath
+	}
+	if opts.doorTimeout <= 0 {
+		opts.doorTimeout = doorHandlerTimeout
+	}
+	if opts.doorGlobalRate <= 0 {
+		opts.doorGlobalRate = doorGlobalRate
+	}
+	if opts.doorGlobalBurst <= 0 {
+		opts.doorGlobalBurst = doorGlobalBurst
+	}
 	log := opts.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -265,7 +315,10 @@ func (b *Bind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 		perIP:    make(map[netip.Addr]int),
 		connRate: make(map[netip.Addr]*rateLimiter),
 		outbound: make(map[string]*tcpConn),
-		dialFail: make(map[string]time.Time),
+		dialFail: make(map[string]dialFailure),
+		doorRate: make(map[netip.Addr]*rateLimiter),
+		doorAll:  &rateLimiter{rate: b.opts.doorGlobalRate, burst: float64(b.opts.doorGlobalBurst), tokens: float64(b.opts.doorGlobalBurst)},
+		doorSem:  make(chan struct{}, maxDoorConcurrent),
 	}
 	if b.opts.ListenPort != 0 {
 		port := b.opts.ListenPort
@@ -286,6 +339,16 @@ func (b *Bind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 		s.ln = ln
 		s.wg.Add(1)
 		go s.acceptLoop()
+	}
+	if b.opts.WSListen != "" {
+		if err := s.startWS(b.opts.WSListen); err != nil {
+			if s.ln != nil {
+				_ = s.ln.Close()
+			}
+			cancel()
+			s.wg.Wait()
+			return nil, 0, fmt.Errorf("websocket listen: %w", err)
+		}
 	}
 	s.wg.Add(1)
 	go s.reapLoop()
@@ -345,7 +408,8 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	var c *tcpConn
 	if e.c != nil {
 		c = e.c
-		if c.s != s || c.isClosed() {
+		if c.s != s || c.isClosed() || c.door.Load() {
+			// 扉の接続には device から書かせない（扉の答えだけを書いて閉じる。Endpoint は外に出ないので起きないが確かめる）
 			return net.ErrClosed
 		}
 	} else {
@@ -398,8 +462,12 @@ func (b *Bind) Disconnect(endpoint string) int {
 	b.mu.Lock()
 	s := b.sess
 	b.mu.Unlock()
-	if s == nil || !strings.HasPrefix(endpoint, Scheme) {
+	if s == nil || !IsEndpoint(endpoint) {
 		return 0
+	}
+	key := endpoint
+	if strings.HasPrefix(endpoint, Scheme) {
+		key = endpoint[len(Scheme):]
 	}
 	var list []*tcpConn
 	s.mu.Lock()
@@ -408,7 +476,7 @@ func (b *Bind) Disconnect(endpoint string) int {
 			list = append(list, c)
 		}
 	}
-	if c := s.outbound[endpoint[len(Scheme):]]; c != nil {
+	if c := s.outbound[key]; c != nil {
 		list = append(list, c)
 	}
 	s.mu.Unlock()
@@ -438,6 +506,13 @@ func (b *Bind) Counters() Counters {
 		SendIdle:     b.sendIdle.Load(),
 		Disconnected: b.disconnected.Load(),
 		RateLimited:  b.rateLimited.Load(),
+		DoorRequests: b.doorRequests.Load(),
+		DoorAccepted: b.doorAccepted.Load(),
+		DoorRefused:  b.doorRefused.Load(),
+		DoorLimited:  b.doorLimited.Load(),
+		WSAccepted:   b.wsAccepted.Load(),
+		WSRefused:    b.wsRefused.Load(),
+		WSBadFrames:  b.wsBadFrames.Load(),
 	}
 	b.mu.Lock()
 	s := b.sess
@@ -533,6 +608,8 @@ type session struct {
 	ln     net.Listener
 	port   int
 	wg     sync.WaitGroup
+	wsLn   *capListener // WebSocket の待ち受け（Options.WSListen。なければ nil）
+	wsSrv  *http.Server
 
 	mu       sync.Mutex
 	closing  bool
@@ -542,7 +619,11 @@ type session struct {
 	perIP    map[netip.Addr]int
 	connRate map[netip.Addr]*rateLimiter // 送信元ごとの新しい接続の回数（Options.ConnRate）
 	outbound map[string]*tcpConn
-	dialFail map[string]time.Time
+	dialFail map[string]dialFailure      // つなげなかった宛先（wss:// は続けて失敗するほど待ちを伸ばす）
+	doorRate map[netip.Addr]*rateLimiter // 送信元ごとの扉の回数
+	doorAll  *rateLimiter                // 全体の扉の回数
+
+	doorSem chan struct{} // 同時に処理する扉の依頼（maxDoorConcurrent まで）。s.mu の外
 }
 
 // receive は device の受信の流れが呼ぶ。1 件来るまで待ち、続けて来ているぶんもまとめて返す。
@@ -601,6 +682,9 @@ func (s *session) shutdown() error {
 	if s.ln != nil {
 		err = s.ln.Close()
 	}
+	if s.wsSrv != nil {
+		_ = s.wsSrv.Close() // 待ち受けと、まだ WebSocket になっていない接続を閉じる
+	}
 	for _, c := range conns {
 		c.close()
 	}
@@ -651,6 +735,16 @@ func (s *session) acceptLoop() {
 	}
 }
 
+// admitResult は reserveInbound の結果。
+type admitResult int
+
+const (
+	admitOK          admitResult = iota
+	admitRateLimited             // 送信元ごとの新しい接続の回数を超えた
+	admitPerIP                   // 送信元ごとの数を超え、追い出せる未認証の接続も無い
+	admitFull                    // 全体が埋まり、追い出せる未認証の接続も無い（か閉じている）
+)
+
 // admit は受け付けた接続を数の上限で確かめ、読み書きを始める。
 func (s *session) admit(nc net.Conn) {
 	ap, ok := addrPortOf(nc.RemoteAddr())
@@ -658,71 +752,114 @@ func (s *session) admit(nc net.Conn) {
 		reject(nc)
 		return
 	}
-	ip := ap.Addr().Unmap()
-	ap = netip.AddrPortFrom(ip, ap.Port())
-	opts := &s.b.opts
-
-	// 送信元ごとの新しい接続の回数（超えたら何も割り当てずに閉じる）
-	if opts.ConnRate > 0 {
-		s.mu.Lock()
-		ok := s.allowConnLocked(limitKey(ip), time.Now())
-		s.mu.Unlock()
-		if !ok {
-			s.b.rateLimited.Add(1)
-			reject(nc)
-			return
-		}
-	}
-
-	c := newConn(s, true, "")
-	c.ip = limitKey(ip)
-	c.nc = nc
-	c.ep = &Endpoint{c: c, addr: ap, str: Scheme + ap.String()}
-
-	s.mu.Lock()
-	if s.closing || s.perIP[c.ip] >= opts.MaxConnsPerIP {
-		s.mu.Unlock()
-		s.b.rejected.Add(1)
-		s.b.log.Debug("tcp connection rejected (limit)", "remote", ip.String())
+	c, res := s.reserveInbound(ap)
+	if res != admitOK {
 		reject(nc)
 		return
 	}
-	var victim *tcpConn
+	s.startInbound(c, nc)
+}
+
+// reserveInbound は送信元 ap からの新しい接続の枠を取る（表に入れるが、まだ読み書きはしない）。
+// 送信元ごとの数（MaxConnsPerIP）を超えるなら、その送信元のいちばん古い未認証の接続を追い出して空ける
+// （同じ送信元の未認証の接続だけで枠を埋めて、同じ NAT・入口の後ろの正しい相手を締め出せないように）。
+// 未認証の接続の枠（MaxPendingConns）か全体（MaxConns）が埋まっているなら、全体でいちばん古い未認証の接続を追い出す。
+// WebSocket の待ち受けは 101 を返す前にこれを呼び、断るときは HTTP の 429/503 で答える。
+func (s *session) reserveInbound(ap netip.AddrPort) (*tcpConn, admitResult) {
+	ip := ap.Addr().Unmap()
+	ap = netip.AddrPortFrom(ip, ap.Port())
+	opts := &s.b.opts
+	key := limitKey(ip)
+
+	s.mu.Lock()
+	// 送信元ごとの新しい接続の回数（超えたら何も割り当てずに閉じる）
+	if opts.ConnRate > 0 && !s.allowConnLocked(key, time.Now()) {
+		s.mu.Unlock()
+		s.b.rateLimited.Add(1)
+		return nil, admitRateLimited
+	}
+	if s.closing {
+		s.mu.Unlock()
+		s.b.rejected.Add(1)
+		return nil, admitFull
+	}
+	var victims []*tcpConn
+	if s.perIP[key] >= opts.MaxConnsPerIP {
+		v := s.oldestPendingLocked(key, true)
+		if v == nil {
+			s.mu.Unlock()
+			s.b.rejected.Add(1)
+			s.b.log.Debug("tcp connection rejected (per-source limit)", "remote", ip.String())
+			return nil, admitPerIP
+		}
+		s.dropInboundLocked(v)
+		victims = append(victims, v)
+	}
 	if len(s.pending) >= opts.MaxPendingConns || len(s.inbound) >= opts.MaxConns {
 		// 未認証の接続の枠か全体が埋まっている。いちばん古い未認証の接続を切って空ける
 		// （認証した接続しかなければ断る）
-		victim = s.oldestPendingLocked()
-		if victim == nil {
+		v := s.oldestPendingLocked(netip.Addr{}, false)
+		if v == nil {
 			s.mu.Unlock()
+			for _, v := range victims { // 上で外したものは戻さない（未認証のまま枠を埋めていたもの）
+				v.close()
+			}
 			s.b.rejected.Add(1)
 			s.b.log.Debug("tcp connection rejected (limit)", "remote", ip.String())
-			reject(nc)
-			return
+			return nil, admitFull
 		}
-		s.dropInboundLocked(victim)
+		s.dropInboundLocked(v)
+		victims = append(victims, v)
 	}
+	c := newConn(s, true, "")
+	c.ip = key
+	c.ep = &Endpoint{c: c, addr: ap, str: Scheme + ap.String()}
 	c.seq = s.seq
 	s.seq++
 	s.inbound[c] = struct{}{}
 	s.pending[c] = struct{}{}
 	s.perIP[c.ip]++
-	s.wg.Add(2)
 	s.mu.Unlock()
 	s.b.accepted.Add(1)
-	if victim != nil {
+	for _, v := range victims {
 		s.b.evicted.Add(1)
-		s.b.log.Debug("tcp connection evicted (pending limit)", "remote", victim.ep.str)
-		victim.close()
+		s.b.log.Debug("tcp connection evicted (pending limit)", "remote", v.ep.str)
+		v.close()
 	}
+	return c, admitOK
+}
 
+// startInbound は reserveInbound で枠を取った接続の読み書きを始める（そのあいだに追い出された・閉じたなら nc を閉じる）。
+func (s *session) startInbound(c *tcpConn, nc net.Conn) {
+	opts := &s.b.opts
 	if tc, ok := nc.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	if ws, ok := nc.(*wsConn); ok {
+		ws.authed = &c.authed
+	}
+	c.mu.Lock()
+	if c.isClosed() {
+		c.mu.Unlock()
+		reject(nc)
+		return
+	}
+	c.nc = nc
+	c.mu.Unlock()
+	s.mu.Lock()
+	if _, ok := s.inbound[c]; !ok || s.closing {
+		s.mu.Unlock()
+		c.close()
+		return
+	}
+	s.wg.Add(2)
+	s.mu.Unlock()
+	ipStr := c.ep.addr.Addr().String()
 	c.mu.Lock()
 	c.authTimer = time.AfterFunc(opts.AuthTimeout, func() {
 		if !c.authed.Load() && !c.isClosed() {
 			s.b.authTimeouts.Add(1)
-			s.b.log.Debug("tcp connection closed (no handshake)", "remote", ip.String())
+			s.b.log.Debug("tcp connection closed (no handshake)", "remote", ipStr)
 			c.close()
 		}
 	})
@@ -750,17 +887,23 @@ func (s *session) outboundConn(key string) (*tcpConn, error) {
 	if c := s.outbound[key]; c != nil {
 		return c, nil
 	}
-	if t, ok := s.dialFail[key]; ok {
-		if time.Since(t) < dialBackoff {
+	if f, ok := s.dialFail[key]; ok {
+		if time.Since(f.at) < f.wait {
 			return nil, errDialBackoff
 		}
-		delete(s.dialFail, key)
 	}
 	c := newConn(s, false, key)
 	s.outbound[key] = c
 	s.wg.Add(1)
 	go c.runOutbound()
 	return c, nil
+}
+
+// dialFailure は、つなげなかった宛先の最後の失敗の時刻・続けて失敗した数・次につなぐまでの待ち。
+type dialFailure struct {
+	at    time.Time
+	fails int
+	wait  time.Duration
 }
 
 // dialFailed はつなげなかった宛先を覚え、その接続を宛先の表から外す（同時に行うので、
@@ -772,10 +915,18 @@ func (s *session) dialFailed(c *tcpConn) {
 	if s.outbound[c.key] == c {
 		delete(s.outbound, c.key)
 	}
-	if len(s.dialFail) >= maxDialFailMemory {
-		now := time.Now()
-		for k, t := range s.dialFail {
-			if now.Sub(t) >= dialBackoff {
+	s.noteDialFailLocked(c.key)
+}
+
+// noteDialFailLocked は宛先 key の失敗を覚える（s.mu を持って呼ぶ）。"tcp://" はいつも dialBackoff だけ待つ。
+// "wss://" は続けて失敗するほど待ちを倍にする（maxWSDialBackoff まで）。https の入口の後ろの相手は、断る（429）・
+// 相手を登録していない（101 のあと AuthTimeout で切る）ときも WireGuard の再送ごとに TLS と HTTP をやり直すことになり、
+// 入口の回数の上限（ほかの鯖と共有）を食うため。
+func (s *session) noteDialFailLocked(key string) {
+	now := time.Now()
+	if _, ok := s.dialFail[key]; !ok && len(s.dialFail) >= maxDialFailMemory {
+		for k, f := range s.dialFail {
+			if now.Sub(f.at) >= f.wait {
 				delete(s.dialFail, k)
 			}
 		}
@@ -783,7 +934,31 @@ func (s *session) dialFailed(c *tcpConn) {
 			clear(s.dialFail)
 		}
 	}
-	s.dialFail[c.key] = time.Now()
+	f := s.dialFail[key]
+	f.fails++
+	f.at = now
+	f.wait = dialBackoff
+	if strings.HasPrefix(key, WSScheme) {
+		f.wait = min(dialBackoff<<min(f.fails-1, 10), maxWSDialBackoff)
+	}
+	s.dialFail[key] = f
+}
+
+// outboundFailed は、つながったが相手から WireGuard のメッセージを 1 つも受け取らないまま切れた接続を失敗として覚える
+// （wss:// の待ちを伸ばすため。"tcp://" の待ちは今までどおり。表からは close が外している）。
+func (s *session) outboundFailed(c *tcpConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closing {
+		s.noteDialFailLocked(c.key)
+	}
+}
+
+// outboundOK は、つなぎに行った接続で相手からメッセージを受け取った（つながっている）印。失敗の数を忘れる。
+func (s *session) outboundOK(key string) {
+	s.mu.Lock()
+	delete(s.dialFail, key)
+	s.mu.Unlock()
 }
 
 func (s *session) remove(c *tcpConn) {
@@ -816,34 +991,54 @@ func (s *session) dropInboundLocked(c *tcpConn) {
 // 覚える送信元が maxConnRateEntries を超えるなら、満タンに戻った（しばらく来ていない）ものから忘れる。
 func (s *session) allowConnLocked(key netip.Addr, now time.Time) bool {
 	opts := &s.b.opts
-	l := s.connRate[key]
+	return allowFrom(s.connRate, maxConnRateEntries, key, now, func() *rateLimiter {
+		return newRateLimiter(opts.ConnRate, opts.ConnBurst)
+	})
+}
+
+// allowFrom は送信元 key のトークンバケット（なければ mk で作る）から 1 件ぶん使えるか。
+// 覚える送信元が limit を超えるなら、満タンに戻った（しばらく来ていない）ものから忘れ、それでも多ければ適当に忘れる。
+func allowFrom(m map[netip.Addr]*rateLimiter, limit int, key netip.Addr, now time.Time, mk func() *rateLimiter) bool {
+	l := m[key]
 	if l == nil {
-		if len(s.connRate) >= maxConnRateEntries {
-			for k, v := range s.connRate {
+		if len(m) >= limit {
+			for k, v := range m {
 				if v.tokens+now.Sub(v.last).Seconds()*v.rate >= v.burst {
-					delete(s.connRate, k)
+					delete(m, k)
 				}
 			}
-			for k := range s.connRate {
-				if len(s.connRate) < maxConnRateEntries {
+			for k := range m {
+				if len(m) < limit {
 					break
 				}
-				delete(s.connRate, k)
+				delete(m, k)
 			}
 		}
-		l = newRateLimiter(opts.ConnRate, opts.ConnBurst)
-		s.connRate[key] = l
+		l = mk()
+		m[key] = l
 	}
 	return l.allow(now)
 }
 
-// oldestPendingLocked はいちばん古い未認証の受け付けた接続（なければ nil）。s.mu を持って呼ぶ。
-func (s *session) oldestPendingLocked() *tcpConn {
-	var old *tcpConn
+// oldestPendingLocked は追い出す未認証の受け付けた接続（なければ nil）。byIP なら送信元 key のものだけから選ぶ。
+// ハンドシェイクの始まり（種類 1）をまだ 1 つも送ってきていない接続のうち、いちばん古いものを先に選ぶ。
+// 無ければ、いちばん古い未認証の接続（PR #58 見直し 2 のあとで 4：正しい相手は 101 のあとすぐ種類 1 を送るので、
+// device が負荷の高いときに cookie で答えて未認証のままでも、黙っている接続より後に回す）。s.mu を持って呼ぶ。
+func (s *session) oldestPendingLocked(key netip.Addr, byIP bool) *tcpConn {
+	var silent, old *tcpConn
 	for c := range s.pending {
+		if byIP && c.ip != key {
+			continue
+		}
 		if old == nil || c.seq < old.seq {
 			old = c
 		}
+		if !c.gotInit.Load() && (silent == nil || c.seq < silent.seq) {
+			silent = c
+		}
+	}
+	if silent != nil {
+		return silent
 	}
 	return old
 }
@@ -941,6 +1136,14 @@ type tcpConn struct {
 	lastSend atomic.Int64
 	done     chan struct{}
 	once     sync.Once
+	// gotMsg はつなぎに行った接続で、相手から WireGuard のメッセージを 1 つでも受け取った印
+	gotMsg atomic.Bool
+	// gotInit は受け付けた接続で、相手からハンドシェイクの始まり（種類 1）を 1 つでも受け取った印（未認証の接続を追い出す順に使う）
+	gotInit atomic.Bool
+	// door は扉の接続の印（最初のフレームが扉の依頼だった。Send はこの接続へ書かない）
+	door atomic.Bool
+	// final は扉の答え（2 バイトの長さ＋本体）。writeLoop がこれを書いたら閉じる。受け付けた接続だけ（つなぎに行く側は nil）
+	final chan []byte
 
 	mu        sync.Mutex
 	nc        net.Conn // つなぎに行く側はつながるまで nil
@@ -956,6 +1159,9 @@ func newConn(s *session, inbound bool, key string) *tcpConn {
 		authCh:  make(chan struct{}),
 		done:    make(chan struct{}),
 	}
+	if inbound {
+		c.final = make(chan []byte, 1)
+	}
 	c.lastSend.Store(time.Now().UnixNano())
 	return c
 }
@@ -965,7 +1171,15 @@ func (c *tcpConn) name() string {
 	if c.inbound {
 		return c.ep.str
 	}
-	return Scheme + c.key
+	return keyString(c.key)
+}
+
+// keyString はつなぎに行く宛先の表から接続先の書き方に戻す（"tcp://" は宛先の表では頭を外して持つ。"wss://" はそのまま）。
+func keyString(key string) string {
+	if strings.HasPrefix(key, WSScheme) {
+		return key
+	}
+	return Scheme + key
 }
 
 // markAuthed は device がこの接続へ送った印を付ける（1 度だけ）。
@@ -1028,6 +1242,16 @@ func (c *tcpConn) writeLoop(nc net.Conn) {
 		case <-c.done:
 			return
 		case first = <-c.sendq:
+		case f := <-c.final:
+			// 扉の答え：これだけを書き、書き終えたら送る側を閉じ（FIN は答えのあとに出る）、接続を閉じる。
+			// 扉の接続へは Send が書かないので、送信の待ち行列は空のまま。書くのはこのゴルーチンだけ
+			_ = nc.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if _, err := nc.Write(f); err == nil {
+				if tc, ok := nc.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			}
+			return
 		}
 		batch = append(batch[:0], first)
 		total := int64(len(first))
@@ -1058,6 +1282,7 @@ func (c *tcpConn) readLoop(nc net.Conn) {
 	payloadTimeout := min(opts.IdleTimeout, frameTimeout)
 	var hdr [headerSize]byte
 	var preFrames, preBytes int
+	first := c.inbound // 扉の依頼を受けるのは、受け付けた接続の最初のフレームだけ
 	lim := newRateLimiter(opts.FrameRate, opts.FrameBurst)
 	for {
 		// 未認証のまま上限まで渡したら、認証するか切られるまで読まない
@@ -1104,14 +1329,28 @@ func (c *tcpConn) readLoop(nc net.Conn) {
 			return
 		}
 		if !validMessage((*buf)[:n]) {
+			if first {
+				if fn, card, ok := c.s.b.doorFor((*buf)[:n]); ok {
+					putBuf(buf)
+					c.serveDoor(fn, card)
+					return
+				}
+			}
 			putBuf(buf)
 			c.s.b.badFrames.Add(1)
 			c.s.b.log.Debug("tcp connection closed (not a wireguard message)", "remote", c.name())
 			return
 		}
+		first = false
+		if !c.inbound && !c.gotMsg.Load() && c.gotMsg.CompareAndSwap(false, true) {
+			c.s.outboundOK(c.key)
+		}
 		if !c.authed.Load() {
 			preFrames++
 			preBytes += n
+			if c.inbound && (*buf)[0] == messageInitiation {
+				c.gotInit.Store(true)
+			}
 		}
 		select {
 		case c.s.recv <- packet{buf: buf, n: n, ep: c.ep}:
@@ -1138,28 +1377,23 @@ func (c *tcpConn) runOutbound() {
 	s := c.s
 	defer s.wg.Done()
 	ctx, cancel := context.WithTimeout(s.ctx, s.b.opts.DialTimeout)
-	allowLoopback := s.b.opts.AllowLoopback
-	d := net.Dialer{
-		// 名前を解決したあとの、実際につなぐアドレスで確かめる（解決し直しで行き先を替えられないように）。
-		// 複数のアドレスがあれば、断ったものを飛ばして次を試す
-		ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {
-			ap, err := netip.ParseAddrPort(address)
-			if err != nil {
-				return ErrDestinationNotAllowed
-			}
-			return CheckDestination(ap.Addr(), allowLoopback)
-		},
+	d := net.Dialer{ControlContext: destinationControl(s.b.opts.AllowLoopback)}
+	var nc net.Conn
+	var err error
+	if strings.HasPrefix(c.key, WSScheme) {
+		nc, err = s.dialWS(ctx, &d, c.key)
+	} else {
+		nc, err = d.DialContext(ctx, "tcp", c.key)
 	}
-	nc, err := d.DialContext(ctx, "tcp", c.key)
 	cancel()
 	if err != nil {
 		if !c.isClosed() {
 			s.dialFailed(c)
 			if errors.Is(err, ErrDestinationNotAllowed) {
 				s.b.dialRefused.Add(1)
-				s.b.log.Warn("tcp endpoint refused: destination address not allowed", "endpoint", Scheme+c.key)
+				s.b.log.Warn("tcp endpoint refused: destination address not allowed", "endpoint", keyString(c.key))
 			} else {
-				s.b.log.Debug("tcp dial failed", "endpoint", Scheme+c.key, "err", err)
+				s.b.log.Debug("tcp dial failed", "endpoint", keyString(c.key), "err", err)
 			}
 		}
 		c.close()
@@ -1176,8 +1410,11 @@ func (c *tcpConn) runOutbound() {
 		_ = nc.Close()
 		return
 	}
+	if ws, ok := nc.(*wsConn); ok {
+		ws.authed = &c.gotMsg // つなぎに行く側では、相手からメッセージを受け取るまでを「確かめる前」とする
+	}
 	c.nc = nc
-	c.ep = &Endpoint{key: c.key, addr: ap, str: Scheme + c.key}
+	c.ep = &Endpoint{key: c.key, addr: ap, str: keyString(c.key)}
 	c.mu.Unlock()
 
 	s.wg.Add(1) // このゴルーチンがまだ数に入っているので、Wait と競合しない
@@ -1186,6 +1423,21 @@ func (c *tcpConn) runOutbound() {
 		c.readLoop(nc)
 	}()
 	c.writeLoop(nc)
+	if strings.HasPrefix(c.key, WSScheme) && !c.gotMsg.Load() {
+		s.outboundFailed(c)
+	}
+}
+
+// destinationControl は net.Dialer.ControlContext に置く宛先の確かめ。名前を解決したあとの、実際につなぐアドレスで
+// 確かめる（解決し直しで行き先を替えられないように）。複数のアドレスがあれば、断ったものを飛ばして次を試す。
+func destinationControl(allowLoopback bool) func(context.Context, string, string, syscall.RawConn) error {
+	return func(_ context.Context, _, address string, _ syscall.RawConn) error {
+		ap, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return ErrDestinationNotAllowed
+		}
+		return CheckDestination(ap.Addr(), allowLoopback)
+	}
 }
 
 // ---- フレームの数の上限（トークンバケット） ----
@@ -1214,6 +1466,11 @@ func (l *rateLimiter) allow(now time.Time) bool {
 	return true
 }
 
+// refund は allow で使った 1 件ぶんを返す（burst を超えない）。
+func (l *rateLimiter) refund() {
+	l.tokens = min(l.burst, l.tokens+1)
+}
+
 // take は 1 件ぶん使う。足りなければ、足りるまでの待ち時間を返す（そのぶんは先に使ったことにする）。
 func (l *rateLimiter) take(now time.Time) time.Duration {
 	if !l.last.IsZero() {
@@ -1229,18 +1486,31 @@ func (l *rateLimiter) take(now time.Time) time.Duration {
 
 // ---- Endpoint ----
 
-// Endpoint は TCP の接続先。受け付けた接続（その接続だけに送る）か、つなぎに行く宛先 "host:port"。
+// Endpoint は TCP の接続先。受け付けた接続（その接続だけに送る）か、つなぎに行く宛先 "host:port"・"wss://..."。
 type Endpoint struct {
 	c    *tcpConn       // 受け付けた接続（nil ならつなぎに行く宛先）
-	key  string         // つなぎに行く宛先 "host:port"
+	key  string         // つなぎに行く宛先 "host:port"（WebSocket は "wss://host:port/path"）
 	addr netip.AddrPort // 相手のアドレス（ホスト名でまだつないでいなければ空）
 	str  string         // "tcp://..."
 }
 
 var _ conn.Endpoint = (*Endpoint)(nil)
 
-// ParseEndpoint は "tcp://host:port" を読む（ホスト名はつなぐたびに解決する）。
+// ParseEndpoint は "tcp://host:port" と "wss://host[:port]/path" を読む（ホスト名はつなぐたびに解決する）。
+// wss の書き方はポートを必ず書いた形にそろえる（canonicalWS）。
 func ParseEndpoint(s string) (*Endpoint, error) {
+	if strings.HasPrefix(s, WSScheme) {
+		host, port, path, err := SplitWSEndpoint(s)
+		if err != nil {
+			return nil, err
+		}
+		key := canonicalWS(host, port, path)
+		ep := &Endpoint{key: key, str: key}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			ep.addr = netip.AddrPortFrom(ip, port)
+		}
+		return ep, nil
+	}
 	if len(s) > maxEndpointLen || !strings.HasPrefix(s, Scheme) {
 		return nil, fmt.Errorf("tcpbind: endpoint must be %shost:port", Scheme)
 	}

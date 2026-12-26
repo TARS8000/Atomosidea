@@ -1,9 +1,9 @@
 ﻿# Atomosidea
 
-動画・Unity WebGL ゲーム・静的サイトをアップロードして公開できる、マイクロサービス構成のコンテンツプラットフォームです。
+動画・Unity WebGL ゲーム・静的サイト・音楽をアップロードして公開できる、マイクロサービス構成のコンテンツプラットフォームです。
 アップロードされたファイルはすべてマルウェアスキャン（SFSP）を通過してから公開されます。
 
-> イメージとしては **YouTube（動画）＋ itch.io（ゲーム）＋ GitHub Pages（静的サイト）** を 1 つにまとめたものです。
+> イメージとしては **YouTube（動画）＋ itch.io（ゲーム）＋ GitHub Pages（静的サイト）＋ SoundCloud（音楽）** を 1 つにまとめたものです。
 
 | 目的 | 読むもの |
 |---|---|
@@ -40,8 +40,9 @@
 | **動画** | アップロードした動画を 360p / 480p / 720p / 1080p（元の動画の画質まで）の HLS に変換して配信（hls.js で再生） |
 | **ゲーム** | Unity WebGL ビルドの zip を展開し、ゲームごとのサブドメイン（`<id>.localhost`）で配信。表示倍率・位置の調整も可能 |
 | **静的サイト** | HTML/CSS/JS の zip を展開し、サイトごとのサブドメインで配信 |
+| **音楽** | アップロードした音声（MP3・AAC・FLAC・Ogg・WAV・AIFF・M4A・WebM）を AAC の HLS（64k / 128k / 256k）に変換して配信（hls.js で再生）。ジャケット画像も付けられる。詳細は [`Docs/Music.md`](Docs/Music.md) |
 | **プロフィール** | 表示名・自己紹介・アイコン・背景画像（画像もスキャンしてから反映） |
-| **マイページ** | 自分が投稿した動画・ゲーム・静的サイトの一覧と編集・削除 |
+| **マイページ** | 自分が投稿した動画・ゲーム・静的サイト・音楽の一覧と編集・削除 |
 | **チーム** | Discord の招待リンクのような、URL（トークン）ベースのグループ。チーム限定公開のコンテンツや投稿を共有 |
 | **認証** | Google OAuth2、ユーザー名＋パスワード（一般ユーザーは `LOCAL_REGISTRATION_ENABLED=true` のときだけ。メールアドレスは使いません）、管理者コードによる管理者アカウント。二段階認証（認証アプリ）とログイン中の端末の管理。詳細は [`Docs/Auth.md`](Docs/Auth.md) |
 | **マルウェアスキャン** | すべてのアップロードを ClamAV と YARA で検査（隔離されたサンドボックスで実行） |
@@ -58,13 +59,18 @@
 
 ### 1. 環境変数を用意する
 
-`.env.example` の秘密値（パスワード・鍵・MinIO のキー名）は空です。`setup.bat` を使う場合は、Google の認証情報を入力するだけで、全部ランダムに作られます。自分で作る場合は、次のコマンドで空の秘密値を全部ランダムな値にした `.env` を作れます（Google の値は、使うなら後で書きます）。
+`.env.example` の秘密値（パスワード・鍵・MinIO のキー名）は空です。セットアップのスクリプトが、空の秘密値を全部ランダムな値にした `.env` を作り、そのままビルドして起動します。要るのは Docker だけです（処理は Docker のコンテナの中で動きます）。
 
-```bash
-(umask 077; while IFS= read -r l; do case "$l" in
-  *PASSWORD=|*_KEY=|*_KEY_ID=|JWT_SECRET=|ADMIN_REGISTRATION_CODE=|MINIO_ROOT_USER=) l="$l$(openssl rand -hex 32)" ;;
-esac; printf '%s\n' "$l"; done < .env.example > .env)
-```
+| OS | コマンド |
+|---|---|
+| Mac / Linux | `./setup.sh` |
+| Windows | `setup.bat`（ダブルクリックでも可） |
+
+- 聞かれるのは、Google ログインのクライアント ID / シークレット（使わないなら空 Enter）と、一般ユーザーのユーザー名登録を受け付けるか（`LOCAL_REGISTRATION_ENABLED`）だけです。
+- **何度実行しても大丈夫です。** `.env` があれば、入っている値は変えず、空の秘密値と `.env.example` に増えた項目だけを足します（変えたときは元の `.env` を `.env.bak-日時` に残します）。新しい版に上げたあとにもう一度実行すると、増えた秘密値が入ります。
+- `--no-start` で `.env` を作るだけ、`--yes` で何も聞かずに進めます（Google の値は環境変数 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` で渡せます）。
+- Linux で `docker` に `sudo` が要るなら `sudo ./setup.sh`（`.env` は元のユーザーのファイルとして作ります）。
+- 中身は `setup/setup-env.sh`（`setup/compose.yml` のコンテナで動く）。本体の `docker-compose.yml` は `.env` が無いと読み込めないので、別のファイルにしています。
 
 秘密値が空・短すぎ・以前の見本の値（`your-…`、`change-me…`、`minioadmin…` など。公開されている）のままだと、`secret-check` が失敗して何も起動しません。どの変数かは `docker logs atmosidea-secret-check` に出ます（値は出ません）。
 
@@ -79,7 +85,7 @@ esac; printf '%s\n' "$l"; done < .env.example > .env)
 | `SFSP_API_KEY` | sfsp-api の認証キー（ヘッダー `X-SFSP-API-Key`。必須） |
 | `INTERNAL_API_KEY` | サービス間の内部 API の認証キー（ヘッダー `X-Internal-Key`。必須） |
 | `MINIO_ROOT_*`、`*_MINIO_*`、`SFSP_*_ACCESS_KEY` / `SFSP_*_SECRET_KEY` | MinIO の root とサービスごとのアクセスキー（`minio-init` が自動でユーザーを作成） |
-| `MAX_VIDEO_UPLOAD_BYTES`、`MAX_GAME_UPLOAD_BYTES`、`MAX_SITE_UPLOAD_BYTES`、`MAX_IMAGE_UPLOAD_BYTES` | アップロードサイズの上限（バイト）。超えると 413 |
+| `MAX_VIDEO_UPLOAD_BYTES`、`MAX_GAME_UPLOAD_BYTES`、`MAX_SITE_UPLOAD_BYTES`、`MAX_MUSIC_UPLOAD_BYTES`、`MAX_IMAGE_UPLOAD_BYTES` | アップロードサイズの上限（バイト）。超えると 413 |
 | `MONITOR_USERNAME` / `MONITOR_PASSWORD` | 監視ダッシュボードのログイン（HTTP Basic）。未設定だとダッシュボードは全リクエストを拒否します |
 | `MFA_ENCRYPTION_KEY` | 二段階認証の鍵の暗号化と予備コードの HMAC に使う鍵（32 文字以上のランダムな値）。空なら二段階認証は使えません。**一度入れたら替えない**（替えると今の二段階認証の設定と予備コードが全部使えなくなる。[`Docs/Auth.md`](Docs/Auth.md)） |
 | `LOCAL_REGISTRATION_ENABLED` | `true` で一般ユーザーのユーザー名＋パスワードの登録を受け付けます（既定 `false`。メールアドレスは聞きません） |
@@ -93,7 +99,7 @@ esac; printf '%s\n' "$l"; done < .env.example > .env)
 
 #### 秘密値を替える
 
-データを残したまま秘密値を替える手順です（`.env` を作り直すだけだと、DB に入れなくなります）。先に `.env` と DB をバックアップし、`.env` の値を書き換えてから、次を順に実行します。
+データを残したまま秘密値を替える手順です（`.env` を作り直すだけだと、DB に入れなくなります）。先に `./backup.sh`（下の「バックアップと戻し方」）で `.env` と DB をバックアップし、`.env` の値を書き換えてから、次を順に実行します。
 
 ```bash
 # 1. DB のコンテナを新しい .env で作り直し、スーパーユーザーのパスワードを合わせる
@@ -109,16 +115,40 @@ docker exec atmosidea-minio sh -c 'MC_HOST_l="http://$MINIO_ROOT_USER:$MINIO_ROO
 docker exec atmosidea-minio sh -c 'MC_HOST_l="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@localhost:9000" mc admin user rm l <古いキー名>'
 ```
 
+#### 既存の環境に新しい秘密値を足す（音楽機能の追加など）
+
+新しいリリースで秘密値の変数が増えたときは、`.env` を作り直さずに（作り直すと DB に入れなくなります）、足りない変数だけを足してから起動します。足さないと `secret-check` が失敗して何も起動しません（`setup.bat` も既存の `.env` には足しません）。
+
+音楽機能（[`Docs/Music.md`](Docs/Music.md)）で増えたのは次の 4 つです。
+
+| 変数 | 内容 |
+|---|---|
+| `MUSIC_MINIO_ACCESS_KEY_ID` / `MUSIC_MINIO_SECRET_ACCESS_KEY` | `music` バケットを使う MinIO のユーザー（music-api と、アカウント削除のときの auth-service） |
+| `SFSP_MUSIC_WORKER_ACCESS_KEY` / `SFSP_MUSIC_WORKER_SECRET_KEY` | `clean-files` を読むだけの MinIO のユーザー（music-api） |
+
+```bash
+# まだ値が入っていない変数だけ、ランダムな値で足す（Windows は Git Bash か WSL で）
+for v in MUSIC_MINIO_ACCESS_KEY_ID MUSIC_MINIO_SECRET_ACCESS_KEY SFSP_MUSIC_WORKER_ACCESS_KEY SFSP_MUSIC_WORKER_SECRET_KEY; do
+  grep -q "^$v=." .env && continue
+  sed -i "/^$v=$/d" .env
+  printf '%s=%s\n' "$v" "$(openssl rand -hex 32)" >> .env
+done
+# minio-init が music バケット・ユーザー・ポリシーを作り、music-api が起動時に public.music を作る（DB を作り直す必要は無い）
+docker compose up -d --build
+```
+
+`update.bat` を使う場合も、先に上の 4 つを `.env` に足してから実行してください。
+
 ### 2. 起動する
 
 Windows ではスクリプトを使えます。
 
 | やりたいこと | コマンド |
 |---|---|
-| 初回セットアップ（`.env` の対話作成 → ビルド → 起動。Google のクライアント ID / シークレットの入力が必要） | `setup.bat` |
+| 初回セットアップ（`.env` の作成 → ビルド → 起動。何度実行してもよい） | `setup.bat`（Mac / Linux は `./setup.sh`） |
 | 起動 | `start.bat` |
 | 停止 | `stop.bat` |
-| コード変更を反映（`git pull` → キャッシュなしで再ビルド → 起動） | `update.bat` |
+| コード変更を反映（`git pull` → キャッシュなしで再ビルド → 起動。秘密値の変数が増えたリリースでは、先に [既存の環境に新しい秘密値を足す](#既存の環境に新しい秘密値を足す音楽機能の追加など)） | `update.bat` |
 
 スクリプトを使わない場合:
 
@@ -157,11 +187,45 @@ docker compose --env-file ../.env -f docker-compose.monitoring.yml up -d --build
 
 Aurora-Link は、Atomosidea をセルフホストしている鯖同士を専用の暗号化トンネルでつなぎ、相手の鯖の公開動画を `/aurora` で見られるようにする機能です。既定では動きません。
 
-1. `.env` の `# COMPOSE_PROFILES=aurora` の `#` を外し、`AURORA_LINK_KEY`（`setup.bat` か上のコマンドでランダムに入る）と、`AURORA_NODE_NAME`・`AURORA_PUBLIC_ENDPOINTS`（相手がつなぎに来る先。ループバック・リンクローカルのアドレスは相手の edge が送らないので書かない）を書く
+1. `.env` の `# COMPOSE_PROFILES=aurora` の `#` を外し、`AURORA_LINK_KEY`（`setup.sh` / `setup.bat` がランダムに入れる）と、`AURORA_NODE_NAME`・`AURORA_PUBLIC_ENDPOINTS`（相手がつなぎに来る先。ループバック・リンクローカルのアドレスは相手の edge が送らないので書かない）を書く
 2. `docker compose up -d --build`（`aurora-edge`・`aurora-core` が増える）。ルーター・クラウドのファイアウォールで UDP 51820（だめなら TCP 7443）を開ける
 3. 管理者でログインし、ヘッダーのメニューの「Aurora-Link の設定」（`/admin/aurora`）で招待コードを作って相手と交換する（表示されたノード ID を相手と確かめる）
+4. （任意）招待なしでつなぐときは、同じ画面で「自動公開モード」を ON にし（既定 OFF。この鯖の名前・ノード ID・接続先と公開動画がほかの公開の鯖に見える）、相手の `tcp://host:port` を「アドレスで繋ぐ」に入れるか、`.env` の `AURORA_PUBLIC_SEEDS` に書く。つながった公開の鯖どうしは紹介し合って広がる（[`Docs/AuroraLink.md`](Docs/AuroraLink.md) 4.14）
+
+共通ログイン（`AURORA_LOGIN_ENABLED=true`）で、この鯖の人がほかの鯖へ入るのを許可するには、先にバックアップ（下の「7. バックアップを取る」）が要ります。
 
 外に開くのは `aurora-edge` だけで、Atomosidea のほかのサービスには届きません。どちらのコンテナも FROM scratch・uid 65532・読み取り専用・capability なし・`ipc: none`・専用の seccomp（[`backend/aurora-link/seccomp/README.md`](backend/aurora-link/seccomp/README.md)）で動き、`docker exec atmosidea-aurora-edge /aurora-edge selfcheck`（core は `atmosidea-aurora-core /aurora-core selfcheck`）で守りが効いているかを中から確かめられます。仕組み・緊急時の孤立化と解除・環境変数・既知の制限は [`Docs/AuroraLink.md`](Docs/AuroraLink.md) を見てください。
+
+### （任意）Tailscale で外へ出す
+
+ポートを開けずに `https://<名前>.<tailnet>.ts.net/` で公開できます（既定は Funnel でインターネットへ、`--mode serve` で tailnet の中だけ）。compose に tailscale のサイドカーを足す方式で、ホストの tailscale には触れません。管理画面で要るのは、最初に API アクセストークンを 1 つ作ることだけです（tailnet で初めてなら HTTPS 証明書の同意を 1 回）。
+
+```sh
+tailscale/setup.sh --api-token-file ~/ts-api-token   # 準備（何度流してもよい）。.env の APP_URL を https の名前にする
+tailscale/run.sh                                      # 起動と公開
+```
+
+Tailscale のあいだは全員が同じ接続元 IP に見えるので、ログインなどの IP ごとの上限はサイト全体で共有されます（1 人が上限まで失敗すると、ほかの人もしばらくログインできない）。**Funnel（インターネットに公開）を本番で使う前に、接続元 IP の扱いを直す別の PR が要ります**（[`Docs/Tailscale.md`](Docs/Tailscale.md) 5 章）。
+
+tailnet の持ち主が `tailscale/setup.sh mint-key` で作った鍵を渡せば、ほかの人の鯖も Tailscale のアカウントなしで同じ tailnet に参加・公開できます（同 7 章。鯖どうしは届かないようにポリシーを変えます）。
+
+状態・公開をやめる・片付け、ゲーム・静的サイト（サブドメイン）が届かないことなどは [`Docs/Tailscale.md`](Docs/Tailscale.md) を見てください。
+
+### 7. バックアップを取る（毎日）
+
+この鯖の鍵（Aurora-Link の `identity.json`）・`.env`・アカウントの DB（auth_db）を、毎日別のディスクか別の機械に取ります。
+無くすと、二段階認証が使えなくなり、Aurora-Link の相手からは別の鯖に見え、共通ログインではほかの鯖にいるこの鯖の利用者が全員入れなくなります。
+くわしくは下の「[バックアップと戻し方](#バックアップと戻し方)」。
+
+```bash
+# 合言葉のファイルを作る（.env とは別の場所。紙にも書いて別に持つ。無くすとバックアップを開けない）
+openssl rand -base64 24 > ~/atomosidea-backup-pass && chmod 600 ~/atomosidea-backup-pass
+# .env に置き場所と合言葉のファイルを書く（パスなので秘密ではない）
+echo 'BACKUP_DIR=/mnt/usb/atomosidea-backup' >> .env
+echo "BACKUP_PASSPHRASE_FILE=$HOME/atomosidea-backup-pass" >> .env
+./backup.sh                          # 取る（Windows は backup.bat）
+./restore.sh --check /mnt/usb/atomosidea-backup/atomosidea-<鯖の印>-<日時>-keys.tar.enc   # 開けるか確かめる
+```
 
 ---
 
@@ -186,6 +250,7 @@ graph LR
         VW[video-worker]
         GUp[game-upload-api]
         SUp[static-site-upload-api]
+        Music[music-api]
     end
 
     subgraph Workers
@@ -208,20 +273,20 @@ graph LR
     end
 
     Nginx --> API
-    Nginx -->|ゲーム・サイト・画像・HLS| MinIO
-    VUp & GUp & SUp & Profile -->|ファイル送信| SApi
+    Nginx -->|ゲーム・サイト・画像・HLS（動画・音楽）| MinIO
+    VUp & GUp & SUp & Music & Profile -->|ファイル送信| SApi
     SApi -->|ジョブ| Redis
     Redis --> SWk
     SWk -->|Docker API| DGuard --> DProxy --> Sandbox
     SWk -->|完了イベント| Redis
-    Redis --> VUp & GW & SW & Profile & VW
+    Redis --> VUp & GW & SW & Profile & VW & Music
     API & Workers --> PG
     API & Workers --> MinIO
 ```
 
 ### 設計のポイント
 
-- **機能ごとに独立したサービス**: 重い処理（動画変換など）だけを個別にスケールでき、1 つのサービスが落ちても他は動き続けます。
+- **機能ごとに独立したサービス**: 重い処理（動画・音楽の変換など）だけを個別にスケールでき、1 つのサービスが落ちても他は動き続けます。
 - **非同期処理**: アップロード API はファイルを SFSP に渡して即座に応答し、スキャン・変換・展開は Redis のキュー経由でワーカーが処理します。
 - **公開前に必ずスキャン**: どのアップロードも SFSP で `clean` と判定されたものだけが公開されます。
 - **ユーザーのコンテンツは別オリジンで配信**: ゲームと静的サイトは `<id>.localhost` のサブドメインで配信し、アプリ本体（JWT を保存している `localhost`）とオリジンを分けています。
@@ -271,6 +336,7 @@ graph LR
 | `game-worker` | — | スキャン済みゲーム zip の展開・解像度抽出・配置 | `backend/game-service/game-worker/` |
 | `static-site-upload-api` | 8085 | 静的サイトのアップロード・一覧・詳細・編集・削除 | `backend/static-site-service/static-site-upload-api/` |
 | `static-site-worker` | — | スキャン済みサイト zip の展開・配置 | `backend/static-site-service/static-site-worker/` |
+| `music-api` | 8086 | 音楽のアップロード・一覧・詳細・編集・削除、**スキャン後の HLS（音声だけ）変換**とジャケット画像の反映（worker は無く 1 つで全部行う。[`Docs/Music.md`](Docs/Music.md)） | `backend/music-service/music-api/` |
 | `sfsp-api` | 8080 | スキャン対象ファイルの受付とジョブ登録（`X-SFSP-API-Key` 必須） | `backend/security/sfsp/` |
 | `sfsp-worker` | — | ClamAV / YARA をサンドボックスで実行し、結果を各サービスへ通知（Docker 操作は `sfsp-docker-guard` → `sfsp-docker-proxy` 経由） | `backend/security/sfsp/` |
 | `sfsp-docker-guard` | 2375 | sfsp-worker 専用の Docker API の検査プロキシ。サンドボックスの作成・操作に必要なリクエストだけを、コンテナ作成の本文まで検査して通す | `backend/security/sfsp-docker-guard/` |
@@ -290,7 +356,7 @@ graph LR
 
 ## アップロードから公開までの流れ
 
-ゲーム・静的サイト・動画・プロフィール画像は、どれも同じ流れで処理されます。
+ゲーム・静的サイト・動画・音楽・プロフィール画像は、どれも同じ流れで処理されます。
 
 ```mermaid
 sequenceDiagram
@@ -334,15 +400,17 @@ sequenceDiagram
 
 - アップロード API は、SFSP に送る**前に** DB の行を `scanning` で作り、送信に失敗したら行を削除します。
 - Redis からの取り出しは `BRPOPLPUSH` + `Ack` です。処理途中で落ちても、起動時に `<キュー>:processing` に残ったメッセージを元のキューに戻して再処理します。
-- 図の DB は、動画・ゲーム・静的サイトでは `app-db`、プロフィール画像では `profile-db` です。
+- 図の DB は、動画・ゲーム・静的サイト・音楽では `app-db`、プロフィール画像では `profile-db` です。
 
 | コンテンツ | 結果イベントのキュー | 処理するサービス | 処理内容 |
 |---|---|---|---|
 | 動画 | `sfsp:completed:stream` | `video-upload-api` | FFmpeg で HLS（4 解像度）とサムネイルを作成し `videos` バケットへ |
 | ゲーム | `sfsp:completed:game` | `game-worker` | zip を展開し、`index.html` から解像度を抽出、CSS を注入して `games` バケットへ |
 | 静的サイト | `sfsp:completed:static-site` | `static-site-worker` | zip を展開して `static-sites` バケットへ |
+| 音楽 | `sfsp:completed:music` | `music-api` | FFmpeg で AAC の HLS（64k / 128k / 256k。元の音質まで）を作成し `music` バケットへ。埋め込みのジャケット画像があれば使う |
 | プロフィール画像 | `sfsp:completed:profile` | `profile-service` | `user-profiles` バケットへ保存し、古い画像を削除 |
 | サムネイル | `sfsp:completed:video-thumbnail` / `game-thumbnail` / `site-thumbnail` | `video-worker` / `game-worker` / `static-site-worker` | 画像（jpeg / png / gif / webp）だけを保存 |
+| 音楽のジャケット画像 | `sfsp:completed:music-cover` | `music-api` | 画像を JPEG（最大 512x512）に作り直して `music` バケットへ |
 
 ---
 
@@ -354,7 +422,7 @@ sequenceDiagram
 |---|---|---|
 | `auth-db` | `users`（ログイン情報・プロバイダー・管理者フラグ。ローカルのアカウントの `email` の列にはユーザー名が入る）。`auth_sessions`・`auth_mfa`・`auth_recovery_codes`・`auth_password_state` は auth-service が起動時に作る（[`Docs/Auth.md`](Docs/Auth.md)） | `backend/auth/auth-datebase/auth-db/init.sql` |
 | `profile-db` | `users`（ユーザー名・自己紹介・画像 URL） | `backend/profile-service/profile-db/init.sql` |
-| `app-db` | `videos`、`games`、`static_sites` | `backend/datebase/app-db/init.sql` |
+| `app-db` | `videos`、`games`、`static_sites`、`music`（既存の DB には music-api が起動時に作る） | `backend/datebase/app-db/init.sql` |
 | `team-db` | `teams`、`team_members`、`team_join_requests`、`team_posts` | `backend/team-service/team-db/init.sql` |
 | `sfsp-db` | `files`、`scan_jobs`、`scan_results` | `backend/security/sfsp-db/*.sql` |
 
@@ -371,6 +439,7 @@ MinIO は 1 台で、バケットとサービスごとのユーザーで権限�
 | `videos` | HLS（`<id>/...`）、サムネイル（`thumbnails/<id>`） | 匿名ダウンロード可 |
 | `games` | ゲーム本体（`<id>/...`）、サムネイル（`thumbnails/<id>`） | 匿名ダウンロード可 |
 | `static-sites` | サイト本体（`<id>/...`）、サムネイル（`thumbnails/...`） | 匿名ダウンロード可 |
+| `music` | 音声の HLS（`<id>/stream/...`）、ジャケット画像（`<id>/cover/...`） | 匿名ダウンロード可 |
 | `user-profiles` | アイコン（`icons/`）、背景（`backgrounds/`） | 匿名ダウンロード可 |
 | `raw-files` | スキャン前のファイル | 非公開 |
 | `clean-files` | スキャンで問題なしと判定されたファイル | 非公開 |
@@ -472,6 +541,21 @@ Redis は `REDIS_PASSWORD` によるパスワード必須の設定で、ホス�
 | DELETE | `/:id` | JWT | サイト削除 |
 | DELETE | `/:id/thumbnail` | JWT | サムネイル削除 |
 
+### 音楽 — `/api/music`（music-api）
+
+項目・応答の形は [`Docs/Music.md`](Docs/Music.md) の 8 章にあります。
+
+| メソッド | パス | 認証 | 説明 |
+|---|---|---|---|
+| POST | `/upload` | JWT | 音楽アップロード（multipart `audio`、`title`、`artist`、`description`、任意で `team_id`・ジャケット画像 `thumbnail`）→ 202 `{"musicId", ...}` |
+| POST / PUT | `/upload/chunks`、`/upload/chunks/:id/:index` | JWT | 分割アップロード（画面は 50 MiB ずつ送り、`upload` に `upload_id` を渡す） |
+| GET | （ベースパス） | — | 一覧（`?q=` でタイトル・アーティストを検索、`?team=` でチーム限定。公開済みのみ） |
+| GET | `/:id` | — | 詳細（投稿者・管理者以外は公開済みのみ。チーム限定は閲覧権限が必要） |
+| PUT | `/:id` | JWT（投稿者 / 管理者） | 曲名・アーティスト・説明・ジャケット画像（`cover`）の更新 |
+| DELETE | `/:id` | JWT（投稿者 / 管理者） | 曲の削除（変換中なら止める） |
+| DELETE | `/:id/cover` | JWT（投稿者 / 管理者） | ジャケット画像の削除 |
+| GET | `/:id/stream/<path>`、`/:id/cover/<name>.jpg` | — | HLS（`playlist.m3u8` とセグメント）とジャケット画像（Nginx → MinIO） |
+
 ### マイページ — `/api/my`（mypage-service）
 
 | メソッド | パス | 認証 | 説明 |
@@ -479,6 +563,7 @@ Redis は `REDIS_PASSWORD` によるパスワード必須の設定で、ホス�
 | GET | `/videos` | JWT | 自分の動画 |
 | GET | `/games` | JWT | 自分のゲーム |
 | GET | `/static-sites` | JWT | 自分の静的サイト |
+| GET | `/music` | JWT | 自分の音楽 |
 
 ### チーム — `/api/teams`（team-service）
 
@@ -556,6 +641,9 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 │   ├── static-site-service/
 │   │   ├── static-site-upload-api/
 │   │   └── static-site-worker/
+│   ├── music-service/
+│   │   ├── music-api/                # 音楽（受け付け + HLS 変換 + 参照・編集・削除）
+│   │   └── upload_workdir/           # 音楽変換の一時作業領域
 │   ├── security/
 │   │   ├── sfsp/                     # SFSP（cmd/、internal/、docker/、yara-rules/、docs/）
 │   │   └── sfsp-db/                  # sfsp-db のスキーマ
@@ -569,13 +657,15 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 │   ├── src/                          # React（pages/、components/、context/、api/）
 │   └── nginx.conf                    # API ゲートウェイの設定（イメージにもコピーされ、compose がマウントして上書き）
 ├── monitoring-service/               # 監視ダッシュボード（別 compose）
-├── Docs/                             # MinIO・Nginx・API の補足資料
+├── Docs/                             # MinIO・Nginx・API・音楽などの補足資料
 ├── docker-compose.yml                # 全サービスの定義（構成の正）
 ├── .env.example                      # 環境変数のテンプレート（.env はイメージに入らない）
 ├── EditAI.md                         # AI 向け詳細仕様
 ├── AI_PROJECT_GUIDE.md               # AI 向けの入門ガイド
 ├── SECURITY_EXPLANATION.md           # セキュリティ設計
-└── *.bat                             # 管理用スクリプト
+├── setup.sh / setup/                 # セットアップ（Mac / Linux の入口と、コンテナで動く本体）
+├── backup.sh / restore.sh / backup/  # バックアップと戻す（入口と、コンテナで動く本体 backup/tool.sh。Windows は .bat）
+└── *.bat                             # 管理用スクリプト（Windows）
 ```
 
 ---
@@ -584,7 +674,7 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 
 | スクリプト | 内容 |
 |---|---|
-| `setup.bat` | 初回セットアップ。`.env` を対話的に作成し、ビルドして起動 |
+| `setup.sh` / `setup.bat` | 初回セットアップ。`.env` を作り（あれば空の秘密値と足りない項目だけ埋め）、ビルドして起動。`--no-start`・`--yes` あり。Mac / Linux は `setup.sh`、Windows は `setup.bat` |
 | `start.bat` | 起動（`docker compose up -d`） |
 | `stop.bat` | 停止（`docker compose down`） |
 | `update.bat` | `git pull` の後、全コンテナを停止し、キャッシュなしで再ビルドして起動 |
@@ -592,16 +682,87 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 | `cleanup_games.bat` | ゲームの DB レコードを消し、`games` バケットを空にする |
 | `cleanup_static_sites.bat` | 静的サイトの DB レコードを消し、`static-sites` バケットを空にする |
 | `cleanup_videos.bat` | `videos` バケットと動画の作業ディレクトリを空にする（DB レコードは残る） |
+| `cleanup_music.bat` | `music` バケットと音楽の作業ディレクトリを空にする（DB レコードは残る） |
 | `cleanup_profiles.bat` | `user-profiles` バケットを空にする |
-| `cleanup_storage.bat` | 動画・ゲーム・プロフィール・静的サイトのバケットと作業ディレクトリを空にする（DB と SFSP 系は触らない） |
+| `cleanup_storage.bat` | 動画・音楽・ゲーム・プロフィール・静的サイトのバケットと作業ディレクトリを空にする（DB と SFSP 系は触らない） |
 | `cleanup_sfsp_minio_data.bat` | SFSP 用の `raw-files` / `clean-files` / `quarantine` バケットを空にする |
 | `cleanup_auth_db.bat` | auth-db のボリューム（アカウント情報）を削除 |
-| `create_go_work.bat` | Go ワークスペース（`go.work`）の作成（Docker の Go イメージで、12 モジュールを登録） |
+| `create_go_work.bat` | Go ワークスペース（`go.work`）の作成（Docker の Go イメージで、14 モジュールを登録） |
+| `backup.sh` / `backup.bat` | 鍵・`.env`・auth_db を暗号化して置き場所に取る（`--all` で作品も）。毎日・毎週・毎月の数だけ残す。下の「バックアップと戻し方」 |
+| `restore.sh` / `restore.bat` | バックアップから戻す（`--check` は戻さずに確かめるだけ） |
 
 削除系のスクリプトは元に戻せません。`cleanup_*.bat` は稼働中のコンテナ（`atmosidea-minio`、DB を触るものは `atmosidea-app-db`）に対して実行するので、**実行前にスタックを起動しておいてください**（停止中なら中止します）。MinIO の認証情報は実行時にコンテナ内の環境変数から読むので、スクリプトには書かれていません。
 
 > **プロジェクト名に注意**: `docker compose` はフォルダ名からプロジェクト名を決めます。フォルダ名が違うと別プロジェクトとして新しい空のボリュームが作られ、既存の DB が見えなくなります。複数のフォルダで使う場合は、`.env` に `COMPOSE_PROJECT_NAME=<固定の名前>` を書いて固定してください。
 
+
+### バックアップと戻し方
+
+設計と理由は [`Docs/AuroraLoginMove.md`](Docs/AuroraLoginMove.md) 3 章。ホストに要るのは Docker だけです（暗号化は `postgres:16` のコンテナの中の `openssl` で行います）。
+
+**取るもの**
+
+| 範囲 | 中身 |
+|---|---|
+| 既定 | Aurora-Link の鍵と設定（`aurora_edge_data` の `identity.json`・`state.json`・`release-code.txt`）、`.env` 丸ごと、auth_db（`pg_dump`） |
+| `--all` | 上に加えて、app_db・profile_db・team_db と `backend/storage_data/`（MinIO の作品） |
+
+1 つの `atomosidea-<鯖の印>-<日時>-<keys|all>.tar.enc`（AES-256、合言葉から PBKDF2 で鍵を作る、600）にまとめ、中に目録（`manifest.json`：時刻・コミット・ノード ID・ログインの鍵の指紋・行数・各ファイルの SHA-256。秘密値は入れない）を入れます。
+鯖の印はノード ID の先頭 8 文字です（Aurora-Link の鍵が無い鯖は `db` と DB の識別子から作る 6 文字）。
+取るたびに auth_db の `site_backups` に記録し、管理画面の知らせに使います。Redis は入れません。
+取るときも戻すときも、平文はコンテナの中のメモリ（tmpfs）にだけ置きます。`--all` を取るときだけは大きいので、`run --rm` で消えるボリューム（ディスク）に置きます。
+
+**古いものを消す**：残す数（`BACKUP_KEEP`）を超えたものは、取ったあとに消します。消すのは**この鯖の印**で、同じ範囲（`keys` か `all`）の名前のものだけです。置き場所を 2 つの鯖で分け合っても、相手のものは消しません。
+前の形の名前（印の無い `atomosidea-<日時>-<範囲>.tar.enc`）と、日付の読めない名前は消しません。新しい形のバックアップが取れて `./restore.sh --check` で確かめられたら、要らなくなった前の形のものは手で消してください（戻すことと確かめることは、前の形のままでもできます）。
+**鯖の印が変わったときも同じです**（Aurora-Link をあとで使い始めた（`db…` → ノード ID）、新しい機械に戻した（Aurora-Link の鍵の無い鯖は DB の識別子が変わる）など）。前の印のものは自動では消えないので、新しい印のものが取れて確かめられたら、手で消してください。
+Aurora-Link を使う設定（`COMPOSE_PROFILES` に `aurora`）なのに鯖の鍵が見つからないときは、バックアップを置かずに止まります（鍵の入らないバックアップを「できました」にしないため）。
+
+**設定**（引数・環境変数・`.env` のどれでも。どれも秘密ではありません）
+
+| 変数 | 引数 | 内容 |
+|---|---|---|
+| `BACKUP_DIR` | `--dir` | 置き場所。**この鯖と別のディスクか別の機械**（外付けのディスク・NAS のマウントなど）。同じディスクなら注意を出します |
+| `BACKUP_PASSPHRASE_FILE` | `--pass` | 合言葉のファイル（1 行目、12 文字以上、`chmod 600`）。`.env` には書かない（一緒に盗まれないように）。置き場所の中にも置かない |
+| `BACKUP_KEEP` | `--keep` | 残す数「日,週,月」（既定 `7,4,3`：毎日 7 個・毎週 4 個・毎月 3 個。範囲ごと） |
+
+**毎日動かす**（入れるかどうかはオーナーが決めます。スクリプトは自分では入れません）
+
+```bash
+# cron（Linux・Mac）。docker に sudo が要るなら root の crontab に書く
+15 3 * * * cd /path/to/Atomosidea && ./backup.sh >> /var/log/atomosidea-backup.log 2>&1
+```
+
+```
+rem Windows（タスク スケジューラ。毎日 3:15）
+schtasks /Create /SC DAILY /ST 03:15 /TN "Atomosidea backup" /TR "C:\path\to\Atomosidea\backup.bat"
+```
+
+`update` の前と、共通ログインを初めてオンにする前にも取ってください。3 か月に 1 回は `./restore.sh --check <ファイル>` で開けるか確かめます（管理画面の「戻せるか確かめた日」に記録されます）。
+
+**新しい機械に戻す**
+
+1. **古い機械を止める**（同じ鍵の鯖を 2 台同時に動かすと、相手はどちらが本物か分からなくなります）。
+2. 新しい機械に Docker を入れ、リポジトリを、バックアップを取ったときと同じコミットで取る（`./restore.sh --check` の `commit=`）。**`setup.sh` は流さない**（鍵が全部作り直されます）。
+3. `./restore.sh --pass <合言葉のファイル> <ファイル>`：開いて確かめ → `.env` を置く → DB だけ起こして戻す → Aurora-Link の鍵を戻す → DB のロールのパスワードを `.env` に合わせる → ノード ID・ログインの鍵の指紋・行数が目録と同じかを確かめる。
+   `.env`・アカウント・別の鍵がもうある機械では止まります（上書きするなら `--force`。前の `.env` は `.env.before-restore-*` に残ります）。`--all` なら、作品の DB（app_db・profile_db・team_db）と `backend/storage_data` が空でなくても止まります。
+   **別の鯖の鍵**を上書きするときは、`--force` でも、上書きされるノード ID の先頭 8 文字を打つか、`--confirm-node <8 文字>` で渡します（Windows は `--confirm-node`）。
+   DB にも鍵にも触る前に止めたときは、置いた `.env` を前のものに戻します（無かったなら消します）。
+4. 公開の接続先が変わったなら `.env` の `AURORA_PUBLIC_ENDPOINTS` を直し、`docker compose up -d --build`（`--start` を付ければ 3 のあとにここまで行います）。
+5. 管理画面（`/admin/aurora`）で、ノード ID とログインの鍵の指紋がバックアップと同じか、相手が数分でつながるかを見ます。
+
+**動いている鯖のアカウントの DB だけ戻す**（ID 鯖へまとめて移す日の戻し方。Mac / Linux だけ）
+
+`./restore.sh --accounts-only <--all のファイル> --confirm-node <この鯖のノード ID の先頭 8 文字>`：auth-service・profile-service を止め、auth_db と profile_db だけをバックアップのものに戻します（作品の DB・保存場所・`.env`・鍵は戻しません）。
+`.env` が `MAINTENANCE_MODE=true` のときだけ動き、この鯖の今の鍵（ノード ID とログインの鍵）と同じバックアップだけを受け付けます。使う場面と次の手順は Docs/Auth.md の「ID 鯖へまとめて移す」。
+
+**同じ機械にほかの環境があるとき**（`COMPOSE_FILE`・`COMPOSE_PROJECT_NAME`・`docker-compose.override.yml` でネットワークや名前を替えている）
+
+- `backup.sh`・`restore.sh` は、この環境の auth-db が動いていれば、そのコンテナが覚えている compose のファイルの並び（docker compose が実際に使ったもの）を使います。動いていなければ docker compose と同じ順で決めます：環境変数の `COMPOSE_FILE` → `.env` の `COMPOSE_FILE`（`export` や `=` の前後の空白も読む）→ `compose.yaml`・`docker-compose.yml` などと、あれば `compose.override.yml`・`docker-compose.override.yml` など。その後ろに `backup/compose.yml` を重ねます。どちらで決めたかを表示します。
+- つなぐ DB は、この環境（compose のプロジェクト）の DB のコンテナだけです。`auth-db` の名前が別の環境の DB に届くとき（override が読まれず、本体の `backend-db-network` につながったときなど）は、つなぐ前に止まります。つないだ DB の IP を表示します。
+- `restore.sh` は、戻した `.env` の `COMPOSE_PROJECT_NAME`（か、環境変数）のプロジェクトの DB のコンテナが、この機械の**別のディレクトリ**にあれば止まります（見るのは DB のコンテナだけ。監視サービスの `mon-*` は同じ `.env` で別のディレクトリから起こすので数えません）（元の鯖の DB を上書きしないように）。同じ機械で試すときは `COMPOSE_PROJECT_NAME=別の名前 ./restore.sh ...` で流し、ネットワークの名前も override で替えてください。
+- `restore.sh --check` が「戻せるか確かめた日」を記録するのは、バックアップのノード ID とログインの鍵の指紋が、この鯖の今のものと同じときだけです。
+
+スクリプトの試験は `sudo sh backup/test/test-tool.sh`（中身）と `sudo sh backup/test/test-entry.sh`（入口。リポジトリを一時ディレクトリに写し、名前を替えた別のプロジェクトで取って戻す）。
 ---
 
 ## セキュリティ
@@ -613,7 +774,7 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 | アップロードのスキャン | zip は展開した中身すべてを ClamAV（再帰）と YARA で検査。判定は終了コードで行い、スキャナーのエラーは「公開しない」側に倒す |
 | サンドボックス | スキャナーはネットワーク遮断・全 capability 削除・`no-new-privileges`・メモリ / CPU / プロセス数の上限・30 分のタイムアウト付きのコンテナで実行 |
 | オリジン分離 | ゲームと静的サイトは `<id>.localhost` で配信。メインオリジンでユーザーの HTML を配信しない |
-| ユーザーのファイルの配信 | サムネイル・プロフィール画像・HLS には `Content-Security-Policy: sandbox` と `X-Content-Type-Options: nosniff` を付与。サムネイル等は画像形式のみ保存 |
+| ユーザーのファイルの配信 | サムネイル・プロフィール画像・HLS（動画・音楽）・ジャケット画像には `Content-Security-Policy: sandbox` と `X-Content-Type-Options: nosniff` を付与。サムネイル等は画像形式のみ保存。音楽は音声・ジャケット画像とも FFmpeg で作り直したものだけを配信 |
 | 認証・認可 | JWT（HS256 固定、`jti` 必須、15 分）。編集・削除は投稿者本人か管理者のみ。ログアウトしたトークンは Redis のブロックリストで無効化し、JWT を検証する全サービスが確認（Redis エラー時は拒否） |
 | ログイン状態 | 更新用トークンは HttpOnly・`SameSite=Strict` の Cookie（`Path=/api/auth`）。使うたびに作り直し、1 つ前のものが 60 秒より後に使われたら盗用とみなしてセッションを消す。ログイン中の端末を一覧・ログアウトできる |
 | ログイン | パスワードは bcrypt。同じアカウントへの失敗が続くとロック。登録は IP ごと・サイト全体で回数を制限（Redis に届かなければ登録・ログインとも断る）。認証アプリの二段階認証（鍵は `MFA_ENCRYPTION_KEY` で暗号化）。ログインはユーザー名（半角の英字・数字・`_` だけにして、見た目の似た文字でのなりすましを防ぐ。`admin` などは予約名）。メールアドレスは集めない（[`Docs/Auth.md`](Docs/Auth.md)） |
@@ -697,6 +858,7 @@ Nginx からは公開されておらず、各サービスからのみ呼び出�
 | [`Docs/api_list.md`](Docs/api_list.md) | API の補足資料 |
 | [`Docs/Auth.md`](Docs/Auth.md) | ログイン・セッション・二段階認証・仮パスワードの仕組みと運用 |
 | [`Docs/AuroraLink.md`](Docs/AuroraLink.md) | Aurora-Link（鯖同士をつなぐ暗号化トンネル）の設計・使い方・実装の約束 |
+| [`Docs/Music.md`](Docs/Music.md) | 音楽（アップロードとストリーミング再生）の流れと実装の契約 |
 | [`Docs/Nginx.md`](Docs/Nginx.md) | Nginx 設定の補足資料 |
 | [`Docs/MinIO_DB.md`](Docs/MinIO_DB.md) | MinIO と DB の補足資料 |
 | [`monitoring-service/README.md`](monitoring-service/README.md) | 監視ダッシュボード |

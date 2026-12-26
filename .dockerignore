@@ -27,6 +27,7 @@ monitoring-service/frontend/dist
 # Runtime data (bind-mounted volumes, not image content)
 backend/storage_data
 backend/video-service/upload_workdir
+backend/music-service/upload_workdir
 
 # Large media / archives that may be dropped locally for testing
 **/*.mp4

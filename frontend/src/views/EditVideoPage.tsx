@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { Container, TextField, Button, Typography, Box, CircularProgress, Alert } from '@mui/material';
 import { useAuth } from '../context/AuthContext';
+import UploadProgress, { useUploadProgress } from '../components/UploadProgress';
 
 /** サムネイルのスキャン完了を待つ最大時間（ミリ秒）。超えたらタイムアウトとして reject する。 */
 const MAX_POLL_MS = 120000;
@@ -24,6 +25,8 @@ const EditVideoPage = () => {
   const [loading, setLoading] = useState(true);
   const [updating, setUpdating] = useState(false);
   const [isScanningThumbnail, setIsScanningThumbnail] = useState(false);
+  // サムネイルの送信の進み具合（送っている間だけ）
+  const upload = useUploadProgress();
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const navigate = useNavigate();
@@ -116,12 +119,15 @@ const EditVideoPage = () => {
       // 2. サムネイルが選択されている場合のみ PUT を送り、スキャン中なら完了を待って新しい URL を得る
       if (thumbnail) {
         setIsScanningThumbnail(true);
+        upload.start(thumbnail.size);
         const res = await axios.put(`/api/videos/${id}`, formData, {
           headers: {
             Authorization: `Bearer ${token}`,
           },
           signal: controller.signal,
+          onUploadProgress: upload.axiosHandler(),
         });
+        upload.reset();
         if (res.data.status === 'scanning') {
           const result = await pollVideo(controller.signal);
           if (result.thumbnailUrl) {
@@ -156,6 +162,7 @@ const EditVideoPage = () => {
       setIsScanningThumbnail(false);
     } finally {
       setUpdating(false);
+      upload.reset();
     }
   };
 
@@ -215,7 +222,7 @@ const EditVideoPage = () => {
             新しいサムネイルを選択
             <input type="file" hidden accept="image/*" onChange={handleThumbnailChange} />
           </Button>
-          {thumbnail && <Typography sx={{ ml: 2, display: 'inline' }}>{thumbnail.name}</Typography>}
+          {thumbnail && <Typography sx={{ ml: 2, display: 'inline', wordBreak: 'break-all' }}>{thumbnail.name}</Typography>}
         </Box>
         {/* 表示中のサムネイル。スキャン中は画像の上に半透明のオーバーレイを重ねる */}
         {thumbnailUrl && (
@@ -239,7 +246,7 @@ const EditVideoPage = () => {
                   }}
                 >
                   <CircularProgress size={20} sx={{ color: 'white', mr: 1 }} />
-                  <Typography variant="body2" sx={{ color: 'white' }}>セキュリティスキャン中...</Typography>
+                  <Typography variant="body2" sx={{ color: 'white' }}>{upload.progress ? 'アップロード中...' : 'セキュリティスキャン中...'}</Typography>
                 </Box>
               )}
             </Box>
@@ -248,6 +255,8 @@ const EditVideoPage = () => {
             </Button>
           </Box>
         )}
+        {/* サムネイルの送信中は % と残り時間を出す（送り終えたらスキャン待ちの表示に変わる） */}
+        <UploadProgress progress={upload.progress} label="サムネイルをアップロード中" waitingLabel="送信しました。受け付けを待っています…" />
         <Button type="submit" variant="contained" color="primary" disabled={updating}>
           {updating ? <CircularProgress size={24} /> : '更新'}
         </Button>

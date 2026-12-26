@@ -160,6 +160,9 @@ func verifyToken(c *gin.Context) authResult {
 	}
 	// 正規化した UUID 文字列を後続のハンドラへ渡す
 	c.Set("userID", parsed.String())
+	// サイトの管理者か（ほかのサービスと同じく JWT の isAdmin。チームの「ほかの鯖に見せる」印をどのチームでも外せる）
+	isAdmin, _ := claims["isAdmin"].(bool)
+	c.Set("isAdmin", isAdmin)
 	return authOK
 }
 
@@ -208,14 +211,19 @@ type Team struct {
 	AllowMemberInvite bool           `json:"allow_member_invite"`
 	CreatedBy         NullableString `json:"created_by"`
 	CreatedAt         time.Time      `json:"created_at"`
+	// AuroraShare は「ほかの鯖（Aurora-Link）に見せる」印。公開チームかつ true のものだけを Aurora-Link が出す
+	// （?aurora=1 の一覧。backend/shared/aurorashare）
+	AuroraShare bool `json:"aurora_share"`
+	// MemberCount はメンバーの数。匿名の公開チームの一覧・詳細（公開チームのときだけ）で入れる。ほかでは出さない
+	MemberCount *int `json:"member_count,omitempty"`
 }
 
 // teamColumns は Team を取得する SELECT/RETURNING の列リスト。scanTeam の Scan 順と一致させること。
-const teamColumns = "id, token, name, description, is_public, auto_approve, allow_member_invite, created_by, created_at"
+const teamColumns = "id, token, name, description, is_public, auto_approve, allow_member_invite, created_by, created_at, aurora_share"
 
 // scanTeam は teamColumns の順で取得した1行を Team に読み込む。
 func scanTeam(row pgx.Row, t *Team) error {
-	return row.Scan(&t.ID, &t.Token, &t.Name, &t.Description, &t.IsPublic, &t.AutoApprove, &t.AllowMemberInvite, &t.CreatedBy, &t.CreatedAt)
+	return row.Scan(&t.ID, &t.Token, &t.Name, &t.Description, &t.IsPublic, &t.AutoApprove, &t.AllowMemberInvite, &t.CreatedBy, &t.CreatedAt, &t.AuroraShare)
 }
 
 // Member はチームメンバーの1人分（ユーザー ID・ロール・参加日時）を表す。
@@ -544,10 +552,19 @@ func createTeamHandler(c *gin.Context) {
 }
 
 // getTeamByTokenHandler はトークンでチーム情報を取得する（認証なし。非公開チームでも返す）。
+// 公開チームのときだけ member_count（メンバーの数）を付ける。
 func getTeamByTokenHandler(c *gin.Context) {
 	t := resolveTeam(c, c.Param("token"))
 	if t == nil {
 		return
+	}
+	if t.IsPublic {
+		var n int
+		if err := dbTeam.QueryRow(c.Request.Context(), "SELECT COUNT(*) FROM team_members WHERE team_id = $1", t.ID).Scan(&n); err != nil {
+			internalError(c, err)
+			return
+		}
+		t.MemberCount = &n
 	}
 	c.JSON(http.StatusOK, t)
 }
@@ -577,35 +594,77 @@ func listTeams(c *gin.Context, query string, args ...any) {
 	c.JSON(http.StatusOK, teams)
 }
 
-// listPublicTeamsHandler は公開チームを新しい順に一覧する（認証なし）。
+// listPublicTeamsHandler は公開チームを新しい順に一覧する（認証なし）。各チームに member_count（メンバーの数）を付ける。
+// ?aurora=1 なら「ほかの鯖に見せる」印（aurora_share）のあるものだけ（Aurora-Link が使う）。
 func listPublicTeamsHandler(c *gin.Context) {
-	listTeams(c, "SELECT "+teamColumns+" FROM teams WHERE is_public = true ORDER BY created_at DESC")
+	where := "is_public = true"
+	if v := c.Query("aurora"); v == "1" || v == "true" {
+		where += " AND aurora_share"
+	}
+	rows, err := dbTeam.Query(c.Request.Context(),
+		"SELECT "+teamColumns+", (SELECT COUNT(*) FROM team_members m WHERE m.team_id = teams.id) FROM teams WHERE "+where+" ORDER BY created_at DESC")
+	if err != nil {
+		internalError(c, err)
+		return
+	}
+	defer rows.Close()
+	teams := []Team{}
+	for rows.Next() {
+		var t Team
+		var n int
+		if err := rows.Scan(&t.ID, &t.Token, &t.Name, &t.Description, &t.IsPublic, &t.AutoApprove, &t.AllowMemberInvite, &t.CreatedBy, &t.CreatedAt, &t.AuroraShare, &n); err != nil {
+			internalError(c, err)
+			return
+		}
+		t.MemberCount = &n
+		teams = append(teams, t)
+	}
+	if err := rows.Err(); err != nil {
+		internalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, teams)
 }
 
 // listMyTeamsHandler は呼び出し元が所属するチームを新しい順に一覧する（JWT 認証必須）。
 func listMyTeamsHandler(c *gin.Context) {
 	listTeams(c,
-		"SELECT t.id, t.token, t.name, t.description, t.is_public, t.auto_approve, t.allow_member_invite, t.created_by, t.created_at FROM teams t JOIN team_members m ON m.team_id = t.id WHERE m.user_id = $1 ORDER BY t.created_at DESC",
+		"SELECT t.id, t.token, t.name, t.description, t.is_public, t.auto_approve, t.allow_member_invite, t.created_by, t.created_at, t.aurora_share FROM teams t JOIN team_members m ON m.team_id = t.id WHERE m.user_id = $1 ORDER BY t.created_at DESC",
 		c.GetString("userID"))
 }
 
 // updateTeamHandler はチームの名前・説明・公開設定などを更新する（JWT 認証必須、owner のみ）。
 // PATCH の意味論: 送られたフィールドだけを更新する（省略したフィールドは変更しない）。
+// aurora_share（ほかの鯖に見せる印）だけを送る依頼は、チームの admin 以上か、サイトの管理者もできる。
 func updateTeamHandler(c *gin.Context) {
-	teamID, _, ok := requireTeamRole(c, "owner")
-	if !ok {
-		return
-	}
 	var req struct {
 		Name              *string `json:"name"`
 		Description       *string `json:"description"`
 		IsPublic          *bool   `json:"is_public"`
 		AutoApprove       *bool   `json:"auto_approve"`
 		AllowMemberInvite *bool   `json:"allow_member_invite"`
+		AuroraShare       *bool   `json:"aurora_share"`
 	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
 		return
+	}
+	onlyAuroraShare := req.AuroraShare != nil && req.Name == nil && req.Description == nil &&
+		req.IsPublic == nil && req.AutoApprove == nil && req.AllowMemberInvite == nil
+	var teamID string
+	if onlyAuroraShare {
+		id, ok := requireAuroraShareRole(c)
+		if !ok {
+			return
+		}
+		teamID = id
+	} else {
+		id, _, ok := requireTeamRole(c, "owner")
+		if !ok {
+			return
+		}
+		teamID = id
 	}
 	// SET 句を動的に組み立てる。$1 は WHERE の teamID で、next は値を args に追加して
 	// 対応するプレースホルダ（$2, $3, ...）を返す（値は常にバインドし、SQL に埋め込まない）。
@@ -644,6 +703,9 @@ func updateTeamHandler(c *gin.Context) {
 	if req.AllowMemberInvite != nil {
 		set = append(set, "allow_member_invite = "+next(*req.AllowMemberInvite))
 	}
+	if req.AuroraShare != nil {
+		set = append(set, "aurora_share = "+next(*req.AuroraShare))
+	}
 	if len(set) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "no fields to update"})
 		return
@@ -654,6 +716,20 @@ func updateTeamHandler(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "team updated"})
+}
+
+// requireAuroraShareRole は「ほかの鯖に見せる」印を変えてよいかを確かめ、チーム ID を返す。
+// サイトの管理者はどのチームでも、それ以外はチームの admin 以上。失敗時はレスポンスを書いて ok=false。
+func requireAuroraShareRole(c *gin.Context) (teamID string, ok bool) {
+	if c.GetBool("isAdmin") {
+		team := resolveTeam(c, c.Param("token"))
+		if team == nil {
+			return "", false
+		}
+		return team.ID, true
+	}
+	id, _, ok := requireTeamRole(c, "admin")
+	return id, ok
 }
 
 // deleteTeamHandler はチームを削除する（JWT 認証必須、owner のみ）。

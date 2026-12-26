@@ -12,16 +12,22 @@
 #   python -I run_e2e.py --keep         最後に down しない（あとで docker compose ... で調べる）
 #   python -I run_e2e.py --no-build     既にあるイメージを使う
 #   python -I run_e2e.py --only 2,4,10  指定したシナリオだけ（1 を外すと、動いているスタックをそのまま使う）
-#                                       順番は 1〜9・11・12・13・14・15・16・10（10 は最後にコンテナの守りを確かめる）
+#                                       順番は 1〜9・11・12・13・14・15・16・17・18・19・10（10 は最後にコンテナの守りを確かめる）
+#                                       18（チーム）だけなら --only 1,18（A・B がつながっていなければ 18 がつなぐ）。19 も同じ
 #   python -I run_e2e.py --self-check   compose の検証と fakesite の build・単体試験だけ
 #
 # ノード：A・B（ふつう）、C（細工した中身を返す偽の Atomosidea の前に本物の edge・core）、
-# D（A・B・C とつながるだけ。知らせで C を隔離するか）、attacker（鍵を持つ・持たない攻撃者。
+# D（A・B・C とつながるだけ。知らせで C を隔離するか）、E（自動公開モードだけでつながる。17。Docs/AuroraLink.md 4.14.11）、attacker（鍵を持つ・持たない攻撃者。
 # serve で「登録された悪い相手の鯖」、tcp-flood で鍵なしの TCP の洪水にもなる）。
 # ゲーム・静的サイト（14〜16。Docs/AuroraLink.md 4.13.11）は core-a の :8082（127.0.0.1:18191）・core-d の :8082（18194）と、
 # 本物の frontend/nginx/aurora-apps.conf と起動スクリプトの nginx（web-a、18192）に Host を付けて送る。
+# チーム（18。Docs/AuroraLink.md 4.15）は A の利用者が B の公開チームと投稿を読む（偽の Atomosidea の /api/teams）。
+# 公開するコンテンツ（19。Docs/AuroraLink.md 4.16・4.17）は、B のジャンルの ✓（動画・音楽・ゲーム・静的サイト・チーム）を
+# 切るとそのジャンルだけが A から 10 秒ほどで見えなくなり、作品ごとの印（aurora_share）は見ないこと（偽の Atomosidea の試験だけの
+# 入口 /_test/aurora-share で印を外しても見える）と、音楽（偽の Atomosidea の /api/music）を確かめる。
 import argparse
 import base64
+import datetime
 import hashlib
 import http.client
 import json
@@ -33,6 +39,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,14 +47,14 @@ COMPOSE_FILE = os.path.join(HERE, "compose.e2e.yml")
 SECCOMP_FILE = os.path.normpath(os.path.join(HERE, "..", "..", "seccomp", "aurora.json"))
 PROJECT = "aurora-e2e"
 
-PORTS = {"a": 18181, "b": 18182, "c": 18183, "d": 18184}
+PORTS = {"a": 18181, "b": 18182, "c": 18183, "d": 18184, "e": 18185}
 ADMIN = "Bearer admin-token"
 USER = "Bearer user-token"
 SUSPENDED_ADMIN = "Bearer suspended-admin-token"
 
-EDGES = ["edge-a", "edge-b", "edge-c", "edge-d"]
-CORES = ["core-a", "core-b", "core-c", "core-d"]
-SITES = ["site-a", "site-b", "site-c", "site-d"]
+EDGES = ["edge-a", "edge-b", "edge-c", "edge-d", "edge-e"]
+CORES = ["core-a", "core-b", "core-c", "core-d", "core-e"]
+SITES = ["site-a", "site-b", "site-c", "site-d", "site-e"]
 HARDENED = SITES + EDGES + CORES + ["attacker"]
 
 # edge の AuthTimeout は 10 秒（tcpbind の既定）。
@@ -2070,6 +2077,884 @@ def scenario_main_frame_src(b_id, gid, main):
            none_ok, out.strip()[-300:])
 
 
+# ---------------------------------------------------------------- scenario 17: auto public mode (4.14)
+
+# compose の AURORA_PUBLIC_EXCHANGE・AURORA_HEARTBEAT（秒）。待ち時間はここから決める
+PUB_EXCHANGE = 10.0
+HEARTBEAT = 10.0
+# 紹介でつながるまで：hello・心拍で remote_public を知る（心拍 1〜2 回）→ B が D・E のカードを覚える（紹介 1 回）→
+# D・E が B から相手のカードを受け取って足す（紹介 1〜2 回。両方が足すまでハンドシェイクが通らない）→ 心拍でオンライン
+PEX_TIMEOUT = 5 + 3 * HEARTBEAT + 5 * PUB_EXCHANGE + 60
+# 相手が WireGuard から外したとき、こちらの「オンライン」が消えるまで（edge の onlineHeartbeat 90 秒）
+OFFLINE_TIMEOUT = 90 + 3 * HEARTBEAT + 30
+# E の edge の鍵（名前付きボリューム）。B にブロックされた E の名で、攻撃者から扉を叩くときに読み取り専用で付ける
+E_KEYS_VOLUME = f"{PROJECT}_edge-e-data:/ekeys:ro"
+
+
+def public_join(node, endpoint):
+    # 扉の依頼は相手側で 10 秒まで（tcpbind の doorClientTimeout）
+    return http_json(node, "/api/aurora/admin/public/join", "POST", ADMIN, {"endpoint": endpoint}, timeout=40)
+
+
+def public_info(node):
+    return admin_status(node).get("public") or {}
+
+
+def blocked_ids(node):
+    return {x.get("node_id") for x in public_info(node).get("blocked") or []}
+
+
+def attacker_door(endpoint, dir_=None, name="door-probe", garbage=0, raw=False, volumes=()):
+    args = ["door", "--endpoint", endpoint, "--timeout", "15s"]
+    if dir_:
+        args += ["--dir", dir_, "--name", name]
+    if garbage:
+        args += ["--garbage", str(garbage)]
+    if raw:
+        args.append("--raw")
+    run = ["run", "--rm", "-T"]
+    for v in volumes:
+        run += ["-v", v]
+    r = compose(*run, "attacker", *args, timeout=90)
+    return last_json(r.stdout)
+
+
+def counter_delta(before, after, *keys):
+    return {k: after.get(k, 0) - before.get(k, 0) for k in keys}
+
+
+def pub_view(node, peer_id):
+    p = peer_by_id(admin_status(node), peer_id) or {}
+    return {k: p.get(k) for k in ("online", "origin", "introduced_by", "remote_public", "endpoints", "quarantined")}
+
+
+def scenario_public_mode(manifests):
+    # B・D・E を公開モードにし、E（だれとも招待を交わさない）が B にアドレスで繋ぐ → B の紹介で D と E がつながり、
+    # E の利用者が D の公開動画を見られる。公開モード OFF の A の扉は 0 バイトで切る。ごみのカードは AURN invalid。
+    # 自動の相手 2 つの知らせでは隔離しない。B を OFF にすると自動の相手を WireGuard から外し扉も閉じる（ON で戻る）。
+    # B が E を消すとブロックの一覧に入り、E の扉は refused。最後に公開モードを全部 OFF に戻す（場面 10 に響かせない）
+    a_id, b_id, d_id, e_id = (node_id_of(n) for n in "abde")
+    stamp = int(time.time())
+    names, x_ids = [], []
+    e_settings0 = admin_status("e").get("settings") or {}
+    try:
+        # 17a: 管理者の設定で公開モードにする。A は OFF のまま
+        sts = {n: put_settings(n, public_mode=True)[0] for n in "bde"}
+
+        def enabled():
+            info = {n: public_info(n) for n in "bde"}
+            ok = all(i.get("enabled") is True and i.get("max_peers") == 32 for i in info.values())
+            return ok, {n: (i.get("enabled"), i.get("max_peers")) for n, i in info.items()}
+        ok, det = wait_for(enabled, timeout=30, interval=2)
+        a_off = not public_info("a").get("enabled")
+        if not record("17a B, D, E public_mode on via PUT /api/aurora/admin/settings (status public.enabled, max_peers 32); "
+                      "A stays off", ok and a_off and all(s == 200 for s in sts.values()),
+                      f"put={sts} public={det} a_enabled={public_info('a').get('enabled')}"):
+            dump_logs(["edge-b", "edge-d", "edge-e"])
+            return
+
+        # 17b: E が B にアドレスで繋ぐ（扉に E のカードを送り、B のカードを受け取る）
+        tb0 = tcp_counters("b")
+        st, js, raw = public_join("e", "tcp://edge-b:7443")
+        if not record("17b E joins B by address (POST /api/aurora/admin/public/join tcp://edge-b:7443) -> 200, origin public",
+                      st == 200 and bool(js) and js.get("node_id") == b_id and js.get("origin") == "public"
+                      and not js.get("introduced_by"), f"status={st} body={raw[:300]!r}"):
+            dump_logs(["edge-e", "edge-b"])
+            return
+
+        # 17c: 両方が自動の相手（紹介元なし）としてオンライン。B は E のカードのホスト名の接続先を落とす（送信元の IP と
+        # 同じ IP だけを残す）ので E を待ち、E は B の接続先（つないだもの）を先頭に持つ。B の扉の数が動く
+        def eb_online():
+            pe, pb = pub_view("e", b_id), pub_view("b", e_id)
+            ok = all(p.get("online") and p.get("origin") == "public" and not p.get("introduced_by") and p.get("remote_public")
+                     for p in (pe, pb))
+            return ok, {"e_sees_b": pe, "b_sees_e": pb}
+        ok, det = wait_for(eb_online, timeout=90, interval=3)
+        tb1 = tcp_counters("b")
+        dd = counter_delta(tb0, tb1, "door_requests", "door_accepted", "door_refused")
+        d0 = det if isinstance(det, dict) else {}
+        ep_ok = ((d0.get("b_sees_e") or {}).get("endpoints") or []) == [] and \
+            ((d0.get("e_sees_b") or {}).get("endpoints") or [""])[0] == "tcp://edge-b:7443"
+        if not record("17c E and B online as auto peers of each other (origin public, introduced_by empty, remote_public); "
+                      "B keeps no hostname endpoint for E; B's tcp.door_requests/door_accepted +1",
+                      ok and ep_ok and dd["door_requests"] >= 1 and dd["door_accepted"] >= 1, f"{det} door+={dd}"):
+            dump_logs(["edge-e", "edge-b"])
+            return
+
+        # 17d: D と B がつながっている（全部を通すときは場面 9 の招待。17 だけのときは D も B にアドレスで繋ぐ）
+        d_had = peer_by_id(admin_status("d"), b_id)
+        d_via = f"already registered ({(d_had or {}).get('origin')})"
+        if d_had is None:
+            d_via = "public/join"
+            st, js, raw = public_join("d", "tcp://edge-b:7443")
+            if st != 200:
+                record("17d D connected to B", False, f"D join B: status={st} body={raw[:200]!r}")
+                return
+        ok, _ = wait_for(lambda: (bool(pub_view("d", b_id).get("online") and pub_view("b", d_id).get("online")
+                                       and pub_view("b", d_id).get("remote_public")), None), timeout=90, interval=3)
+        record("17d D connected to B and B knows D is public", ok,
+               f"via={d_via} d_sees_b={pub_view('d', b_id)} b_sees_d={pub_view('b', d_id)}")
+
+        # 17e: 紹介（PEX）：D と E は B から相手のカードを受け取り、自動の相手（introduced_by は B）として足してつながる
+        def pex():
+            pe, pd = pub_view("e", d_id), pub_view("d", e_id)
+            ok = all(p.get("online") and p.get("origin") == "public" and p.get("introduced_by") == b_id for p in (pe, pd))
+            return ok, {"e_sees_d": pe, "d_sees_e": pd}
+        ok, det = wait_for(pex, timeout=PEX_TIMEOUT, interval=3)
+        record("17e PEX: D and E learn each other via B (origin public, introduced_by B) and come online", ok,
+               f"{det} b.public.last_exchange={public_info('b').get('last_exchange')}")
+        if not ok:
+            dump_logs(["edge-b", "edge-d", "edge-e"])
+
+        # 17f: E の利用者が D の公開動画を見られる（一覧は公開のものだけ・再生リスト）
+        man = manifests.get("site-d") or {}
+        want = {v["id"] for v in man.get("videos") or [] if v.get("expect_public")}
+
+        def listed():
+            st, js, _ = http_json("e", f"/api/aurora/peers/{d_id}/videos")
+            got = {v.get("id") for v in (js or {}).get("videos", [])}
+            return st == 200 and got == want, (st, sorted(got))
+        ok, det = wait_for(listed, timeout=60, interval=3)
+        pl = None
+        if ok and want:
+            pl, _, body = http_req("e", f"/api/aurora/peers/{d_id}/videos/{sorted(want)[0]}/hls/playlist.m3u8")
+            ok = pl == 200 and body.startswith(b"#EXTM3U")
+        record("17f E's users list D's public videos (only the public ones) and play them", ok and bool(want),
+               f"got={det} want={sorted(want)} playlist={pl}")
+
+        # 17g: 公開モード OFF の A の扉：正しいカードでも何も返さずに切る（0 バイト。bad_frames で、door_requests は増えない）
+        ta0 = tcp_counters("a")
+        r_raw = attacker_door("tcp://edge-a:7443", dir_=f"/data/door-{stamp}", raw=True)
+        r_dr = attacker_door("tcp://edge-a:7443", dir_=f"/data/door-{stamp}")
+        ta1 = tcp_counters("a")
+        da = counter_delta(ta0, ta1, "bad_frames", "door_requests")
+        record("17g A (public mode off): door request with a valid card is closed silently (0 bytes, bad_frames)",
+               r_raw.get("bytes_received") == 0 and r_raw.get("closed_by_peer") is True and not r_raw.get("replied")
+               and r_dr.get("error_kind") == "closed" and not r_dr.get("replied")
+               and da["bad_frames"] >= 2 and da["door_requests"] == 0,
+               f"raw={r_raw} door_request={r_dr.get('error_kind')}:{r_dr.get('error')} tcp+={da}")
+
+        # 17h: ごみのカード → AURN invalid（B の door_refused が増える）
+        tb0 = tcp_counters("b")
+        r = attacker_door("tcp://edge-b:7443", garbage=200)
+        tb1 = tcp_counters("b")
+        dd = counter_delta(tb0, tb1, "door_requests", "door_refused", "door_accepted")
+        record("17h garbage card to B's door -> AURN invalid (tcp.door_requests/door_refused +1)",
+               r.get("reply_prefix") == "AURN" and r.get("reason") == "invalid"
+               and dd["door_requests"] >= 1 and dd["door_refused"] >= 1 and dd["door_accepted"] == 0,
+               f"reply={r.get('reply_prefix')} reason={r.get('reason')} err={r.get('error_kind')} tcp+={dd}")
+
+        # 17i: 自動の相手 2 つ（攻撃者の鍵。扉で E に入り、serve で E とつながる）が、心拍の reports で「D を隔離した」と
+        # 知らせ続けても、E（方針 auto・しきい値 2）は D を隔離しない（知らせは記録するが票に数えない。4.14.8）
+        e_keys = decode_invite(admin_invite("e"))
+        put_settings("e", alert_policy="auto", alert_threshold=2)
+        door_ok = {}
+        for i in (1, 2):
+            dir_ = f"/data/pubrep-{stamp}-{i}"
+            r = attacker_door("tcp://edge-e:7443", dir_=dir_, name=f"pub-reporter-{i}")
+            door_ok[i] = (r.get("reply_prefix"), r.get("card_node_id") == e_id)
+            if r.get("node_id"):
+                x_ids.append(r["node_id"])
+            names.append(compose_run_detached(
+                f"{PROJECT}-pubrep-{i}", "serve", "--dir", dir_, "--name", f"pub-reporter-{i}",
+                "--peer-wg", e_keys["wg"], "--peer-ed", e_keys["ed"], "--endpoint", "tcp://edge-e:7443",
+                "--udp-port", "0", "--heartbeat", "5s", "--duration", "10m", "--report", d_id))
+        on = {x: wait_online("e", x, timeout=90)[0] for x in x_ids}
+        origins = {x: pub_view("e", x).get("origin") for x in x_ids}
+
+        def reported():
+            p = peer_by_id(admin_status("e"), d_id) or {}
+            by = {r.get("by") for r in p.get("reports") or []}
+            ev = [e.get("detail") or "" for e in admin_events("e")
+                  if e.get("kind") == "peer_report" and e.get("node_id") == d_id]
+            seen = {x for x in x_ids if x in by or any(x in d for d in ev)}
+            return len(x_ids) == 2 and seen == set(x_ids), {"reports_by": sorted(by), "peer_report_events": len(ev)}
+        ok_rep, det = wait_for(reported, timeout=60, interval=3)
+        time.sleep(15)  # さらに心拍 3 回分
+        pd = peer_by_id(admin_status("e"), d_id) or {}
+        record("17i two auto peers reporting D are recorded but not counted: E (policy auto, threshold 2) keeps D",
+               all(p == "AURA" and c for p, c in door_ok.values()) and all(on.values())
+               and all(o == "public" for o in origins.values()) and ok_rep
+               and not pd.get("quarantined") and bool(pd.get("online")),
+               f"door={door_ok} online={on} origins={origins} {det} d_quarantined={pd.get('quarantined')} "
+               f"reason={pd.get('quarantine_reason')} d_online={pd.get('online')}")
+        docker_rm(*names)
+        names = []
+        for x in x_ids:
+            delete_peer("e", x)
+        put_settings("e", alert_policy=e_settings0.get("alert_policy", "auto"),
+                     alert_threshold=e_settings0.get("alert_threshold", 2))
+
+        # 17j: B の公開モードを OFF → 自動の相手（E）を WireGuard から外す（消さない）。扉は何も返さずに切る。
+        # 招待の相手（全部を通すときの D）はそのまま
+        b_sees_d_origin = pub_view("b", d_id).get("origin")
+        put_settings("b", public_mode=False)
+
+        def b_off():
+            pb, pe = pub_view("b", e_id), pub_view("e", b_id)
+            ok = (public_info("b").get("enabled") is False and pb.get("origin") == "public"
+                  and not pb.get("online") and not pe.get("online"))
+            return ok, {"b_sees_e": pb, "e_sees_b": pe}
+        ok, det = wait_for(b_off, timeout=OFFLINE_TIMEOUT, interval=3)
+        tb0 = tcp_counters("b")
+        r = attacker_door("tcp://edge-b:7443", dir_=f"/data/door-{stamp}", raw=True)
+        tb1 = tcp_counters("b")
+        dd = counter_delta(tb0, tb1, "bad_frames", "door_requests")
+        d_ok = b_sees_d_origin != "invite" or bool(pub_view("b", d_id).get("online"))
+        record("17j B public mode off: auto peer E taken off WireGuard (kept, offline on both sides), door closed "
+               "silently (0 bytes), invite peers unaffected",
+               ok and r.get("bytes_received") == 0 and r.get("closed_by_peer") is True
+               and dd["bad_frames"] >= 1 and dd["door_requests"] == 0 and d_ok,
+               f"{det} door={r.get('bytes_received')}B/{r.get('error_kind')} tcp+={dd} "
+               f"b_sees_d=({b_sees_d_origin}, online={pub_view('b', d_id).get('online')})")
+
+        # 17k: ON に戻すと E がまた載る
+        put_settings("b", public_mode=True)
+        ok, det = wait_for(eb_online, timeout=120, interval=3)
+        record("17k B public mode on again -> auto peer E is back online", ok, str(det))
+
+        # 17l: B が E を消す → ブロックの一覧に入る
+        st = delete_peer("b", e_id)
+        bl = blocked_ids("b")
+        record("17l B deletes auto peer E -> E listed in B's public.blocked",
+               st in (200, 204) and e_id in bl and peer_by_id(admin_status("b"), e_id) is None,
+               f"delete={st} blocked={sorted(bl)}")
+
+        # 17m: E がもう一度アドレスで繋いでも、E の鍵で扉を叩いても refused（E はまだ B を持っている）
+        tb0 = tcp_counters("b")
+        st, js, raw = public_join("e", "tcp://edge-b:7443")
+        r = attacker_door("tcp://edge-b:7443", dir_="/ekeys", name="Node E", volumes=(E_KEYS_VOLUME,))
+        tb1 = tcp_counters("b")
+        dd = counter_delta(tb0, tb1, "door_requests", "door_refused", "door_accepted")
+        record("17m blocked E: E's join -> 409 'peer refused: refused'; a door request with E's card -> AURN refused",
+               st == 409 and b"peer refused: refused" in raw and r.get("node_id") == e_id
+               and r.get("reply_prefix") == "AURN" and r.get("reason") == "refused"
+               and dd["door_refused"] >= 2 and dd["door_accepted"] == 0 and peer_by_id(admin_status("b"), e_id) is None,
+               f"join={st} {raw[:120]!r} door={r.get('reply_prefix')}{r.get('reason') or ''} "
+               f"node_is_e={r.get('node_id') == e_id} tcp+={dd}")
+
+        # 17n: ブロックを解く（DELETE /api/aurora/admin/public/blocked/{node}）→ 一覧から消え、E はまた繋げる
+        st_un, _, _ = http_req("b", f"/api/aurora/admin/public/blocked/{e_id}", "DELETE", ADMIN)
+        st_un2, _, _ = http_req("b", f"/api/aurora/admin/public/blocked/{e_id}", "DELETE", ADMIN)
+        st_j, js, raw = public_join("e", "tcp://edge-b:7443")
+        record("17n B unblocks E (204, then 404) -> E can join B again (200)",
+               st_un == 204 and st_un2 == 404 and e_id not in blocked_ids("b") and st_j == 200,
+               f"unblock={st_un}/{st_un2} join={st_j} {raw[:120]!r}")
+    finally:
+        # 後片付け（途中で終わっても必ず）。公開モードを全部 OFF に戻す（自動の相手は WireGuard から外れる。
+        # 場面 10 はコンテナだけを見る）。自動の相手と ブロックの一覧は state.json に残る（OFF のあいだは使わない）
+        docker_rm(*names)
+        try:
+            e_peers = {p.get("node_id") for p in admin_status("e").get("peers") or []}
+            for x in x_ids:
+                if x in e_peers:
+                    delete_peer("e", x)
+        except Exception as e:  # noqa: BLE001
+            log(f"17 cleanup: could not remove the reporter peers from E: {e}")
+        put_settings("e", alert_policy=e_settings0.get("alert_policy", "auto"),
+                     alert_threshold=e_settings0.get("alert_threshold", 2))
+        sts = {n: put_settings(n, public_mode=False)[0] for n in "bde"}
+        off = {n: public_info(n).get("enabled") for n in "abde"}
+        record("17o cleanup: public mode off again on B, D, E", not any(off.values())
+               and all(s == 200 for s in sts.values()), f"put={sts} enabled={off}")
+
+
+# ---------------------------------------------------------------- scenario 18: teams (4.15)
+
+# 相手の鯖の応答に出てはいけない項目（team-service が返す・偽の Atomosidea が混ぜるもの）
+TEAM_LEAK_KEYS = ("created_by", "author_id", "team_id", "auto_approve", "allow_member_invite", "is_public",
+                  "contact_email", "author_email", "email", "user_id", "role", "members")
+EMAIL_RE_CHARS = "@"
+
+
+def manifest_team(man, slot):
+    for t in man.get("teams") or []:
+        if t["slot"] == slot:
+            return t
+    raise RuntimeError(f"team slot {slot} not in manifest {man.get('name')}")
+
+
+def json_keys(v, out=None):
+    # JSON の値の中の全部のキー（入れ子も）
+    out = set() if out is None else out
+    if isinstance(v, dict):
+        for k, x in v.items():
+            out.add(k)
+            json_keys(x, out)
+    elif isinstance(v, list):
+        for x in v:
+            json_keys(x, out)
+    return out
+
+
+def team_leaks(raw, js, man, allow_ids=()):
+    # 応答（生のバイトと読んだ JSON）に、出してはいけない項目・値が無いか。allow_ids は出してよい UUID（投稿の ID）
+    probs = []
+    keys = json_keys(js) if js is not None else set()
+    bad_keys = sorted(keys & set(TEAM_LEAK_KEYS))
+    if bad_keys:
+        probs.append(f"keys={bad_keys}")
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    secrets = set()
+    for t in man.get("teams") or []:
+        secrets.update((t["id"], t["created_by"], t["email"]))
+        for p in t.get("posts") or []:
+            secrets.add(p["author_id"])
+        if not t["is_public"]:
+            # 非公開チームは何も出ない（トークン・名前・投稿の題・本文・ID）
+            secrets.update((t["token"], t["name"]))
+            for p in t.get("posts") or []:
+                secrets.update((p["id"], p["title"], p["body"]))
+    found = sorted(s for s in secrets - set(allow_ids) if s and s in text)
+    if found:
+        probs.append(f"values={[f[:40] for f in found]}")
+    if EMAIL_RE_CHARS in text:
+        probs.append("email-like '@'")
+    return probs
+
+
+def same_time(a, b):
+    # RFC3339 の時刻が同じか（Z と +00:00・小数秒の違いは気にしない）
+    try:
+        pa = datetime.datetime.fromisoformat(str(a).replace("Z", "+00:00"))
+        pb = datetime.datetime.fromisoformat(str(b).replace("Z", "+00:00"))
+        return pa == pb
+    except ValueError:
+        return False
+
+
+def team_site_requests(service, token=None):
+    # 偽の Atomosidea に届いたチームの依頼（/api/teams...）
+    out = []
+    for o in site_log_requests(service):
+        p = o.get("path") or ""
+        if not p.startswith("/api/teams"):
+            continue
+        if token is not None and not p.startswith(f"/api/teams/{token}"):
+            continue
+        out.append(o)
+    return out
+
+
+def wait_remote_teams(node, peer_id, want, timeout=60):
+    return wait_for(lambda: (bool(peer_field(node, peer_id, "remote_teams")) == want, peer_field(node, peer_id, "remote_teams")),
+                    timeout=timeout, interval=2)
+
+
+def peer_events_about(node, peer_id, kinds=None):
+    return [e for e in admin_events(node) if e.get("node_id") == peer_id and (kinds is None or e.get("kind") in kinds)]
+
+
+def ensure_pair_ab():
+    # 場面 3 を飛ばして 18 だけを動かしたとき（--only 1,18 など）は、ここで A と B をつなぐ
+    a_id, b_id = node_id_of("a"), node_id_of("b")
+    if peer_by_id(admin_status("a"), b_id) is None or peer_by_id(admin_status("b"), a_id) is None:
+        log("18: A and B are not paired yet; pairing them now")
+        if peer_by_id(admin_status("a"), b_id) is None:
+            add_peer("a", admin_invite("b"))
+        if peer_by_id(admin_status("b"), a_id) is None:
+            add_peer("b", admin_invite("a"))
+    return a_id, b_id
+
+
+def team_view(t, b_id):
+    # 相手の鯖の利用者に見えてよい形（4.15.1 の「出す」項目 ＋ node_id）
+    return {"token": t["token"], "name": t["name"], "description": t["description"], "member_count": t["member_count"],
+            "node_id": b_id}
+
+
+def team_matches(got, t, b_id):
+    want = team_view(t, b_id)
+    return all(got.get(k) == v for k, v in want.items()) and same_time(got.get("created_at"), t["created_at"])
+
+
+def scenario_teams(manifests):
+    # B の公開チーム（team-service の is_public）とその投稿を、A の利用者が読む（4.15）。
+    # 既定はどれも OFF。見せる側（B の teams_share_enabled・allow_teams_share）と見る側（A の teams_view_enabled・
+    # allow_teams_view）の 4 つと、B が心拍で知らせる teams がそろったときだけ出る。非公開チームは出ず、トークンを知っていても 404。
+    # 応答には UUID・作った人や投稿者の利用者 ID・加入の設定・メールが出ない。最後にスイッチを全部 OFF に戻す
+    man = manifests["site-b"]
+    try:
+        tpub, tpub2, tpriv = (manifest_team(man, s) for s in ("tpub", "tpub2", "tpriv"))
+    except RuntimeError as e:
+        record("18 fakesite has teams", False, str(e))
+        return False
+    a_id, b_id = ensure_pair_ab()
+    ok, _ = wait_online("a", b_id, timeout=120)
+    if not ok:
+        record("18 B is online at A before the teams check", False)
+        return False
+    post_ids = [p["id"] for p in tpub["posts"]]
+    try:
+        # 18a: 既定はどれも OFF。A が見るだけ ON にしても、B が見せなければ何も出ず、B には何も届かない
+        sa = public_status("a")
+        adm_a, adm_b = admin_status("a"), admin_status("b")
+        pa = peer_by_id(adm_a, b_id) or {}
+        pb = peer_by_id(adm_b, a_id) or {}
+        defaults_off = ((sa.get("teams") or {}).get("enabled") is False
+                        and not pa.get("allow_teams_view") and not pa.get("allow_teams_share") and not pa.get("remote_teams")
+                        and not pb.get("allow_teams_view") and not pb.get("allow_teams_share") and not pb.get("remote_teams")
+                        and (adm_a.get("settings") or {}).get("teams_view_enabled") is False
+                        and (adm_a.get("settings") or {}).get("teams_share_enabled") is False
+                        and (adm_b.get("settings") or {}).get("teams_view_enabled") is False
+                        and (adm_b.get("settings") or {}).get("teams_share_enabled") is False)
+        st_list, js_list, _ = http_json("a", "/api/aurora/teams")
+        st_peer, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams")
+        st_det, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")
+        st_posts, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}/posts")
+        put_settings("a", teams_view_enabled=True)
+        patch_peer("a", b_id, allow_teams_view=True)
+        time.sleep(HEARTBEAT + 3)  # 心拍（10 秒）と core の状態の覚え（3 秒）を過ぎても
+        pa = peer_by_id(admin_status("a"), b_id) or {}
+        sa1 = public_status("a")
+        st_list1, js_list1, _ = http_json("a", "/api/aurora/teams")
+        st_peer1, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams")
+        st_det1, _, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")
+        site_reqs = team_site_requests("site-b")
+        b_events = peer_events_about("b", a_id, ("unknown_path", "traversal", "bad_request"))
+        record("18a teams are off by default on both sides; A viewing alone shows nothing and nothing reaches B "
+               "(A sends no /aurora/v1/teams to a peer that does not share teams)",
+               defaults_off and st_list == 200 and (js_list or {}).get("teams") == [] and (js_list or {}).get("errors") == []
+               and st_peer == 404 and st_det == 404 and st_posts == 404
+               and pa.get("allow_teams_view") is True and not pa.get("remote_teams")
+               and (sa1.get("teams") or {}).get("enabled") is True and (sa1.get("teams") or {}).get("peers_online") == 0
+               and st_list1 == 200 and (js_list1 or {}).get("teams") == [] and (js_list1 or {}).get("errors") == []
+               and st_peer1 == 404 and st_det1 == 404 and not site_reqs and not b_events,
+               f"defaults_off={defaults_off} list={st_list}:{js_list} peer={st_peer} detail={st_det} posts={st_posts} | "
+               f"one-sided: remote_teams={pa.get('remote_teams')} teams={sa1.get('teams')} list={st_list1}:{js_list1} "
+               f"peer={st_peer1} detail={st_det1} | site-b teams requests={len(site_reqs)} b_events={len(b_events)}")
+
+        # 18b: B も見せる（全体 ＋ A への allow_teams_share）→ 心拍のあと A の remote_teams が true、peers_online が 1、
+        #      /api/aurora/peers の B に teams:true
+        put_settings("b", teams_share_enabled=True)
+        patch_peer("b", a_id, allow_teams_share=True)
+        ok, rt = wait_remote_teams("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+
+        def enabled():
+            s = public_status("a").get("teams") or {}
+            return s.get("enabled") is True and s.get("peers_online") == 1, s
+        ok2, teams_st = wait_for(enabled, timeout=20, interval=1)
+        st_pl, js_pl, _ = http_json("a", "/api/aurora/peers")
+        b_item = next((p for p in (js_pl or {}).get("peers", []) if p.get("node_id") == b_id), {})
+        record("18b both sides opt in -> A sees remote_teams=true, status.teams enabled with 1 peer, peers[B].teams=true",
+               ok and ok2 and st_pl == 200 and b_item.get("teams") is True,
+               f"remote_teams={rt} teams={teams_st} peers={st_pl}:{b_item}")
+
+        # 18c: 一覧は B の公開チームだけ（新しい順。非公開は出ない）。member_count・作った日時はそのまま、?q= で絞れる
+        def listed():
+            st, js, raw = http_json("a", "/api/aurora/teams")
+            mine = [t for t in (js or {}).get("teams", []) if t.get("node_id") == b_id]
+            return st == 200 and len(mine) == 2, (st, js, raw)
+        ok_l, (st_l, js_l, raw_l) = wait_for(listed, timeout=20, interval=2)
+        all_b = [t for t in (js_l or {}).get("teams", []) if t.get("node_id") == b_id]
+        order_ok = [t.get("token") for t in all_b] == [tpub["token"], tpub2["token"]]
+        fields_ok = (len(all_b) == 2 and team_matches(all_b[0], tpub, b_id) and team_matches(all_b[1], tpub2, b_id)
+                     and all(t.get("node_name") for t in all_b))
+        st_p, js_p, raw_p = http_json("a", f"/api/aurora/peers/{b_id}/teams")
+        peer_tokens = [t.get("token") for t in (js_p or {}).get("teams", [])]
+        q = urllib.parse.quote("夕焼け")
+        st_q, js_q, raw_q = http_json("a", f"/api/aurora/teams?q={q}")
+        st_pq, js_pq, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams?q={urllib.parse.quote('SITE-B 公開')}")
+        st_qn, js_qn, _ = http_json("a", "/api/aurora/teams?q=no-such-team-xyz")
+        q_ok = (st_q == 200 and [t.get("token") for t in (js_q or {}).get("teams", []) if t.get("node_id") == b_id] == [tpub2["token"]]
+                and st_pq == 200 and [t.get("token") for t in (js_pq or {}).get("teams", [])] == [tpub["token"]]
+                and st_qn == 200 and not [t for t in (js_qn or {}).get("teams", []) if t.get("node_id") == b_id])
+        leaks = {k: team_leaks(r, j, man) for k, (r, j) in
+                 {"list": (raw_l, js_l), "peer": (raw_p, js_p), "q": (raw_q, js_q)}.items()}
+        leaks = {k: v for k, v in leaks.items() if v}
+        record("18c A's team list has only B's public teams (newest first) with name/description/member_count/created_at; "
+               "?q= filters case-insensitively; no UUID/created_by/auto_approve/allow_member_invite/email",
+               ok_l and order_ok and fields_ok and (js_l or {}).get("errors") == [] and st_p == 200
+               and peer_tokens == [tpub["token"], tpub2["token"]] and q_ok and not leaks,
+               f"list={st_l}:{[(t.get('token'), t.get('name'), t.get('member_count')) for t in all_b]} "
+               f"errors={(js_l or {}).get('errors')} peer={st_p}:{peer_tokens} q={st_q}/{st_pq}/{st_qn} leaks={leaks}")
+
+        # 18d: 詳細と投稿（新しい順、題・本文（改行も）・投稿者の表示名・日時）。投稿のない公開チームは空の一覧
+        st_d, js_d, raw_d = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")
+        st_ps, js_ps, raw_ps = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}/posts")
+        st_ps2, js_ps2, raw_ps2 = http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpub2['token']}/posts")
+        posts = (js_ps or {}).get("posts") or []
+        want_posts = tpub["posts"]
+        posts_ok = (len(posts) == len(want_posts) == 2 and all(
+            g.get("id") == w["id"] and g.get("title") == w["title"] and g.get("body") == w["body"]
+            and g.get("author_name") == w["author_name"] and same_time(g.get("created_at"), w["created_at"])
+            for g, w in zip(posts, want_posts)))
+        leaks = {k: team_leaks(r, j, man, allow_ids=post_ids) for k, (r, j) in
+                 {"detail": (raw_d, js_d), "posts": (raw_ps, js_ps), "posts2": (raw_ps2, js_ps2)}.items()}
+        leaks = {k: v for k, v in leaks.items() if v}
+        record("18d team detail (with node_id/node_name, member_count) and posts (newest first, body newlines kept, "
+               "author_name only) through A; a public team without posts gives an empty list; nothing leaks",
+               st_d == 200 and team_matches(js_d or {}, tpub, b_id) and bool((js_d or {}).get("node_name"))
+               and st_ps == 200 and posts_ok and st_ps2 == 200 and (js_ps2 or {}).get("posts") == [] and not leaks,
+               f"detail={st_d}:{js_d} posts={st_ps}:{[(p.get('title'), p.get('author_name')) for p in posts]} "
+               f"posts2={st_ps2}:{js_ps2} leaks={leaks}")
+
+        # 18e: 非公開チームはトークンを知っていても 404（詳細・投稿）。B の core は非公開チームの投稿を読みに行かない
+        #      （先に詳細で公開を確かめる）。知らないトークン・形の違うトークンも 404（形違いは 400 でもよい）。
+        #      B の偽の Atomosidea に届いたチームの依頼には Cookie・Authorization が無い。A は B を点数にしない
+        before_score = peer_field("a", b_id, "score", 0) or 0
+        before_ev = len(peer_events_about("a", b_id))
+        hid = {
+            "private-detail": http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpriv['token']}"),
+            "private-posts": http_json("a", f"/api/aurora/peers/{b_id}/teams/{tpriv['token']}/posts"),
+            "unknown": http_json("a", f"/api/aurora/peers/{b_id}/teams/{'0' * 24}"),
+            "unknown-posts": http_json("a", f"/api/aurora/peers/{b_id}/teams/{'0' * 24}/posts"),
+        }
+        bad_form = {
+            "upper": http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token'].upper()}")[0],
+            "short": http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token'][:23]}")[0],
+        }
+        time.sleep(1)
+        after_score = peer_field("a", b_id, "score", 0) or 0
+        after_ev = len(peer_events_about("a", b_id))
+        priv_content = [o for o in team_site_requests("site-b", tpriv["token"]) if (o.get("path") or "").endswith("/content")]
+        reqs = team_site_requests("site-b")
+        creds = [o for o in reqs if o.get("auth") or o.get("cookie")]
+        leaks = {k: team_leaks(v[2], v[1], man) for k, v in hid.items()}
+        leaks = {k: v for k, v in leaks.items() if v}
+        record("18e B's private team is 404 through A even with its token (detail and posts), B's core never reads its posts; "
+               "unknown/malformed tokens 404/400; B's site sees no cookies/auth; A does not score B",
+               all(v[0] == 404 for v in hid.values()) and all(s in (400, 404) for s in bad_form.values())
+               and not priv_content and bool(reqs) and not creds and not leaks
+               and after_score <= before_score + 0.01 and after_ev == before_ev,
+               f"{ {k: v[0] for k, v in hid.items()} } bad_form={bad_form} private_content_reads={len(priv_content)} "
+               f"site_requests={len(reqs)} with_creds={len(creds)} leaks={leaks} "
+               f"score {before_score:.1f}->{after_score:.1f} events {before_ev}->{after_ev}")
+
+        # 18f: B が A への allow_teams_share を切る → 心拍のあと A の remote_teams が false、一覧から消え（errors も空）、
+        #      詳細・投稿は 404/403、B にはもう依頼が届かない
+        patch_peer("b", a_id, allow_teams_share=False)
+        ok_rt, _ = wait_remote_teams("a", b_id, False, timeout=3 * HEARTBEAT + 15)
+
+        def gone():
+            st, js, _ = http_json("a", "/api/aurora/teams")
+            mine = [t for t in (js or {}).get("teams", []) if t.get("node_id") == b_id]
+            return st == 200 and not mine and (js or {}).get("errors") == [], (st, js)
+        ok_gone, (st_g, js_g) = wait_for(gone, timeout=20, interval=2)
+        time.sleep(4)  # core の状態の覚え（3 秒）を過ぎてから、B に届く依頼を数える
+        n_before = len(team_site_requests("site-b"))
+        off = {
+            "peer-list": http_req("a", f"/api/aurora/peers/{b_id}/teams")[0],
+            "detail": http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")[0],
+            "posts": http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}/posts")[0],
+        }
+        st_g2, js_g2, _ = http_json("a", f"/api/aurora/teams?q={urllib.parse.quote('公開')}")
+        time.sleep(1)
+        n_after = len(team_site_requests("site-b"))
+        b_events = peer_events_about("b", a_id, ("unknown_path", "traversal", "bad_request"))
+        record("18f B stops sharing with A -> A's remote_teams false, B's teams leave A's list (no errors), "
+               "detail/posts 404/403, and no further team requests reach B",
+               ok_rt and ok_gone and all(s in (403, 404) for s in off.values())
+               and st_g2 == 200 and not [t for t in (js_g2 or {}).get("teams", []) if t.get("node_id") == b_id]
+               and n_after == n_before and not b_events,
+               f"remote_teams_off={ok_rt} list={st_g}:{js_g} off={off} q={st_g2} site-b requests {n_before}->{n_after} "
+               f"b_events={len(b_events)}")
+
+        # 18g: 相手ごとは戻し、B の全体（teams_share_enabled）を切っても同じく消える。戻すとまた見える。
+        #      A の全体（teams_view_enabled）を切ると status.teams.enabled が false で一覧は空
+        patch_peer("b", a_id, allow_teams_share=True)
+        ok_on, _ = wait_remote_teams("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        put_settings("b", teams_share_enabled=False)
+        ok_off2, _ = wait_remote_teams("a", b_id, False, timeout=3 * HEARTBEAT + 15)
+        ok_gone2, _ = wait_for(gone, timeout=20, interval=2)
+        det_off2 = http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")[0]
+        put_settings("b", teams_share_enabled=True)
+        ok_on2, _ = wait_remote_teams("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        ok_back, _ = wait_for(listed, timeout=20, interval=2)
+        put_settings("a", teams_view_enabled=False)
+
+        def view_off():
+            s = public_status("a").get("teams") or {}
+            st, js, _ = http_json("a", "/api/aurora/teams")
+            return (s.get("enabled") is False and st == 200 and (js or {}).get("teams") == []
+                    and (js or {}).get("errors") == []), (s, st, js)
+        ok_vo, vo = wait_for(view_off, timeout=20, interval=1)
+        det_vo = http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")[0]
+        record("18g B turns teams_share_enabled off -> gone from A (detail 404/403), on again -> back; "
+               "A turns teams_view_enabled off -> status.teams.enabled=false, empty list, detail 404",
+               ok_on and ok_off2 and ok_gone2 and det_off2 in (403, 404) and ok_on2 and ok_back and ok_vo and det_vo == 404,
+               f"peer_on={ok_on} global_off={ok_off2}/{ok_gone2}/{det_off2} global_on={ok_on2}/{ok_back} "
+               f"view_off={ok_vo}:{vo} detail={det_vo}")
+    finally:
+        # 後片付け（途中で終わっても必ず）：チームのスイッチを全部 OFF に戻す（既定の状態。ほかの場面に響かせない）
+        sts = [put_settings(n, teams_view_enabled=False, teams_share_enabled=False)[0] for n in "ab"]
+        sts.append(patch_peer("a", b_id, allow_teams_view=False, allow_teams_share=False)[0])
+        sts.append(patch_peer("b", a_id, allow_teams_view=False, allow_teams_share=False)[0])
+        record("18h cleanup: all team switches off again on A and B", all(s == 200 for s in sts), f"status={sts}")
+    return True
+
+
+# ---------------------------------------------------------------- scenario 19: 公開するコンテンツ（ジャンルの ✓）と音楽
+
+# ジャンルの ✓ を外してから相手の一覧・詳細・HLS から消えるまでの上限（Docs/AuroraLink.md 4.17：見せる側の core の覚え 5 秒 ＋
+# 見る側の一覧の覚え 5 秒）。測るときは問い合わせの間隔の分だけ余裕を足す
+SHARE_HIDE_LIMIT = 10.0
+SHARE_HIDE_SLACK = 2.5
+MUSIC_LEAK_KEYS = ("uploader_id", "team_id", "status", "processing_details", "playlist_path", "cover_path",
+                   "aurora_share", "cover_scanning")
+
+
+def site_share(service, kind, slot, on):
+    # 偽の Atomosidea の試験だけの入口で印を付け外しする（fakesite の share.go。ループバックからだけ受ける）
+    q = urllib.parse.urlencode({"kind": kind, "slot": slot, "on": "1" if on else "0"})
+    out = compose_exec_json(service, "/fakesite", "fetch", f"http://127.0.0.1:8080/_test/aurora-share?{q}", timeout=60)
+    if (out or {}).get("status") != 200:
+        raise RuntimeError(f"toggle {kind}/{slot} on {service}: {out}")
+
+
+def manifest_music(man, slot):
+    for m in man.get("music") or []:
+        if m["slot"] == slot:
+            return m
+    raise RuntimeError(f"music slot {slot} not in manifest {man.get('name')}")
+
+
+def wait_remote_music(node, peer_id, want, timeout=60):
+    return wait_for(lambda: (bool(peer_field(node, peer_id, "remote_music")) == want, peer_field(node, peer_id, "remote_music")),
+                    timeout=timeout, interval=2)
+
+
+def measure_hidden(check, limit=SHARE_HIDE_LIMIT + SHARE_HIDE_SLACK):
+    # 印を外した直後から、check() が (True, 詳細) になるまでの秒数。上限の 1.5 倍まで待つ（遅れても値を出すため）
+    t0 = time.time()
+    ok, det = wait_for(check, timeout=limit * 1.5, interval=0.5)
+    return ok, round(time.time() - t0, 1), det
+
+
+def scenario_aurora_share(manifests):
+    # 4.17：B のジャンルの ✓（share_enabled・music_share_enabled・apps_share_enabled・sites_share_enabled・teams_share_enabled）を
+    # 切ると、そのジャンルだけが A から 10 秒ほどで見えなくなり、戻すとまた見える。作品ごとの印（aurora_share）は見ない。
+    # 4.16：B の公開の曲は A から一覧・詳細・ジャケット・HLS が取れ、非公開・チームの曲は一覧に無く 404。
+    # 最後に印と、ここで変えた設定を元に戻す
+    man = manifests["site-b"]
+    try:
+        pub1 = manifest_slot(man, "pub1")
+        gpub, spub = manifest_app(man, "gpub"), manifest_app(man, "spub")
+        tpub = manifest_team(man, "tpub")
+        mpub, mpub2, mpriv, mteam = (manifest_music(man, s) for s in ("mpub", "mpub2", "mpriv", "mteam"))
+    except RuntimeError as e:
+        record("19 fakesite has the items and music", False, str(e))
+        return False
+    a_id, b_id = ensure_pair_ab()
+    ok, _ = wait_online("a", b_id, timeout=120)
+    if not ok:
+        record("19 B is online at A before the genre check", False)
+        return False
+    pa0, pb0 = peer_by_id(admin_status("a"), b_id) or {}, peer_by_id(admin_status("b"), a_id) or {}
+    sa0, sb0 = admin_status("a").get("settings") or {}, admin_status("b").get("settings") or {}
+    toggled = []  # (kind, slot, 元の印)
+
+    def flip(kind, slot, on, orig):
+        site_share("site-b", kind, slot, on)
+        toggled.append((kind, slot, orig))
+
+    vbase = f"/api/aurora/peers/{b_id}/videos"
+    mbase = f"/api/aurora/peers/{b_id}/music"
+
+    def v_ids():
+        st, js, _ = http_json("a", vbase)
+        return st, {v.get("id") for v in (js or {}).get("videos", [])}
+
+    def app_ids(kind):
+        st, js, _ = http_json("a", f"/api/aurora/peers/{b_id}/{kind}")
+        return st, {x.get("id") for x in (js or {}).get("apps", [])}
+
+    def team_tokens():
+        st, js, _ = http_json("a", f"/api/aurora/peers/{b_id}/teams")
+        return st, [t.get("token") for t in (js or {}).get("teams", [])]
+
+    def m_ids():
+        st, js, raw = http_json("a", mbase)
+        return st, [m.get("id") for m in (js or {}).get("music", [])], js, raw
+
+    try:
+        # 見る側・見せる側をすべて ON にする（B は 5 つのジャンルを公開）
+        put_settings("a", apps_view_enabled=True, teams_view_enabled=True)
+        st_on = put_settings("b", share_enabled=True, music_share_enabled=True, apps_share_enabled=True,
+                             sites_share_enabled=True, teams_share_enabled=True)[0]
+        patch_peer("a", b_id, allow_view=True, allow_apps_view=True, allow_teams_view=True)
+        patch_peer("b", a_id, allow_share=True, allow_apps_share=True, allow_teams_share=True)
+        ok_ra, _ = wait_remote_apps("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        ok_rt, _ = wait_remote_teams("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        ok_rm, rm = wait_remote_music("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        sb1 = admin_status("b").get("settings") or {}
+        record("19a B publishes all 5 genres (status has music_share_enabled/sites_share_enabled); A sees remote apps/teams/music",
+               st_on == 200 and all(sb1.get(k) is True for k in ("share_enabled", "music_share_enabled", "apps_share_enabled",
+                                                                 "sites_share_enabled", "teams_share_enabled"))
+               and ok_ra and ok_rt and ok_rm,
+               f"put={st_on} settings={sb1} remote_apps={ok_ra} remote_teams={ok_rt} remote_music={rm}")
+
+        # 19b 印（aurora_share）は見ない：B の偽の Atomosidea で動画・ゲーム・サイト・チーム・曲の印を外しても、A から見えたまま
+        ok_l, _ = wait_for(lambda: (pub1["id"] in v_ids()[1] and gpub["id"] in app_ids("games")[1] and spub["id"] in app_ids("sites")[1]
+                                    and tpub["token"] in team_tokens()[1] and mpub["id"] in m_ids()[1], None), timeout=30, interval=1)
+        for kind, slot in (("video", "pub1"), ("game", "gpub"), ("site", "spub"), ("team", "tpub"), ("music", "mpub")):
+            flip(kind, slot, False, True)
+        time.sleep(SHARE_HIDE_LIMIT + SHARE_HIDE_SLACK)
+        still = {
+            "video": pub1["id"] in v_ids()[1] and http_req("a", f"{vbase}/{pub1['id']}")[0] == 200
+            and http_req("a", f"{vbase}/{pub1['id']}/hls/playlist.m3u8")[0] == 200,
+            "game": gpub["id"] in app_ids("games")[1] and http_req("a", f"/api/aurora/peers/{b_id}/games/{gpub['id']}")[0] == 200,
+            "site": spub["id"] in app_ids("sites")[1] and http_req("a", f"/api/aurora/peers/{b_id}/sites/{spub['id']}")[0] == 200,
+            "team": tpub["token"] in team_tokens()[1] and http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")[0] == 200,
+            "music": mpub["id"] in m_ids()[1] and http_req("a", f"{mbase}/{mpub['id']}")[0] == 200,
+        }
+        for kind, slot, orig in toggled:
+            site_share("site-b", kind, slot, orig)
+        toggled.clear()
+        record("19b marks (aurora_share) are ignored: unmarking B's video/game/site/team/song on B's site keeps them visible at A",
+               ok_l and all(still.values()), f"listed={ok_l} still={still}")
+
+        # 19c〜19g ジャンルごとに切る：そのジャンルだけが 10 秒ほどで消え、ほかのジャンルは見えたまま。戻すとまた見える
+        def gone_video():
+            st, got = v_ids()
+            d = http_req("a", f"{vbase}/{pub1['id']}")[0]
+            return pub1["id"] not in got and d in (403, 404), (st, d)
+
+        def gone_music():
+            st, got, _, _ = m_ids()
+            d = http_req("a", f"{mbase}/{mpub['id']}")[0]
+            return mpub["id"] not in got and d in (403, 404), (st, d)
+
+        def gone_app(kind, item):
+            def check():
+                st, got = app_ids(kind)
+                d = http_req("a", f"/api/aurora/peers/{b_id}/{kind}/{item['id']}")[0]
+                return item["id"] not in got and d in (403, 404), (st, d)
+            return check
+
+        def gone_team():
+            st, got = team_tokens()
+            d = http_req("a", f"/api/aurora/peers/{b_id}/teams/{tpub['token']}")[0]
+            return tpub["token"] not in got and d in (403, 404), (st, d)
+
+        visible = {
+            "video": lambda: pub1["id"] in v_ids()[1],
+            "music": lambda: mpub["id"] in m_ids()[1],
+            "game": lambda: gpub["id"] in app_ids("games")[1],
+            "site": lambda: spub["id"] in app_ids("sites")[1],
+            "team": lambda: tpub["token"] in team_tokens()[1],
+        }
+        cases = [("19c", "video", "share_enabled", gone_video), ("19d", "music", "music_share_enabled", gone_music),
+                 ("19e", "game", "apps_share_enabled", gone_app("games", gpub)),
+                 ("19f", "site", "sites_share_enabled", gone_app("sites", spub)), ("19g", "team", "teams_share_enabled", gone_team)]
+        for name, genre, key, gone in cases:
+            st_off = put_settings("b", **{key: False})[0]
+            ok_g, secs, det = measure_hidden(gone)
+            others = {g: f() for g, f in visible.items() if g != genre}
+            st_back = put_settings("b", **{key: True})[0]
+            ok_b, _ = wait_for(lambda: (visible[genre](), None), timeout=3 * HEARTBEAT + 30, interval=1)
+            record(f"{name} B unchecks the {genre} genre -> gone from A within {SHARE_HIDE_LIMIT:.0f}s while the other genres stay; "
+                   "checking it again brings it back",
+                   st_off == 200 and ok_g and secs <= SHARE_HIDE_LIMIT + SHARE_HIDE_SLACK and all(others.values())
+                   and st_back == 200 and ok_b,
+                   f"put={st_off}/{st_back} hidden={ok_g} after {secs}s last={det} others={others} back={ok_b}")
+
+        # 19h 音楽：B は心拍で music を知らせ、A の /api/aurora/peers の B に music:true。公開の曲が新しい順に並ぶ
+        want = [m["id"] for m in man["music"] if m.get("expect_shared")]
+        ok_ml, (st_ml, got, js_ml, raw_ml) = wait_for(lambda: ((r := m_ids())[1] == want, r), timeout=30, interval=1)
+        st_pl, js_pl, _ = http_json("a", "/api/aurora/peers")
+        b_item = next((p for p in (js_pl or {}).get("peers", []) if p.get("node_id") == b_id), {})
+        st_agg, js_agg, _ = http_json("a", "/api/aurora/music")
+        agg = [(m.get("node_id"), m.get("id")) for m in (js_agg or {}).get("music", [])]
+        st_q, js_q, _ = http_json("a", f"/api/aurora/music?q={urllib.parse.quote('sunset')}")
+        q_ids = [m.get("id") for m in (js_q or {}).get("music", []) if m.get("node_id") == b_id]
+        leaked = sorted(json_keys(js_ml) & set(MUSIC_LEAK_KEYS)) if js_ml is not None else ["(no json)"]
+        record("19h A lists B's public songs (newest first) on the peer and all-servers lists, ?q= matches the artist, "
+               "peers[B].music=true; private/team songs absent; no internal fields",
+               ok_ml and st_ml == 200 and want == [mpub["id"], mpub2["id"]]
+               and st_pl == 200 and b_item.get("music") is True
+               and st_agg == 200 and [x for x in agg if x[0] == b_id] == [(b_id, i) for i in want]
+               and (js_agg or {}).get("errors") == [] and st_q == 200 and q_ids == [mpub2["id"]] and not leaked,
+               f"list={st_ml}:{got} want={want} peers.music={b_item.get('music')} "
+               f"agg={st_agg}:{len(agg)} errors={(js_agg or {}).get('errors')} q={st_q}:{q_ids} leaked={leaked}")
+
+        # 19i 音楽：詳細（項目）・ジャケット（JPEG・同じバイト）・HLS（マスター → 64k → セグメントが同じバイト）
+        st_d, js_d, _ = http_json("a", f"{mbase}/{mpub['id']}")
+        js_d = js_d or {}
+        d_ok = (st_d == 200 and js_d.get("id") == mpub["id"] and js_d.get("title") == mpub["title"]
+                and js_d.get("artist") == mpub["artist"] and js_d.get("description") == mpub["description"]
+                and abs((js_d.get("duration_seconds") or 0) - mpub["duration_seconds"]) < 0.01
+                and js_d.get("has_cover") is True and js_d.get("node_id") == b_id and bool(js_d.get("node_name"))
+                and same_time(js_d.get("created_at"), mpub["created_at"])
+                and not (set(js_d) & set(MUSIC_LEAK_KEYS)))
+        st_c, hc, cover = http_req("a", f"{mbase}/{mpub['id']}/cover")
+        c_ok = (st_c == 200 and (hc.get("Content-Type") or "").startswith("image/jpeg") and hc.get("X-Content-Type-Options") == "nosniff"
+                and hashlib.sha256(cover).hexdigest() == (mpub.get("cover") or {}).get("sha256"))
+        st_c2 = http_req("a", f"{mbase}/{mpub2['id']}/cover")[0]
+        st_ms, hm, master = http_req("a", f"{mbase}/{mpub['id']}/hls/playlist.m3u8")
+        st_v, _, variant = http_req("a", f"{mbase}/{mpub['id']}/hls/64k/playlist.m3u8")
+        st_s, _, seg = http_req("a", f"{mbase}/{mpub['id']}/hls/64k/segment000.ts")
+        seg_want = (mpub.get("files") or {}).get("64k/segment000.ts") or {}
+        h_ok = (st_ms == 200 and master.startswith(b"#EXTM3U") and b"64k/playlist.m3u8" in master and b"128k/playlist.m3u8" in master
+                and "sandbox" in (hm.get("Content-Security-Policy") or "")
+                and st_v == 200 and b"#EXTINF" in variant and b"segment000.ts" in variant
+                and st_s == 200 and hashlib.sha256(seg).hexdigest() == seg_want.get("sha256"))
+        record("19i B's public song through A: detail (title/artist/duration/has_cover/node), cover JPEG with the same bytes "
+               "(song without cover 404), HLS master -> 64k -> segment with the same bytes",
+               d_ok and c_ok and st_c2 == 404 and h_ok,
+               f"detail={st_d}:{js_d} cover={st_c}:{hc.get('Content-Type')} nocover={st_c2} master={st_ms} variant={st_v} "
+               f"segment={st_s}:{len(seg)}")
+
+        # 19j 音楽：非公開・チームの曲は ID を知っていても 404（詳細・ジャケット・HLS）。形の違う ID は 404/400。
+        #      B の偽の Atomosidea に届いた /api/music の依頼には Cookie・Authorization が無い
+        m_hid = {}
+        for m in (mpriv, mteam):
+            m_hid[m["slot"]] = (http_req("a", f"{mbase}/{m['id']}")[0], http_req("a", f"{mbase}/{m['id']}/cover")[0],
+                                http_req("a", f"{mbase}/{m['id']}/hls/playlist.m3u8")[0],
+                                http_req("a", f"{mbase}/{m['id']}/hls/64k/segment000.ts")[0])
+        bad = {
+            "upper": http_req("a", f"{mbase}/{mpub['id'].upper()}")[0],
+            "short": http_req("a", f"{mbase}/{mpub['id'][:9]}")[0],
+            "bad-hls": http_req("a", f"{mbase}/{mpub['id']}/hls/360p/playlist.m3u8")[0],
+        }
+        mreqs = [o for o in site_log_requests("site-b") if (o.get("path") or "").startswith("/api/music")]
+        creds = [o for o in mreqs if o.get("auth") or o.get("cookie")]
+        record("19j B's private/team songs 404 through A (detail/cover/HLS/segment); malformed ids and paths 404/400; "
+               "B's site sees /api/music without cookies/auth",
+               all(all(s == 404 for s in v) for v in m_hid.values()) and all(s in (400, 404) for s in bad.values())
+               and bool(mreqs) and not creds,
+               f"hidden={m_hid} bad={bad} site_requests={len(mreqs)} with_creds={len(creds)}")
+
+        # 19k 音楽のジャンルを切ると remote_music が false、一覧から消え 403/404。動画は見えたまま。戻すとまた見える
+        put_settings("b", music_share_enabled=False)
+        ok_off, _ = wait_remote_music("a", b_id, False, timeout=3 * HEARTBEAT + 15)
+        time.sleep(4)
+        st_off = http_req("a", mbase)[0]
+        st_doff = http_req("a", f"{mbase}/{mpub['id']}")[0]
+        st_aoff, js_aoff, _ = http_json("a", "/api/aurora/music")
+        v_still = pub1["id"] in v_ids()[1]
+        put_settings("b", music_share_enabled=True)
+        ok_on, _ = wait_remote_music("a", b_id, True, timeout=3 * HEARTBEAT + 15)
+        record("19k B unchecks music -> remote_music false, peer music 403/404, all-servers list has no B songs (no errors), "
+               "videos still visible; checking it again -> back",
+               ok_off and st_off in (403, 404) and st_doff in (403, 404) and st_aoff == 200
+               and not [m for m in (js_aoff or {}).get("music", []) if m.get("node_id") == b_id]
+               and (js_aoff or {}).get("errors") == [] and v_still and ok_on,
+               f"remote_music_off={ok_off} list={st_off} detail={st_doff} agg={st_aoff}:{js_aoff} videos={v_still} on={ok_on}")
+    finally:
+        # 後片付け（途中で終わっても必ず）：印を元に戻し、ここで変えた設定を始めの値に戻す
+        errs = []
+        for kind, slot, orig in toggled:
+            try:
+                site_share("site-b", kind, slot, orig)
+            except Exception as e:  # noqa: BLE001
+                errs.append(str(e))
+        sts = [put_settings("a", apps_view_enabled=bool(sa0.get("apps_view_enabled")),
+                            teams_view_enabled=bool(sa0.get("teams_view_enabled")))[0],
+               put_settings("b", share_enabled=sb0.get("share_enabled", True) is not False,
+                            music_share_enabled=sb0.get("music_share_enabled", sb0.get("share_enabled", True)) is not False,
+                            apps_share_enabled=bool(sb0.get("apps_share_enabled")),
+                            sites_share_enabled=bool(sb0.get("sites_share_enabled", sb0.get("apps_share_enabled"))),
+                            teams_share_enabled=bool(sb0.get("teams_share_enabled")))[0],
+               patch_peer("a", b_id, allow_view=pa0.get("allow_view", True) is not False, allow_apps_view=bool(pa0.get("allow_apps_view")),
+                          allow_teams_view=bool(pa0.get("allow_teams_view")))[0],
+               patch_peer("b", a_id, allow_share=pb0.get("allow_share", True) is not False, allow_apps_share=bool(pb0.get("allow_apps_share")),
+                          allow_teams_share=bool(pb0.get("allow_teams_share")))[0]]
+        record("19l cleanup: marks restored on B's site, genres and app/team switches back to their previous values",
+               not errs and all(s == 200 for s in sts), f"errors={errs} status={sts}")
+    return True
+
+
 # ---------------------------------------------------------------- scenario 10: hardening
 
 def inspect(service):
@@ -2322,12 +3207,25 @@ def self_check():
             record("fakesite manifest has 1 listed game and 1 listed site", listed == ["game", "site"], f"listed={listed}")
         except Exception as e:  # noqa: BLE001
             record("fakesite manifest has 1 listed game and 1 listed site", False, str(e))
+        try:
+            pubs = sorted(t["slot"] for t in man["teams"] if t["is_public"])
+            privs = sorted(t["slot"] for t in man["teams"] if not t["is_public"])
+            record("fakesite manifest has 2 public teams and 1 private team",
+                   pubs == ["tpub", "tpub2"] and privs == ["tpriv"], f"public={pubs} private={privs}")
+        except Exception as e:  # noqa: BLE001
+            record("fakesite manifest has 2 public teams and 1 private team", False, str(e))
+        try:
+            shared = [m["slot"] for m in man["music"] if m["expect_shared"]]
+            record("fakesite manifest has 2 shared songs (mpub, mpub2) out of 4", shared == ["mpub", "mpub2"] and len(man["music"]) == 4,
+                   f"shared={shared} n={len(man['music'])}")
+        except Exception as e:  # noqa: BLE001
+            record("fakesite manifest has 2 shared songs (mpub, mpub2) out of 4", False, str(e))
         subprocess.run(["docker", "image", "rm", "-f", img], capture_output=True, timeout=60)
 
 
 # ---------------------------------------------------------------- main
 
-SCENARIOS = "1,2,3,4,5,6,7,8,9,11,12,13,14,15,16,10"
+SCENARIOS = "1,2,3,4,5,6,7,8,9,11,12,13,14,15,16,17,18,19,10"
 
 
 def main():
@@ -2393,11 +3291,17 @@ def main():
             scenario_evil_apps(a_id or node_id_of("a"), manifests)
         if "16" in want:
             scenario_apps_nginx(a_id or node_id_of("a"), b_id or node_id_of("b"), manifests)
+        if "17" in want:
+            scenario_public_mode(manifests)
+        if "18" in want:
+            scenario_teams(manifests)
+        if "19" in want:
+            scenario_aurora_share(manifests)
         if "10" in want:
             scenario_hardening()
     except Exception as e:  # noqa: BLE001
         record("runner", False, f"unexpected error: {e}")
-        dump_logs(["edge-a", "core-a", "edge-b", "core-b", "edge-c", "edge-d"])
+        dump_logs(["edge-a", "core-a", "edge-b", "core-b", "edge-c", "edge-d", "edge-e"])
     finally:
         docker_rm(*list(RUN_NAMES))
         if teardown:

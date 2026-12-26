@@ -25,9 +25,12 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/atmosidea/shared/accountdeletion"
+	"github.com/atmosidea/shared/aurorashare"
 	"github.com/atmosidea/shared/config"
+	"github.com/atmosidea/shared/progress"
 	"github.com/atmosidea/shared/queue"
 	"github.com/atmosidea/shared/ratelimit"
+	"github.com/atmosidea/shared/sharelink"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
@@ -152,6 +155,14 @@ type Game struct {
 	// ProcessingDetails は game-worker が書き込む進捗・失敗理由。投稿者（と管理者）にだけ返す。
 	ProcessingDetails *string   `json:"processing_details,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
+	// Progress は後処理（スキャン・展開・配置）の進み具合。詳細 API で、処理中のものを投稿者（と管理者）にだけ返す。
+	Progress *progress.Progress `json:"progress,omitempty"`
+	// IsPrivate はリンク限定（一覧に出さず、共有リンクを知っている人だけが見られる）か。
+	IsPrivate bool `json:"is_private"`
+	// ShareToken は共有リンクのトークン。投稿者本人にだけ返す。
+	ShareToken *string `json:"share_token,omitempty"`
+	// AuroraShare は「ほかの鯖（Aurora-Link）に見せる」印（backend/shared/aurorashare）。
+	AuroraShare bool `json:"aurora_share"`
 }
 
 // AdjustPayload は PUT /api/games/adjust/:id で受け取る表示調整値（拡大率とオフセット）。
@@ -372,6 +383,20 @@ func ensureGameSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("failed to add team_id column to games table: %w", err)
 	}
 
+	// リンク限定（share_token）の列。sharelink パッケージの説明を参照。
+	// ほかのサービスのテーブルがまだ無いこともあるので、失敗はログだけにする。
+	for _, stmt := range sharelink.SchemaSQL {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			logger.Warnf("Share link schema (%s): %v", stmt, err)
+		}
+	}
+	// 「ほかの鯖に見せる」印（aurora_share）の列。share_token を使うので sharelink のあとに流す。
+	for _, stmt := range aurorashare.SchemaSQL {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			logger.Warnf("Aurora share schema: %v", err)
+		}
+	}
+
 	return nil
 }
 
@@ -464,6 +489,7 @@ func main() {
 		api.DELETE("/:id", authMiddleware(), deleteGameHandler)
 		api.DELETE("/:id/thumbnail", authMiddleware(), deleteThumbnailHandler)
 		api.PUT("/adjust/:id", authMiddleware(), adjustGameHandler)
+		api.PUT("/:id/share", authMiddleware(), updateGameShareHandler)
 	}
 
 	logger.Infof("Game API service (read/write) starting on port 8082 (max game upload %d bytes, max image %d bytes)", maxGameUploadBytes, maxImageUploadBytes)
@@ -517,6 +543,18 @@ func uploadGameHandler(c *gin.Context) {
 	if !teamAccessCheck(c, teamID) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You are not allowed to post to this team"})
 		return
+	}
+
+	// visibility=private ならリンク限定で投稿する（一覧に出さず、共有リンクを知っている人だけが見られる）。
+	var shareToken *string
+	if sharelink.WantsPrivate(c.PostForm("visibility")) {
+		t, err := sharelink.NewToken()
+		if err != nil {
+			logger.Errorf("Error generating share token: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create share link"})
+			return
+		}
+		shareToken = &t
 	}
 
 	// ゲームファイルを取り出し、サイズ上限を確認する（分割アップロードなら upload_id から組み立て済みのファイルを開く）
@@ -614,14 +652,15 @@ func uploadGameHandler(c *gin.Context) {
 	_, err = db.Exec(
 		context.Background(),
 		`INSERT INTO games
-        (id, user_id, title, description, status, team_id, upload_bytes)
-        VALUES ($1, $2, $3, $4, 'scanning', $5, $6)`,
+        (id, user_id, title, description, status, team_id, upload_bytes, share_token)
+        VALUES ($1, $2, $3, $4, 'scanning', $5, $6, $7)`,
 		gameID,
 		userUUID,
 		title,
 		description,
 		teamIDVal,
 		gameFileSize,
+		shareToken,
 	)
 	if err != nil {
 		logger.Errorf("Error creating initial game record: %v", err)
@@ -811,14 +850,14 @@ func containsUnityKeyword(r io.Reader) (bool, error) {
 
 // listGamesHandler は GET /api/games を処理する。公開中（status = 'public'）のゲームを
 // 新しい順に最大 50 件返す。q でタイトルの部分一致検索（大文字小文字を区別しない）、
-// team でチーム限定ゲームの一覧（閲覧権限が必要）に切り替える。
+// team でチーム限定ゲームの一覧（閲覧権限が必要）に切り替える。リンク限定のゲームはどちらにも出さない。
 func listGamesHandler(c *gin.Context) {
 	searchTerm := c.Query("q")
 	teamToken := c.Query("team")
 
 	// team パラメータ: ある場合はそのチーム限定(team_id = $)、なければ公開(team_id IS NULL)のみ。
 	// status='public' のみを表示。プレースホルダーは args の順序に合わせて番号を振る。
-	whereConds := []string{"status = 'public'"}
+	whereConds := []string{"status = 'public'", "share_token IS NULL"}
 	var args []interface{}
 	argIdx := 1
 	if teamToken != "" {
@@ -844,6 +883,10 @@ func listGamesHandler(c *gin.Context) {
 	} else {
 		whereConds = append(whereConds, "team_id IS NULL")
 	}
+	// ?aurora=1 なら「ほかの鯖に見せる」印のあるものだけ（Aurora-Link が使う）
+	if aurorashare.WantsOnlyShared(c.Query("aurora")) {
+		whereConds = append(whereConds, "aurora_share")
+	}
 	if searchTerm != "" {
 		whereConds = append(whereConds, "title ILIKE $"+strconv.Itoa(argIdx))
 		args = append(args, "%"+searchTerm+"%")
@@ -855,7 +898,7 @@ func listGamesHandler(c *gin.Context) {
 	var rows pgx.Rows
 	var err error
 	rows, err = db.Query(context.Background(),
-		`SELECT id, title, description, status, COALESCE(game_url, ''), COALESCE(thumbnail_url, ''), user_id, scale, offset_x, offset_y, native_width, native_height, created_at
+		`SELECT id, title, description, status, COALESCE(game_url, ''), COALESCE(thumbnail_url, ''), user_id, scale, offset_x, offset_y, native_width, native_height, created_at, aurora_share
          FROM games
          `+whereClause+`
          ORDER BY created_at DESC LIMIT 50`, args...)
@@ -871,7 +914,7 @@ func listGamesHandler(c *gin.Context) {
 	games := []Game{}
 	for rows.Next() {
 		var g Game
-		if err := rows.Scan(&g.ID, &g.Title, &g.Description, &g.Status, &g.GameURL, &g.ThumbnailURL, &g.UploaderID, &g.Scale, &g.OffsetX, &g.OffsetY, &g.NativeWidth, &g.NativeHeight, &g.CreatedAt); err != nil {
+		if err := rows.Scan(&g.ID, &g.Title, &g.Description, &g.Status, &g.GameURL, &g.ThumbnailURL, &g.UploaderID, &g.Scale, &g.OffsetX, &g.OffsetY, &g.NativeWidth, &g.NativeHeight, &g.CreatedAt, &g.AuroraShare); err != nil {
 			logger.Errorf("Error scanning game row: %v", err)
 			continue
 		}
@@ -887,13 +930,14 @@ func listGamesHandler(c *gin.Context) {
 //   - 投稿者本人（と管理者）は status に関係なく自分のゲームを見られる
 //   - それ以外は status = 'public' のものだけ（それ以外は 404）
 //   - team_id があるゲームは、team-service が can_view を返した場合だけ（それ以外は 403）
+//   - リンク限定のゲームは ?share= が share_token と一致した場合だけ（それ以外は 404。チームの確認はしない）
 func gameDetailsHandler(c *gin.Context) {
 	gameID := c.Param("id")
 	var g Game
 	err := db.QueryRow(context.Background(),
-		`SELECT id, title, description, status, COALESCE(game_url, ''), COALESCE(thumbnail_url, ''), thumbnail_sfsp_job_id, user_id, COALESCE(team_id, ''), scale, offset_x, offset_y, native_width, native_height, processing_details, created_at
+		`SELECT id, title, description, status, COALESCE(game_url, ''), COALESCE(thumbnail_url, ''), thumbnail_sfsp_job_id, user_id, COALESCE(team_id, ''), scale, offset_x, offset_y, native_width, native_height, processing_details, created_at, share_token, aurora_share
         FROM games
-        WHERE id = $1`, gameID).Scan(&g.ID, &g.Title, &g.Description, &g.Status, &g.GameURL, &g.ThumbnailURL, &g.ThumbnailSfspJobID, &g.UploaderID, &g.TeamID, &g.Scale, &g.OffsetX, &g.OffsetY, &g.NativeWidth, &g.NativeHeight, &g.ProcessingDetails, &g.CreatedAt)
+        WHERE id = $1`, gameID).Scan(&g.ID, &g.Title, &g.Description, &g.Status, &g.GameURL, &g.ThumbnailURL, &g.ThumbnailSfspJobID, &g.UploaderID, &g.TeamID, &g.Scale, &g.OffsetX, &g.OffsetY, &g.NativeWidth, &g.NativeHeight, &g.ProcessingDetails, &g.CreatedAt, &g.ShareToken, &g.AuroraShare)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Game not found"})
@@ -904,20 +948,34 @@ func gameDetailsHandler(c *gin.Context) {
 		return
 	}
 
-	// 投稿者本人か管理者なら、内部情報も含めてそのまま返す
+	g.IsPrivate = g.ShareToken != nil
+
+	// 投稿者本人か管理者なら、内部情報も含めてそのまま返す（共有リンクのトークンは本人にだけ）
 	viewer := optionalAuth(c)
 	if viewer != nil && (viewer.UserID == g.UploaderID || viewer.IsAdmin) {
+		g.Progress = detailProgress(c.Request.Context(), progress.KindGame, g.ID, g.Status)
+		if viewer.UserID != g.UploaderID {
+			g.ShareToken = nil
+		}
 		c.JSON(http.StatusOK, g)
 		return
 	}
+	storedShareToken := g.ShareToken
+	g.ShareToken = nil
 
 	// 非公開のゲームは存在自体を明かさないよう 404 にする
 	if g.Status != "public" {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Game not found"})
 		return
 	}
-	// チーム限定のゲームは team-service に閲覧権限を確認する
-	if g.TeamID != "" {
+	if g.IsPrivate {
+		// リンク限定のゲームは共有リンクのトークンが合うときだけ見せる（存在を明かさないよう 404）
+		if !sharelink.Matches(storedShareToken, c.Query("share")) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Game not found"})
+			return
+		}
+	} else if g.TeamID != "" {
+		// チーム限定のゲームは team-service に閲覧権限を確認する
 		authHeader := ""
 		if viewer != nil {
 			authHeader = c.GetHeader("Authorization")
@@ -937,6 +995,52 @@ func gameDetailsHandler(c *gin.Context) {
 	g.ThumbnailSfspJobID = nil
 	g.ProcessingDetails = nil
 	c.JSON(http.StatusOK, g)
+}
+
+// updateGameShareHandler は PUT /api/games/:id/share を処理し、リンク限定の入り切りと共有リンクの作り直しを行う。
+// 投稿者本人だけができる（管理者でも他人のゲームの共有リンクは扱えない）。本文は sharelink.Request。
+func updateGameShareHandler(c *gin.Context) {
+	gameID := c.Param("id")
+	var req sharelink.Request
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4<<10)
+	if err := c.ShouldBindJSON(&req); err != nil || req.Private == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		return
+	}
+
+	var uploaderID string
+	var current *string
+	err := db.QueryRow(c.Request.Context(), "SELECT user_id, share_token FROM games WHERE id = $1", gameID).Scan(&uploaderID, &current)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Game not found"})
+			return
+		}
+		logger.Errorf("updateGameShareHandler: lookup failed for game ID %s: %v", gameID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update sharing"})
+		return
+	}
+	if c.GetString("userID") != uploaderID {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Game not found"})
+		return
+	}
+
+	next, err := sharelink.NextToken(current, req)
+	if err != nil {
+		logger.Errorf("updateGameShareHandler: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update sharing"})
+		return
+	}
+	if _, err := db.Exec(c.Request.Context(), "UPDATE games SET share_token = $1, updated_at = NOW() WHERE id = $2", next, gameID); err != nil {
+		logger.Errorf("updateGameShareHandler: update failed for game ID %s: %v", gameID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update sharing"})
+		return
+	}
+	resp := sharelink.Response{IsPrivate: next != nil}
+	if next != nil {
+		resp.ShareToken = *next
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // updateGameHandler は PUT /api/games/:id を処理する。投稿者本人だけがタイトルと説明を

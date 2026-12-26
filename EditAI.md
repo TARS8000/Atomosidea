@@ -36,6 +36,7 @@
 | エンドポイントを追加・変更したい | [9. API 一覧](#9-api-一覧) と [10. Nginx](#10-nginxapi-ゲートウェイ) |
 | 認証・権限を変更したい | [11. 認証・認可](#11-認証認可) |
 | スキャンやサンドボックスを変更したい | [12. セキュリティモデル](#12-セキュリティモデル) |
+| 音楽（music-api）を変更したい | [`Docs/Music.md`](Docs/Music.md)（実装の契約。名前・パス・列・環境変数はここを先に直す） |
 | ビルドが失敗する | [13. ビルドと依存関係の制約](#13-ビルドと依存関係の制約) と [16. トラブルシューティング](#16-トラブルシューティング) |
 | 変更前の最終確認 | [17. 変更時のチェックリスト](#17-変更時のチェックリスト) |
 
@@ -67,10 +68,10 @@
 
 ## 1. プロジェクト概要
 
-- **何か**: 動画共有・Unity WebGL ゲーム配信・静的サイトホスティング・ユーザープロフィール・チームを統合したコンテンツプラットフォーム。
+- **何か**: 動画共有・Unity WebGL ゲーム配信・静的サイトホスティング・音楽のストリーミング配信・ユーザープロフィール・チームを統合したコンテンツプラットフォーム。
 - **構成**: 機能ごとに独立した Go サービス（マイクロサービス）を Docker Compose で動かす。入口は `frontend` コンテナの Nginx だけ。
 - **公開までの原則**: アップロードされたファイルは、必ず SFSP（Secure File Scanning Platform）でスキャンされ、`clean` と判定されたものだけが公開される。
-- **利用者**: コンテンツクリエイター（動画制作者・ゲーム開発者・Web デザイナー）と閲覧者。
+- **利用者**: コンテンツクリエイター（動画制作者・ゲーム開発者・Web デザイナー・音楽制作者）と閲覧者。
 
 ---
 
@@ -96,7 +97,7 @@
 | | Redis 7 | ジョブキュー・完了イベント・JWT ブロックリスト・ログイン / 登録の回数・二段階認証の一時データ |
 | | MinIO ×1 | オブジェクトストレージ（バケットとユーザーで分離） |
 | セキュリティ | ClamAV, YARA | アップロードのスキャン（Docker サンドボックス内） |
-| 動画 | FFmpeg | HLS 変換・サムネイル生成（`video-upload-api` 内で実行） |
+| 動画・音楽 | FFmpeg | 動画の HLS 変換・サムネイル生成（`video-upload-api` 内で実行）、音楽の HLS（AAC、音声だけ）変換・ジャケット画像の作り直し（`music-api` 内で実行） |
 | 監視 | monitoring-service | 読み取り専用の Docker API プロキシ（mon-docker-proxy）経由のダッシュボード（別 compose） |
 
 ---
@@ -120,6 +121,8 @@
    ├─ /api/videos/:id/thumbnail → video-upload-api:8080（サムネイル削除）
    ├─ /api/videos/:id/stream/*  → MinIO videos/<id>/*（HLS）
    ├─ /api/videos/**            → video-worker:8081
+   ├─ /api/music/:id/stream|cover/* → MinIO music/<id>/*（HLS・ジャケット画像）
+   ├─ /api/music/**             → music-api:8086（分割アップロード・アップロードも含め全部）
    ├─ /videos|games|static-sites/thumbnails/*, /user-profiles/* → MinIO
    └─ /games/<id>/*             → 404（メインオリジンでは配信しない）
 
@@ -146,7 +149,7 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 
 | ネットワーク | 接続しているサービス |
 |---|---|
-| `atmosidea-network`（外向き通信あり） | redis, minio, minio-init, frontend, auth-service, profile-service, team-service, mypage-service, video-upload-api, video-worker, game-upload-api, game-worker, static-site-upload-api, static-site-worker |
+| `atmosidea-network`（外向き通信あり） | redis, minio, minio-init, frontend, auth-service, profile-service, team-service, mypage-service, video-upload-api, video-worker, game-upload-api, game-worker, static-site-upload-api, static-site-worker, music-api |
 | `backend-db-network`（`internal: true`） | auth-db, app-db, profile-db, team-db, db-role-init, auth-service, profile-service, team-service, mypage-service, 各アップロード API / ワーカー, sfsp-worker（app-db 用） |
 | `sfsp-isolated-net`（`internal: true`） | redis, minio, minio-init, 各アップロード API / ワーカー, profile-service, sfsp-api, sfsp-worker |
 | `sfsp-db-network`（`internal: true`） | sfsp-db, sfsp-api, sfsp-worker のみ |
@@ -169,10 +172,10 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | アンカー | 中身 | 取り込むサービス |
 |---|---|---|
 | `redis-base-env` | `REDIS_ADDR=redis:6379`、`REDIS_PASSWORD` | team-service、mypage-service（`REDIS_DB` を読まない） |
-| `redis-env` | `redis-base-env` + `REDIS_DB=0` | auth-service と `backend/shared/config` を使う全サービス（profile / video-* / game-* / static-site-* / sfsp-*） |
+| `redis-env` | `redis-base-env` + `REDIS_DB=0` | auth-service と `backend/shared/config` を使う全サービス（profile / video-* / game-* / static-site-* / music-api / sfsp-*） |
 | `redis-url-env` | `REDIS_URL=redis://:<REDIS_PASSWORD>@redis:6379` | sfsp-api、sfsp-worker のみ |
 | `internal-api-env` | `INTERNAL_API_KEY` | auth-service、profile-service、team-service のみ |
-| `sfsp-client-env` | `SFSP_API_URL=http://sfsp-api:8080`（固定）、`SFSP_API_KEY` | profile-service、video-upload-api、video-worker、game-upload-api、static-site-upload-api |
+| `sfsp-client-env` | `SFSP_API_URL=http://sfsp-api:8080`（固定）、`SFSP_API_KEY` | profile-service、video-upload-api、video-worker、game-upload-api、static-site-upload-api、music-api |
 
 - 新しい環境変数をコードで読むようにしたら、そのサービスの `environment:` にも追加する（追加しないとコンテナには届かない）。`.env` に書くだけでは反映されない。
 
@@ -190,6 +193,7 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `game-worker` | atmosidea-game-worker | — | `backend/game-service/game-worker/` | `sfsp:completed:game` / `game-thumbnail` の処理 |
 | `static-site-upload-api` | atmosidea-static-site-upload-api | 8085 | `backend/static-site-service/static-site-upload-api/` | 静的サイトのアップロード・一覧・詳細・更新・削除 |
 | `static-site-worker` | atmosidea-static-site-worker | — | `backend/static-site-service/static-site-worker/` | `sfsp:completed:static-site` / `site-thumbnail` の処理 |
+| `music-api` | atmosidea-music-api | 8086 | `backend/music-service/music-api/` | 音楽のアップロード・一覧・詳細・更新・削除、**`sfsp:completed:music`（FFmpeg で音声だけの HLS 変換）と `music-cover`（ジャケット画像）の処理**。worker は無く 1 サービスで全部行う（[`Docs/Music.md`](Docs/Music.md)） |
 | `sfsp-api` | sfsp-api | 8080 | `backend/security/sfsp/cmd/sfsp-api/`、`internal/api/` | スキャン依頼の受付、ジョブ登録 |
 | `sfsp-worker` | sfsp-worker | — | `backend/security/sfsp/cmd/sfsp-worker/`、`internal/worker/` | スキャン実行、結果イベントの発行、公開後のクリーンアップ |
 | `sfsp-clamav-client` | sfsp-clamav-client-builder | — | `backend/security/sfsp/docker/clamav-client/` | ClamAV イメージ（`sfsp-clamav-client:latest`）のビルド専用（`network_mode: none`。echo して終了） |
@@ -197,7 +201,7 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `sfsp-scan-volume-init` | sfsp-scan-volume-init | — | docker-compose.yml（`sfsp-yara-client` イメージを root で一時利用） | 起動のたびに 1 回だけ動き、スキャン用ボリューム `sfsp_temp_scan` の所有者を 10001 に揃える（非 root 化前に作られた既存ボリューム用）。`CHOWN` / `FOWNER` / `DAC_READ_SEARCH` のみ許可、ネットワークなし、読み取り専用ルート。`sfsp-worker` はこの完了を待つ |
 | `sfsp-docker-guard` | sfsp-docker-guard | 2375 | `backend/security/sfsp-docker-guard/` | sfsp-worker と sfsp-docker-proxy の間の検査プロキシ（Go 標準ライブラリのみ）。`internal/sandbox/docker.go` が送るリクエストだけを通し、コンテナ作成の本文は許可した項目だけで作り直す。資源の上限は docker.go と同じ値ちょうど、/tmp の tmpfs は noexec に作り直す。サンドボックスは同時に 2 つ・停止済みを含めて 32 まで（`SFSP_GUARD_MAX_ACTIVE_SANDBOXES` / `SFSP_GUARD_MAX_SANDBOXES`）。許可するイメージ・スキャン用ボリュームは `SFSP_GUARD_ALLOWED_IMAGES` / `SFSP_GUARD_SCAN_VOLUME` |
 | `sfsp-docker-proxy` | sfsp-docker-proxy | 2375 | `tecnativa/docker-socket-proxy`（compose で定義） | Docker API プロキシ（届くのは sfsp-docker-guard だけ）。`CONTAINERS` / `IMAGES` / `POST` / `PING` のみ許可 |
-| `secret-check` | atmosidea-secret-check | — | `backend/secret-check/check-secrets.sh` | 起動のたびに 1 回だけ動き、`.env` の秘密値が空・短すぎ・見本のままなら失敗する。DB・redis・minio が `service_completed_successfully` で待つ。秘密値の変数を足したら、ここと `.env.example`・`setup.bat` にも足す |
+| `secret-check` | atmosidea-secret-check | — | `backend/secret-check/check-secrets.sh` | 起動のたびに 1 回だけ動き、`.env` の秘密値が空・短すぎ・見本のままなら失敗する。DB・redis・minio が `service_completed_successfully` で待つ。秘密値の変数を足したら、ここと `.env.example`・`setup/setup-env.sh` の `is_secret` にも足す |
 | `db-role-init` | atmosidea-db-role-init | — | `backend/db-init/sync-role-passwords.sh` | 起動のたびに 1 回だけ動き、`.env` の値で DB ロールのパスワードを `ALTER ROLE` する |
 | `auth-db` ほか DB | atmosidea-*-db / sfsp-db | 5432 | 各 `init.sql` | [5 章](#5-データベース) |
 | `redis` | atmosidea-redis | 6379 | — | [7 章](#7-redis-と共有パッケージshared) |
@@ -218,12 +222,13 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | パス | ページ |
 |---|---|
 | `/` | `HomePage` |
-| `/upload`（`?type=game` / `?type=site`） | `UnifiedUploadPage` |
+| `/upload`（`?type=game` / `?type=site` / `?type=music`） | `UnifiedUploadPage` |
 | `/upload-game`, `/upload-static-site` | `/upload?type=...` へリダイレクト |
 | `/login`, `/register`, `/login/success` | `LoginPage`, `RegisterPage`, `LoginSuccessPage` |
 | `/videos/:id`, `/games/:id`, `/static-sites/:id` | `VideoDetailPage`, `GameDetailPage`, `StaticSiteDetailPage` |
 | `/edit-video/:id`, `/edit-game/:id`, `/edit-static-site/:id` | `EditVideoPage`, `EditGamePage`, `EditStaticSitePage` |
 | `/adjust-game/:id` | `AdjustGamePage` |
+| `/music/:id`, `/edit-music/:id` | 音楽の詳細・プレイヤー（hls.js。Safari はネイティブ）、曲名・アーティスト・説明・ジャケットの変更（[`Docs/Music.md`](Docs/Music.md) 10 章） |
 | `/mypage`, `/edit-profile` | `MyPage`, `EditProfilePage` |
 | `/settings/security`（`?force=1` 仮パスワードのとき、`?recovery=1` 予備コードでログインしたとき） | `SecuritySettingsPage`（パスワード変更・二段階認証・ログイン中の端末・管理者の仮パスワード発行） |
 | `/teams`, `/teams/:token` | `TeamListPage`, `TeamDetailPage` |
@@ -327,6 +332,7 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `thumbnail_sfsp_job_id` | UUID | サムネイル差し替えのスキャンジョブ |
 | `processing_details` | TEXT | 失敗理由など |
 | `team_id` | VARCHAR(24) | チームトークン。NULL なら全体公開、値があればそのチーム限定 |
+| `share_token` | VARCHAR(64) | プライベートリンクのトークン（[8.7.1](#871-プライベートリンクリンク限定)）。NULL なら通常、値があればリンク限定 |
 | `created_at` / `updated_at` | TIMESTAMPTZ | 作成・更新日時 |
 
 **games**
@@ -340,6 +346,7 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `sfsp_job_id` / `thumbnail_sfsp_job_id` | UUID | |
 | `processing_details` | TEXT | |
 | `team_id` | VARCHAR(24) | |
+| `share_token` | VARCHAR(64) | videos と同じ |
 | `game_url` | VARCHAR(255) | `http://<id>.<STATIC_SITE_DOMAIN>:<port>/index.html` |
 | `thumbnail_url` | VARCHAR(255) | `/games/thumbnails/<id>` |
 | `scale` | REAL（既定 1.0） | 表示倍率（ユーザー調整） |
@@ -358,10 +365,31 @@ sfsp-worker ◀──BRPOPLPUSH── sfsp:scan_queue（→ sfsp:scan_queue:proc
 | `sfsp_job_id` / `thumbnail_sfsp_job_id` | UUID | |
 | `processing_details` | TEXT | |
 | `team_id` | VARCHAR(24) | |
+| `share_token` | VARCHAR(64) | videos と同じ |
 | `minio_path` | VARCHAR(255) NOT NULL | `static-sites` バケット内のプレフィックス |
 | `entry_point_path` | VARCHAR(255)（既定 `index.html`） | エントリーポイント |
 | `thumbnail_url` | VARCHAR(255) | `/static-sites/thumbnails/<ランダム>.<拡張子>` |
 | `created_at` / `updated_at` | TIMESTAMPTZ | |
+
+**music**（定義の全体は [`Docs/Music.md`](Docs/Music.md) 4 章）
+
+| カラム | 型 | 説明 |
+|---|---|---|
+| `id` | VARCHAR(10) PK | 曲 ID（crypto/rand 5 バイトの 16 進 10 文字） |
+| `uploader_id` | UUID NOT NULL | 投稿者（videos と同じ名前） |
+| `title` / `artist` / `description` | | `artist` が空ならファイルのタグから埋める |
+| `filename` | VARCHAR(255) NOT NULL | 元のファイル名（表示用。ローカルのパスには使わない） |
+| `playlist_path` | VARCHAR(255) | 公開後は `/api/music/<id>/stream/playlist.m3u8` |
+| `cover_path` | VARCHAR(255) | `/api/music/<id>/cover/<16 桁の 16 進>.jpg`（無ければ NULL） |
+| `duration_seconds` | DOUBLE PRECISION | 曲の長さ（秒） |
+| `status` | VARCHAR(50) | `scanning` → `processing` → `public` / `error`（変換の失敗・音声が無い）/ `quarantined`（スキャン結果が `failed` / `invalid` ならその値） |
+| `sfsp_job_id` / `cover_sfsp_job_id` | UUID | 音声 / スキャン中のジャケット画像のジョブ（ジャケットは終われば NULL） |
+| `processing_details` | TEXT | |
+| `team_id` | VARCHAR(24) | |
+| `upload_bytes` | BIGINT（既定 0） | 保存量の上限（`shared/uploadguard`）に使う |
+| `created_at` / `updated_at` | TIMESTAMPTZ | |
+
+- 新しい DB は `init.sql` が作り、既存の DB は music-api が起動時に同じ定義で作る（`CREATE TABLE IF NOT EXISTS`、`sfsp_worker` ロールがあれば `GRANT SELECT`）。init.sql を流し直す必要は無い。
 
 > app-db に `users` テーブルは無い。team-service は投稿者名を profile-service の `GET /api/profile/:id`（`PROFILE_SERVICE_URL`）から取得する（最大 8 並列、5 分キャッシュ。失敗時は空文字）。
 > ゲーム・静的サイトのアップロード API は、**SFSP に送る前に**行を `status = 'scanning'`（job_id は NULL）で INSERT し、sfsp-api の応答ごとに `sfsp_job_id` / `thumbnail_sfsp_job_id` を UPDATE する。送信に失敗したら行を削除する。動画は逆順で、sfsp-api の応答を受けてから `sfsp_job_id` 付きで INSERT する（`video-upload-api` の `findVideoByJob` が、完了イベントが先に届いた場合に 2 秒間隔で最大 10 回探し直す）。
@@ -409,6 +437,7 @@ MinIO は **1 インスタンス**（`atmosidea-minio`、`minio:9000`）。デ�
 | `videos` | 可 | `<videoId>/playlist.m3u8`、`<videoId>/<360p…1080p>/...`、`thumbnails/<videoId>` |
 | `games` | 可 | `<gameId>/...`（展開したゲーム）、`thumbnails/<gameId>` |
 | `static-sites` | 可 | `<siteId>/...`（展開したサイト）、`thumbnails/<32桁hex>.<jpg/png/gif/webp>` |
+| `music` | 可 | `<musicId>/stream/playlist.m3u8`、`<musicId>/stream/<64k\|128k\|256k>/...`、`<musicId>/cover/<16桁hex>.jpg`（曲ごとに 1 つの接頭辞。削除は `<musicId>/` の下を全部消す） |
 | `user-profiles` | 可 | `icons/<userId>-<uuid>.<ext>`、`backgrounds/<userId>-<uuid>.<ext>` |
 | `raw-files` | 不可 | `<fileId>`（スキャン前） |
 | `clean-files` | 不可 | `<fileId>`（スキャン済み・clean） |
@@ -425,6 +454,7 @@ MinIO は **1 インスタンス**（`atmosidea-minio`、`minio:9000`）。デ�
 | `PROFILE_MINIO_ACCESS_KEY_ID` | `app-profile-policy` | `user-profiles` に `s3:*` | profile-service, auth-service（削除時） |
 | `STATIC_SITE_MINIO_ACCESS_KEY_ID` | `app-static-site-policy` | `static-sites` に `s3:*` | static-site-upload-api, static-site-worker, auth-service（削除時） |
 | `VIDEO_MINIO_ACCESS_KEY_ID` | `app-video-policy` | `videos` に `s3:*` | video-upload-api, video-worker, auth-service（削除時） |
+| `MUSIC_MINIO_ACCESS_KEY_ID` | `app-music-policy` | `music` に `s3:*` | music-api, auth-service（削除時） |
 | ~~`SFSP_UPLOAD_ACCESS_KEY`~~ | ~~`sfsp-upload-policy`~~ | — | **2026-10-29 に廃止**。どのコードも使っておらず（アップロード API は MinIO ではなく sfsp-api に送る）、ユーザー・ポリシー・`.env.example` の変数・`sfsp-upload-policy.json` を削除した |
 | `SFSP_API_ACCESS_KEY` | `sfsp-api-policy` | `raw-files` に `s3:*` | sfsp-api |
 | `SFSP_WORKER_RAW_ACCESS_KEY` | `sfsp-worker-raw-policy` | `raw-files` に Get / Delete / List | sfsp-worker |
@@ -433,10 +463,11 @@ MinIO は **1 インスタンス**（`atmosidea-minio`、`minio:9000`）。デ�
 | `SFSP_STATIC_SITE_WORKER_ACCESS_KEY` | `sfsp-static-site-worker-policy` | `clean-files` に Get / Delete | static-site-worker（static-site-upload-api には渡していない） |
 | `SFSP_PROFILE_WORKER_ACCESS_KEY` | `sfsp-profile-worker-policy` | `clean-files` に GetObject | profile-service |
 | `SFSP_VIDEO_WORKER_ACCESS_KEY` | `sfsp-video-worker-policy` | `clean-files` に GetObject | video-worker |
+| `SFSP_MUSIC_WORKER_ACCESS_KEY` | `sfsp-music-worker-policy` | `clean-files` に GetObject | music-api（`SFSP_CLEAN_MINIO_*` として渡す） |
 
 - どのアプリ用ポリシー（`app-*`）にも `s3:ListAllMyBuckets` と `s3:GetBucketLocation` が付いている（起動時の `ListBuckets` / `BucketExists` に必要）。
 - バケットの作成と匿名ダウンロードの設定は `minio-init` が行う。以前は game-worker（`ensureBucket`）と static-site-upload-api も起動時に `MakeBucket` / `SetBucketPolicy` していたが、2026-10-29 に削除した。profile-service だけは今も起動時に `user-profiles` を（無ければ）作成し、匿名読み取りのポリシーを設定する。
-- 旧 `backend/minio-init/sfsp-worker-policy.json` と `initialize.sh`（旧マルチ MinIO 構成用）は未使用だったため削除した。2026-10-29 に `sfsp-upload-policy.json` も削除し、`minio-init` が使うポリシーは compose がマウントする 11 個の `*-policy.json` だけになった。既存の MinIO には古い `sfsp-upload` ユーザーとポリシーが残るが、`.env` に資格情報が無いので使われない（消すなら `mc admin user remove` / `mc admin policy remove`）。
+- 旧 `backend/minio-init/sfsp-worker-policy.json` と `initialize.sh`（旧マルチ MinIO 構成用）は未使用だったため削除した。2026-10-29 に `sfsp-upload-policy.json` も削除し、`minio-init` が使うポリシーは compose がマウントする `*-policy.json` だけになった（音楽の `app-music-policy.json`・`sfsp-music-worker-policy.json` を足して 13 個）。既存の MinIO には古い `sfsp-upload` ユーザーとポリシーが残るが、`.env` に資格情報が無いので使われない（消すなら `mc admin user remove` / `mc admin policy remove`）。
 - **ユーザーやポリシーを変更するときは、`docker-compose.yml` の `minio-init`（environment / entrypoint / volumes の 3 か所）と `backend/minio-init/*.json` を同じ変更で更新する。**
 - `.env.example` では、アクセスキーをサービスごとに別の値にしている。同じ値にすると MinIO 上では 1 ユーザーになり、ポリシーが合算される。
 
@@ -453,6 +484,7 @@ MinIO は **1 インスタンス**（`atmosidea-minio`、`minio:9000`）。デ�
 | `<queue>:processing` | List | `DequeueReliable`（BRPOPLPUSH） | `Ack`（LREM）、`RecoverProcessing`（起動時に元のキューへ戻す） |
 | `sfsp:scan_queue:dead` | List | sfsp-worker（5 回失敗し、`failed` の確定もできなかったジョブ） | 手動確認用 |
 | `account_deleting:<ユーザー ID>` | String（TTL 24 時間） | auth-service（アカウント削除の最初。アカウントを消せなかったら外す） | video / game / static-site の upload-api（投稿の行を作った直後に確認し、付いていれば行を消して 401。Redis に届かなければ 503）。キーの形は `backend/shared/accountdeletion` |
+| `progress:<kind>:<id>` | String（JSON、TTL 1 時間。書くたび延長） | video-upload-api（`video`：順番待ち・取り出し・変換・サムネイル・保存）、game-worker（`game`）、static-site-worker（`static-site`）（取り出し・展開・配置）、music-api（`music`：順番待ち・取り出し・変換・保存・ジャケット）。動画は 360p で公開したあと、残りの画質を足す `enhancing`・`enhance_uploading` も書く。処理が終わる・失敗する・削除されると消す。形と書き方は `backend/shared/progress`（2 秒に 1 回だけ書く） | video-worker・game-upload-api・static-site-upload-api・music-api の詳細 API（`progress`） |
 | `blocklist:<jti>` | String（TTL = JWT の残り有効期限） | auth-service（ログアウト、セッションの削除、パスワード変更・仮パスワードで切ったセッション、アカウント削除） | JWT を検証する全サービスの `authMiddleware` |
 | `sess_jti:<セッション ID>` | セッションで出したアクセストークンの jti の控え（トークンが切れるころに消える） | auth-service（ログイン・更新のたび） | auth-service（セッションを消すとき、全部 `blocklist:` へ） |
 | `oauth_code:<code>` | String（TTL 60 秒。中身はユーザー ID） | auth-service（Google コールバック） | auth-service `POST /api/auth/oauth/exchange`（GETDEL で 1 回だけ） |
@@ -477,6 +509,8 @@ Redis は `requirepass`（`REDIS_PASSWORD`）で保護している。接続先�
 | `site-thumbnail` | `sfsp:completed:site-thumbnail` | static-site-worker | サムネイル |
 | ~~`thumbnail`~~ | — | — | **2026-10-29 に廃止**（`site-thumbnail` の互換用の別名だった。sfsp-api の許可リスト・`shared/queue`・static-site-worker から削除し、`ThumbnailCompletionQueue` 定数も削除） |
 | `profile` | `sfsp:completed:profile` | profile-service | アイコン・背景の反映 |
+| `music` | `sfsp:completed:music` | **music-api** | 音声だけの HLS 変換（64k / 128k / 256k）・埋め込みのジャケット画像の取り出し |
+| `music-cover` | `sfsp:completed:music-cover` | **music-api** | ジャケット画像を JPEG（最大 512x512）に作り直して保存 |
 
 それ以外の値（`thumbnail` を含む）は sfsp-api が 400 で拒否する。各ワーカーは `DequeueReliable` で取り出し、DB を終端状態にしてから `Ack` する。処理エラーは終端状態（`failed` / `error`）を記録して `Ack` する（無限再試行はしない）。DB に書けないときだけ `Ack` せず、次の起動時に `RecoverProcessing` で再処理される。既に終端状態の行への再配信は無視する。
 
@@ -494,7 +528,7 @@ Redis は `requirepass`（`REDIS_PASSWORD`）で保護している。接続先�
 }
 ```
 
-ワーカーは `job_id` を `app-db` の `sfsp_job_id`（サムネイルは `thumbnail_sfsp_job_id`）と照合して対象の行を特定し、`file_id` をキーに `clean-files` から取得する（sfsp-worker は clean なファイルを `clean-files/<file_id>` に保存する）。game-worker / static-site-worker は `<file_id>` だけを読む（`<file_id>/<filename>` などの旧キーを順に試す処理は 2026-10-29 に削除）。profile-service と video-upload-api / video-worker には、まだ旧キーも試すフォールバックが残っている。
+ワーカーは `job_id` を `app-db` の `sfsp_job_id`（サムネイルは `thumbnail_sfsp_job_id`）と照合して対象の行を特定し、`file_id` をキーに `clean-files` から取得する（sfsp-worker は clean なファイルを `clean-files/<file_id>` に保存する）。game-worker / static-site-worker / music-api は `<file_id>` だけを読む（`<file_id>/<filename>` などの旧キーを順に試す処理は 2026-10-29 に削除）。profile-service と video-upload-api / video-worker には、まだ旧キーも試すフォールバックが残っている。
 
 ### 7.4. shared パッケージ（`github.com/atmosidea/shared`）
 
@@ -557,10 +591,11 @@ SFSP（`backend/security/sfsp/`）も shared を使う（`go.mod` に `replace g
    - 上限は `MAX_VIDEO_UPLOAD_BYTES`（既定 1 GiB、超過は 413）。sfsp-api へは io.Pipe でストリーミング送信する。
 2. **video-upload-api 内の goroutine**（`videoWorker`）が `sfsp:completed:stream` を `DequeueReliable` で取り出す → `clean` なら `processVideoAsync` を goroutine で実行:
    - `clean-files` から `UPLOAD_DIR`（`./backend/video-service/upload_workdir` を `/storage` にマウント）の `job-<id>-*` 一時ディレクトリへダウンロード（ユーザーのファイル名は使わない）。
-   - FFmpeg で 360p / 480p / 720p / 1080p のうち元の動画の高さ以下の画質（360p は必ず）の HLS とマスタープレイリストを作成し（ffprobe で高さを調べ、縦向きは回転を考える。ffmpeg 1 回で元を 1 回だけ読んで全画質を出す。x264 は preset veryfast）、サムネイルを生成（最初のセグメント、無ければ元動画から。生成に失敗したら ERROR ログを出し、サムネイル無しで公開を続ける）。同時実行数は `FFMPEG_MAX_CONCURRENCY`（既定 2）、ffmpeg 1 回ごとのタイムアウトは `FFMPEG_TIMEOUT`（既定 2h）。
-   - 処理中に動画が削除されると、削除ハンドラーがジョブをキャンセルし、ジョブ側も行の存在を再確認して `videos/<id>/` と `thumbnails/<id>` を消す。
-   - `videos/<id>/...` と `videos/thumbnails/<id>` にアップロード（失敗時は最大 5 回までバックオフしてリトライ）。
-   - `filename = /videos/<id>/playlist.m3u8`、`status = 'public'` に更新し、ローカルの一時ファイルを削除。
+   - 作る画質は 360p / 480p / 720p / 1080p のうち元の動画の高さ以下（360p は必ず。ffprobe で高さを調べ、縦向きは回転を考える）。x264 は preset veryfast。同時実行数は `FFMPEG_MAX_CONCURRENCY`（既定 2）、ffmpeg 1 回ごとのタイムアウトは `FFMPEG_TIMEOUT`（既定 2h）。コンテナの CPU 上限は 3（4 vCPU の VM で 1 を残す）。
+   - **先に 360p だけで公開する**：まず FFmpeg で 360p だけを作り、360p だけのマスタープレイリストとサムネイル（最初のセグメント、無ければ元動画から。失敗したら ERROR ログを出し、サムネイル無しで続ける）を `videos/<id>/...` と `videos/thumbnails/<id>` に上げ（失敗時は最大 5 回までバックオフしてリトライ。マスターは最後）、`filename = /videos/<id>/playlist.m3u8`、`status = 'public'` にする。
+   - そのあと残りの画質を ffmpeg 1 回（元を 1 回だけ読む）で作って上げ、最後にマスタープレイリストを全画質のものに差し替える。ここで失敗しても `error` にはせず、360p のまま公開を続ける（ログだけ）。この間にサービスが止まった場合も 360p のまま残る（イベントは公開後なので再処理しない）。マスタープレイリストは nginx が 5 秒しか覚えないので（`Docs/Nginx.md`）、差し替えはすぐ見える。
+   - 処理中（高い画質を足している間も含む）に動画が削除されると、削除ハンドラーがジョブをキャンセルし、ジョブ側も行の存在を再確認して `videos/<id>/` と `thumbnails/<id>` を消す。
+   - 終わったらローカルの一時ファイルを削除。
 3. 再生: `VideoDetailPage` → `/api/videos/<id>/stream/playlist.m3u8` → Nginx が MinIO の `videos/<id>/playlist.m3u8` にプロキシ。
 4. サムネイル差し替え: `PUT /api/videos/:id`（video-worker、投稿者 / 管理者のみ）→ `video-thumbnail` でスキャン → video-worker が `clean-files`（バケット名は `SFSP_CLEAN_BUCKET_NAME`、既定 `clean-files`）から取得し、画像形式を確認して保存。video-worker はローカルのディスク（`upload_workdir`・`THUMBNAIL_DIR`）を使わない。
 
@@ -573,15 +608,27 @@ SFSP（`backend/security/sfsp/`）も shared を使う（`go.mod` に `replace g
 - 作成: `POST /api/teams` → 作成者が `owner`。
 - 加入: 公開チームに `POST /:token/join` → `auto_approve` なら即 `member`、そうでなければ `team_join_requests` に `pending`。非公開チームは加入申請できない（403）。
 - 承認: `PATCH /:token/join-requests/:requestId?action=approve`（admin 以上）→ トランザクション内で `pending` の申請だけを `approved` にし、**申請者本人**を `member` として追加（既存メンバーのロールは変えない）。該当する保留中の申請が無ければ 404。
-- チーム限定コンテンツ: 各アップロード API が `GET /api/teams/:token/permission` で投稿権限を確認し、コンテンツの `team_id` にトークンを保存する。閲覧時も動画・ゲーム・サイトの詳細 API と一覧の `?team=` が同じエンドポイントで `can_view` を確認する（Authorization を転送）。
+- チーム限定コンテンツ: 各アップロード API が `GET /api/teams/:token/permission` で投稿権限を確認し、コンテンツの `team_id` にトークンを保存する。閲覧時も動画・ゲーム・サイト・音楽の詳細 API と一覧の `?team=` が同じエンドポイントで `can_view` を確認する（Authorization を転送）。
   - game-upload-api と static-site-upload-api は同じ実装: トークンを `^[A-Za-z0-9]{1,24}$` で検証してから問い合わせ（形式が違えば権限なし）、検証できた JWT だけを転送し、team-service に届かない・想定外の応答のときは拒否する（fail closed。一覧・詳細は 502、投稿は権限なし扱い）。team-service が 404 を返したら権限なし。
 - 退出・削除: 自分自身はいつでも退出できる（最後の owner は 409 `code: last_owner`）。他人を削除できるのは admin 以上で、相手のロールが自分より弱いときだけ。
 
+### 8.7.1. プライベートリンク（リンク限定）
+
+- 自分が選んだ作品だけを、リンクを知っている人に見せる仕組み。共通部品は `backend/shared/sharelink`（トークンの生成・一定時間の比較・列を足す SQL）。
+- `videos` / `games` / `static_sites` の `share_token`（VARCHAR(64)）が NULL なら通常（全体公開かチーム限定）。値（base64url 32 文字・192 ビット）があればリンク限定。
+- 一覧（全体・`?team=`・`?q=`。Aurora-Link のほかの鯖への公開もこの一覧を使う）は `share_token IS NULL` だけを返す。
+- 詳細 `GET /api/<種類>/:id` は、投稿者・管理者以外には `public` かつ `?share=` が `share_token` と一致するときだけ返す（違えば 404）。一致すればチームの `can_view` は見ない（投稿者が渡したリンクを優先）。応答の `is_private` は全員に、`share_token` は投稿者本人にだけ返す（管理者にも返さない）。
+- 投稿時はフォームに `visibility=private` を入れるとリンク限定で作る。あとから `PUT /api/<種類>/:id/share`（本文 `{"private": bool, "regenerate": bool}`、投稿者本人だけ。ほかは 404）で入り切り・作り直しができる。解除するとトークンを消すので、もう一度リンク限定にすると別のリンクになる。
+- 列は init.sql のほか、video-upload-api・video-worker・game-upload-api・static-site-upload-api・mypage-worker が起動時に `ADD COLUMN IF NOT EXISTS` で足す（失敗はログだけ）。
+- 画面: 投稿画面の公開範囲に「リンク限定」、詳細ページの投稿者本人にだけ「プライベートリンク」の枠（入り切り・コピー・作り直し）、マイページのカードに「リンク限定」の印。共有リンクは `/<videos|games|static-sites>/<ID>?share=<トークン>`。
+- OGP は匿名・`?share=` なしで詳細を読むので、リンク限定の作品は出さない（サイト全体の既定のまま）。
+- ⚠️ 守れるのは詳細 API まで。動画の HLS・ゲームと静的サイトのサブドメイン・サムネイルは Nginx が MinIO から直接配信していて、作品 ID を知っていれば取れる（チーム限定と同じ。[15.4](#154-残っている問題2026-10-26-の対応後に判明)）。リンクを作り直しても、すでに作品 ID を知っている人は止められない。
+
 ### 8.8. アカウント削除
 
-`DELETE /api/auth/me` → ローカルアカウントは物理削除、Google アカウントは `deleted_data` として扱い、app-db の投稿・MinIO（`user-profiles` / `games` / `static-sites` / `videos` の `<id>/` と `thumbnails/<id>`）を削除する。さらに `X-Internal-Key` 付きで次を呼ぶ。
+`DELETE /api/auth/me` → ローカルアカウントは物理削除、Google アカウントは `deleted_data` として扱い、app-db の投稿・MinIO（`user-profiles` / `games` / `static-sites` / `videos` の `<id>/` と `thumbnails/<id>`、`music` の `<id>/`）を削除する。さらに `X-Internal-Key` 付きで次を呼ぶ。
 - 最初に Redis に `account_deleting:<ユーザー ID>`（24 時間）を付ける。付けられなければ何も消さずに 503。削除の前に認証を通ったアップロードが削除の後に投稿の行を作っても、各 upload-api がこの印を見て行を消し 401 を返す（`backend/shared/accountdeletion`）。auth-db の更新に失敗してアカウントが残るときは印を外す。
-- 投稿は「app-db の行 → MinIO のファイル」の順に消す（動画 1 本の削除と同じ）。処理中のワーカーは行が消えたことに気づいて自分の出力を片付ける：video-upload-api は変換中も 10 秒ごとに行を確かめ、消えていれば ffmpeg を止めて片付ける。game-worker / static-site-worker は公開の UPDATE が 0 行なら上げたファイルを消す。
+- 投稿は「app-db の行 → MinIO のファイル」の順に消す（動画 1 本の削除と同じ）。処理中のワーカーは行が消えたことに気づいて自分の出力を片付ける：video-upload-api は変換中も 10 秒ごとに行を確かめ、消えていれば ffmpeg を止めて片付ける。game-worker / static-site-worker は公開の UPDATE が 0 行なら上げたファイルを消す。music-api は行が消えたことに気づいて変換を止め、上げたファイルを片付ける（`public.music` がまだ無い DB では、auth-service は音楽について何もしない。[`Docs/Music.md`](Docs/Music.md) 11 章）。
 - 元ファイル（SFSP の `clean-files`）は 8.9 の片付けで消える。
 - profile-service `DELETE /internal/users/:userId` → profile-db の行と icon / background を削除。
 - team-service `DELETE /internal/users/:userId` → メンバー情報・加入申請・本人のチーム投稿を削除。唯一の owner だったチームは、最もロールが強く最も早く参加したメンバーに移譲し、誰もいなければチームごと削除。
@@ -596,6 +643,16 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 - 行が無い（公開前に投稿やアカウントが消された、差し替え済みのサムネイル）・失敗で止まった（`error` / `failed` / `quarantined` など）→ スキャンが終わってから 1 時間経てば消す。
 - `profile`（app-db に行が無い。profile-service はスキャン後すぐ公開用バケットへ写す）→ 24 時間経てば消す。
 - 知らない `target_service` → 消さない。
+- `music` / `music-cover` は `public.music` の `sfsp_job_id` / `cover_sfsp_job_id` で状態を見る（`cleanupTableQuery`）。
+
+### 8.10. 音楽
+
+詳細（受け付ける形式・変換の引数・API の項目）は [`Docs/Music.md`](Docs/Music.md)。ここは要点だけ。
+
+1. `POST /api/music/upload`（multipart: `audio` か `upload_id`、`title`、`artist`、`description`、任意で `team_id`・`thumbnail`）→ music-api が `music` に `status = 'scanning'` で記録 → sfsp-api（`music`）、ジャケット画像は `music-cover`。音声かどうかは先頭のバイトで決める（MP3・AAC ADTS・FLAC・Ogg・WAV・AIFF・M4A・WebM。それ以外は 415）。上限は `MAX_MUSIC_UPLOAD_BYTES`（既定 500 MiB）/ `MAX_IMAGE_UPLOAD_BYTES`（既定 10 MiB）。
+2. **music-api 内の goroutine** が `sfsp:completed:music` を `DequeueReliable` で取り出す → `clean` なら ffprobe で音声のストリームを確かめ（無ければ `error`）、ffmpeg 1 回で AAC の HLS（64k は必ず、128k / 256k は元のビットレート以下のものだけ）を作る。埋め込みのジャケット画像があり、まだジャケットが無ければ JPEG にして使う。`music/<id>/...` に上げて `status = 'public'`。同時数は `MUSIC_FFMPEG_MAX_CONCURRENCY`（既定 2）、1 回の上限は `MUSIC_FFMPEG_TIMEOUT`（既定 1h）。
+3. `sfsp:completed:music-cover` も music-api が処理し、画像を ffmpeg で JPEG（最大 512x512）に作り直して `cover_path` を更新、古い画像を消す（元の画像のバイト列はそのまま配信しない）。
+4. 再生: `/api/music/<id>/stream/playlist.m3u8` → Nginx が MinIO の `music/<id>/stream/playlist.m3u8` にプロキシ。
 
 ---
 
@@ -662,8 +719,9 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 | DELETE | `/delete/:id` | video-upload-api（Nginx が `/api/videos/:id` に書き換え） | 投稿者 | 動画と HLS・サムネイルを削除 |
 | DELETE | `/:id/thumbnail` | video-upload-api（Nginx の専用 location で振り分け） | 投稿者 | サムネイルを MinIO から削除し `thumbnail_path` を NULL に |
 | GET | （ベースパス） | video-worker | — | 一覧（`?q=`、`?team=`）。`status='public'` のみ。`?team=` が無ければ `team_id IS NULL`、あれば `can_view` が必要（無ければ 403） |
-| GET | `/:id` | video-worker | 任意 | 詳細。投稿者・管理者以外は `public` かつ（`team_id` があれば `can_view`）のときだけ。見せられなければ 404 |
+| GET | `/:id` | video-worker | 任意 | 詳細。投稿者・管理者以外は `public` かつ（リンク限定なら `?share=` が一致、そうでなく `team_id` があれば `can_view`）のときだけ。見せられなければ 404。後処理の進み具合（`progress`）は、`scanning`・`processing` のとき（動画は、360p で公開したあと残りの画質を足す段階 `enhancing`・`enhance_uploading` なら `public` でも）だけ `{"stage","label","percent","eta_seconds","done","total","updated_at"}` を返す（`percent` などは分からなければ省く。Redis に読めなければ `progress` を省くだけで詳細は返す。キーは 7.1 の `progress:<kind>:<id>`） |
 | PUT | `/:id` | video-worker | 投稿者 | multipart `title`, `description`, 任意で `thumbnail` |
+| PUT | `/:id/share` | video-worker | 投稿者本人のみ（ほかは 404） | `{"private","regenerate"}`。リンク限定の入り切り・作り直し（[8.7.1](#871-プライベートリンクリンク限定)） |
 | GET | `/:id/stream/<path>` | Nginx → MinIO | — | HLS |
 
 ### 9.4. ゲーム — `/api/games`（game-upload-api）
@@ -672,9 +730,10 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 |---|---|---|---|
 | POST | `/upload` | JWT | multipart `game`, `thumbnail`, `title`, `description` |
 | GET | （ベースパス） | — | 一覧（`?q=`、`?team=`、`status='public'` のみ。`?team=` は `can_view` が必要） |
-| GET | `/:id` | 任意 | 詳細。投稿者・管理者以外は `public` のみ（それ以外 404）、`team_id` があれば `can_view`（無ければ 403、team-service 不達は 502）。投稿者・管理者にだけ `thumbnail_sfsp_job_id` と `processing_details`（game-worker が書く進捗・失敗理由）を返す。応答に `uploader_name` は無い |
+| GET | `/:id` | 任意 | 詳細。投稿者・管理者以外は `public` のみ（それ以外 404）、`team_id` があれば `can_view`（無ければ 403、team-service 不達は 502）。投稿者・管理者にだけ `thumbnail_sfsp_job_id` と `processing_details`（game-worker が書く進捗・失敗理由）を返す。応答に `uploader_name` は無い。投稿者・管理者には `progress` もる。後処理の進み具合（`progress`）は、`scanning`・`processing` のときだけ `{"stage","label","percent","eta_seconds","done","total","updated_at"}` を返す（`percent` などは分からなければ省く。Redis に読めなければ `progress` を省くだけで詳細は返す。キーは 7.1 の `progress:<kind>:<id>`）。`done`・`total` はバイト数 |
 | PUT | `/:id` | 投稿者本人のみ（管理者でも 403） | multipart `title`, `description`, `thumbnail` |
 | PUT | `/adjust/:id` | 投稿者本人のみ | `{"scale","offset_x","offset_y"}` |
+| PUT | `/:id/share` | 投稿者本人のみ（ほかは 404） | `{"private","regenerate"}`。リンク限定の入り切り・作り直し。リンク限定のゲームの詳細は `?share=` が一致しなければ 404 |
 | DELETE | `/:id` | 投稿者 | ゲームと MinIO のファイルを削除（管理者も可） |
 | DELETE | `/:id/thumbnail` | 投稿者本人のみ | サムネイル削除 |
 
@@ -684,8 +743,9 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 |---|---|---|---|
 | POST | `/upload` | JWT | multipart `file`, `thumbnail`, `title`, `description` |
 | GET | （ベースパス） | — | 一覧（`?q=`、`?team=`。public かつ `team_id IS NULL`、`?team=` は `can_view` が必要（無ければ 403、team-service 不達は 502）） |
-| GET | `/:id` | 任意 | 詳細。投稿者・管理者以外は `public` かつ（`team_id` があれば `can_view`）のときだけ、それ以外 404。team-service 不達は 502 |
+| GET | `/:id` | 任意 | 詳細。投稿者・管理者以外は `public` かつ（`team_id` があれば `can_view`）のときだけ、それ以外 404。team-service 不達は 502。投稿者・管理者には `progress` もる。後処理の進み具合（`progress`）は、`scanning`・`processing` のときだけ `{"stage","label","percent","eta_seconds","done","total","updated_at"}` を返す（`percent` などは分からなければ省く。Redis に読めなければ `progress` を省くだけで詳細は返す。キーは 7.1 の `progress:<kind>:<id>`）。`done`・`total` はバイト数 |
 | PUT | `/:id` | 投稿者 | タイトル・説明 |
+| PUT | `/:id/share` | 投稿者本人のみ（ほかは 404） | `{"private","regenerate"}`。リンク限定の入り切り・作り直し。リンク限定のサイトの詳細は `?share=` が一致しなければ 404 |
 | DELETE | `/:id` | 投稿者 | サイトと MinIO のファイルを削除 |
 | DELETE | `/:id/thumbnail` | 投稿者 | サムネイル削除 |
 
@@ -696,6 +756,7 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 | GET | `/videos` | JWT | `uploader_id` が自分の動画 |
 | GET | `/games` | JWT | `user_id` が自分のゲーム |
 | GET | `/static-sites` | JWT | `user_id` が自分のサイト |
+| GET | `/music` | JWT | `uploader_id` が自分の曲（`[{"id","title","artist","thumbnail_url","status","uploader_id","created_at"}]`。`thumbnail_url` は `cover_path`。`public.music` がまだ無い DB では `[]`） |
 
 ### 9.7. team-service — `/api/teams`
 
@@ -755,6 +816,21 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 - CORS ヘッダーは返さない（フロントエンドは同じ nginx から配信される）。
 - 全ルート（`/api`、`/ws`）で HTTP Basic 認証（`MONITOR_USERNAME` / `MONITOR_PASSWORD`、定数時間比較）。未設定なら 503。mon-nginx は `auth_request` で UI も保護する。ループバック公開と同一オリジン制限も維持。
 
+### 9.10. 音楽 — `/api/music`（music-api）
+
+項目と応答の形は [`Docs/Music.md`](Docs/Music.md) 8 章。
+
+| メソッド | パス | 認証 | 説明 |
+|---|---|---|---|
+| POST | `/upload` | JWT | multipart `audio`（か `upload_id`）, `title`, `artist`, `description`, 任意で `team_id`・`thumbnail` → 202 `{"message","musicId","status"}` |
+| POST / PUT | `/upload/chunks`、`/upload/chunks/:id/:index` | JWT | 分割アップロード（`shared/chunkupload`、kind は `music`） |
+| GET | （ベースパス） | — | 一覧（`?q=` はタイトルかアーティスト、`?team=`。`status='public'` のみ、新しい順に 50 件。`?team=` が無ければ `team_id IS NULL`、あれば `can_view` が必要） |
+| GET | `/:id` | 任意 | 詳細。投稿者・管理者以外は `public` かつ（`team_id` があれば `can_view`）のときだけ、それ以外 404。投稿者・管理者には `processing_details` も返す |
+| PUT | `/:id` | 投稿者 | multipart か urlencoded `title`, `artist`, `description`, 任意で `cover`（画像なしは 200、画像ありは 202） |
+| DELETE | `/:id` | 投稿者 | 変換中なら止め、行を消してから MinIO の `<id>/` の下を消す |
+| DELETE | `/:id/cover` | 投稿者 | ジャケット画像を消して `cover_path` を NULL に |
+| GET | `/:id/stream/<path>`、`/:id/cover/<name>.jpg` | — | Nginx → MinIO の `music/<id>/...`（HLS・ジャケット画像。music-api は通らない） |
+
 ---
 
 ## 10. Nginx（API ゲートウェイ）
@@ -783,10 +859,16 @@ sfsp-worker は 30 秒ごとに、clean で未片付けのジョブを最大 100
 | `~ ^/api/videos/[a-zA-Z0-9]+/thumbnail$` | video-upload-api | サムネイル削除。これが無いと下の `/api/videos` に吸われて video-worker で 404 になる |
 | `~ '^/api/videos/([a-z0-9]{10})/stream/(.*)$'` | MinIO（`/videos/$1/$2` に rewrite） | HLS |
 | `/api/videos` | video-worker | 上の正規表現に当たらなかった残り全部 |
+| `~ ^/api/music/upload/chunks(/｜$)` | music-api | 分割アップロード（動画の分割アップロードと同じ。51m・`req_chunk`） |
+| `/api/music/upload` | music-api | 動画のアップロードと同じ制限、`client_max_body_size 550m` |
+| `~ '^/api/music/([a-z0-9]{10})/((?:stream｜cover)/.+)$'` | MinIO（`/music/$1/$2` に rewrite） | HLS・ジャケット画像。GET/HEAD だけ、キャッシュ（キー `"m｜$uri"`、200 は 10 分）、`Cache-Control: public, max-age=3600`（ジャケットは名前が毎回変わる） |
+| `/api/music` | music-api | 残り全部（`req_api`）。API が 1 サービスなので動画のような振り分けは無い |
 | `~ ^/videos/thumbnails/(.+)$` ほか `/games/thumbnails/`, `/static-sites/thumbnails/`, `/user-profiles/` | MinIO | thumbnails は `Cache-Control: no-cache, no-store, must-revalidate`（`/user-profiles/` は付けない） |
 | `~ '^/games/([a-z0-9]{10})/(.+)$'` | `return 404` | **ゲーム本体はメインオリジンで配信しない**（`thumbnails` も 10 文字なので、この location より前に thumbnails の location を置くこと） |
 
-正規表現の location は**書いた順**に評価され、最初に一致したものが使われる。プレフィックス location より正規表現が優先される。
+正規表現の location は**書いた順**に評価され、最初に一致したものが使われる。プレフィックス location より正規表現が優先される。表の `｜` は全角で書いているが、実際の `nginx.conf` では半角のパイプ記号。
+
+OGP 用の口（`listen 8081`。frontend-web だけが匿名で読む。[`Docs/Frontend.md`](Docs/Frontend.md)）は、動画・ゲーム・静的サイト・音楽の詳細 API（`~ '^/api/music/[a-z0-9]{10}$'` など）の GET・HEAD だけを通す。音楽は `upstream music_api`（`music-api:8086`）と `upstream music_storage`（`minio:9000`）を使い、compose の frontend は music-api の起動を待つ。
 
 server の `client_max_body_size` は 12m（画像 10 MiB 用）。大きなアップロードは上の専用 location でだけ許可する。
 
@@ -807,7 +889,7 @@ location /api/auth {
 
 ### 10.4. ユーザーがアップロードしたファイルのヘッダー
 
-サムネイル・プロフィール画像・HLS の location には次を付ける。
+サムネイル・プロフィール画像・HLS（動画・音楽）・音楽のジャケット画像の location には次を付ける。
 
 ```nginx
 add_header Content-Security-Policy "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox" always;
@@ -840,18 +922,18 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 - auth-service の `authMiddleware` は、`Bearer ` の前置きと `exp` を必須にし、`sid` があれば文字列であること・`auth_sessions` にその行があって期限内であることも確かめる（消したセッションのトークンはすぐ 401）。ほかのサービスは `sid` を見ない。
 - `sid` の無い古い 7 日のトークンはセッションを消しても止まらない。デプロイのときに `JWT_SECRET` を替えるとよい。ログアウトのときに Redis に届かないと、そのトークンはブロックリストに入らず期限まで残る。
 - 仕組みと運用は [`Docs/Auth.md`](Docs/Auth.md)。
-- 検証: 各サービスの `authMiddleware`。auth / profile / mypage / team / video-* / game-upload-api / static-site-upload-api はすべて HS256 に固定し、`jti` の無いトークンは拒否する。game-upload-api と static-site-upload-api は同じ手順で、ユーザー ID を `sub` → `userID` → `user_id` → `id` の順に取り、UUID として解釈できなければ 401。
+- 検証: 各サービスの `authMiddleware`。auth / profile / mypage / team / video-* / game-upload-api / static-site-upload-api / music-api はすべて HS256 に固定し、`jti` の無いトークンは拒否する。game-upload-api と static-site-upload-api は同じ手順で、ユーザー ID を `sub` → `userID` → `user_id` → `id` の順に取り、UUID として解釈できなければ 401。
 
 ### 11.2. ログアウト（ブロックリスト）
 
 - `POST /api/auth/logout` が Cookie のセッションを消し、`blocklist:<jti>` を Redis に保存（TTL = 残りの有効期限）。セッションを消すとき（端末の一覧から・パスワード変更・仮パスワード・アカウント削除）も、そのセッションで出したまだ有効なアクセストークンの jti を全部入れる（`sess_jti:<セッション ID>` に控えてある）。
 - auth-service の `authMiddleware` は、**署名を検証した後に** `blocklist:<jti>` を確認する（Redis エラー時は 500 で拒否）。
-- JWT を検証する全サービス（auth / profile / mypage / team / video-upload-api / video-worker / game-upload-api / static-site-upload-api）が同じ確認をする。Redis エラー時は拒否（fail closed）。認証が任意の公開 GET では、無効・失効済みのトークンは匿名として扱う。
+- JWT を検証する全サービス（auth / profile / mypage / team / video-upload-api / video-worker / game-upload-api / static-site-upload-api / music-api）が同じ確認をする。Redis エラー時は拒否（fail closed）。認証が任意の公開 GET では、無効・失効済みのトークンは匿名として扱う。
 - auth-service は加えて、リクエストごとに auth-db の `status` を確認する。
 
 ### 11.3. 編集・削除の認可
 
-- 各ハンドラが、コンテンツの投稿者（videos: `uploader_id`、games / static_sites: `user_id`）と JWT の `userID` を比較し、一致しないかつ `isAdmin` でなければ 403。ただし game-upload-api の `PUT /:id`・`PUT /adjust/:id`・`DELETE /:id/thumbnail` は投稿者本人のみで、管理者でも 403（`DELETE /:id` だけ管理者も可）。
+- 各ハンドラが、コンテンツの投稿者（videos / music: `uploader_id`、games / static_sites: `user_id`）と JWT の `userID` を比較し、一致しないかつ `isAdmin` でなければ 403。ただし game-upload-api の `PUT /:id`・`PUT /adjust/:id`・`DELETE /:id/thumbnail` は投稿者本人のみで、管理者でも 403（`DELETE /:id` だけ管理者も可）。
 - `PUT /api/videos/:id`（video-worker）は authMiddleware と投稿者チェックあり。
 
 ### 11.4. チームの認可
@@ -906,6 +988,7 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 |---|---|
 | ゲーム・静的サイト | `<id>.localhost` のサブドメインでのみ配信（メインオリジンの `/games/<id>/` は 404） |
 | サムネイル・プロフィール画像 | ワーカーが `http.DetectContentType` で `image/jpeg` / `png` / `gif` / `webp` のときだけ保存。拡張子も判定した形式から付ける（ユーザーのファイル名を使わない） |
+| 音楽 | 音声は ffmpeg で HLS（AAC）に作り直したものだけ、ジャケット画像も ffmpeg で JPEG に作り直したものだけを配信（元のバイト列をそのまま出さない） |
 | 上記と HLS の配信 | `CSP: sandbox` と `nosniff`（[10.4](#104-ユーザーがアップロードしたファイルのヘッダー)） |
 
 ### 12.4. JWT を localStorage に置くことのトレードオフ
@@ -926,9 +1009,9 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 
 ## 13. ビルドと依存関係の制約
 
-1. **`replace` ディレクティブ**: shared を使う Go モジュール（profile-worker、video-upload-api、video-worker、game-upload-api、game-worker、static-site-upload-api、static-site-worker、SFSP）の `go.mod` には `replace github.com/atmosidea/shared => ../../shared` がある。新しいサービスで shared を使うときも必ず書く。無いと `exit status 128`（GitHub への認証エラー）でビルドが失敗する。shared を import しない auth-worker / mypage-worker / team-worker の `go.mod` には、不要な `replace` を置かない（2026-10-29 に削除）。
+1. **`replace` ディレクティブ**: shared を使う Go モジュール（profile-worker、video-upload-api、video-worker、game-upload-api、game-worker、static-site-upload-api、static-site-worker、music-api、SFSP）の `go.mod` には `replace github.com/atmosidea/shared => ../../shared` がある。新しいサービスで shared を使うときも必ず書く。無いと `exit status 128`（GitHub への認証エラー）でビルドが失敗する。shared を import しない auth-worker / mypage-worker / team-worker の `go.mod` には、不要な `replace` を置かない（2026-10-29 に削除）。
 2. **ビルドコンテキストはプロジェクトルート**: compose の `context: .`、Dockerfile は `COPY . .` → `WORKDIR /app/backend/<サービス>` の順。これで `../../shared` が解決される。この組み合わせを変えない。`frontend` は `context: ./frontend`（`frontend/.dockerignore`）、`monitoring-service/backend` はそのディレクトリがコンテキスト。
-   - ルートの `.dockerignore` が `.git`・IDE の設定・`.env` / `.env.*`（`.env.example` は除く）・`node_modules`・`frontend/dist`・`backend/storage_data`・`backend/video-service/upload_workdir`・動画 / zip を除外する（コンテキストは約 2MB）。`backend/<サービス>/` のソースは除外してはいけない。
+   - ルートの `.dockerignore` が `.git`・IDE の設定・`.env` / `.env.*`（`.env.example` は除く）・`node_modules`・`frontend/dist`・`backend/storage_data`・`backend/video-service/upload_workdir`・`backend/music-service/upload_workdir`・動画 / zip を除外する（コンテキストは約 2MB）。`backend/<サービス>/` のソースは除外してはいけない。
 3. **`go.sum` はコミット済み、ビルド時に `go mod tidy` しない**: どの Go の Dockerfile も `go mod download` → `CGO_ENABLED=0 GOOS=linux go build -o ...`（monitoring-service/backend は `GOOS=linux go build`）だけを行う（`go mod tidy` も `-a -installsuffix cgo` も使わない）。全モジュールの `go.sum`（`monitoring-service/backend/go.sum` を含む）はリポジトリにある。**依存を追加・削除したら、ローカルで `go mod tidy` して `go.mod` / `go.sum` をコミットする**（しないと `missing go.sum entry` でビルドが失敗する）。
 4. **最終イメージ**: `alpine:3.24.4`（版を固定）に `ca-certificates` と `tzdata`。**`.env` はイメージにコピーしない**（設定は実行時に compose の `environment:` から渡る）ので、`.env` が無くてもビルドはできる（`docker compose` が `${...:?}` の変数を要求するので `up` には必要）。`EXPOSE` は実際の待ち受けポートに合わせてあり（static-site-upload-api は 8085）、ポートを持たないワーカー（game-worker、static-site-worker）には `EXPOSE` が無い。
    - frontend は `npm ci --legacy-peer-deps`（`package-lock.json` どおりに入れる）→ `npm run build` → `nginx:stable-alpine` に `dist` と `nginx.conf`（`/etc/nginx/nginx.conf`）をコピー。依存を変えたら `package-lock.json` も更新する。
@@ -1054,7 +1137,7 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 
 | 重大度 | 問題 | 場所 |
 |---|---|---|
-| High | Nginx が MinIO に直接プロキシする経路（HLS `/api/videos/<id>/stream/*`、`/videos\|games\|static-sites/thumbnails/*`、サブドメイン `<id>.localhost`）に認可が無い。チーム限定・処理中のコンテンツも ID が分かれば取得できる（隔離済みファイルは公開バケットに置かれないので対象外）。`<img>`・hls.js・サブドメインには JWT が届かないため、署名付き URL か Cookie など別の仕組みが要る | `frontend/nginx.conf`、各バケットの匿名読み取りポリシー（game-worker の `ensureBucket` を含む。※ `ensureBucket` は 2026-10-29 に削除。現在は `minio-init` と profile-service の起動時処理が設定する） |
+| High | Nginx が MinIO に直接プロキシする経路（HLS `/api/videos/<id>/stream/*`、音楽の `/api/music/<id>/stream/*`・`/api/music/<id>/cover/*`、`/videos\|games\|static-sites/thumbnails/*`、サブドメイン `<id>.localhost`）に認可が無い。チーム限定・処理中のコンテンツも ID が分かれば取得できる（隔離済みファイルは公開バケットに置かれないので対象外）。`<img>`・hls.js・サブドメインには JWT が届かないため、署名付き URL か Cookie など別の仕組みが要る | `frontend/nginx.conf`、各バケットの匿名読み取りポリシー（game-worker の `ensureBucket` を含む。※ `ensureBucket` は 2026-10-29 に削除。現在は `minio-init` と profile-service の起動時処理が設定する） |
 | Medium | ~~`sfsp-docker-proxy` はリクエスト本文を検査しないため、sfsp-worker が乗っ取られると Privileged コンテナやホストのマウントを作れる~~ **対応済み（2026-11-21）**: sfsp-worker と sfsp-docker-proxy の間に `sfsp-docker-guard` を置き、サンドボックスに必要なリクエストだけを本文まで検査して通す。sfsp-worker は sfsp-docker-proxy に直接つながらない | `docker-compose.yml`、`backend/security/sfsp-docker-guard/` |
 | Medium | ~~多くの Dockerfile が `COPY --from=builder /app/.env ./.env` で `.env` をイメージに焼き込み、アプリ側サービスは `env_file: .env` で全サービスの秘密情報を受け取っている~~ **対応済み（2026-10-29）**: Dockerfile は `.env` をコピーせず、`.dockerignore` で `.env` / `.env.*` を除外。`env_file` を全サービスから削除し、各サービスはコードが読む変数だけを `environment:` で受け取る。**ただし DB の資格情報は下の「スーパーユーザー」の行のとおり残っている**（`.env` を含んでいた古いイメージは削除済み。今後 `docker compose build` で作るイメージには `.env` が入らない） | 各 `Dockerfile`、`docker-compose.yml`、`.dockerignore` |
 | Medium | `POSTGRES_PASSWORD` と MinIO の各キーは `.env.example` で公開済みの値のまま。変更するにはボリュームの作り直しが必要 | `.env` |
@@ -1093,7 +1176,7 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 | ログイン直後にログアウトされる | `/api/profile/me` と `/api/auth/refresh` の応答。401 のあと更新もできないときだけログアウトする実装になっているか。`atm_refresh` の Cookie が届いているか（`Path=/api/auth`） |
 | サブドメインで `AccessDenied` | `nginx.conf` のサブドメイン用 rewrite に `break` が付いていないか（[10.5](#105-サブドメインゲーム静的サイト)） |
 | Nginx の構文エラー | `server_name` の正規表現を引用符で囲んでいるか。`docker run --rm --add-host <各upstream>:127.0.0.1 -v .../nginx.conf:/etc/nginx/nginx.conf:ro nginx:alpine nginx -t` で確認できる |
-| HLS が再生できない | URL が `/api/videos/<id>/stream/playlist.m3u8` か。MinIO の `videos/<id>/` にファイルがあるか |
+| HLS が再生できない | URL が `/api/videos/<id>/stream/playlist.m3u8`（音楽は `/api/music/<id>/stream/playlist.m3u8`）か。MinIO の `videos/<id>/`（音楽は `music/<id>/stream/`）にファイルがあるか |
 | `upload_workdir` が無い | 問題なし。バインドマウント時に自動作成される |
 | `network ... needs to be recreated` | ネットワーク定義が変わった。監視スタックを止めて `docker compose down` → `up -d --build` |
 | Redis の `NOAUTH` / sfsp-api が起動しない | `.env` の `REDIS_PASSWORD` / `SFSP_API_KEY` が空でないか。`.env.example` から作り直した場合は値を設定する |
@@ -1124,8 +1207,8 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 
 ### 18.1. セットアップ
 
-1. `cp .env.example .env` を実行し、パスワード・`JWT_SECRET`・`ADMIN_REGISTRATION_CODE`・MinIO のキーを変更する（`.env.example` の値は公開済み）。Google ログインを使う場合は `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` を設定する。
-2. `setup.bat`（初回）または `docker compose up -d --build`。
+1. `./setup.sh`（Windows は `setup.bat`）。`.env` を `.env.example` から作って空の秘密値を全部ランダムにし（`.env` があれば入っている値は変えず、空の秘密値と増えた項目だけ足す）、`docker compose up -d --build` まで行う。本体は `setup/setup-env.sh` で、`setup/compose.yml` のコンテナ（`postgres:16`、ネットワークなし）で動く。ランダムにする変数は `is_secret` の一覧で、`backend/secret-check/check-secrets.sh` が見る変数を全部含めること。
+2. Google ログインを使う場合は、setup の途中で `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` を入れる（あとで `.env` に書いてもよい）。
 3. `http://localhost:3001` を開く。
 4. 「新規登録」→「管理者として登録」で自分の管理者を作る（初期管理者 `admin@internal.local` は投入されない。古いボリュームに残っている場合は [5.1](#51-auth-db) の SQL で削除する）。
 5. 任意: `monitoring-service/scripts/start.bat`（または `docker compose --env-file ../.env -f docker-compose.monitoring.yml up -d --build`）→ `http://127.0.0.1:8090`。ログインは `.env` の `MONITOR_USERNAME` / `MONITOR_PASSWORD`。
@@ -1134,7 +1217,7 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 
 | スクリプト | 内容 |
 |---|---|
-| `setup.bat` | 初回。`.env` を対話的に作り、ビルドして起動 |
+| `setup.sh` / `setup.bat` | 初回（何度実行してもよい）。`.env` を作る・空の秘密値と足りない項目を埋める → ビルドして起動。`--no-start`・`--yes` |
 | `start.bat` | `.env` の有無を確認して `docker compose up -d`。公開されているのは `http://localhost:3001` だけ（MinIO コンソールは非公開）。監視ダッシュボードの起動手順も表示 |
 | `stop.bat` | `docker compose down`（DB と MinIO のデータは残る） |
 | `update.bat` | 全停止（ネットワーク定義の変更に備える）→ キャッシュなしで再ビルド → 起動 |
@@ -1142,11 +1225,12 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 | `cleanup_games.bat` | `app_db.public.games` を TRUNCATE し、`games` バケットを空にする（稼働中の `atmosidea-app-db` と `atmosidea-minio` に対して実行） |
 | `cleanup_static_sites.bat` | `app_db.public.static_sites` を TRUNCATE し、`static-sites` バケットを空にする |
 | `cleanup_videos.bat` | `videos` バケットと `upload_workdir` を空にする（DB レコードは残る） |
+| `cleanup_music.bat` | `music` バケットと `backend/music-service/upload_workdir` を空にする（`public.music` の行は残る） |
 | `cleanup_profiles.bat` | `user-profiles` バケットを空にする（profile-db は触らない） |
-| `cleanup_storage.bat` | `videos` / `games` / `user-profiles` / `static-sites` バケットと `upload_workdir` を空にする（DB と SFSP 系バケットは触らない） |
+| `cleanup_storage.bat` | `videos` / `music` / `games` / `user-profiles` / `static-sites` バケットと動画・音楽の `upload_workdir` を空にする（DB と SFSP 系バケットは触らない） |
 | `cleanup_sfsp_minio_data.bat` | `raw-files` / `clean-files` / `quarantine` バケットを空にする（スキャン実行中は使わない） |
 | `cleanup_auth_db.bat` | auth-db のボリューム（アカウント情報）を削除。ボリューム名は実行時に導出する |
-| `create_go_work.bat` | `go.work` の作成（実在する 12 モジュールのパスに修正済み。[15.3](#153-機能の不具合)） |
+| `create_go_work.bat` | `go.work` の作成（実在する 14 モジュール。music-api を含む。[15.3](#153-機能の不具合)） |
 
 ### 18.3. 関連ドキュメント
 
@@ -1154,5 +1238,7 @@ error_page 404 = @fallback_static_site;        # 無ければ static-sites バ�
 - `AI_PROJECT_GUIDE.md`: AI 向けの入門（考え方・トラップ）
 - `SECURITY_EXPLANATION.md`: セキュリティ設計の説明（一部の記述は [14 章](#14-よくある誤解旧ドキュメントとの差分) のとおり古い）
 - `Docs/api_list.md`、`Docs/Nginx.md`、`Docs/MinIO_DB.md`、`Docs/DoS.md`: 補足資料
+- `Docs/Music.md`: 音楽（アップロードとストリーミング再生）の流れと実装の契約
+- `Docs/Frontend.md`: 画面（Next.js）と OGP
 - `Docs/Auth.md`: ログイン・セッション・二段階認証・仮パスワードの仕組みと運用
 - `backend/security/sfsp/docs/`: SFSP の ADR・Runbook・脅威モデル・インシデント対応

@@ -63,6 +63,8 @@ ENTRYPOINT ["/fakesite"]
 # 8080 は aurora-internal（core だけ）向けの内部 API
 FROM scratch AS edge
 COPY --from=deps --chown=65532:65532 /rootfs/ /
+# wss:// の接続先（https の入口の後ろの相手。Docs/AuroraLink.md 4.3.1）の外側の TLS の証明書を確かめる CA
+COPY --from=deps /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build-edge /out/aurora-edge /aurora-edge
 USER 65532:65532
 EXPOSE 51820/udp 7443/tcp 8080/tcp

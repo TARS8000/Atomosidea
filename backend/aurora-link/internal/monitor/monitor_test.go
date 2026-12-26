@@ -138,7 +138,7 @@ func TestThresholdTrip(t *testing.T) {
 	}
 	// 点数 0 の種類
 	c := nid(4)
-	for _, k := range []Kind{KindQuarantine, KindInfo, KindPeerReport, Kind("unknown")} {
+	for _, k := range []Kind{KindQuarantine, KindInfo, KindPeerReport, KindPublicAdded, KindPublicPruned, Kind("unknown")} {
 		if s, tr := m.Record(c, k, ""); s != 0 || tr {
 			t.Fatalf("%s: %v %v", k, s, tr)
 		}
@@ -761,5 +761,17 @@ func TestConcurrency(t *testing.T) {
 	}
 	if rl.Len() > 16 {
 		t.Fatalf("limiter keys = %d", rl.Len())
+	}
+}
+
+// 自動公開モードの出来事は記録だけ（点数 0・間隔なし・別の記録に残さない）。
+func TestPublicKinds(t *testing.T) {
+	if KindPublicAdded != "public_added" || KindPublicPruned != "public_pruned" {
+		t.Fatal("kind values")
+	}
+	for _, k := range []Kind{KindPublicAdded, KindPublicPruned} {
+		if Weights[k] != 0 || IsCritical(k) || Spacing[k] != 0 {
+			t.Fatalf("%s: weight %v critical %v spacing %v", k, Weights[k], IsCritical(k), Spacing[k])
+		}
 	}
 }

@@ -22,12 +22,19 @@ import {
 } from '@mui/material';
 import { useAuth } from '../context/AuthContext';
 import { setMustChangePassword } from '../api/session';
+import { AuroraGrant, auroraLoginApi, loginErrorText } from '../api/auroraLogin';
+import { AuroraMoveSection } from '../components/AuroraMoveSection';
+import { AuroraHomeLinkSection } from '../components/AuroraHomeLinkSection';
+import { AuroraMyHomesSection } from '../components/AuroraMyHomesSection';
+import { isIdServer, useAuthConfig } from '../api/authConfig';
 
 /**
  * セキュリティ設定（auth-worker の account.go / mfa.go / session.go）。
  *  - パスワードの変更（ユーザー名で登録したアカウントだけ。Google のアカウントは Google で）
  *  - 二段階認証（認証アプリの 6 桁のコードと予備コード。同上）
  *  - ログイン中の端末（一覧と、ほかの端末のログアウト）
+ *  - ほかの鯖へのログイン（共通ログインで許可した鯖の一覧と取り消し。Docs/AuroraLogin.md 8.4）
+ *  - 引っ越し（ほかの鯖からこの鯖へ・この鯖からの予約の取り消し。Docs/AuroraLoginMove.md 4 章）
  *  - 管理者だけ：パスワードを忘れた人への仮パスワードの発行
  */
 
@@ -420,6 +427,89 @@ const SessionsSection = ({ sessions, reload }: { sessions: SessionItem[]; reload
   );
 };
 
+const formatUnixDate = (unix: number) => new Date(unix * 1000).toLocaleDateString('ja-JP');
+
+/**
+ * ほかの鯖へのログイン（共通ログインで許可した鯖）。取り消すと、その鯖のログインは 15 分ほどで切れる。
+ * ID 鯖のトップにも出す（Docs/AuroraLoginIdServer.md 1.4）。reloadKey が変わると読み直す。
+ */
+export const AuroraGrantsSection = ({ reloadKey = 0 }: { reloadKey?: number }) => {
+  const [grants, setGrants] = useState<AuroraGrant[] | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+  const [message, setMessage] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      setGrants((await auroraLoginApi.grants()).grants);
+    } catch (err) {
+      setError(loginErrorText(err, '読み込めませんでした。'));
+    }
+  }, []);
+  useEffect(() => {
+    load();
+  }, [load, reloadKey]);
+
+  const revoke = async (g: AuroraGrant) => {
+    setError('');
+    setMessage('');
+    setBusy(g.id);
+    try {
+      await auroraLoginApi.revokeGrant(g.id);
+      setMessage(`「${g.name || g.node_id_display}」への許可を取り消しました。その鯖のログインは 15 分ほどで切れます。`);
+      load();
+    } catch (err) {
+      setError(loginErrorText(err, '取り消せませんでした。'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  return (
+    <Box>
+      <Typography variant="h6" gutterBottom>ほかの鯖へのログイン</Typography>
+      <Typography variant="body2" color="text.secondary" gutterBottom>
+        このアカウントで入るのを許可した、Aurora-Link でつながっている鯖です。覚えのない鯖があれば取り消してください。
+      </Typography>
+      {grants === null && !error && <CircularProgress size={20} />}
+      {grants && grants.length === 0 && (
+        <Typography variant="body2" color="text.secondary">まだどの鯖にも許可していません。</Typography>
+      )}
+      {grants && grants.length > 0 && (
+        <List dense disablePadding>
+          {grants.map((g) => (
+            <ListItem
+              key={g.id}
+              disableGutters
+              secondaryAction={
+                <Button size="small" color="error" onClick={() => revoke(g)} disabled={!!busy}
+                  aria-label={`${g.name || g.node_id_display} への許可を取り消す`}>
+                  取り消す
+                </Button>
+              }
+            >
+              <ListItemText
+                primary={g.name || '(名前なし)'}
+                secondary={
+                  <>
+                    {`許可した日 ${formatUnixDate(g.created_at)} / 最後に使った日 ${formatUnixDate(g.last_used_at)}`}
+                    <Box component="span" sx={{ display: 'block', fontFamily: 'monospace', fontSize: '0.75rem', wordBreak: 'break-all' }}>
+                      {g.node_id_display}
+                    </Box>
+                  </>
+                }
+                sx={{ pr: 12 }}
+              />
+            </ListItem>
+          ))}
+        </List>
+      )}
+      {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
+      {message && <Alert severity="success" sx={{ mt: 1 }}>{message}</Alert>}
+    </Box>
+  );
+};
+
 const AdminTempPasswordSection = ({ isLocal, mfaEnabled }: { isLocal: boolean; mfaEnabled: boolean }) => {
   const [target, setTarget] = useState('');
   const [resetMfa, setResetMfa] = useState(false);
@@ -519,6 +609,55 @@ const AdminTempPasswordSection = ({ isLocal, mfaEnabled }: { isLocal: boolean; m
   );
 };
 
+/**
+ * 表示名（ID 鯖だけ。Docs/AuroraLoginIdServer.md 1.6 の決めたこと 7）。ID 鯖には profile-service が無いので、ここで変える。
+ * 作品鯖には、次の確かめ（約 15 分ごと）で届く。
+ */
+const DisplayNameSection = () => {
+  const { user, updateUser } = useAuth();
+  const [name, setName] = useState(user?.username ?? '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setMessage('');
+    setBusy(true);
+    try {
+      const r = await axios.put<{ name: string }>('/api/auth/display-name', { name });
+      updateUser({ username: r.data.name });
+      setName(r.data.name);
+      setMessage('表示名を変えました。作品鯖には 15 分ほどで届きます。');
+    } catch (err) {
+      setError(errorText(err, '変えられませんでした。'));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Box component="form" onSubmit={save}>
+      <Typography variant="h6" gutterBottom>表示名</Typography>
+      <Typography variant="body2" color="text.secondary" gutterBottom>
+        作品鯖であなたの名前として出ます。30 文字まで。「@」は使えません。
+      </Typography>
+      <TextField
+        margin="dense"
+        fullWidth
+        label="表示名"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        inputProps={{ maxLength: 30 }}
+      />
+      {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}
+      {message && <Alert severity="success" sx={{ mt: 1 }}>{message}</Alert>}
+      <Button type="submit" variant="contained" sx={{ mt: 1 }} disabled={busy || !name.trim() || name.trim() === user?.username}>
+        変える
+      </Button>
+    </Box>
+  );
+};
+
 const SecuritySettingsPage = () => {
   const { isAuthenticated, user } = useAuth();
   const navigate = useNavigate();
@@ -526,6 +665,8 @@ const SecuritySettingsPage = () => {
   const [status, setStatus] = useState<MfaStatus | null>(null);
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [loadError, setLoadError] = useState('');
+  // ID 鯖では表示名の欄を出す（Docs/AuroraLoginIdServer.md 1.4・1.6）
+  const idServer = isIdServer(useAuthConfig());
 
   const load = useCallback(async () => {
     setLoadError('');
@@ -576,16 +717,21 @@ const SecuritySettingsPage = () => {
       <Paper sx={{ p: { xs: 2, sm: 3 } }}>
         {/* Stack の区切り線は直下の子ごとに入るので、フラグメントでまとめずに並べる */}
         <Stack spacing={3} divider={<Divider flexItem />}>
+          {!force && idServer && status.provider !== 'aurora' && <DisplayNameSection />}
           {isLocal && <PasswordSection force={force} loginId={status.login_id} onChanged={load} />}
           {isLocal && !force && (
             <MfaSection status={status} reload={load} recoveryUsed={searchParams.get('recovery') === '1'} />
           )}
-          {!isLocal && (
+          {!isLocal && status.provider !== 'aurora' && (
             <Typography variant="body2" color="text.secondary">
               Google でログインしているので、パスワードと二段階認証は Google アカウントの設定で管理してください。
             </Typography>
           )}
+          {status.provider === 'aurora' && <AuroraMyHomesSection fallbackName={user?.home?.name || 'ほかの鯖'} />}
           {!force && <SessionsSection sessions={sessions} reload={load} />}
+          {!force && user?.auroraCanApprove && <AuroraGrantsSection />}
+          {!force && user?.auroraCanApprove && <AuroraHomeLinkSection />}
+          {!force && user?.auroraCanApprove && <AuroraMoveSection />}
           {!force && user?.isAdmin && <AdminTempPasswordSection isLocal={isLocal} mfaEnabled={status.enabled} />}
         </Stack>
       </Paper>

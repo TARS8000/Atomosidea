@@ -1,23 +1,29 @@
 import { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
-import { Container, Typography, Box, Tab, Tabs, Card, CardContent, CardMedia, Grid, CircularProgress, Alert, CardActions, IconButton, Avatar, Paper, Button as MuiButton, Dialog, DialogContent, DialogTitle, DialogActions, useTheme } from '@mui/material';
+import { Container, Typography, Box, Tab, Tabs, Card, CardActionArea, CardContent, CardMedia, Grid, CircularProgress, Alert, CardActions, IconButton, Avatar, Paper, Button as MuiButton, Dialog, DialogContent, DialogTitle, DialogActions, useTheme } from '@mui/material';
 import { Link, useNavigate } from 'react-router-dom';
+import { CARD_GRID_SX } from '../components/cardGrid';
 import EditIcon from '@mui/icons-material/Edit';
 import DeleteIcon from '@mui/icons-material/Delete';
 import TuneIcon from '@mui/icons-material/Tune';
 import VideocamIcon from '@mui/icons-material/Videocam';
 import SportsEsportsIcon from '@mui/icons-material/SportsEsports';
 import PublicIcon from '@mui/icons-material/Public';
+import MusicNoteIcon from '@mui/icons-material/MusicNote';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import CopyIcon from '@mui/icons-material/ContentCopy';
+import LinkIcon from '@mui/icons-material/Link';
+import GroupIcon from '@mui/icons-material/Group';
+import { teamApi, Team } from '../api/team';
+import AdminBadge from '../components/AdminBadge';
 
 // マイページに表示するコンテンツ 1 件（/api/my/* の結果に種別を付けたもの）。
 interface Content {
   id: string;
   title: string;
   thumbnail_url?: string;
-  type: 'video' | 'game' | 'static-site';
+  type: 'video' | 'game' | 'static-site' | 'music';
   uploader_id?: number;
   uploader_name?: string;
   uploader_icon?: string;
@@ -25,6 +31,10 @@ interface Content {
   description?: string;
   status?: string;
   entry_point_path?: string;
+  // アーティスト名（音楽だけ）
+  artist?: string;
+  /** リンク限定（共有リンクを知っている人だけが見られる）か。共有リンクは詳細ページで扱う */
+  is_private?: boolean;
 }
 
 // /api/profile/:id から取得するプロフィール。
@@ -34,6 +44,8 @@ interface Profile {
   icon_url: string;
   background_image_url: string;
 }
+
+
 
 /**
  * マイページ。自分のプロフィールと投稿したコンテンツを表示し、編集・調整・削除の操作を提供する。
@@ -47,7 +59,10 @@ const MyPage = () => {
   const [videos, setVideos] = useState<Content[]>([]);
   const [games, setGames] = useState<Content[]>([]);
   const [staticSites, setStaticSites] = useState<Content[]>([]);
+  const [music, setMusic] = useState<Content[]>([]);
   const [error, setError] = useState('');
+  // 所属チームのうち公開チームだけ（非公開チームはプロフィールに出さない）
+  const [publicTeams, setPublicTeams] = useState<Team[]>([]);
   const [tabIndex, setTabIndex] = useState(0);
   const [isBioDialogOpen, setIsBioDialogOpen] = useState(false);
   // 自己紹介が 3 行分の表示枠からはみ出しているか（「さらに表示」ボタンの表示判定）
@@ -63,11 +78,16 @@ const MyPage = () => {
     const fetchData = async () => {
       if (!token || !user || user.userID === undefined) return;
       try {
-        const [profileRes, videosRes, gamesRes, staticSitesRes] = await Promise.all([
+        // 音楽は新しく足した一覧なので、取得に失敗しても空として扱い、ページ全体はエラーにしない
+        const [profileRes, videosRes, gamesRes, staticSitesRes, musicRes] = await Promise.all([
           axios.get(`/api/profile/${user.userID}`),
           axios.get('/api/my/videos', { headers: { Authorization: `Bearer ${token}` } }),
           axios.get('/api/my/games', { headers: { Authorization: `Bearer ${token}` } }),
           axios.get('/api/my/static-sites', { headers: { Authorization: `Bearer ${token}` } }),
+          axios.get('/api/my/music', { headers: { Authorization: `Bearer ${token}` } }).catch((err) => {
+            console.warn('Failed to fetch my music:', err);
+            return { data: [] };
+          }),
         ]);
         setProfile(profileRes.data);
         
@@ -75,8 +95,10 @@ const MyPage = () => {
         const videoData: Content[] = (videosRes.data || []).map((v: any) => ({ ...v, type: 'video' }));
         const gameData: Content[] = (gamesRes.data || []).map((g: any) => ({ ...g, type: 'game' }));
         const staticSiteData: Content[] = (staticSitesRes.data || []).map((s: any) => ({ ...s, type: 'static-site' }));
+        // 音楽の thumbnail_url はジャケット画像（cover_path）
+        const musicData: Content[] = (musicRes.data || []).map((m: any) => ({ ...m, type: 'music' }));
 
-        const combinedContents = [...videoData, ...gameData, ...staticSiteData].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+        const combinedContents = [...videoData, ...gameData, ...staticSiteData, ...musicData].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
         
         // 投稿者名・アイコン（自分のプロフィール）と、サムネが無い場合の既定画像を付ける
         const enrich = (content: Content) => ({
@@ -90,6 +112,7 @@ const MyPage = () => {
         setVideos(videoData.map(enrich));
         setGames(gameData.map(enrich));
         setStaticSites(staticSiteData.map(enrich));
+        setMusic(musicData.map(enrich));
       } catch (err) {
         setError('コンテンツの読み込みに失敗しました。');
         console.error(err);
@@ -97,6 +120,19 @@ const MyPage = () => {
     };
 
     if (!isAuthLoading && user) fetchData();
+  }, [isAuthLoading, user, token]);
+
+  // 所属チームを取得し、公開チームだけを残す。
+  // 取得に失敗してもページ全体はエラーにせず、チーム欄を出さないだけにする。
+  useEffect(() => {
+    if (isAuthLoading || !token || !user) return;
+    let cancelled = false;
+    teamApi.listMine()
+      .then((res) => {
+        if (!cancelled) setPublicTeams((res.data || []).filter((t) => t.is_public));
+      })
+      .catch((err) => console.error('Failed to load teams', err));
+    return () => { cancelled = true; };
   }, [isAuthLoading, user, token]);
 
   // プロフィール表示後に、自己紹介が表示枠からはみ出しているかを判定する。
@@ -129,14 +165,16 @@ const MyPage = () => {
 
   // 確認後にコンテンツを削除し、成功したら各一覧から取り除く。
   // 失敗すると error が設定され、ページ全体がエラー表示に切り替わる。
-  const handleDelete = async (type: 'video' | 'game' | 'static-site', id: string) => {
-    if (window.confirm(`本当にこの${type === 'video' ? '動画' : type === 'game' ? 'ゲーム' : '静的サイト'}を削除しますか？`)) {
+  const handleDelete = async (type: Content['type'], id: string) => {
+    const typeLabel = { video: '動画', game: 'ゲーム', 'static-site': '静的サイト', music: '音楽' }[type];
+    if (window.confirm(`本当にこの${typeLabel}を削除しますか？`)) {
       try {
         // 種別ごとの削除 API（動画だけパスの形が異なる）
-        const urlMap = {
+        const urlMap: Record<Content['type'], string> = {
           video: `/api/videos/delete/${id}`,
           game: `/api/games/${id}`,
           'static-site': `/api/static-sites/${id}`,
+          music: `/api/music/${id}`,
         };
         await axios.delete(urlMap[type], { headers: { Authorization: `Bearer ${token}` } });
         
@@ -144,6 +182,7 @@ const MyPage = () => {
         if (type === 'video') setVideos(prev => prev.filter(v => v.id !== id));
         if (type === 'game') setGames(prev => prev.filter(g => g.id !== id));
         if (type === 'static-site') setStaticSites(prev => prev.filter(s => s.id !== id));
+        if (type === 'music') setMusic(prev => prev.filter(m => m.id !== id));
       } catch (err) {
         console.error(`Failed to delete ${type}`, err);
         setError(`削除に失敗しました。`);
@@ -156,20 +195,22 @@ const MyPage = () => {
   if (!user) return <Alert severity="error">このページを表示するにはログインが必要です。</Alert>;
   if (error) return <Alert severity="error">{error}</Alert>;
 
-  // コンテンツのカードを並べる。静的サイトは公開 URL を新しいタブで開き、それ以外は詳細ページへ遷移する。
+  // コンテンツのカードを並べる。静的サイトは公開 URL を新しいタブで開き、それ以外は詳細ページへ遷移する（音楽は /music/:id）。
   const renderContentCards = (contentArray: Content[]) => (
-    <Grid container spacing={2} justifyContent="flex-start">
+    <Box sx={CARD_GRID_SX}>
       {contentArray.map((content) => {
         const isStaticSite = content.type === 'static-site';
         // 静的サイトは http://<サイトID>.<ドメイン>:3001/<エントリーポイント> で開く。
         // /api/my/static-sites は entry_point_path を返さないため、実際には常に index.html になる。
         const linkUrl = isStaticSite 
           ? `http://${content.id}.${staticSiteDomain}:3001/${content.entry_point_path || 'index.html'}`
-          : `/${content.type}s/${content.id}`;
+          : content.type === 'music'
+            ? `/music/${content.id}`
+            : `/${content.type}s/${content.id}`;
         const CardComponent = isStaticSite ? 'a' : Link;
 
         return (
-          <Grid item key={`${content.type}-${content.id}`}>
+          <Box key={`${content.type}-${content.id}`}>
             <Card
               component={CardComponent}
               href={isStaticSite ? linkUrl : undefined}
@@ -177,8 +218,7 @@ const MyPage = () => {
               target={isStaticSite ? '_blank' : undefined}
               rel={isStaticSite ? 'noopener noreferrer' : undefined}
               sx={{ 
-                width: 266,
-                height: 292,
+                height: '100%',
                 display: 'flex', 
                 flexDirection: 'column', 
                 textDecoration: 'none',
@@ -190,17 +230,23 @@ const MyPage = () => {
             >
               <CardMedia 
                 image={content.thumbnail_url}
-                sx={{ height: 140, backgroundSize: content.type === 'game' ? 'contain' : 'cover', bgcolor: 'black' }} 
+                sx={{ aspectRatio: '16 / 9', backgroundSize: content.type === 'game' || content.type === 'music' ? 'contain' : 'cover', bgcolor: 'black' }} 
               />
               <CardContent sx={{ flexGrow: 1 }}>
                 <Typography gutterBottom variant="h6" component="div" noWrap>{content.title}</Typography>
                 <Box sx={{ display: 'flex', alignItems: 'center', mt: 1 }}>
                   <Avatar src={content.uploader_icon || '/default-icon.png'} sx={{ width: 24, height: 24, mr: 1, border: `1px solid ${theme.palette.background.paper}`, bgcolor: theme.palette.grey[400], boxShadow: `0 0 0 1px ${theme.palette.grey[400]}` }} />
-                  <Typography variant="body2" color="text.secondary">{content.uploader_name}</Typography>
+                  <Typography variant="body2" color="text.secondary">{content.uploader_name}<AdminBadge userId={user?.userID} /></Typography>
                 </Box>
               </CardContent>
+              {content.is_private && (
+                <Box title="リンク限定" sx={{ position: 'absolute', top: 8, left: 8, backgroundColor: 'rgba(100, 100, 100, 0.7)', borderRadius: 1, p: '2px 6px', display: 'flex', alignItems: 'center', gap: 0.5, color: 'white' }}>
+                  <LinkIcon sx={{ fontSize: 16 }} />
+                  <Typography variant="caption" sx={{ color: 'white' }}>リンク限定</Typography>
+                </Box>
+              )}
               <Box sx={{ position: 'absolute', top: 8, right: 8, backgroundColor: 'rgba(100, 100, 100, 0.7)', borderRadius: 1, p: '2px 4px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                {content.type === 'video' ? <VideocamIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'game' ? <SportsEsportsIcon sx={{ fontSize: 18, color: 'white' }} /> : <PublicIcon sx={{ fontSize: 18, color: 'white' }} />}
+                {content.type === 'video' ? <VideocamIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'game' ? <SportsEsportsIcon sx={{ fontSize: 18, color: 'white' }} /> : content.type === 'music' ? <MusicNoteIcon sx={{ fontSize: 18, color: 'white' }} /> : <PublicIcon sx={{ fontSize: 18, color: 'white' }} />}
               </Box>
               {/* 操作ボタン。カード全体がリンクのため、preventDefault でカードの遷移を止めてから処理する */}
               <CardActions sx={{ justifyContent: 'flex-end' }}>
@@ -223,12 +269,18 @@ const MyPage = () => {
                     <IconButton onClick={(e) => { e.preventDefault(); handleDelete('static-site', content.id); }} aria-label="削除"><DeleteIcon /></IconButton>
                   </>
                 )}
+                {content.type === 'music' && (
+                  <>
+                    <IconButton onClick={(e) => { e.preventDefault(); navigate(`/edit-music/${content.id}`); }} aria-label="編集"><EditIcon /></IconButton>
+                    <IconButton onClick={(e) => { e.preventDefault(); handleDelete('music', content.id); }} aria-label="削除"><DeleteIcon /></IconButton>
+                  </>
+                )}
               </CardActions>
             </Card>
-          </Grid>
+          </Box>
         );
       })}
-    </Grid>
+    </Box>
   );
 
   return (
@@ -237,9 +289,9 @@ const MyPage = () => {
       {profile && (
         <Paper sx={{ mb: 4, boxShadow: 3, borderRadius: 3, overflow: 'hidden' }}>
           <Box sx={{ height: { xs: 120, sm: 160 }, width: '100%', backgroundSize: 'cover', backgroundPosition: 'center', backgroundImage: `url(${profile.background_image_url || '/default-background.jpg'})`, backgroundColor: 'grey.300', borderBottom: `2px solid ${theme.palette.grey[400]}` }} />
-          <Box sx={{ px: 3, pb: 3, pt: 7, bgcolor: 'background.paper', position: 'relative' }}>
-            <Avatar src={profile.icon_url || '/default-icon.png'} sx={{ width: 100, height: 100, position: 'absolute', top: -50, left: 24, border: `4px solid ${theme.palette.background.paper}`, bgcolor: theme.palette.grey[400], boxShadow: `0 0 0 2px ${theme.palette.grey[400]}` }} />
-            <Typography variant="h4" component="h1" fontWeight="bold">{profile.username}</Typography>
+          <Box sx={{ px: { xs: 2, sm: 3 }, pb: 3, pt: { xs: 6, sm: 7 }, bgcolor: 'background.paper', position: 'relative' }}>
+            <Avatar src={profile.icon_url || '/default-icon.png'} sx={{ width: { xs: 80, sm: 100 }, height: { xs: 80, sm: 100 }, position: 'absolute', top: { xs: -40, sm: -50 }, left: { xs: 16, sm: 24 }, border: `4px solid ${theme.palette.background.paper}`, bgcolor: theme.palette.grey[400], boxShadow: `0 0 0 2px ${theme.palette.grey[400]}` }} />
+            <Typography variant="h4" component="h1" fontWeight="bold" sx={{ wordBreak: 'break-word' }}>{profile.username}<AdminBadge userId={user?.userID} /></Typography>
 {/* 自己紹介は 3 行まで表示し、はみ出す場合は「さらに表示」で全文のダイアログを開く */}
 {profile.bio && (
                <Box sx={{ mt: 2 }}>
@@ -248,8 +300,8 @@ const MyPage = () => {
                </Box>
              )}
              {/* UserID の表示とコピーボタン */}
-             <Box sx={{ mt: 2, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-               <Box>
+             <Box sx={{ mt: 2, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
+               <Box sx={{ minWidth: 0 }}>
                  <Typography variant="caption" color="text.secondary" display="block">UserID</Typography>
                  <Typography variant="body2" sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>{user.userID}</Typography>
                </Box>
@@ -266,13 +318,39 @@ const MyPage = () => {
         <DialogContent><Typography sx={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{profile?.bio}</Typography></DialogContent>
         <DialogActions><MuiButton onClick={() => setIsBioDialogOpen(false)}>閉じる</MuiButton></DialogActions>
       </Dialog>
+      {/* 所属チーム（公開チームのみ）。0 件なら欄ごと出さない */}
+      {publicTeams.length > 0 && (
+        <Box sx={{ mb: 4 }}>
+          <Typography variant="h5" component="h2" gutterBottom>所属チーム</Typography>
+          <Grid container spacing={2}>
+            {publicTeams.map((team) => (
+              <Grid item xs={12} sm={6} md={4} key={team.id}>
+                <Card sx={{ height: '100%' }}>
+                  <CardActionArea component={Link} to={`/teams/${team.token}`} sx={{ height: '100%', p: 2 }}>
+                    <Box sx={{ display: 'flex', alignItems: 'center', mb: team.description ? 1 : 0 }}>
+                      <GroupIcon sx={{ mr: 1, color: 'text.secondary' }} />
+                      <Typography variant="h6" component="h3" noWrap>{team.name}</Typography>
+                    </Box>
+                    {team.description && (
+                      <Typography variant="body2" color="text.secondary" sx={{ wordBreak: 'break-word', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                        {team.description}
+                      </Typography>
+                    )}
+                  </CardActionArea>
+                </Card>
+              </Grid>
+            ))}
+          </Grid>
+        </Box>
+      )}
       <Typography variant="h5" component="h2" gutterBottom>投稿したコンテンツ</Typography>
       <Box sx={{ borderBottom: 1, borderColor: 'divider' }}>
-        <Tabs value={tabIndex} onChange={handleTabChange} aria-label="content tabs">
+        <Tabs value={tabIndex} onChange={handleTabChange} aria-label="content tabs" variant="scrollable" scrollButtons={false} sx={{ '& .MuiTab-root': { minWidth: { xs: 0, sm: 90 }, px: { xs: 1.5, sm: 2 } } }}>
           <Tab label="すべて" />
           <Tab label="動画" />
           <Tab label="ゲーム" />
           <Tab label="静的サイト" />
+          <Tab label="音楽" />
         </Tabs>
       </Box>
       <Box sx={{ pt: 3 }}>
@@ -280,6 +358,7 @@ const MyPage = () => {
         {tabIndex === 1 && renderContentCards(videos)}
         {tabIndex === 2 && renderContentCards(games)}
         {tabIndex === 3 && renderContentCards(staticSites)}
+        {tabIndex === 4 && renderContentCards(music)}
       </Box>
     </Container>
   );

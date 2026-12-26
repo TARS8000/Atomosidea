@@ -35,9 +35,9 @@ import (
 
 // サービス全体で共有する接続・設定値。main() の起動時に環境変数から初期化される。
 //   - dbAuth: auth-db（users テーブル）への接続プール
-//   - dbApp: app-db（games / static_sites / videos）への接続プール。アカウント削除時に使う
+//   - dbApp: app-db（games / static_sites / videos / music）への接続プール。アカウント削除時に使う
 //   - redisClient: JWT ブロックリストと OAuth ワンタイムコードの保存先
-//   - minioClient*: プロフィール画像・ゲーム・静的サイト・動画それぞれの MinIO クライアント
+//   - minioClient*: プロフィール画像・ゲーム・静的サイト・動画・音楽それぞれの MinIO クライアント
 //   - jwtSecret: JWT の HS256 署名鍵
 //   - googleOauthConfig: Google OAuth2 設定（クライアント ID/シークレット未設定なら nil）
 //   - appURL: フロントエンドの公開 URL（CORS の許可オリジンと Google のリダイレクト URL に使う）
@@ -54,6 +54,7 @@ var (
 	minioClientGame       *minio.Client
 	minioClientStaticSite *minio.Client
 	minioClientVideo      *minio.Client // VIDEO_MINIO_* の認証情報が未設定の場合は nil
+	minioClientMusic      *minio.Client // MUSIC_MINIO_* の認証情報が未設定の場合は nil
 	jwtSecret             []byte
 	googleOauthConfig     *oauth2.Config
 	appURL                string
@@ -66,6 +67,7 @@ var (
 	gameBucketName        string = "games"
 	staticSiteBucketName  string = "static-sites"
 	videoBucketName       string = "videos"
+	musicBucketName       string = "music"
 
 	// internalHTTPClient はサービス間呼び出し（profile-service、team-service、Google）に使う。
 	internalHTTPClient = &http.Client{Timeout: 15 * time.Second}
@@ -236,6 +238,10 @@ func authMiddleware() gin.HandlerFunc {
 // main は環境変数から設定を読み込み、Redis・PostgreSQL（auth-db / app-db）・MinIO に接続したうえで、
 // /api/auth 以下のルートを登録して :8080 で HTTP サーバーを起動する。
 func main() {
+	// 今あるアカウントを ID 鯖へまとめて移す道具（id_migrate.go。Docs/AuroraLoginIdServer.md 4.3）
+	if len(os.Args) > 1 && os.Args[1] == "id-migrate" {
+		os.Exit(idMigrateMain(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	var err error
 	// 1. 環境変数から設定値を読み込む（未設定のサービス URL は Docker Compose 内の既定値を使う）
 	jwtSecret = []byte(os.Getenv("JWT_SECRET"))
@@ -254,7 +260,7 @@ func main() {
 		}
 	}
 	internalAPIKey = os.Getenv("INTERNAL_API_KEY")
-	if internalAPIKey == "" {
+	if internalAPIKey == "" && !idServer() {
 		log.Println("WARNING: INTERNAL_API_KEY is not set; internal calls to profile-service / team-service will be rejected.")
 	}
 	profileServiceURL = strings.TrimRight(os.Getenv("PROFILE_SERVICE_URL"), "/")
@@ -302,6 +308,12 @@ func main() {
 	}
 	videoMinioAccessKey := os.Getenv("VIDEO_MINIO_ACCESS_KEY_ID")
 	videoMinioSecretKey := os.Getenv("VIDEO_MINIO_SECRET_ACCESS_KEY")
+	musicMinioEndpoint := os.Getenv("MUSIC_MINIO_ENDPOINT")
+	if musicMinioEndpoint == "" {
+		musicMinioEndpoint = minioEndpoint
+	}
+	musicMinioAccessKey := os.Getenv("MUSIC_MINIO_ACCESS_KEY_ID")
+	musicMinioSecretKey := os.Getenv("MUSIC_MINIO_SECRET_ACCESS_KEY")
 	minioUseSSL := os.Getenv("MINIO_USE_SSL") == "true"
 
 	// 4. auth-db に接続する（5 秒間隔で最大 5 回試行）
@@ -322,8 +334,11 @@ func main() {
 	defer dbAuth.Close()
 	log.Println("Successfully connected to auth PostgreSQL!")
 
-	// 5. app-db に接続する（5 秒間隔で最大 5 回試行）
-	for i := 0; i < 5; i++ {
+	// 5. app-db に接続する（5 秒間隔で最大 5 回試行）。ID 鯖は作品を持たないのでつながない（Docs/AuroraLoginIdServer.md 1.3）
+	if idServer() {
+		log.Println("INFO: ID_SERVER=true: no app-db, profile-service, team-service or MinIO (login-only server).")
+	}
+	for i := 0; i < 5 && !idServer(); i++ {
 		dbApp, err = pgxpool.New(context.Background(), appDatabaseUrl)
 		if err == nil {
 			err = dbApp.Ping(context.Background())
@@ -334,26 +349,62 @@ func main() {
 		log.Printf("Failed to connect to app database, retrying in 5 seconds... (%d/5)", i+1)
 		time.Sleep(5 * time.Second)
 	}
-	if err != nil {
-		log.Fatalf("Unable to connect to app database after multiple retries: %v", err)
+	if !idServer() {
+		if err != nil {
+			log.Fatalf("Unable to connect to app database after multiple retries: %v", err)
+		}
+		defer dbApp.Close()
+		log.Println("Successfully connected to app PostgreSQL!")
 	}
-	defer dbApp.Close()
-	log.Println("Successfully connected to app PostgreSQL!")
 
 	// セッション・二段階認証などのテーブルを用意する（session.go）
 	if err := ensureAuthSchema(context.Background()); err != nil {
 		log.Fatalf("Unable to prepare auth tables: %v", err)
 	}
 	go cleanupExpiredSessions(context.Background())
+	// 共通ログイン（Aurora-Link）の設定。オンなのに鍵が足りなければ起動しない
+	if err := loadAuroraConfig(); err != nil {
+		log.Fatalf("Aurora-Link login: %v", err)
+	}
+	go cleanupAurora(context.Background())
+	go watchAuroraHomes(context.Background())
+	go runAuroraMoves(context.Background())
+	startAuroraPeerServer()
 	if !mfaAvailable() {
 		log.Println("WARNING: MFA_ENCRYPTION_KEY is not set (or shorter than 32 chars); two-factor authentication is disabled.")
 	}
-	if localRegistrationEnabled() {
+	if adminOnlyMode() {
+		log.Println("INFO: LOCAL_LOGIN_MODE=admin_only: only admins and rescued accounts can log in with a password; general users log in via Aurora-Link.")
+		if localRegistrationEnabled() {
+			log.Println("WARNING: LOCAL_REGISTRATION_ENABLED=true is ignored because LOCAL_LOGIN_MODE=admin_only.")
+		}
+		revokeAdminOnlySessions(context.Background())
+	} else if localRegistrationEnabled() {
 		log.Println("INFO: local (username + password) registration is enabled for everyone.")
 	}
+	if d := auroraDefaultHome(); d != "" && !nodeIDRe.MatchString(d) {
+		log.Printf("WARNING: AURORA_LOGIN_DEFAULT_HOME is not a node ID; it matches no home server")
+	}
+	if adminRegistrationDisabled() {
+		log.Println("INFO: ADMIN_REGISTRATION_DISABLED=true: admin registration is closed.")
+	}
 
-	// 6. 用途別の MinIO クライアントを初期化する
+	// 6. 用途別の MinIO クライアントを初期化する（ID 鯖は使わない）
 	// プロフィール画像用（minio.New は接続確認をしないため、ここで失敗するのは設定不備の場合）
+	if !idServer() {
+		initMinIOClients(minioEndpoint, profileMinioAccessKey, profileMinioSecretKey, gameMinioEndpoint, gameMinioAccessKey, gameMinioSecretKey,
+			staticSiteMinioEndpoint, staticSiteMinioAccessKey, staticSiteMinioSecretKey, videoMinioEndpoint, videoMinioAccessKey, videoMinioSecretKey,
+			musicMinioEndpoint, musicMinioAccessKey, musicMinioSecretKey, minioUseSSL)
+	}
+
+	startHTTP()
+}
+
+// initMinIOClients は作品鯖の MinIO クライアントを作る（minio.New は接続確認をしないので、失敗するのは設定不備のとき）。
+func initMinIOClients(minioEndpoint, profileMinioAccessKey, profileMinioSecretKey, gameMinioEndpoint, gameMinioAccessKey, gameMinioSecretKey,
+	staticSiteMinioEndpoint, staticSiteMinioAccessKey, staticSiteMinioSecretKey, videoMinioEndpoint, videoMinioAccessKey, videoMinioSecretKey,
+	musicMinioEndpoint, musicMinioAccessKey, musicMinioSecretKey string, minioUseSSL bool) {
+	var err error
 	minioClientProfile, err = minio.New(minioEndpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4(profileMinioAccessKey, profileMinioSecretKey, ""),
 		Secure: minioUseSSL,
@@ -393,6 +444,23 @@ func main() {
 		log.Println("WARNING: VIDEO_MINIO_ACCESS_KEY_ID / VIDEO_MINIO_SECRET_ACCESS_KEY not set; video objects will not be deleted on account deletion.")
 	}
 
+	// 音楽用（HLS とジャケット画像）。アカウント削除時に使う。認証情報がなければ作成せず nil のままにする
+	if musicMinioAccessKey != "" && musicMinioSecretKey != "" && musicMinioEndpoint != "" {
+		minioClientMusic, err = minio.New(musicMinioEndpoint, &minio.Options{
+			Creds:  credentials.NewStaticV4(musicMinioAccessKey, musicMinioSecretKey, ""),
+			Secure: minioUseSSL,
+		})
+		if err != nil {
+			log.Fatalf("Unable to connect to music MinIO: %v", err)
+		}
+	} else {
+		log.Println("WARNING: MUSIC_MINIO_ACCESS_KEY_ID / MUSIC_MINIO_SECRET_ACCESS_KEY not set; music objects will not be deleted on account deletion.")
+	}
+}
+
+// startHTTP はルートを登録して HTTP サーバーを起動する（戻らない）。
+func startHTTP() {
+
 	// 7. Gin ルーターを作成し、CORS は APP_URL のオリジンのみ許可する
 	r := gin.Default()
 	config := cors.DefaultConfig()
@@ -423,7 +491,10 @@ func main() {
 		// Google のクライアント ID とシークレットが両方設定されている場合のみ Google ログインを有効にする
 		googleClientID := os.Getenv("GOOGLE_CLIENT_ID")
 		googleClientSecret := os.Getenv("GOOGLE_CLIENT_SECRET")
-		if googleClientID != "" && googleClientSecret != "" {
+		if googleClientID != "" && googleClientSecret != "" && adminOnlyMode() {
+			// admin_only の作品鯖は Google の口を作らない（設定任せにしない。Docs/AuroraLoginIdServer.md 1.2）
+			log.Println("WARNING: LOCAL_LOGIN_MODE=admin_only: Google OAuth2 is disabled even though GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are set.")
+		} else if googleClientID != "" && googleClientSecret != "" {
 			googleOauthConfig = &oauth2.Config{
 				RedirectURL:  fmt.Sprintf("%s/api/auth/google/callback", appURL),
 				ClientID:     googleClientID,
@@ -441,6 +512,9 @@ func main() {
 			log.Println("WARNING: Google OAuth2 is disabled.")
 		}
 		authRoutes.GET("/me", authMiddleware(), getMeHandler)
+		// 閉鎖の予告と、入れなくなったときの連絡先（ログインしていなくても読める。aurora_closing.go）
+		authRoutes.GET("/site-notice", siteNoticeHandler)
+		authRoutes.PUT("/admin/site/contact", authMiddleware(), adminSiteContactHandler)
 		authRoutes.DELETE("/me", authMiddleware(), deleteAccountHandler)
 
 		// パスワード・二段階認証・ログイン中の端末（account.go / mfa.go / session.go）
@@ -454,15 +528,83 @@ func main() {
 		authRoutes.DELETE("/sessions/:id", authMiddleware(), deleteSessionHandler)
 		authRoutes.POST("/sessions/revoke-others", authMiddleware(), revokeOtherSessionsHandler)
 		authRoutes.POST("/admin/temp-password", authMiddleware(), adminTempPasswordHandler)
+
+		// 共通ログイン（Aurora-Link。aurora*.go）。AURORA_LOGIN_ENABLED が false でも口はあり、使えないと答える
+		authRoutes.GET("/aurora/homes", homesHandler)
+		authRoutes.POST("/aurora/start", startHandler)
+		authRoutes.POST("/aurora/poll", pollHandler)
+		authRoutes.POST("/aurora/cancel", cancelHandler)
+		authRoutes.POST("/aurora/approve/lookup", authMiddleware(), approveLookupHandler)
+		authRoutes.POST("/aurora/approve", authMiddleware(), approveHandler)
+		authRoutes.GET("/aurora/grants", authMiddleware(), listGrantsHandler)
+		// 表示名（Docs/AuroraLoginIdServer.md 1.6）：ID 鯖での変更と、管理者の札（D-2）
+		authRoutes.PUT("/display-name", authMiddleware(), displayNameHandler)
+		authRoutes.GET("/admins", adminIDsHandler)
+		// ID 鯖のトップの作品鯖の一覧（Docs/AuroraLoginIdServer.md 1.4。ID 鯖でないときは空）
+		authRoutes.GET("/aurora/sites", authMiddleware(), idSitesHandler)
+		authRoutes.DELETE("/aurora/grants/:id", authMiddleware(), revokeGrantHandler)
+		// 引っ越し（Docs/AuroraLoginMove.md 4 章）
+		authRoutes.GET("/aurora/move", authMiddleware(), moveStatusHandler)
+		authRoutes.POST("/aurora/move/start", authMiddleware(), moveStartHandler)
+		authRoutes.POST("/aurora/move/poll", authMiddleware(), movePollHandler)
+		authRoutes.POST("/aurora/move/in/cancel", authMiddleware(), cancelMoveInHandler)
+		authRoutes.POST("/aurora/move/out/cancel", authMiddleware(), cancelMoveOutHandler)
+		authRoutes.POST("/aurora/relinked/seen", authMiddleware(), relinkedSeenHandler)
+		// ホームを増やす（Docs/AuroraLoginMultiHome.md 3 章。鯖A・鯖C）
+		authRoutes.GET("/aurora/home-link", authMiddleware(), homeLinkStatusHandler)
+		authRoutes.POST("/aurora/home-link/start", authMiddleware(), homeLinkStartHandler)
+		authRoutes.POST("/aurora/home-link/poll", authMiddleware(), homeLinkPollHandler)
+		authRoutes.POST("/aurora/home-link/cancel", authMiddleware(), homeLinkCancelHandler)
+		authRoutes.POST("/aurora/home-link/seen", authMiddleware(), homeLinkSeenHandler)
+		authRoutes.GET("/aurora/home-link/leave", authMiddleware(), homeLeaveCheckHandler)
+		authRoutes.POST("/aurora/home-link/leave", authMiddleware(), homeLeaveHandler)
+		authRoutes.POST("/aurora/home-link/end", authMiddleware(), homeEndHandler)
+		authRoutes.GET("/aurora/account-homes", authMiddleware(), accountHomesHandler)
+		authRoutes.POST("/aurora/account-homes/seen", authMiddleware(), accountHomesSeenHandler)
+		authRoutes.GET("/aurora/choice", authMiddleware(), choiceGetHandler)
+		authRoutes.POST("/aurora/choice", authMiddleware(), choicePostHandler)
+		authRoutes.POST("/aurora/choice/later", authMiddleware(), choiceLaterHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/undo-relink", authMiddleware(), adminAuroraUndoRelinkHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/rechoose", authMiddleware(), adminAuroraRechooseHandler)
+		authRoutes.GET("/admin/aurora/moves", authMiddleware(), adminMovesHandler)
+		authRoutes.POST("/admin/aurora/moves/:id/cancel", authMiddleware(), adminCancelMoveHandler)
+		authRoutes.GET("/admin/aurora/move-blocks", authMiddleware(), adminMoveBlocksHandler)
+		authRoutes.POST("/admin/aurora/move-blocks/:id/relink", authMiddleware(), adminRelinkMoveBlockHandler)
+		authRoutes.GET("/admin/aurora/home-links", authMiddleware(), adminHomeLinksHandler)
+		authRoutes.POST("/admin/aurora/home-links/:id/cancel", authMiddleware(), adminCancelHomeLinkHandler)
+		authRoutes.GET("/admin/aurora/info", authMiddleware(), adminAuroraInfoHandler)
+		authRoutes.GET("/admin/aurora/closing", authMiddleware(), adminClosingGetHandler)
+		authRoutes.PUT("/admin/aurora/closing", authMiddleware(), adminClosingSetHandler)
+		authRoutes.DELETE("/admin/aurora/closing", authMiddleware(), adminClosingDeleteHandler)
+		authRoutes.GET("/admin/aurora/accounts", authMiddleware(), adminAuroraAccountsHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/suspend", authMiddleware(), adminAuroraSuspendHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/resume", authMiddleware(), adminAuroraResumeHandler)
+		authRoutes.DELETE("/admin/aurora/accounts/:id", authMiddleware(), adminAuroraDeleteHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/homes/cut", authMiddleware(), adminAuroraHomeCutHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/homes/restore", authMiddleware(), adminAuroraHomeRestoreHandler)
+		authRoutes.GET("/admin/aurora/homes/:node/added", authMiddleware(), adminAuroraAddedViaHandler)
+		authRoutes.POST("/admin/aurora/accounts/:id/rescue", authMiddleware(), adminAuroraRescueHandler)
+		authRoutes.POST("/admin/aurora/watch/restart", authMiddleware(), adminAuroraWatchRestartHandler)
+		authRoutes.POST("/admin/aurora/homes/:node/block", authMiddleware(), adminAuroraHomeBlockHandler(true))
+		authRoutes.POST("/admin/aurora/homes/:node/unblock", authMiddleware(), adminAuroraHomeBlockHandler(false))
+		authRoutes.GET("/admin/aurora/keys", authMiddleware(), adminAuroraKeysHandler)
+		authRoutes.POST("/admin/aurora/keys/:node/accept", authMiddleware(), adminAuroraAcceptKeyHandler)
+		authRoutes.GET("/admin/aurora/audit", authMiddleware(), adminAuroraAuditHandler)
+		// バックアップの記録（backup.go。Docs/AuroraLoginMove.md 3.6）
+		authRoutes.GET("/admin/backup", authMiddleware(), adminBackupHandler)
 	}
 
 	// 9. HTTP サーバーを起動する
-	log.Println("INFO: Auth service starting on port 8080")
+	listen := os.Getenv("AUTH_LISTEN")
+	if listen == "" {
+		listen = ":8080"
+	}
+	log.Printf("INFO: Auth service starting on %s", listen)
 	// DoS 対策：r.Run はタイムアウト無しで待ち続けるため、http.Server で上限を付ける。
 	// ヘッダーをゆっくり送る接続・つないだまま放置する接続を切る（本文は画像程度までなので読み取りは短め）。
 	// WriteTimeout は付けない（アップロード後の処理が長いと、応答を返す前に切れてしまうため）
 	srv := &http.Server{
-		Addr:              ":8080",
+		Addr:              listen,
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       5 * time.Minute,
@@ -569,6 +711,24 @@ func googleCallbackHandler(c *gin.Context) {
 	err = dbAuth.QueryRow(context.Background(),
 		"SELECT id, username, is_admin, status FROM users WHERE provider = 'google' AND provider_id = $1", googleUser.ID).Scan(&user.ID, &user.Username, &user.IsAdmin, &status)
 
+	if err == nil && status == "deleted_data" && idServer() {
+		// ID 鯖では、消した Google のアカウントを同じ Google のアカウントで作り直せる（新しいアカウント・新しい UUID。
+		// 消した前のアカウントや、作品鯖の前のアカウントにはつながらない。Docs/AuroraLoginIdServer.md 11 章の 3-2）。
+		// 消した行から Google の ID とメールを外し（前の版で消した行も）、知らない人として扱う
+		if err := releaseDeletedGoogle(context.Background(), user.ID); err != nil {
+			log.Printf("ERROR: Failed to release a deleted Google account %s: %v", user.ID, err)
+			c.Redirect(http.StatusTemporaryRedirect, "/login?error=db_error")
+			return
+		}
+		log.Printf("INFO: deleted Google account %s released for re-creation (ID server)", user.ID)
+		err = pgx.ErrNoRows
+	}
+	if err == pgx.ErrNoRows && !googleCreateAccounts() {
+		// 知らない Google の人は作らない（ID 鯖で、移し終わるまで。Docs/AuroraLoginIdServer.md 4.3 の 2）
+		log.Printf("INFO: Google login of an unknown account refused (GOOGLE_CREATE_ACCOUNTS=false)")
+		c.Redirect(http.StatusTemporaryRedirect, "/login?error=no_new_accounts")
+		return
+	}
 	if err == pgx.ErrNoRows {
 		// 3a. 未登録なら新規ユーザーを作成する
 		log.Printf("DEBUG: User not found in DB, attempting to create new user for Google ID: %s", googleUser.ID)
@@ -653,6 +813,10 @@ func googleCallbackHandler(c *gin.Context) {
 // oauthExchangeHandler: POST /api/auth/oauth/exchange {"code"} → 200 {"token"}（更新用 Cookie も付ける）
 // コードは GETDEL で取り出すため 1 回しか使えない。
 func oauthExchangeHandler(c *gin.Context) {
+	if adminOnlyMode() {
+		c.JSON(http.StatusForbidden, gin.H{"error": adminOnlyMsg, "code": "admin_only"})
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -708,6 +872,11 @@ func googleLoginHandler(c *gin.Context) {
 // callInternal は X-Internal-Key ヘッダーを付けて他の内部サービスへリクエストを送る。
 // 2xx 以外のレスポンスはエラーとして返す（レスポンス本文の先頭 1KB をエラーメッセージに含める）。
 func callInternal(ctx context.Context, method, url string, body []byte) error {
+	return callInternalJSON(ctx, method, url, body, nil)
+}
+
+// callInternalJSON は callInternal と同じく呼び、out が nil でなければ 2xx の本文（JSON。64 KiB まで）を out に読む。
+func callInternalJSON(ctx context.Context, method, url string, body []byte, out any) error {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -731,11 +900,17 @@ func callInternal(ctx context.Context, method, url string, body []byte) error {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("%s %s returned status %d: %s", method, url, resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
+	if out != nil {
+		return json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(out)
+	}
 	return nil
 }
 
 // createProfile は profile-service に初期プロフィール行の作成を依頼する（リクエストボディの形式は従来どおり）。
 func createProfile(ctx context.Context, userID, username string) error {
+	if idServer() {
+		return nil // ID 鯖には profile-service が無い（Docs/AuroraLoginIdServer.md 1.3）
+	}
 	payload, _ := json.Marshal(map[string]string{
 		"user_id":  userID,
 		"username": username,
@@ -817,14 +992,51 @@ func deleteAccountHandler(c *gin.Context) {
 		return
 	}
 
+	cleanupErrors, status, msg := deleteUserAccount(ctx, userID, provider)
+	if status != 0 {
+		c.JSON(status, gin.H{"error": msg, "cleanupErrors": cleanupErrors})
+		return
+	}
+	clearRefreshCookie(c)
+
+	// 使用中のトークンも無効化する（他サービスもブロックリストを参照する）
+	if tokenString := c.GetString("tokenString"); tokenString != "" {
+		if token, _, err := new(jwt.Parser).ParseUnverified(tokenString, jwt.MapClaims{}); err == nil {
+			if claims, ok := token.Claims.(jwt.MapClaims); ok {
+				jti, _ := claims["jti"].(string)
+				exp, _ := claims["exp"].(float64)
+				if ttl := time.Until(time.Unix(int64(exp), 0)); jti != "" && ttl > 0 {
+					if err := redisClient.Set(ctx, fmt.Sprintf("blocklist:%s", jti), true, ttl).Err(); err != nil {
+						log.Printf("Warning: Failed to blocklist token after account deletion: %v", err)
+					}
+				}
+			}
+		}
+	}
+
+	if len(cleanupErrors) > 0 {
+		c.JSON(http.StatusOK, gin.H{
+			"message":       "アカウントは削除されましたが、一部のデータの削除に失敗しました。",
+			"cleanupErrors": cleanupErrors,
+		})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "アカウントデータが正常に削除されました。", "cleanupErrors": cleanupErrors})
+}
+
+// deleteUserAccount はアカウントと投稿を消す（本人の削除と、管理者がほかの鯖のアカウントを消すとき。aurora_admin.go）。
+// 「削除中」の印を付けてから、profile-service / team-service のデータ、投稿（app-db の行 → MinIO 上のファイルの順）を削除し、
+// 最後に auth-db のユーザーを処理する（ローカルは行を削除、Google・ほかの鯖のアカウントは status を 'deleted_data' にして個人情報を消す）。
+// status が 0 でなければアカウントは消えていない（msg を利用者に返す）。cleanupErrors は失敗した後始末の項目。
+func deleteUserAccount(ctx context.Context, userID uuid.UUID, provider string) (cleanupErrors []string, status int, msg string) {
+	cleanupErrors = []string{}
 	// 投稿を消し始める前に「削除中」の印を付ける。削除の前に認証を通ったアップロードが、
 	// 削除の後に投稿の行を作っても、アップロード API がこの印を見て自分で消す（shared/accountdeletion）。
 	// 印を付けられなければ何も消さずに断る（付けないまま消すと、その隙間の投稿が残りうる）。
 	deletingKey := accountDeletingKey(userID.String())
 	if err := redisClient.Set(ctx, deletingKey, "1", accountDeletingTTL).Err(); err != nil {
 		log.Printf("Error marking account %s as deleting: %v", userID, err)
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "アカウントの削除を始められませんでした。時間をおいてやり直してください。"})
-		return
+		return nil, http.StatusServiceUnavailable, "アカウントの削除を始められませんでした。時間をおいてやり直してください。"
 	}
 	// アカウント自体を消せなかったとき（アカウントは残る）は印を外し、投稿できる状態に戻す
 	unmark := func() {
@@ -834,12 +1046,23 @@ func deleteAccountHandler(c *gin.Context) {
 	}
 
 	// 失敗した後始末の項目（レスポンスの cleanupErrors に入れる。詳細はログのみ）
-	cleanupErrors := []string{}
 	fail := func(step string, err error) {
 		log.Printf("Warning: account deletion step %q failed for user %s: %v", step, userID, err)
 		cleanupErrors = append(cleanupErrors, step)
 	}
 
+	if !idServer() {
+		deleteUserWorks(ctx, userID, fail)
+	}
+
+	// --- 最後に auth-db のユーザーレコードを処理する ---
+	return finishUserDeletion(ctx, userID, provider, cleanupErrors, unmark)
+}
+
+// deleteUserWorks はプロフィール・チーム・投稿を消す（作品鯖だけ。ID 鯖は作品を持たないので呼ばない。
+// ID 鯖で消した人の作品鯖の作品は、作品鯖の「許可の確かめで gone」の扱いに任せる。Docs/AuroraLoginIdServer.md 4.4・11 章の L-1-5）。
+func deleteUserWorks(ctx context.Context, userID uuid.UUID, fail func(step string, err error)) {
+	var err error
 	// --- profile-db (profile-service) ---
 	if err := callInternal(ctx, http.MethodDelete, fmt.Sprintf("%s/internal/users/%s", profileServiceURL, userID), nil); err != nil {
 		fail("profile-service", err)
@@ -941,56 +1164,70 @@ func deleteAccountHandler(c *gin.Context) {
 		}
 	}
 
-	// --- 最後に auth-db のユーザーレコードを処理する ---
+	// --- 音楽: app-db の行を削除してから MinIO の music/<id>/（HLS とジャケット画像）を消す ---
+	// public.music は music-api が起動時に作るので、まだ無い DB（music-api を一度も起動していない）では何もしない。
+	// 変換中の曲は、music-api が行の消えたことに気づいて変換を止め、上げたファイルを片付ける。
+	// 音楽用 MinIO クライアントが未設定の場合はファイル削除を失敗扱いにし、DB の行だけ削除する
+	var musicTableExists bool
+	if err := dbApp.QueryRow(ctx, "SELECT to_regclass('public.music') IS NOT NULL").Scan(&musicTableExists); err != nil {
+		fail("music", err)
+	} else if musicTableExists {
+		musicIDs, err := queryIDs(ctx, "DELETE FROM music WHERE uploader_id = $1 RETURNING id::text", userID)
+		if err != nil {
+			fail("music", err)
+		}
+		for _, musicID := range musicIDs {
+			if minioClientMusic == nil {
+				fail("music:"+musicID, errors.New("music MinIO credentials are not configured"))
+				continue
+			}
+			if err := removeObjectsWithPrefix(ctx, minioClientMusic, musicBucketName, musicID+"/"); err != nil {
+				fail("music:"+musicID, err)
+			}
+		}
+	}
+
+}
+
+// releaseDeletedGoogle は消した Google の行（deleted_data）から Google の ID とメールを外す（ID 鯖だけ。11 章の 3-2）。
+// 行（UUID）は残すので、消した前のアカウントの UUID が新しい人に使われることはない。
+func releaseDeletedGoogle(ctx context.Context, userID uuid.UUID) error {
+	_, err := dbAuth.Exec(ctx, `UPDATE users SET provider_id = NULL, email = 'deleted:' || id::text
+		WHERE id = $1 AND provider = 'google' AND status = 'deleted_data'`, userID)
+	return err
+}
+
+// finishUserDeletion は auth-db のユーザーを処理する。
+func finishUserDeletion(ctx context.Context, userID uuid.UUID, provider string, cleanupErrors []string, unmark func()) ([]string, int, string) {
+	var err error
 	// ローカルアカウントは行ごと削除する（ユーザー名は使い回されないよう控える）。Google アカウントは行を残して status を 'deleted_data' にし、
-	// ユーザー名と Google 名を消す（以後の Google ログインは isLoginAllowedStatus で拒否される）
+	// ユーザー名と Google 名を消す（以後の Google ログインは isLoginAllowedStatus で拒否される。ID 鯖では作り直せる：releaseDeletedGoogle）
 	if provider == "local" {
 		err = deleteLocalUser(ctx, userID)
 		if err != nil {
 			log.Printf("Error deleting local user account from auth-db: %v", err)
 			unmark()
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "アカウントの削除に失敗しました。", "cleanupErrors": cleanupErrors})
-			return
+			return cleanupErrors, http.StatusInternalServerError, "アカウントの削除に失敗しました。"
 		}
 	} else {
 		_, err = dbAuth.Exec(ctx, "UPDATE users SET status = 'deleted_data', username = NULL, google_name = NULL WHERE id = $1", userID)
+		if err == nil && provider == "google" && idServer() {
+			// ID 鯖では、同じ Google のアカウントで作り直せるよう、Google の ID とメールも外す（11 章の 3-2）
+			err = releaseDeletedGoogle(ctx, userID)
+		}
 		if err != nil {
 			log.Printf("Error updating Google user status after data deletion: %v", err)
 			unmark()
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "アカウントデータの削除に失敗しました。", "cleanupErrors": cleanupErrors})
-			return
+			return cleanupErrors, http.StatusInternalServerError, "アカウントデータの削除に失敗しました。"
 		}
 	}
 
 	// セッション・二段階認証などを消し、全端末のログインを切る（各セッションの最後のトークンもブロックリストに入る）
 	if err := deleteAuthExtras(ctx, userID); err != nil {
-		fail("auth-sessions", err)
+		log.Printf("Warning: account deletion step %q failed for user %s: %v", "auth-sessions", userID, err)
+		cleanupErrors = append(cleanupErrors, "auth-sessions")
 	}
-	clearRefreshCookie(c)
-
-	// 使用中のトークンも無効化する（他サービスもブロックリストを参照する）
-	if tokenString := c.GetString("tokenString"); tokenString != "" {
-		if token, _, err := new(jwt.Parser).ParseUnverified(tokenString, jwt.MapClaims{}); err == nil {
-			if claims, ok := token.Claims.(jwt.MapClaims); ok {
-				jti, _ := claims["jti"].(string)
-				exp, _ := claims["exp"].(float64)
-				if ttl := time.Until(time.Unix(int64(exp), 0)); jti != "" && ttl > 0 {
-					if err := redisClient.Set(ctx, fmt.Sprintf("blocklist:%s", jti), true, ttl).Err(); err != nil {
-						log.Printf("Warning: Failed to blocklist token after account deletion: %v", err)
-					}
-				}
-			}
-		}
-	}
-
-	if len(cleanupErrors) > 0 {
-		c.JSON(http.StatusOK, gin.H{
-			"message":       "アカウントは削除されましたが、一部のデータの削除に失敗しました。",
-			"cleanupErrors": cleanupErrors,
-		})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"message": "アカウントデータが正常に削除されました。", "cleanupErrors": cleanupErrors})
+	return cleanupErrors, 0, ""
 }
 
 // getMeHandler は GET /api/auth/me を処理し、JWT のユーザーの auth-db 上のアカウント情報を返す
@@ -1029,6 +1266,14 @@ func getMeHandler(c *gin.Context) {
 	}
 	// ローカルのアカウントの email の列はユーザー名（account.go の先頭のコメント）。メールアドレスのときだけ email として返す
 	loginID, emailValue := "", email
+	var home any
+	if provider == "aurora" {
+		// ほかの鯖のアカウント：email の列はホーム鯖でのユーザーを指す印で、メールアドレスではない
+		emailValue = ""
+		if node, name := auroraHomeOf(c.Request.Context(), userID.(uuid.UUID)); node != "" {
+			home = gin.H{"node_id": node, "node_id_display": formatNodeID(node), "name": name}
+		}
+	}
 	if provider == "local" {
 		loginID = email
 		if !strings.Contains(email, "@") {
@@ -1043,6 +1288,11 @@ func getMeHandler(c *gin.Context) {
 		"provider": provider,
 		"isAdmin":  isAdmin,
 		"status":   status,
+		"home":     home,
+		// この人がほかの鯖へのログインを許可できるか（共通ログイン。管理者・ほかの鯖のアカウントは使えない）
+		"aurora_can_approve": aurora.homeCapable() && !isAdmin && provider != "aurora",
+		// 引っ越しの知らせ（Docs/AuroraLoginMove.md 4.5・4.8。予約中・ホーム鯖の予約・付け替えた）
+		"aurora_move": meMoveNotices(c, userID.(uuid.UUID), provider),
 	})
 }
 
@@ -1053,6 +1303,19 @@ func getMeHandler(c *gin.Context) {
 // iat は発行時刻で、フロントエンドが端末の時計のずれを見積もるのに使う。
 // 戻り値はトークン・jti・有効期限。
 func generateJWT(userID uuid.UUID, username string, isAdmin bool, sid uuid.UUID, createdAt time.Time) (string, string, time.Time, error) {
+	return buildJWT(userID, username, isAdmin, sid, createdAt, "")
+}
+
+// generateAuroraJWT は共通ログイン（ほかの鯖のアカウント）のアクセストークン。isAdmin は必ず false で、
+// home（ホーム鯖のノード ID）を入れる。管理者にできないよう、isAdmin を引数に取らない。
+func generateAuroraJWT(userID uuid.UUID, username string, sid uuid.UUID, createdAt time.Time, home string) (string, string, time.Time, error) {
+	if home == "" {
+		return "", "", time.Time{}, errors.New("aurora jwt without home")
+	}
+	return buildJWT(userID, username, false, sid, createdAt, home)
+}
+
+func buildJWT(userID uuid.UUID, username string, isAdmin bool, sid uuid.UUID, createdAt time.Time, home string) (string, string, time.Time, error) {
 	jti, err := uuid.NewRandom()
 	if err != nil {
 		return "", "", time.Time{}, fmt.Errorf("failed to generate jti: %w", err)
@@ -1078,10 +1341,16 @@ func generateJWT(userID uuid.UUID, username string, isAdmin bool, sid uuid.UUID,
 	if !createdAt.IsZero() {
 		claims["acctCreated"] = createdAt.Unix()
 	}
+	if home != "" {
+		claims["home"] = home
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	signed, err := token.SignedString(jwtSecret)
 	return signed, jti.String(), exp, err
 }
+
+// googleUserInfoURL は Google の userinfo API（試験で差し替える）。
+var googleUserInfoURL = "https://www.googleapis.com/oauth2/v2/userinfo"
 
 // getGoogleUserData は認可コードをアクセストークンに交換し、Google の userinfo API からユーザー情報を取得する。
 // ID・メールアドレスが空の場合や、メールアドレスが未確認（verified_email が false）の場合はエラーを返す。
@@ -1099,7 +1368,7 @@ func getGoogleUserData(parent context.Context, code string) (*googleUserInfo, er
 
 	// 3. userinfo API を呼び出す
 	// アクセストークンは URL ではなく Authorization ヘッダーで送る
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.googleapis.com/oauth2/v2/userinfo", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, googleUserInfoURL, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -19,6 +19,7 @@ GRANT USAGE, CREATE ON SCHEMA public TO team_service_user;
 --   false の場合はホスト（owner/admin）が手動で承認する必要がある。
 --   非公開チームでは always 手動承認（auto_approve は無効）。
 -- allow_member_invite: true の場合、ホスト（owner）以外でもメンバーが招待URLを共有できるようにする。
+-- aurora_share: true の公開チームだけを Aurora-Link でつながったほかの鯖に見せる。
 CREATE TABLE IF NOT EXISTS teams (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     token VARCHAR(24) NOT NULL,
@@ -27,6 +28,8 @@ CREATE TABLE IF NOT EXISTS teams (
     is_public BOOLEAN NOT NULL DEFAULT FALSE,
     auto_approve BOOLEAN NOT NULL DEFAULT FALSE,
     allow_member_invite BOOLEAN NOT NULL DEFAULT FALSE,
+    -- ほかの鯖（Aurora-Link）に見せる印。公開チームかつ TRUE のものだけを出す（今ある DB には db-role-init が足す）
+    aurora_share BOOLEAN NOT NULL DEFAULT FALSE,
     created_by UUID,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
     UNIQUE (token)

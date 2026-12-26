@@ -30,6 +30,11 @@ func (s *Server) ExportHandler() http.Handler {
 			writeError(w, http.StatusBadRequest, "bad_peer")
 			return
 		}
+		if cleanRequestPath(r) && strings.HasPrefix(r.URL.Path, exportPrefix+protocol.LoginPathPrefix) {
+			// 共通ログイン（login.go）：相手の依頼を auth-service に取り次ぐ（POST・DELETE もある）
+			s.exportLogin(w, r, peers[0], r.URL.Path[len(exportPrefix):])
+			return
+		}
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", "GET")
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
@@ -55,6 +60,10 @@ func (s *Server) ExportHandler() http.Handler {
 			s.exportHLS(w, r, route)
 		case protocol.KindAppList, protocol.KindAppDetail, protocol.KindAppThumbnail, protocol.KindAppFile:
 			s.exportApps(w, r, route)
+		case protocol.KindTeamList, protocol.KindTeamDetail, protocol.KindTeamPosts:
+			s.exportTeams(w, r, route)
+		case protocol.KindMusicList, protocol.KindMusicDetail, protocol.KindMusicCover, protocol.KindMusicPlaylist, protocol.KindMusicSegment:
+			s.exportMusic(w, r, route)
 		default:
 			// hello は edge が自分で答える。signals は core には来ない
 			notFound(w, r)
@@ -197,6 +206,9 @@ func (s *Server) exportHLS(w http.ResponseWriter, r *http.Request, route protoco
 			return
 		}
 		setMediaHeaders(w.Header(), route.ContentType(), int64(len(pl)))
+		if route.HLSPath == "playlist.m3u8" {
+			w.Header().Set("Cache-Control", masterPlaylistCacheControl)
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(pl)
 		return

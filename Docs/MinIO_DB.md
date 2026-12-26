@@ -2,7 +2,7 @@
 
 本ドキュメントは、Atomosideaのオブジェクトストレージ（MinIO）とリレーショナルデータベース（PostgreSQL）の構成・管理について解説します。
 
-Atomosideaは1つのMinIOインスタンスと5つのPostgreSQLデータベースで構成されます。各コンテンツ種別（プロフィール・動画・ゲーム・static-site）とSFSP（Raw/Clean）は**1つのMinIO内のバケット**で論理分離されます。SFSPはかつてRaw/Cleanの2つの独立したMinIOで汚染範囲を隔離していましたが、現在は同一MinIOのバケット単位で隔離します。データベースは用途別に5分割され、サービスごとに接続ロールと権限を絞り込みます。
+Atomosideaは1つのMinIOインスタンスと5つのPostgreSQLデータベースで構成されます。各コンテンツ種別（プロフィール・動画・ゲーム・static-site・音楽）とSFSP（Raw/Clean）は**1つのMinIO内のバケット**で論理分離されます。SFSPはかつてRaw/Cleanの2つの独立したMinIOで汚染範囲を隔離していましたが、現在は同一MinIOのバケット単位で隔離します。データベースは用途別に5分割され、サービスごとに接続ロールと権限を絞り込みます。
 
 ## 目次
 
@@ -83,15 +83,16 @@ Atomosideaの永続層は、データベースはインスタンス単位（物�
 
 初期化ファイル: `backend/datebase/app-db/init.sql`
 
-動画・ゲーム・static-siteの3種類のメタデータを管理します。各テーブルにはSFSPジョブID・サムネイルジョブID・チーム限定公開用の`team_id`・更新トリガー・インデックスを定義します。
+動画・ゲーム・static-site・音楽の4種類のメタデータを管理します。各テーブルにはSFSPジョブID・サムネイルジョブID・チーム限定公開用の`team_id`・更新トリガー・インデックスを定義します。
 
 - **テーブル**
   - `videos` — `id` VARCHAR(10)（PK）, `uploader_id` UUID, `title`, `description`, `filename`（HLSプレイリストパス）, `thumbnail_path`, `status`（`scanning`→`processing`→`public`/`error`/`quarantined`。スキャン結果が`failed`/`invalid`ならその値。列のデフォルトは`processing`）, `sfsp_job_id`, `thumbnail_sfsp_job_id`, `processing_details`, `team_id` VARCHAR(24)（NULLなら全体公開、チームトークンがあればそのチーム限定）, タイムスタンプ
   - `games` — `id` VARCHAR(10)（PK）, `user_id` UUID, `title`, `description`, `status`, `sfsp_job_id`, `thumbnail_sfsp_job_id`, `processing_details`, `team_id`, `game_url`, `thumbnail_url`, `scale`, `offset_x/y`, `native_width/height`, タイムスタンプ
   - `static_sites` — `id` VARCHAR(10)（PK）, `user_id` UUID, `title`, `description`, `status`, `sfsp_job_id`, `thumbnail_sfsp_job_id`, `processing_details`, `team_id`, `minio_path`, `entry_point_path`（デフォルト`index.html`）, `thumbnail_url`, タイムスタンプ
-- **インデックス** — `sfsp_job_id`・`thumbnail_sfsp_job_id`・`uploader_id`/`user_id`ごとに作成
+  - `music` — `id` VARCHAR(10)（PK）, `uploader_id` UUID, `title`, `artist`, `description`, `filename`（元のファイル名。表示用）, `playlist_path`（HLSプレイリストのURL）, `cover_path`（ジャケット画像のURL）, `duration_seconds`, `status`（`scanning`→`processing`→`public`/`error`/`quarantined` など。デフォルト`scanning`）, `sfsp_job_id`, `cover_sfsp_job_id`, `processing_details`, `team_id`, `upload_bytes`, タイムスタンプ。新しいDBは`init.sql`が、既存のDBは`music-api`が起動時に同じ定義で作ります（`CREATE TABLE IF NOT EXISTS`）。定義の全体は [Music.md](Music.md) の4章
+- **インデックス** — `sfsp_job_id`・`thumbnail_sfsp_job_id`（音楽は`cover_sfsp_job_id`）・`uploader_id`/`user_id`ごとに作成
 - **自動更新トリガー** — 各テーブルに`updated_at`をUPDATE時に自動更新するトリガー（関数`update_updated_at_column()`）
-- **ロール: `sfsp_worker`** — 読み取り専用（`videos`・`games`・`static_sites`へのSELECTのみ）。パスワードは`db-role-init`が`.env`の`SFSP_WORKER_DB_PASSWORD`から設定。SFSPワーカーがジョブのメタデータだけ確認する際に使用。以後に作成されるテーブルにもSELECTが付与されるデフォルト権限を設定。
+- **ロール: `sfsp_worker`** — 読み取り専用（`videos`・`games`・`static_sites`・`music`へのSELECTのみ。`music`は既存のDBでも`music-api`がロールがあれば`GRANT SELECT`する）。パスワードは`db-role-init`が`.env`の`SFSP_WORKER_DB_PASSWORD`から設定。SFSPワーカーがジョブのメタデータだけ確認する際に使用。以後に作成されるテーブルにもSELECTが付与されるデフォルト権限を設定。
 
 #### profile-db（`profile_db`）— プロフィール情報
 
@@ -122,7 +123,7 @@ Discordの招待リンク風、トークン（URL）ベースのクローズド�
 ファイルスキャンの全履歴を管理します。`uuid-ossp`拡張を使用。
 
 - **テーブル**
-  - `files` — スキャン対象ファイルのメタデータ。`id` UUID, `filename`, `filesize` BIGINT, `mime_type`, `sha256`（UNIQUEなし＝重複アップロード許可）, `storage_path`, `file_type`（`video`/`html`/`zip`/`other`）, `target_service`（`video`/`game`/`static_site`/`other`等）, `created_at`
+  - `files` — スキャン対象ファイルのメタデータ。`id` UUID, `filename`, `filesize` BIGINT, `mime_type`, `sha256`（UNIQUEなし＝重複アップロード許可）, `storage_path`, `file_type`（`video`/`html`/`zip`/`other`）, `target_service`（`stream`/`game`/`static-site`/`music`/`music-cover`/`profile`/`*-thumbnail`。sfsp-api の許可リストの値）, `created_at`
   - `scan_jobs` — ジョブ管理。`id` UUID, `file_id`（`files.id`へのFK、`ON DELETE CASCADE`）, `status`（`queued`/`running`/`clean`/`suspicious`/`malicious`/`failed`/`invalid`）, `processing_details`, `is_cleaned_up` BOOLEAN（クリーンアップフラグ）, `cleaned_up_at`, `event_published_at`（完了イベントをpublishした日時。再処理時の二重publish防止）, タイムスタンプ
   - `scan_results` — スキャン結果詳細。`id` UUID, `job_id`（`scan_jobs.id`へのFK、`ON DELETE CASCADE`）, `scanner`（`clamav`/`yara`）, `result`（`clean`/`suspicious`/`malicious`/`error`）, `details`, `raw_output` JSONB, `scanned_at`
 - **インデックス** — `sha256`・`file_id`・`job_id`に加え、クリーンアップ対象を高速検索する複合インデックス`idx_scan_jobs_cleanup(status, is_cleaned_up)`
@@ -134,7 +135,7 @@ Discordの招待リンク風、トークン（URL）ベースのクローズド�
 
 Atomosideaは**1つのMinIOインスタンス**で全オブジェクトストレージを統合します。イメージ `minio/minio:latest`、`restart: always`、データはプロジェクト内のホストディレクトリ`backend/storage_data`にバインドマウントして保存されます。APIポート`9000`とコンソールポート`9001`は`atmosidea-network`と`sfsp-isolated-net`の内部にのみ公開され、ホストにはポートを公開していません。
 
-全バケットを1インスタンス内で**バケット単位**に分離し、種別・スキャン状態別の論理分離を実現します。各コンテンツ種別（プロフィール・動画・ゲーム・static-site）とSFSP（Raw/Clean）は同じMinIO内の別バケットとして配置されます。
+全バケットを1インスタンス内で**バケット単位**に分離し、種別・スキャン状態別の論理分離を実現します。各コンテンツ種別（プロフィール・動画・ゲーム・static-site・音楽）とSFSP（Raw/Clean）は同じMinIO内の別バケットとして配置されます。
 
 ### MinIOインスタンス一覧
 
@@ -158,6 +159,7 @@ backend/storage_data/
 ├── static-sites/          # 静的サイトの配信ファイル（＋サムネイル: `thumbnails/`プレフィックス）
 ├── videos/                # HLS変換後の動画（.m3u8, .ts）（＋サムネイル: `thumbnails/<id>`キー）
 ├── games/                 # ゲームファイル（＋サムネイル: `thumbnails/<id>`キー）
+├── music/                 # 音声のHLS（`<id>/stream/`）とジャケット画像（`<id>/cover/`）
 ├── raw-files/             # スキャン前のオリジナル（SFSP）
 ├── clean-files/           # スキャン通過ファイル（SFSP）
 └── quarantine/            # 悪性・疑義ファイルの隔離先（SFSP）
@@ -181,6 +183,7 @@ backend/storage_data/
 | `games` | Nginxがゲームの`index.html`等を配信 |
 | `static-sites` | Nginxが静的サイトを配信 |
 | `videos` | NginxがHLSとサムネイル（`videos`内の`thumbnails/<id>`キー）を配信 |
+| `music` | Nginxが音声のHLS（`<id>/stream/`）とジャケット画像（`<id>/cover/`）を`/api/music/<id>/...`で配信 |
 
 ### 匿名アクセス無効（SFSP用・IAM保護）
 
@@ -204,11 +207,13 @@ MinIOでは、アプリ用サービス・アップロードAPI・SFSP API・各�
 | `PROFILE_MINIO_*` | profile-service、auth-service（アカウント削除時） | `app-profile-policy` | `user-profiles` に**全操作**＋バケット一覧 |
 | `STATIC_SITE_MINIO_*` | static-site-upload-api、static-site-worker、auth-service（アカウント削除時） | `app-static-site-policy` | `static-sites` に**全操作**＋バケット一覧 |
 | `VIDEO_MINIO_*` | video-upload-api、video-worker、auth-service（アカウント削除時） | `app-video-policy` | `videos` に**全操作**＋バケット一覧 |
+| `MUSIC_MINIO_*` | music-api、auth-service（アカウント削除時） | `app-music-policy` | `music` に**全操作**＋バケット一覧 |
 | `SFSP_API_*` | `sfsp-api` | `sfsp-api-policy` | `raw-files` に**全操作**＋バケット一覧（ジョブ作成・保存） |
 | `SFSP_WORKER_RAW_*` | `sfsp-worker` | `sfsp-worker-raw-policy` | `raw-files` から**GetObject/DeleteObject/ListBucket**（スキャン用取り込み・後処理削除） |
 | `SFSP_WORKER_CLEAN_*` | `sfsp-worker`、`video-upload-api`（HLS変換用に clean-files を読む） | `sfsp-worker-clean-policy` | `clean-files`・`quarantine`・`raw-files` に**全操作**＋バケット管理（Clean書込・Raw削除） |
 | `SFSP_GAME_WORKER_*` | `game-worker` | `sfsp-game-worker-policy` | `clean-files/*` から**GetObject**（展開用ダウンロード） |
 | `SFSP_VIDEO_WORKER_*` | `video-worker` | `sfsp-video-worker-policy` | `clean-files/*` から**GetObject**（差し替えサムネイルのダウンロード） |
+| `SFSP_MUSIC_WORKER_*` | `music-api` | `sfsp-music-worker-policy` | `clean-files/*` から**GetObject**だけ（変換する音声・ジャケット画像のダウンロード。compose で `SFSP_CLEAN_MINIO_*` として渡す） |
 | `SFSP_STATIC_SITE_WORKER_*` | `static-site-worker` | `sfsp-static-site-worker-policy` | `clean-files/*` から**GetObject/DeleteObject**（展開用ダウンロード・処理後の削除） |
 | `SFSP_PROFILE_WORKER_*` | `profile-service` | `sfsp-profile-worker-policy` | バケット一覧＋`clean-files/*` から**GetObject**（スキャン後アイコン取得） |
 
@@ -220,12 +225,12 @@ MinIOでは、アプリ用サービス・アップロードAPI・SFSP API・各�
 
 - **アップロードAPIは raw-files に触れない** — ファイルは sfsp-api 経由で `raw-files` に入る。アップロード側からスキャン前後のファイルへ直接干渉できない。
 - **Workerは「取り込み→書込み→削除」を1人が担当** — `sfsp-worker`がRawから読み取り、Cleanへ書き込み、処理済みRawを削除するフルサイクルを持つ。これによりスキャンパイプラインが完結。
-- **各コンテンツワーカーは「Cleanからの読み取り中心」** — ゲーム・動画・static-site・profileのワーカーは`clean-files/*`のGetObjectが基本（static-siteのみ処理後の削除用にDeleteObjectも持つ）。アップロードしたRawにはアクセスしない。
-- **アプリ用ユーザーは「自分のバケットだけ」** — `app-*-policy`は対応する1バケット（`games`・`user-profiles`・`static-sites`・`videos`）にのみ全操作を許可する。
+- **各コンテンツワーカーは「Cleanからの読み取り中心」** — ゲーム・動画・static-site・音楽・profileのワーカーは`clean-files/*`のGetObjectが基本（static-siteのみ処理後の削除用にDeleteObjectも持つ）。アップロードしたRawにはアクセスしない。
+- **アプリ用ユーザーは「自分のバケットだけ」** — `app-*-policy`は対応する1バケット（`games`・`user-profiles`・`static-sites`・`videos`・`music`）にのみ全操作を許可する。
 - **APIは「Rawへの全操作」** — ジョブ作成とファイル保存のため`raw-files`に全権限。
 - **まだ最小権限になっていない点** — `app-*-policy`と`sfsp-api-policy`は対象バケットに`s3:*`を許可している。また`video-upload-api`は clean-files を読むだけなのに、`sfsp-worker`用の`SFSP_WORKER_CLEAN_*`（clean-files・quarantine・raw-filesに全操作）を使っている（`EditAI.md` 15.4）。
 
-ポリシーファイル: `backend/minio-init/` 配下の`sfsp-*-policy.json`（7個）と`app-*-policy.json`（4個）。旧`sfsp-worker-policy.json`と`sfsp-upload-policy.json`は未使用だったため削除した。
+ポリシーファイル: `backend/minio-init/` 配下の`sfsp-*-policy.json`（8個）と`app-*-policy.json`（5個）。旧`sfsp-worker-policy.json`と`sfsp-upload-policy.json`は未使用だったため削除した。
 
 ---
 
@@ -238,7 +243,7 @@ MinIOでは、アプリ用サービス・アップロードAPI・SFSP API・各�
 1. **エイリアス設定** — 単一のMinIOに`mc alias set`で接続情報を設定（MinIOが健康になるまでループで待機）。
 2. **バケット作成** — `mc mb --ignore-existing`で全バケットを作成（既存は無視）。
 3. **匿名アクセス設定** — アプリ用バケットに`mc anonymous set download`を適用（バケットの作成と匿名設定は minio-init の役目。game-worker・static-site-upload-api の起動時の作成処理は削除済み。profile-service だけは今も起動時に `user-profiles` を確認・設定する）。
-4. **IAMポリシー作成** — `mc admin policy create`で11種類のポリシー（SFSP用7＋アプリ用4）をMinIOへ登録。
+4. **IAMポリシー作成** — `mc admin policy create`で13種類のポリシー（SFSP用8＋アプリ用5）をMinIOへ登録。
 5. **IAMユーザー作成・割り当て** — `mc admin user add`で各サービス用ユーザーを作成し、`mc admin policy attach`でポリシーを紐付け。
 
 **依存関係:**
@@ -282,7 +287,7 @@ MinIOでは、アプリ用サービス・アップロードAPI・SFSP API・各�
 | ファイル | 役割 |
 |---|---|
 | `backend/auth/auth-datebase/auth-db/init.sql` | auth-dbのスキーマ・ロール（パスワードなし）。管理者は投入しない |
-| `backend/datebase/app-db/init.sql` | app-dbの3テーブル・インデックス・トリガー・sfsp_worker権限 |
+| `backend/datebase/app-db/init.sql` | app-dbの4テーブル（videos・games・static_sites・music）・インデックス・トリガー・sfsp_worker権限 |
 | `backend/profile-service/profile-db/init.sql` | profile-dbのusersテーブル（テストデータは無し） |
 | `backend/team-service/team-db/init.sql` | team-dbのteams/team_members/team_join_requests/team_postsスキーマ |
 | `backend/security/sfsp-db/001_sfsp_initial_schema.sql` | sfsp-dbのfiles/scan_jobs/scan_resultsスキーマ |
@@ -297,15 +302,17 @@ MinIOでは、アプリ用サービス・アップロードAPI・SFSP API・各�
 | `backend/minio-init/sfsp-worker-clean-policy.json` | sfsp-workerのclean-files/quarantineへの書き込み・raw削除 |
 | `backend/minio-init/sfsp-game-worker-policy.json` | game-workerのclean-filesからの読み取り |
 | `backend/minio-init/sfsp-video-worker-policy.json` | video-workerのclean-filesからの読み取り |
+| `backend/minio-init/sfsp-music-worker-policy.json` | music-apiのclean-filesからの読み取り（GetObjectだけ） |
 | `backend/minio-init/sfsp-static-site-worker-policy.json` | static-site-workerのclean-filesからの読み取り・削除 |
 | `backend/minio-init/sfsp-profile-worker-policy.json` | profile-serviceのclean-filesからの読み取り |
 | `backend/minio-init/app-game-policy.json` | gamesバケットへの全操作（game系サービス） |
 | `backend/minio-init/app-profile-policy.json` | user-profilesバケットへの全操作（profile-service） |
 | `backend/minio-init/app-static-site-policy.json` | static-sitesバケットへの全操作（static-site系サービス） |
 | `backend/minio-init/app-video-policy.json` | videosバケットへの全操作（video系サービス） |
+| `backend/minio-init/app-music-policy.json` | musicバケットへの全操作（music-api・auth-service） |
 
 ### MinIOデータ（ホストディレクトリ・バインドマウント）
 
 | ディレクトリ | 担当MinIO | バケット |
 |---|---|---|
-| `backend/storage_data` | `atmosidea-minio` | 全バケット（`user-profiles`・`static-sites`・`videos`・`games`・`raw-files`・`clean-files`・`quarantine`）。サムネイルは専用バケットではなく`videos`/`static-sites`内の`thumbnails/<id>`キーに格納 |
+| `backend/storage_data` | `atmosidea-minio` | 全バケット（`user-profiles`・`static-sites`・`videos`・`games`・`music`・`raw-files`・`clean-files`・`quarantine`）。サムネイルは専用バケットではなく`videos`/`static-sites`内の`thumbnails/<id>`キーに格納 |

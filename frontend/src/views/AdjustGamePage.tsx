@@ -1,8 +1,11 @@
 import { useState, useEffect } from 'react';
+import { useElementWidth } from '../hooks/useElementWidth';
 import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
-import { Container, Typography, Box, CircularProgress, Alert, Paper, Button, Slider, Grid } from '@mui/material';
+import { Container, Typography, Box, Alert, Paper, Button, Slider, Grid } from '@mui/material';
 import { useAuth } from '../context/AuthContext';
+import { ContentProgress } from '../api/progress';
+import ProcessingProgress from '../components/ProcessingProgress';
 
 /** GET /api/games/:id が返すゲーム情報のうち、表示調整画面で使う項目。 */
 interface Game {
@@ -22,6 +25,8 @@ interface Game {
   native_width: number;
   /** ゲーム本来の高さ（px）。未設定なら 0 などの偽値になる。 */
   native_height: number;
+  /** 後処理（スキャン・展開・配置）の進み具合。処理中だけ入る。 */
+  progress?: ContentProgress;
 }
 
 /**
@@ -41,6 +46,10 @@ const AdjustGamePage = () => {
   const [scale, setScale] = useState(1.0);
   const [offsetX, setOffsetX] = useState(0);
   const [offsetY, setOffsetY] = useState(0);
+
+  // プレビュー枠の実際の表示幅（スマホでは 800px より狭くなる）
+  const [frameEl, setFrameEl] = useState<HTMLDivElement | null>(null);
+  const frameWidth = useElementWidth(frameEl, 800);
 
   // ゲーム情報を取得し、公開状態（public）になるまで 2 秒ごとにポーリングする。
   useEffect(() => {
@@ -76,7 +85,7 @@ const AdjustGamePage = () => {
           stopPolling();
         } else if (['error', 'failed', 'invalid', 'quarantined'].includes(fetchedGame.status)) {
           // 失敗系の終端状態: エラーを表示して停止する
-          setError(`ゲーム処理に失敗しました: ${fetchedGame.description}`);
+          setError(`ゲーム処理に失敗しました: ${fetchedGame.processing_details || fetchedGame.status}`);
           setLoading(false);
           stopPolling();
         } else {
@@ -114,17 +123,22 @@ const AdjustGamePage = () => {
     }
   };
 
-  // 読み込み中・処理中は進捗表示を出す
+  // 読み込み中・処理中は進み具合を出す（progress があれば段階と %、無ければ processing_details）
   if (loading || (game && game.status === 'processing')) {
+    let message = 'ゲームを準備中です...';
+    if (game?.status === 'scanning') {
+      message = 'セキュリティスキャンを実行中...';
+    } else if (game?.processing_details) {
+      message = game.processing_details;
+    }
     return (
       <Container>
-        <Typography variant="h5" align="center">ゲームを準備中です...</Typography>
-        <Box sx={{ display: 'flex', justifyContent: 'center', my: 4 }}>
-          <CircularProgress />
-        </Box>
-        <Typography align="center" color="text.secondary">
-          {game?.processing_details || 'この処理には数分かかることがあります。ページは自動的に更新されます。'}
-        </Typography>
+        <Typography variant="h5" align="center">ゲームを準備中です</Typography>
+        <ProcessingProgress
+          progress={game?.progress}
+          fallback={message}
+          hint="この処理には数分かかることがあります。終わると自動で調整画面に切り替わります。"
+        />
       </Container>
     );
   }
@@ -143,24 +157,28 @@ const AdjustGamePage = () => {
     targetDisplayWidth / nativeWidth,
     targetDisplayHeight / nativeHeight
   );
-  const finalIframeScale = baseScale * scale;
+  // 枠が 800px より狭いときは、詳細ページと同じく全体を「枠幅 / 800」倍に縮めて表示する。
+  // スライダーの値（保存する値）は 800x450 の座標系のまま扱う
+  const fit = frameWidth / targetDisplayWidth;
+  const finalIframeScale = baseScale * scale * fit;
 
   return (
     <Container maxWidth="lg">
-      <Typography variant="h4" gutterBottom>
+      <Typography variant="h4" gutterBottom sx={{ wordBreak: 'break-word' }}>
         ゲーム表示の調整: {game.title}
       </Typography>
       <Typography paragraph>
         スライダーを使って、ゲームの表示倍率と位置を調整してください。800x450のフレーム内にゲームが完璧に収まるようにします。
       </Typography>
 
-      {/* プレビュー枠: 800x450 の黒背景。はみ出した部分は overflow: hidden で隠す */}
+      {/* プレビュー枠: 最大 800x450（16:9 のまま画面幅に合わせて縮む）の黒背景。はみ出した部分は overflow: hidden で隠す */}
       <Paper
+        ref={setFrameEl}
         elevation={3}
         sx={{
-          width: '800px',
-          height: '450px',
-          maxWidth: '100%',
+          width: '100%',
+          maxWidth: targetDisplayWidth,
+          aspectRatio: `${targetDisplayWidth} / ${targetDisplayHeight}`,
           mx: 'auto',
           mb: 3,
           overflow: 'hidden',
@@ -176,7 +194,8 @@ const AdjustGamePage = () => {
           sx={{
             width: `${nativeWidth}px`,
             height: `${nativeHeight}px`,
-            transform: `translate(${offsetX}px, ${offsetY}px) scale(${finalIframeScale})`,
+            transform: `translate(${offsetX * fit}px, ${offsetY * fit}px) scale(${finalIframeScale})`,
+
             transformOrigin: 'center center',
             flexShrink: 0,
           }}

@@ -15,7 +15,10 @@ const (
 	mediaCSP = "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox"
 	// mediaCacheControl は HLS・画像の Cache-Control。
 	mediaCacheControl = "private, max-age=300"
-	jsonContentType   = "application/json; charset=utf-8"
+	// masterPlaylistCacheControl は動画のマスタープレイリスト（画質の一覧）の Cache-Control。
+	// 動画は先に 360p だけで公開し、あとで高い画質を足してマスターを差し替えるので、覚えさせない。
+	masterPlaylistCacheControl = "no-cache"
+	jsonContentType            = "application/json; charset=utf-8"
 )
 
 // writeJSON は JSON を返す（Cache-Control: no-store）。
@@ -73,6 +76,16 @@ func validatePlaylist(data []byte, hlsPath string) (out []byte, err error) {
 		}
 	}()
 	return hls.ValidatePlaylist(data, hls.KindForPath(hlsPath))
+}
+
+// validateMusicPlaylist は曲の再生リストを hls.ValidatePlaylist で確かめる（落ちたら誤りにする）。
+func validateMusicPlaylist(data []byte, hlsPath string) (out []byte, err error) {
+	defer func() {
+		if recover() != nil {
+			out, err = nil, errHLSUnavailable
+		}
+	}()
+	return hls.ValidatePlaylist(data, hls.MusicKindForPath(hlsPath))
 }
 
 // checkTSPrefix は hls.CheckTSPrefix を呼ぶ（落ちたら誤りにする）。

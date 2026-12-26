@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { Container, TextField, Button, Typography, Box, CircularProgress, Alert } from '@mui/material';
 import { useAuth } from '../context/AuthContext';
+import UploadProgress, { useUploadProgress } from '../components/UploadProgress';
 
 /** サムネイルのスキャン完了を待つ最大時間（ミリ秒）。超えたらタイムアウトとして reject する。 */
 const MAX_POLL_MS = 120000;
@@ -25,6 +26,8 @@ const EditStaticSitePage = () => {
   const [loading, setLoading] = useState(true);
   const [updating, setUpdating] = useState(false);
   const [isScanningThumbnail, setIsScanningThumbnail] = useState(false);
+  // サムネイルの送信の進み具合（送っている間だけ）
+  const upload = useUploadProgress();
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const navigate = useNavigate();
@@ -120,13 +123,16 @@ const EditStaticSitePage = () => {
         setIsScanningThumbnail(true);
         const thumbFormData = new FormData();
         thumbFormData.append('thumbnail', thumbnail);
+        upload.start(thumbnail.size);
         const res = await axios.put(`/api/static-sites/${id}`, thumbFormData, {
           headers: {
             'Content-Type': 'multipart/form-data',
             Authorization: `Bearer ${token}`,
           },
           signal: controller.signal,
+          onUploadProgress: upload.axiosHandler(),
         });
+        upload.reset();
         if (res.data.status === 'scanning') {
           // SFSP スキャンの完了を待つ。ワーカーはクリーンなサムネイルをストレージに
           // 書き込んでジョブ ID をクリアするので、その時点で保存された URL は
@@ -184,6 +190,7 @@ const EditStaticSitePage = () => {
       setIsScanningThumbnail(false);
     } finally {
       setUpdating(false);
+      upload.reset();
     }
   };
 
@@ -258,11 +265,11 @@ const EditStaticSitePage = () => {
                 }}
               >
                 <CircularProgress size={20} sx={{ color: 'white', mr: 1 }} />
-                <Typography variant="body2" sx={{ color: 'white' }}>スキャン中...</Typography>
+                <Typography variant="body2" sx={{ color: 'white' }}>{upload.progress ? 'アップロード中...' : 'スキャン中...'}</Typography>
               </Box>
             )}
           </Box>
-          {thumbnail && <Typography sx={{ ml: 2, display: 'inline' }}>{thumbnail.name}</Typography>}
+          {thumbnail && <Typography sx={{ ml: 2, display: 'inline', wordBreak: 'break-all' }}>{thumbnail.name}</Typography>}
         </Box>
         {/* 表示中のサムネイルと削除ボタン */}
         {thumbnailUrl && (
@@ -274,6 +281,8 @@ const EditStaticSitePage = () => {
             </Button>
           </Box>
         )}
+        {/* サムネイルの送信中は % と残り時間を出す（送り終えたらスキャン待ちの表示に変わる） */}
+        <UploadProgress progress={upload.progress} label="サムネイルをアップロード中" waitingLabel="送信しました。受け付けを待っています…" />
         <Button type="submit" variant="contained" color="primary" disabled={updating}>
           {updating ? <CircularProgress size={24} /> : '更新'}
         </Button>

@@ -16,8 +16,11 @@
 //	            [--header "K: V"]... [--wrong-tls-key] [--udp-port P] [--tcp-port P]
 //	            [--dial-timeout D] [--req-timeout D] [--settle D]
 //	serve       --dir D --peer-wg K --peer-ed K --endpoint E [--udp-port P] [--heartbeat D] [--duration D] [--apps]
-//	            [--list-flood N] [--list-delay D]
+//	            [--list-flood N] [--list-delay D] [--report NODE]...
 //	            登録された悪い相手の鯖になり、細工した応答を返す（serve.go）
+//	door        --endpoint tcp://host:port (--dir D [--name N] [--card-endpoint E]... | --card S | --garbage N | --raw-hex H)
+//	            [--raw] [--allow-loopback] [--timeout D]
+//	            自動公開モードの扉に依頼を 1 つ送り、答え（AURA・AURN・何も返さずに切る）を出す（door.go）
 //	tcp-garbage --addr host:port [--send-bytes N] [--frame-len N] [--timeout D]
 //	tcp-flood   --addr host:port [--conns N] [--frame none|tiny|valid4|malformed] [--duration D]
 //	            [--reconnect-delay D] [--once]   鍵なしで接続を開き続ける（flood.go）
@@ -97,6 +100,8 @@ func main() {
 		err = cmdRequest(ctx, args, log)
 	case "serve":
 		err = cmdServe(ctx, args, log)
+	case "door":
+		err = cmdDoor(ctx, args)
 	case "tcp-garbage":
 		err = cmdTCPGarbage(ctx, args)
 	case "tcp-flood":
@@ -128,7 +133,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: aurora-attack identity|invite|request|serve|tcp-garbage|tcp-flood|udp-probe|idle|selfcheck [flags]")
+	fmt.Fprintln(os.Stderr, "usage: aurora-attack identity|invite|request|serve|door|tcp-garbage|tcp-flood|udp-probe|idle|selfcheck [flags]")
 }
 
 func newLogger() *slog.Logger {
