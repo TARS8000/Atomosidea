@@ -154,7 +154,7 @@ const RegisterPage = () => {
 
         {!adminOnly && config?.local_registration && (
           <>
-            <Divider sx={{ width: '100%', my: 2 }}>または ユーザー名で</Divider>
+            {!(idServer && !config?.google_login) && <Divider sx={{ width: '100%', my: 2 }}>または ユーザー名で</Divider>}
             <Box component="form" onSubmit={handleSubmit} sx={{ width: '100%' }}>
               <TextField
                 margin="normal"

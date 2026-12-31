@@ -195,7 +195,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       console.error('Logout API call failed:', error);
     }
     clearSession();
-    navigate('/login', { replace: true });
+    // loggedOut：ID 鯖へ黙って移らない印（IdRedirectLogin）
+    navigate('/login', { replace: true, state: { loggedOut: true } });
   }, [navigate, clearSession]);
 
   // 更新もできず、ログインが切れたとき（別の端末からログアウトさせられた、パスワードが変わった、など）

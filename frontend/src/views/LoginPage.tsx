@@ -266,7 +266,8 @@ const LoginPage = () => {
 
   if (adminOnly && config.default_home && !showAdminLogin) {
     // ID 鯖のログイン画面へそのまま移る（Docs/AuroraLoginIdServer.md 1.5）
-    const from = (location.state as { from?: unknown } | null)?.from;
+    const navState = location.state as { from?: unknown; loggedOut?: unknown } | null;
+    const from = navState?.from;
     return (
       <Container maxWidth="xs">
         <Box sx={{ mt: 8, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
@@ -276,7 +277,12 @@ const LoginPage = () => {
           {oauthErrorMessage && (
             <Alert severity="error" sx={{ width: '100%', mt: 2 }}>{oauthErrorMessage}</Alert>
           )}
-          <IdRedirectLogin home={config.default_home} returnTo={returnPathFrom(from)} onCode={setAuroraStart} />
+          <IdRedirectLogin
+            home={config.default_home}
+            returnTo={returnPathFrom(from)}
+            arrivedByLogout={navState?.loggedOut === true}
+            onCode={setAuroraStart}
+          />
           <Link component="button" type="button" variant="body2" color="text.secondary" onClick={() => setShowAdminLogin(true)} sx={{ alignSelf: 'flex-end', mt: 4 }}>
             管理者の方はこちら
           </Link>
