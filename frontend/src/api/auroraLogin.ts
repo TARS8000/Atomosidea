@@ -17,12 +17,26 @@ export interface AuroraHome {
 }
 
 export interface AuroraStartResult {
+  /** 'code'（コードを打つ形）。古い auth-service は返さない */
+  mode?: 'code';
   code: string;
   expires_in: number;
   home_name: string;
   home_node_id_display: string;
   home_url?: string;
 }
+
+/** 飛んで戻る形の始まり：url（ID 鯖の画面。行きの値はフラグメント）へ移る */
+export interface AuroraRedirectStart {
+  mode: 'redirect';
+  url: string;
+  expires_in: number;
+  home_name: string;
+}
+
+export type AuroraFinishResult =
+  | { state: 'pending' }
+  | { state: 'done'; token: string; must_change_password: boolean; return_to?: string };
 
 export type AuroraPollResult =
   | { state: 'pending' }
@@ -492,6 +506,16 @@ export const auroraLoginApi = {
   homes: async (): Promise<{ enabled: boolean; homes: AuroraHome[]; unavailable?: boolean }> =>
     (await axios.get('/api/auth/aurora/homes')).data,
   start: async (home: string): Promise<AuroraStartResult> => (await axios.post('/api/auth/aurora/start', { home })).data,
+  /**
+   * ID 鯖のログイン画面へ飛んで戻る形で始める（Docs/AuroraLoginIdServer.md 1.5）。ID 鯖が古い・既定のホームでないときは、
+   * サーバーがコードの形で答える（mode: 'code'）。
+   */
+  startRedirect: async (body: { home: string; return_to?: string; prompt?: 'login' | 'register' }): Promise<AuroraStartResult | AuroraRedirectStart> =>
+    (await axios.post('/api/auth/aurora/start', { ...body, redirect: true })).data,
+  /** ID 鯖から戻ったブラウザーが、戻りの値を渡してログインを受け取る（作品鯖） */
+  finish: async (r: string): Promise<AuroraFinishResult> => (await axios.post('/api/auth/aurora/finish', { r })).data,
+  /** ID 鯖：作品鯖から飛んできた人を、ログインしたまま作品鯖へ戻す（許可は自動） */
+  continueTo: async (h: string): Promise<{ return_url: string; name: string }> => (await axios.post('/api/auth/aurora/continue', { h })).data,
   poll: async (): Promise<AuroraPollResult> => (await axios.post('/api/auth/aurora/poll')).data,
   cancel: async (): Promise<void> => {
     await axios.post('/api/auth/aurora/cancel');

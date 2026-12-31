@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -281,5 +282,36 @@ func TestLoginNameOnlyToNewPeers(t *testing.T) {
 	}
 	if ks := scored(b, a.id.NodeID); len(ks) != 0 {
 		t.Fatalf("scored: %v", ks)
+	}
+}
+
+// login_redirect（Docs/AuroraLoginIdServer.md 1.5）：心拍の名乗りを覚え、core への login/peers に載せる。忘れたら false。
+func TestLoginRedirectRemembered(t *testing.T) {
+	fn := newFakeNet()
+	a := newTestNode(t, fn, nodeOpt{name: "A"})
+	b := newTestNode(t, fn, nodeOpt{name: "B", threshold: 1e9})
+	link(a, b)
+	b.updatePeer(a.id.NodeID, func(p *store.Peer) { p.AllowLogin = true })
+	hb := func(on bool) {
+		b.n.handleSignal(b.peer(a.id.NodeID), protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: a.id.NodeID, Status: "ok", Version: "v",
+			Login: true, LoginMove: true, LoginClose: true, LoginMultiHome: true, LoginName: true, LoginRedirect: on})
+	}
+	peers := func() string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		b.n.handleLoginPeers(rec)
+		return rec.Body.String()
+	}
+	hb(false)
+	if b.n.remoteLoginRedirect(a.id.NodeID) || !strings.Contains(peers(), `"remote_login_redirect":false`) {
+		t.Fatalf("old peer: %s", peers())
+	}
+	hb(true)
+	if !b.n.remoteLoginRedirect(a.id.NodeID) || !strings.Contains(peers(), `"remote_login_redirect":true`) {
+		t.Fatalf("new peer: %s", peers())
+	}
+	b.n.forgetRemoteShares(a.id.NodeID)
+	if b.n.remoteLoginRedirect(a.id.NodeID) {
+		t.Fatal("login_redirect kept after forgetting the peer")
 	}
 }

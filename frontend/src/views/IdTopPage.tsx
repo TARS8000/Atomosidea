@@ -11,7 +11,8 @@ import { useAuth } from '../context/AuthContext';
 /**
  * ID 鯖のトップ（ログインのあと。Docs/AuroraLoginIdServer.md 1.4）。
  * 「コードを入れる」「作品鯖の一覧（ログイン共有がオンの相手。開くリンク）」「許可した鯖の一覧」の 3 つだけ。
- * 作品鯖のログイン画面に出たコードを、ここですぐ入れられる（コードを URL に入れて開く近道は入れない。決めたこと 5）。
+ * 作品鯖のログインは、ふつうは ID 鯖のログイン画面へ飛んで戻る形（コードは要らない。決めたこと 5 の決め直し、1.5）。
+ * コードの欄は、その形を知らない古い作品鯖と、ふつうの鯖どうしの共通ログインのために残す。
  */
 
 /** 作品鯖の一覧。開くと、その鯖のログイン画面で「ID 鯖でログイン」を押してもらう。 */
@@ -38,7 +39,7 @@ const SitesSection = () => {
     <Box>
       <Typography variant="h6" component="h2" gutterBottom>作品鯖</Typography>
       <Typography variant="body2" color="text.secondary" gutterBottom>
-        この ID 鯖のアカウントで入れる鯖です。開いて「ID 鯖でログイン」を押すとコードが出るので、上の欄に入れてください。
+        この ID 鯖のアカウントで入れる鯖です。開いて「ログイン」を押すと、そのまま入れます（古い鯖ではコードが出るので、上の欄に入れてください）。
       </Typography>
       {sites === null && !error && <CircularProgress size={20} />}
       {unavailable && <Alert severity="warning" sx={{ mt: 1 }}>いまは一覧を読めません。しばらくしてから開き直してください。</Alert>}

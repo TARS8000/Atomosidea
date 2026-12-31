@@ -33,6 +33,7 @@ type homeSite struct {
 	srv   testServer
 	name  string
 	peers []loginPeer
+	web   string // 相手の login/key に載せる画面のオリジン（空なら載せない）
 }
 
 func (rc *relayCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +67,11 @@ func (rc *relayCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if tail == "key" {
-		_ = json.NewEncoder(w).Encode(map[string]string{"kid": target.srv.kid(), "pub": target.srv.b64()})
+		key := map[string]string{"kid": target.srv.kid(), "pub": target.srv.b64()}
+		if target.web != "" {
+			key["web_origin"] = target.web
+		}
+		_ = json.NewEncoder(w).Encode(key)
 		return
 	}
 	req := httptest.NewRequest(r.Method, "/", r.Body)

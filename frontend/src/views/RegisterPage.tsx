@@ -2,7 +2,11 @@ import { useState } from 'react';
 import { Link as RouterLink, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
-import { isAdminOnly, useAuthConfig } from '../api/authConfig';
+import { isAdminOnly, isIdServer, useAuthConfig } from '../api/authConfig';
+import { afterLoginPath } from '../api/idLoginFlow';
+import IdRedirectLogin from '../components/IdRedirectLogin';
+import { AuroraLoginWait } from '../components/AuroraLoginPanel';
+import { AuroraStartResult } from '../api/auroraLogin';
 import {
   Container,
   Button,
@@ -37,6 +41,9 @@ const RegisterPage = () => {
   const config = useAuthConfig();
   // admin_only の作品鯖（Docs/AuroraLoginIdServer.md 1.2）：一般の登録と Google は出さず、ID 鯖で登録するよう案内する
   const adminOnly = isAdminOnly(config);
+  const idServer = isIdServer(config);
+  // ID 鯖が古いとき（コードの形に落ちたとき）の待ちの画面
+  const [auroraStart, setAuroraStart] = useState<AuroraStartResult | null>(null);
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
@@ -74,7 +81,8 @@ const RegisterPage = () => {
         display_name: displayName,
       });
       login(res.data.token);
-      navigate('/mypage');
+      // 作品鯖から飛んできた人は、作品鯖へ戻る（Docs/AuroraLoginIdServer.md 1.5）
+      navigate(afterLoginPath(idServer ? '/' : '/mypage'));
     } catch (err) {
       setError(serverError(err));
     } finally {
@@ -103,6 +111,24 @@ const RegisterPage = () => {
     }
   };
 
+  // ID 鯖に任せた作品鯖：ID 鯖の登録の画面へ移る（登録を閉じていればログイン画面。戻るとログイン済み。Docs/AuroraLoginIdServer.md 1.5）
+  if (adminOnly && config?.default_home) {
+    return (
+      <Container maxWidth="xs">
+        <Box sx={{ mt: 8, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+          <Typography variant="h4" component="h1" gutterBottom>
+            新規登録
+          </Typography>
+          {auroraStart ? (
+            <AuroraLoginWait start={auroraStart} onDone={(d) => { login(d.token); navigate('/'); }} onBack={() => setAuroraStart(null)} />
+          ) : (
+            <IdRedirectLogin home={config.default_home} returnTo="/" prompt="register" onCode={setAuroraStart} />
+          )}
+        </Box>
+      </Container>
+    );
+  }
+
   return (
     <Container maxWidth="xs">
       <Box sx={{ mt: 8, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
@@ -115,7 +141,7 @@ const RegisterPage = () => {
             この鯖では登録を受け付けていません。ID 鯖でアカウントを作り、
             <Link component={RouterLink} to="/login">ログイン画面</Link>の「ID 鯖でログイン」から入ってください。
           </Alert>
-        ) : (
+        ) : (idServer && !config?.google_login) ? null : (
           <Button
             fullWidth
             variant="outlined"

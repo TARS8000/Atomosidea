@@ -1,11 +1,13 @@
 import { useState } from 'react';
-import { Link as RouterLink, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link as RouterLink, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { setMustChangePassword } from '../api/session';
 import { AuroraStartResult } from '../api/auroraLogin';
 import { AuroraHomePicker, AuroraLoginWait } from '../components/AuroraLoginPanel';
 import { SiteContactNote } from '../components/SiteNotice';
+import IdRedirectLogin from '../components/IdRedirectLogin';
+import { afterLoginPath, returnPathFrom } from '../api/idLoginFlow';
 import { isAdminOnly, isIdServer, useAuthConfig } from '../api/authConfig';
 import {
   Container,
@@ -54,8 +56,12 @@ const serverError = (err: unknown, fallback: string): string => {
  * 二段階認証を有効にしているアカウントは、パスワードのあとに認証アプリのコード（または予備コード）を入れる。
  * Google ログイン失敗時に付く ?error=<code> を読み取ってエラーを表示する。
  *
- * admin_only の作品鯖（ID 鯖に任せた鯖。Docs/AuroraLoginIdServer.md 1.2・1.5）では、「ID 鯖でログイン」をいちばん上に大きく出し、
- * Google と新規登録は出さない。パスワードのログインは「管理者のログイン」の小さいリンクの先（管理者と救済した人のため）。
+ * admin_only の作品鯖（ID 鯖に任せた鯖。Docs/AuroraLoginIdServer.md 1.2・1.5）では、開いたらそのまま ID 鯖のログイン画面へ移る
+ * （ログインすると、この鯖の元のページへ戻ってくる）。パスワードのログインは「管理者の方はこちら」の小さいリンクの先
+ * （管理者と救済した人のため。?admin=1 でも開く）。ID 鯖が古い・既定のホームが無いときは、今までのホーム鯖の選びとコード。
+ *
+ * ID 鯖では、前からのログイン画面のまま（Google を使わない鯖では Google のボタン、登録を閉じているあいだは新規登録を出さない）。
+ * 作品鯖から飛んできた人は、ログインできたら /aurora/continue（作品鯖へ戻る）へ進む。
  */
 const LoginPage = () => {
   const [searchParams] = useSearchParams();
@@ -74,6 +80,7 @@ const LoginPage = () => {
   // ほかの鯖のアカウントで入る（確認コードを出して、ホーム鯖での許可を待っているあいだ）
   const [auroraStart, setAuroraStart] = useState<AuroraStartResult | null>(null);
   const navigate = useNavigate();
+  const location = useLocation();
   const { login } = useAuth();
   const config = useAuthConfig();
   const adminOnly = isAdminOnly(config);
@@ -100,7 +107,7 @@ const LoginPage = () => {
     } else if (data.used_recovery_code) {
       navigate('/settings/security?recovery=1');
     } else {
-      navigate(idServer ? '/' : '/mypage');
+      navigate(afterLoginPath(idServer ? '/' : '/mypage'));
     }
   };
 
@@ -238,7 +245,7 @@ const LoginPage = () => {
               ? 'この欄は、この鯖の管理者と、管理者から仮のパスワードを受け取った人のためのものです。'
               : 'パスワードを忘れたときは、管理者に連絡してください（仮のパスワードを出してもらえます）。'}
           </Typography>
-          {!adminOnly && (
+          {!adminOnly && (!idServer || config?.local_registration) && (
             <Typography variant="body2" sx={{ mt: 2 }}>
               アカウントがない方は <Link component={RouterLink} to="/register">新規登録</Link>
             </Typography>
@@ -252,6 +259,45 @@ const LoginPage = () => {
       <Container maxWidth="xs">
         <Box sx={{ mt: 8, display: 'flex', justifyContent: 'center' }}>
           <CircularProgress />
+        </Box>
+      </Container>
+    );
+  }
+
+  if (adminOnly && config.default_home && !showAdminLogin) {
+    // ID 鯖のログイン画面へそのまま移る（Docs/AuroraLoginIdServer.md 1.5）
+    const from = (location.state as { from?: unknown } | null)?.from;
+    return (
+      <Container maxWidth="xs">
+        <Box sx={{ mt: 8, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+          <Typography variant="h4" component="h1" gutterBottom>
+            ログイン
+          </Typography>
+          {oauthErrorMessage && (
+            <Alert severity="error" sx={{ width: '100%', mt: 2 }}>{oauthErrorMessage}</Alert>
+          )}
+          <IdRedirectLogin home={config.default_home} returnTo={returnPathFrom(from)} onCode={setAuroraStart} />
+          <Link component="button" type="button" variant="body2" color="text.secondary" onClick={() => setShowAdminLogin(true)} sx={{ alignSelf: 'flex-end', mt: 4 }}>
+            管理者の方はこちら
+          </Link>
+          <SiteContactNote />
+        </Box>
+      </Container>
+    );
+  }
+
+  if (adminOnly && config.default_home) {
+    // 管理者の方はこちら（管理者と、管理者から仮のパスワードを受け取った人）
+    return (
+      <Container maxWidth="xs">
+        <Box sx={{ mt: 8, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+          <Typography variant="h4" component="h1" gutterBottom>
+            管理者のログイン
+          </Typography>
+          {passwordForm}
+          <Link component="button" type="button" variant="body2" onClick={() => setShowAdminLogin(false)} sx={{ alignSelf: 'flex-start', mt: 2 }}>
+            ID 鯖のアカウントでログイン
+          </Link>
         </Box>
       </Container>
     );
@@ -296,16 +342,21 @@ const LoginPage = () => {
           <Alert severity="error" sx={{ width: '100%', mt: 2 }}>{oauthErrorMessage}</Alert>
         )}
 
-        <Button
-          fullWidth
-          variant="outlined"
-          onClick={handleGoogleLogin}
-          sx={{ mt: 2, mb: 2 }}
-        >
-          Googleでログイン
-        </Button>
+        {/* ID 鯖で Google を使わないときは出さない（押しても入れないので） */}
+        {(!idServer || config.google_login) && (
+          <>
+            <Button
+              fullWidth
+              variant="outlined"
+              onClick={handleGoogleLogin}
+              sx={{ mt: 2, mb: 2 }}
+            >
+              Googleでログイン
+            </Button>
 
-        <Divider sx={{ width: '100%', my: 2 }}>または ユーザー名で</Divider>
+            <Divider sx={{ width: '100%', my: 2 }}>または ユーザー名で</Divider>
+          </>
+        )}
 
         {passwordForm}
 

@@ -31,6 +31,8 @@ import AuroraGamePage from './views/AuroraGamePage';
 import AuroraTeamPage from './views/AuroraTeamPage';
 import AuroraSitePage from './views/AuroraSitePage';
 import AuroraAdminPage from './views/AuroraAdminPage';
+import AuroraContinuePage from './views/AuroraContinuePage';
+import AuroraLoginReturnPage from './views/AuroraLoginReturnPage';
 import AuroraLoginApprovePage from './views/AuroraLoginApprovePage';
 import AuroraChoosePage from './views/AuroraChoosePage';
 import IdTopPage from './views/IdTopPage';
@@ -157,6 +159,9 @@ function App() {
                 <Route path="/login/success" element={<LoginSuccessPage />} />
                 <Route path="/settings/security" element={<SecuritySettingsPage />} />
                 <Route path="/aurora/login-approve" element={<AuroraLoginApprovePage />} />
+                {/* ID 鯖のログイン画面へ飛んで戻る形（Docs/AuroraLoginIdServer.md 1.5）：continue は ID 鯖、login-return は作品鯖 */}
+                <Route path="/aurora/continue" element={<AuroraContinuePage />} />
+                <Route path="/aurora/login-return" element={<AuroraLoginReturnPage />} />
                 <Route path="/aurora/choose" element={<AuroraChoosePage />} />
                 <Route path="/admin/aurora" element={<AuroraAdminPage />} />
                 {/* ここから下は作品の画面（ID 鯖では出さない） */}

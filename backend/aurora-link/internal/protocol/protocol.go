@@ -371,6 +371,9 @@ type Hello struct {
 	// LoginName はこの鯖が許可の確かめの応答の name（ホームでの表示名。Docs/AuroraLoginIdServer.md 1.6）を知っているか。
 	// false の相手には name を送らない
 	LoginName bool `json:"login_name,omitempty"`
+	// LoginRedirect はこの鯖が「ID 鯖のログイン画面へ飛んで戻る」形（Docs/AuroraLoginIdServer.md 1.5。証明の ret）を知っているか。
+	// 入る側（鯖B）は、既定のホームがこれを名乗ったときだけその形を使い、名乗らなければコードを打つ形にする
+	LoginRedirect bool `json:"login_redirect,omitempty"`
 }
 
 // Video は外に見せてよい動画の項目だけ（投稿者 ID・チーム・ファイル名・処理の詳細は出さない）。
@@ -414,6 +417,8 @@ type Signal struct {
 	LoginMultiHome bool `json:"login_multihome,omitempty"`
 	// LoginName は送り手が許可の確かめの name を知っているか（心拍。Docs/AuroraLoginIdServer.md 1.6）
 	LoginName bool `json:"login_name,omitempty"`
+	// LoginRedirect は送り手が「ID 鯖のログイン画面へ飛んで戻る」形を知っているか（心拍。Docs/AuroraLoginIdServer.md 1.5）
+	LoginRedirect bool `json:"login_redirect,omitempty"`
 }
 
 // PublicPeers は GET /aurora/v1/public/peers の応答（4.14.5）。Self は答えた鯖の公開カード、
@@ -602,11 +607,12 @@ func DecodeSignal(body []byte) (Signal, error) {
 		LoginClose bool            `json:"login_close"`
 		LoginMulti bool            `json:"login_multihome"`
 		LoginName  bool            `json:"login_name"`
+		LoginRedir bool            `json:"login_redirect"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return Signal{}, errors.New("protocol: bad json")
 	}
-	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public, Music: raw.Music, Login: raw.Login, LoginMove: raw.LoginMove, LoginClose: raw.LoginClose, LoginMultiHome: raw.LoginMulti, LoginName: raw.LoginName}
+	s := Signal{Type: raw.Type, NodeID: raw.NodeID, Status: raw.Status, Reason: raw.Reason, Version: raw.Version, Time: raw.Time, Apps: raw.Apps, Teams: raw.Teams, Public: raw.Public, Music: raw.Music, Login: raw.Login, LoginMove: raw.LoginMove, LoginClose: raw.LoginClose, LoginMultiHome: raw.LoginMulti, LoginName: raw.LoginName, LoginRedirect: raw.LoginRedir}
 	if r := bytes.TrimSpace(raw.Reports); len(r) > 0 && !bytes.Equal(r, []byte("null")) {
 		dec := json.NewDecoder(bytes.NewReader(r))
 		reps, err := decodeObjects[Report](dec, MaxReports, "reports")

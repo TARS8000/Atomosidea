@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -61,6 +62,9 @@ type auroraAssertion struct {
 	Iat int64  `json:"iat"`
 	Exp int64  `json:"exp"`
 	Jti string `json:"jti"`
+	// Ret は「ID 鯖のログイン画面へ飛んで戻る」形（Docs/AuroraLoginIdServer.md 1.5）のときだけ：鯖A がブラウザーに持たせた
+	// 戻りの値の SHA-256（returnHash）。鯖B はブラウザーが運んできた戻りの値と合うときだけログインを出す。コードの形では無い
+	Ret string `json:"ret,omitempty"`
 }
 
 // assertionExpect は鯖B が確かめるときに合っていなければならない値。
@@ -69,10 +73,15 @@ type assertionExpect struct {
 	Aud string // 自分のノード ID
 	Rid string // このブラウザーの待ちの要求
 	Kid string // 控えた鍵の指紋
+	// Ret は飛んで戻る形のとき、ブラウザーが運んできた戻りの値の SHA-256（returnHash）。コードの形なら空（証明に ret があれば断る）
+	Ret string
 }
 
 // errAssertionKid は署名した鍵が控えと違う（鍵が変わった。Docs/AuroraLogin.md 6.7）。
 var errAssertionKid = errors.New("assertion: key id differs from the pinned key")
+
+// errAssertionReturn は、飛んで戻る形で、ブラウザーの運んだ戻りの値が証明の ret と合わない。
+var errAssertionReturn = errors.New("assertion: return value differs")
 
 // errAssertionAdmin は「管理者でない」の印が無い・true（鯖A がおかしい）。
 var errAssertionAdmin = errors.New("assertion: admin flag missing or true")
@@ -161,6 +170,12 @@ func verifyAssertion(tok string, pub ed25519.PublicKey, want assertionExpect, no
 		return a, errAssertionAdmin
 	case !uuidRe.MatchString(a.Sub) || !uuidRe.MatchString(a.Gid) || !uuidRe.MatchString(a.Jti):
 		return a, errors.New("assertion: bad id")
+	case want.Ret == "" && a.Ret != "":
+		// コードの形の要求に、飛んで戻る形の証明は使わせない
+		return a, errors.New("assertion: unexpected return binding")
+	case want.Ret != "" && (!hexRe64.MatchString(a.Ret) || subtle.ConstantTimeCompare([]byte(a.Ret), []byte(want.Ret)) != 1):
+		// 戻りの値が合わない（このブラウザーが ID 鯖から戻ってきたのではない）
+		return a, errAssertionReturn
 	}
 	iat, exp := time.Unix(a.Iat, 0), time.Unix(a.Exp, 0)
 	switch {
@@ -222,6 +237,27 @@ func normalizeLoginCode(s string) (string, bool) {
 // loginCodeHash は鯖A が要求を引く値（コードそのものは送らない・置かない）。
 func loginCodeHash(code string) string {
 	sum := sha256.Sum256([]byte("aurora-login-code\n" + code))
+	return hex.EncodeToString(sum[:])
+}
+
+// 飛んで戻る形（Docs/AuroraLoginIdServer.md 1.5）の値。どれも 32 バイトの乱数の base64url（43 文字）。
+//   - 行きの値（handle）：鯖B が作り、ブラウザーの URL のフラグメント（#h=）で ID 鯖へ運ぶ。ID 鯖は redirectHandleHash で要求を引く。
+//     コードとは頭の文字を変えたハッシュなので、打ち込んだコード（lookup）で飛んで戻る形の要求は引けず、逆もできない。
+//   - 戻りの値（ret）：ID 鯖が許可のたびに作り、フラグメント（#r=）で鯖B へ運ぶ。証明には returnHash だけを入れる。
+var handleRe = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+
+// hexRe64 は 16 進 64 文字（SHA-256）。
+var hexRe64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// redirectHandleHash は飛んで戻る形の要求を ID 鯖が引く値（POST login/requests の code_hash に入れる）。
+func redirectHandleHash(handle string) string {
+	sum := sha256.Sum256([]byte("aurora-login-redirect\n" + handle))
+	return hex.EncodeToString(sum[:])
+}
+
+// returnHash は戻りの値の SHA-256（証明の ret）。
+func returnHash(ret string) string {
+	sum := sha256.Sum256([]byte("aurora-login-return\n" + ret))
 	return hex.EncodeToString(sum[:])
 }
 

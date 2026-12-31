@@ -199,6 +199,8 @@ nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログイン�
 | B | GET `/api/auth/admins` | — | `{"ids": [...]}`。管理者（有効なもの）の users.id。画面が名前の横に「管理者」の札を出す（1.6 の D-2） |
 | A | GET `/api/auth/aurora/sites` | JWT | ID 鯖だけ（ほかは `{"enabled": false, "sites": []}`）。`{"enabled": true, "sites": [{"node_id", "node_id_display", "name", "online", "url", "local"}], "unavailable"?: true}`。ID 鯖のトップの作品鯖の一覧（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.4）。相手は `/homes` と同じ決まり。`url` は相手の `login/key` の `web_origin`（10 分覚える。聞けなければ空）。`web_origin` が手元の網の中でしか開けない形（localhost・プライベート・CGNAT の IP、点のない名前、`.local` など）なら `url` は空で `local: true`（1.8） |
 | A | DELETE `/api/auth/aurora/grants/:id` | JWT | 204。鯖B のセッションは次の確かめ（最長 約 16 分）で切れる |
+| A | POST `/api/auth/aurora/continue` | JWT | ID 鯖のログイン画面へ飛んで戻る形（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.5.1）。`{"h"}` → 200 `{"return_url", "name"}` / 400 / 403（管理者は `"admin": true`・共有していない・止めたアカウントなど。`back_url` 付きのことがある）/ 404（期限切れ・使った）/ 409 / 502（相手の画面の URL が分からない） |
+| B | POST `/api/auth/aurora/finish` | Cookie `atm_aurora_login` | 同じく。`{"r"}` → 200 `{"state": "done", "token", "return_to"}` ＋ Cookie `atm_refresh` / 200 `{"state": "pending"}` / 400 / 403（`r` が証明の `ret` と合わない・共有していない）/ 410 / 502 |
 | B | `/api/auth/admin/aurora/...` | JWT（管理者。DB の `is_admin` で確かめる） | 3.5 |
 | 両方 | GET `/api/auth/config` | — | `"aurora_login": {"enabled", "home"}` を足した |
 | 両方 | GET `/api/auth/me` | JWT | `"home": {"node_id", "node_id_display", "name"}`（ほかの鯖のアカウントだけ。ほかは `null`）と `"aurora_can_approve": bool`（ホーム鯖になれる・管理者でない・ほかの鯖のアカウントでない）を足した。`provider = 'aurora'` なら `email`・`login_id` は空 |
@@ -285,6 +287,8 @@ nginx は `/api/auth/aurora/(start|approve|approve/lookup)` を、ログイン�
 }
 ```
 
+- `ret`（任意）：ID 鯖のログイン画面へ飛んで戻る形のときだけ、ID 鯖がブラウザーに持たせた戻りの値の SHA-256（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.5.1）。
+  鯖B はその形の要求には `ret` が合う証明だけを、コードの形の要求には `ret` の無い証明だけを受ける。
 - 入れないもの：ログイン ID（ユーザー名。ほかの人に見せない決まり）、メールアドレス、`acctCreated`、2 段階認証の有無、IP。
 - 期限は 120 秒（`AURORA_LOGIN_ASSERTION_TTL_SECONDS`、300 秒まで）。鯖B は ±60 秒の時計のずれを許し、`iat` から `exp` が 5 分を超える証明は断る。
 

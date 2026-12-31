@@ -34,6 +34,45 @@ type bReq struct {
 	CookieHash string `json:"cookie_hash"` // Cookie の乱数の SHA-256（16 進）
 	Exp        int64  `json:"exp"`
 	State      string `json:"state"` // pending | denied
+	// Mode は "redirect"（ID 鯖のログイン画面へ飛んで戻る形。Docs/AuroraLoginIdServer.md 1.5）か空（コードを打つ形）。
+	// redirect の要求は poll ではログインを出さず、ブラウザーが戻りの値を持って finish に来たときだけ出す
+	Mode string `json:"mode,omitempty"`
+	// ReturnTo はログインのあとに開くこの鯖のページ（パスだけ。cleanReturnPath を通したもの）
+	ReturnTo string `json:"return_to,omitempty"`
+}
+
+// bModeRedirect は飛んで戻る形の印。
+const bModeRedirect = "redirect"
+
+// auroraReturnPath は ID 鯖から戻ってくるこの鯖のページ（戻りの値はフラグメントの #r= で来る。ID 鯖は相手の web_origin ＋ これにだけ戻す）。
+const auroraReturnPath = "/aurora/login-return"
+
+// auroraContinuePath は ID 鯖の、飛んできた人を受けるページ（行きの値はフラグメントの #h= で運ぶ。nginx の記録・Referer に残らない）。
+const auroraContinuePath = "/aurora/continue"
+
+// cleanReturnPath はログインのあとに開くページを、この鯖の中のパスだけに絞る（どこへでも飛ばせる穴にしない）。違えば "/"。
+func cleanReturnPath(s string) string {
+	if s == "" || len(s) > 512 || !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") || strings.HasPrefix(s, "/\\") {
+		return "/"
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == '\\' {
+			return "/"
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" || !strings.HasPrefix(u.Path, "/") {
+		return "/"
+	}
+	// ログインの画面・戻りのページそのものには戻さない（もう一度飛んでしまう）
+	if u.Path == "/login" || u.Path == auroraReturnPath || strings.HasPrefix(u.Path, "/login/") {
+		return "/"
+	}
+	out := u.EscapedPath()
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	return out
 }
 
 func bReqKey(rid string) string      { return "aurora_login_b:" + rid }
@@ -193,6 +232,12 @@ func startHandler(c *gin.Context) {
 	}
 	var req struct {
 		Home string `json:"home"`
+		// Redirect は「ID 鯖のログイン画面へ飛んで戻る」形を望む（既定のホームで、相手が login_redirect を名乗ったときだけ使う。
+		// 使えなければコードの形で答える。Docs/AuroraLoginIdServer.md 1.5）
+		Redirect bool   `json:"redirect"`
+		ReturnTo string `json:"return_to"`
+		// Prompt は "login"（ログアウトの直後。ID 鯖で黙って入らずログイン画面を出す）か "register"（登録の画面から）
+		Prompt string `json:"prompt"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || !nodeIDRe.MatchString(req.Home) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "ホーム鯖を選んでください。"})
@@ -245,15 +290,24 @@ func startHandler(c *gin.Context) {
 		return
 	}
 	exp := now.Add(aurora.codeTTL)
+	// 飛んで戻る形にするか：既定のホーム（ID 鯖）で、相手がその形を名乗り、相手の画面の URL が分かるときだけ（ほかはコードの形）
+	redirect := req.Redirect && isDefaultHome(req.Home) && home.RemoteLoginRedirect && webOrigin != ""
 	var code string
 	for attempt := 0; ; attempt++ {
-		code, err = newLoginCode()
+		var hash string
+		if redirect {
+			code, err = randomURLToken(32)
+			hash = redirectHandleHash(code)
+		} else {
+			code, err = newLoginCode()
+			hash = loginCodeHash(code)
+		}
 		if err != nil {
 			busy()
 			return
 		}
 		st, data, err := auroraCore(ctx, http.MethodPost, req.Home+"/requests", map[string]any{
-			"v": 1, "rid": rid, "code_hash": loginCodeHash(code), "exp": exp.Unix(),
+			"v": 1, "rid": rid, "code_hash": hash, "exp": exp.Unix(),
 		})
 		if err != nil {
 			auroraAudit(ctx, "request_failed", req.Home, nil, "unreachable")
@@ -278,7 +332,11 @@ func startHandler(c *gin.Context) {
 		}
 		return
 	}
-	v, _ := json.Marshal(bReq{Home: req.Home, HomeName: home.Name, CookieHash: fmt.Sprintf("%x", hashSecret(secret)), Exp: exp.Unix(), State: "pending"})
+	breq := bReq{Home: req.Home, HomeName: home.Name, CookieHash: fmt.Sprintf("%x", hashSecret(secret)), Exp: exp.Unix(), State: "pending"}
+	if redirect {
+		breq.Mode, breq.ReturnTo = bModeRedirect, cleanReturnPath(req.ReturnTo)
+	}
+	v, _ := json.Marshal(breq)
 	if err := redisClient.Set(ctx, bReqKey(rid), v, aurora.codeTTL).Err(); err != nil {
 		busy()
 		return
@@ -287,7 +345,18 @@ func startHandler(c *gin.Context) {
 	redisClient.Expire(ctx, bPendingKey(req.Home), aurora.codeTTL+time.Hour)
 	auroraAudit(ctx, "request_started", req.Home, nil, "")
 	setAuroraLoginCookie(c, rid+"."+secret, aurora.codeTTL)
-	resp := gin.H{"code": formatLoginCode(code), "expires_in": int(aurora.codeTTL.Seconds()), "home_name": home.Name,
+	if redirect {
+		// 行きの値はフラグメントで運ぶ（ID 鯖の nginx の記録・Referer に残らない。ID 鯖の画面が読んで本文で送る）
+		frag := "#h=" + code
+		switch req.Prompt {
+		case "login", "register":
+			frag += "&p=" + req.Prompt
+		}
+		c.JSON(http.StatusOK, gin.H{"mode": bModeRedirect, "url": webOrigin + auroraContinuePath + frag, "expires_in": int(aurora.codeTTL.Seconds()),
+			"home_name": home.Name})
+		return
+	}
+	resp := gin.H{"mode": "code", "code": formatLoginCode(code), "expires_in": int(aurora.codeTTL.Seconds()), "home_name": home.Name,
 		"home_node_id_display": home.NodeIDDisplay, "self_name": lp.Name}
 	if webOrigin != "" {
 		resp["home_url"] = webOrigin
@@ -380,6 +449,11 @@ func pollHandler(c *gin.Context) {
 		return
 	}
 	pending := func() { c.JSON(http.StatusOK, gin.H{"state": "pending"}) }
+	if v.Mode == bModeRedirect {
+		// 飛んで戻る形の要求は、戻りの値を持ったブラウザー（finish）でだけ終える。ここで鯖A に聞くと証明を受け取ってしまう
+		c.JSON(http.StatusConflict, gin.H{"error": "この要求は ID 鯖から戻ったときに終わります。"})
+		return
+	}
 	if v.State == "denied" {
 		c.JSON(http.StatusOK, gin.H{"state": "denied"})
 		return
@@ -437,11 +511,18 @@ func pollHandler(c *gin.Context) {
 		pending()
 		return
 	}
+	completeAuroraLogin(c, rid, v, resp.Assertion, resp.Moves, resp.Homes, "")
+}
+
+// completeAuroraLogin は鯖A から受け取った証明でログインを出す（poll と finish の続き）。ret は飛んで戻る形のとき、
+// ブラウザーが運んできた戻りの値のハッシュ（証明の ret と合わなければ断る）。成功なら 200 {state: done, token}。
+func completeAuroraLogin(c *gin.Context, rid string, v bReq, assertion string, moves, homes []string, ret string) {
+	ctx := c.Request.Context()
 	// 証明は 1 回しか来ない。ここから先で失敗したら、この要求は終わり
 	dropBReq(ctx, rid, v)
 	clearAuroraLoginCookie(c)
 	fail := func(status int, msg string) { c.JSON(status, gin.H{"error": msg}) }
-	a, err := acceptAssertion(ctx, v, rid, resp.Assertion)
+	a, err := acceptAssertion(ctx, v, rid, assertion, ret)
 	if err != nil {
 		var ae *assertionRefusal
 		if errors.As(err, &ae) {
@@ -453,8 +534,8 @@ func pollHandler(c *gin.Context) {
 		return
 	}
 	// 引っ越し証明の鎖が添えられていれば確かめる（通らなければ記録して、ふつうのログインを続ける。4.4）
-	chain := checkMoveChain(ctx, v.Home, a, resp.Moves)
-	u, err := findOrCreateAuroraAccountHomes(ctx, v, a, chain, resp.Homes)
+	chain := checkMoveChain(ctx, v.Home, a, moves)
+	u, err := findOrCreateAuroraAccountHomes(ctx, v, a, chain, homes)
 	if err != nil {
 		var ae *assertionRefusal
 		if errors.As(err, &ae) {
@@ -481,8 +562,83 @@ func pollHandler(c *gin.Context) {
 		fail(http.StatusInternalServerError, "ログインの処理に失敗しました。")
 		return
 	}
-	auroraAudit(ctx, "login", v.Home, &u.ID, "")
-	c.JSON(http.StatusOK, gin.H{"state": "done", "token": token, "must_change_password": false})
+	auroraAudit(ctx, "login", v.Home, &u.ID, v.Mode)
+	out := gin.H{"state": "done", "token": token, "must_change_password": false}
+	if v.Mode == bModeRedirect {
+		out["return_to"] = v.ReturnTo
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+// finishHandler: POST /api/auth/aurora/finish {r}（Cookie）。ID 鯖から戻ってきたブラウザーが、戻りの値を持って来る
+// （Docs/AuroraLoginIdServer.md 1.5）。要求を始めたブラウザー（Cookie）で、ID 鯖が渡した戻りの値（証明の ret と合う）を
+// 持っているときだけログインを出す。Cookie だけ（要求を始めた人）でも、戻りの値だけ（ID 鯖で許可した人）でも入れない。
+func finishHandler(c *gin.Context) {
+	ctx := c.Request.Context()
+	gone := func() {
+		clearAuroraLoginCookie(c)
+		c.JSON(http.StatusGone, gin.H{"error": "ログインの期限が切れました。もう一度ログインしてください。"})
+	}
+	var req struct {
+		R string `json:"r"`
+	}
+	if !aurora.enabled {
+		gone()
+		return
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || !handleRe.MatchString(req.R) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ログインの続きの値が正しくありません。もう一度ログインしてください。"})
+		return
+	}
+	rid, v, ok := loadBReq(c)
+	if !ok || v.Mode != bModeRedirect {
+		gone()
+		return
+	}
+	// このブラウザーからは 1 秒に 1 回
+	if ok, err := redisClient.SetNX(ctx, bPollRLKey(rid), 1, aurora.pollInterval).Result(); err != nil || !ok {
+		c.JSON(http.StatusTooManyRequests, gin.H{"state": "pending"})
+		return
+	}
+	st, data, err := auroraCore(ctx, http.MethodGet, v.Home+"/requests/"+rid, nil)
+	if err != nil || st == http.StatusServiceUnavailable || st == http.StatusBadGateway {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "ID 鯖に届きません。少し待ってから、もう一度お試しください。"})
+		return
+	}
+	if st == http.StatusNotFound || st == http.StatusGone {
+		dropBReq(ctx, rid, v)
+		gone()
+		return
+	}
+	if st == http.StatusForbidden {
+		dropBReq(ctx, rid, v)
+		clearAuroraLoginCookie(c)
+		c.JSON(http.StatusForbidden, gin.H{"error": "その鯖とは、いまログインを共有していません。"})
+		return
+	}
+	var resp struct {
+		State     string   `json:"state"`
+		Assertion string   `json:"assertion"`
+		Moves     []string `json:"moves"`
+		Homes     []string `json:"homes"`
+	}
+	if st != http.StatusOK || json.Unmarshal(data, &resp) != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "ID 鯖に届きません。少し待ってから、もう一度お試しください。"})
+		return
+	}
+	switch resp.State {
+	case "approved":
+	case "denied":
+		dropBReq(ctx, rid, v)
+		clearAuroraLoginCookie(c)
+		c.JSON(http.StatusForbidden, gin.H{"error": "ログインは許可されませんでした。"})
+		return
+	default:
+		// まだ許可が書かれていない（ふつうは無い）。画面は少し待って聞き直す
+		c.JSON(http.StatusOK, gin.H{"state": "pending"})
+		return
+	}
+	completeAuroraLogin(c, rid, v, resp.Assertion, resp.Moves, resp.Homes, returnHash(req.R))
 }
 
 // assertionRefusal は利用者に見せる断り。
@@ -494,7 +650,7 @@ type assertionRefusal struct {
 func (e *assertionRefusal) Error() string { return e.msg }
 
 // acceptAssertion は証明を控えた鍵で確かめ、1 回だけ使えるように jti を覚える。
-func acceptAssertion(ctx context.Context, v bReq, rid, tok string) (auroraAssertion, error) {
+func acceptAssertion(ctx context.Context, v bReq, rid, tok, ret string) (auroraAssertion, error) {
 	lp, err := auroraLoginPeers(ctx)
 	if err != nil {
 		return auroraAssertion{}, &assertionRefusal{http.StatusBadGateway, "Aurora-Link に届きません。"}
@@ -504,7 +660,7 @@ func acceptAssertion(ctx context.Context, v bReq, rid, tok string) (auroraAssert
 	if err := dbAuth.QueryRow(ctx, "SELECT kid, pub FROM auth_aurora_peer_keys WHERE node_id = $1", v.Home).Scan(&kid, &pub); err != nil {
 		return auroraAssertion{}, err
 	}
-	a, err := verifyAssertion(tok, pub, assertionExpect{Iss: v.Home, Aud: lp.Self, Rid: rid, Kid: kid}, time.Now())
+	a, err := verifyAssertion(tok, pub, assertionExpect{Iss: v.Home, Aud: lp.Self, Rid: rid, Kid: kid, Ret: ret}, time.Now())
 	if err != nil {
 		reason := err.Error()
 		kind := "assertion_rejected"
@@ -513,6 +669,9 @@ func acceptAssertion(ctx context.Context, v bReq, rid, tok string) (auroraAssert
 		}
 		log.Printf("WARN: Aurora-Link login: rejected assertion from %s: %s", v.Home, reason)
 		auroraAudit(ctx, kind, v.Home, nil, reason)
+		if errors.Is(err, errAssertionReturn) {
+			return a, &assertionRefusal{http.StatusForbidden, "ログインを始めたのと同じブラウザーで、もう一度ログインしてください。"}
+		}
 		if errors.Is(err, errAssertionKid) {
 			// 鍵が変わった。次の start で控えと比べて管理者に知らせる
 			return a, &assertionRefusal{http.StatusForbidden, "その鯖のログインの鍵が変わったため、この鯖の管理者が確かめるまで使えません。"}
