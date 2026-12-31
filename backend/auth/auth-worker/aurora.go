@@ -337,6 +337,8 @@ type loginPeer struct {
 	RemoteLoginMove bool `json:"remote_login_move"`
 	// RemoteLoginMultiHome は相手がホームを増やす形を知っているか（Docs/AuroraLoginMultiHome.md 7.7。edge は login_move と一緒のときだけ真にする）
 	RemoteLoginMultiHome bool `json:"remote_login_multihome"`
+	// RemoteLoginRedirect は相手が「ID 鯖のログイン画面へ飛んで戻る」形を知っているか（Docs/AuroraLoginIdServer.md 1.5。edge の login_redirect）
+	RemoteLoginRedirect bool `json:"remote_login_redirect"`
 }
 
 // heldLoginPeer は、ログイン共有をオンにしているが edge がいま隔離している相手（by は auto か admin）。
@@ -870,9 +872,14 @@ type approveTarget struct {
 	req  aReq
 	peer loginPeer
 	self loginPeers
+	// ret は飛んで戻る形（continueHandler）のとき、証明に入れる戻りの値のハッシュ（returnHash）。コードの形では空
+	ret string
 }
 
 // lookupApprove はコードから要求を引く（間違いは数える）。ok=false ならレスポンスを書き終えている。
+// mustChangeText は、仮パスワードのままの人に見せる断り。
+const mustChangeText = "仮のパスワードのままです。パスワードを変えてから、もう一度お試しください。"
+
 func lookupApprove(c *gin.Context, userID uuid.UUID, rawCode string) (approveTarget, bool) {
 	ctx := c.Request.Context()
 	var t approveTarget
@@ -896,6 +903,11 @@ func lookupApprove(c *gin.Context, userID uuid.UUID, rawCode string) (approveTar
 	}
 	if !userIsHomeAccount(ctx, userID) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "ほかの鯖のアカウントで入っているときは、許可できません。"})
+		return t, false
+	}
+	// 仮パスワードのままの人は、パスワードを変えるまで許可できない（画面は設定へ移すが、サーバーでも断る）
+	if mustChangePassword(ctx, userID) {
+		c.JSON(http.StatusForbidden, gin.H{"error": mustChangeText, "must_change_password": true})
 		return t, false
 	}
 	// 引っ越したあとは、ほかの鯖へのログインも、もう一度の引っ越しも許可できない（Docs/AuroraLoginMove.md 4.6）
@@ -1165,7 +1177,7 @@ func grantAndApprove(ctx context.Context, userID uuid.UUID, displayName string, 
 	tok, err := signAssertion(aurora.signKey, auroraAssertion{
 		Iss: t.self.Self, Aud: t.req.Peer, Kid: kidOf(aurora.pub()), Rid: t.req.RID, Gid: gid.String(),
 		Sub: userID.String(), Name: cleanDisplayText(displayName, displayUserNameRunes),
-		Iat: now.Unix(), Exp: now.Add(aurora.asrtTTL).Unix(), Jti: uuid.NewString(),
+		Iat: now.Unix(), Exp: now.Add(aurora.asrtTTL).Unix(), Jti: uuid.NewString(), Ret: t.ret,
 	})
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("sign: %w", err)

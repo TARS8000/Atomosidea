@@ -27,6 +27,7 @@ import { AuroraMoveSection } from '../components/AuroraMoveSection';
 import { AuroraHomeLinkSection } from '../components/AuroraHomeLinkSection';
 import { AuroraMyHomesSection } from '../components/AuroraMyHomesSection';
 import { isIdServer, useAuthConfig } from '../api/authConfig';
+import { continuing } from '../api/idLoginFlow';
 
 /**
  * セキュリティ設定（auth-worker の account.go / mfa.go / session.go）。
@@ -714,6 +715,20 @@ const SecuritySettingsPage = () => {
     <Container maxWidth="sm" sx={{ py: { xs: 2, sm: 4 } }}>
       <Typography variant="h4" component="h1" gutterBottom>セキュリティ設定</Typography>
       {loadError && <Alert severity="error" sx={{ mb: 2 }}>{loadError}</Alert>}
+      {/* 作品鯖の「ログイン」から来た途中（予備コード・仮パスワードで入った人）。設定が済んだら作品鯖へ戻れる（Docs/AuroraLoginIdServer.md 1.5.1） */}
+      {idServer && !force && continuing() && (
+        <Alert
+          severity="info"
+          sx={{ mb: 2 }}
+          action={
+            <Button color="inherit" size="small" onClick={() => navigate('/aurora/continue', { replace: true })}>
+              作品鯖へ戻る
+            </Button>
+          }
+        >
+          作品鯖へのログインの途中です。
+        </Alert>
+      )}
       <Paper sx={{ p: { xs: 2, sm: 3 } }}>
         {/* Stack の区切り線は直下の子ごとに入るので、フラグメントでまとめずに並べる */}
         <Stack spacing={3} divider={<Divider flexItem />}>

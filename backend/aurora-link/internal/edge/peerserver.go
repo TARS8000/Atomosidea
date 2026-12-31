@@ -421,6 +421,8 @@ func (n *Node) serveHello(w http.ResponseWriter, peer store.Peer, snap store.Sta
 		LoginMultiHome: true,
 		// 許可の確かめの name（ホームでの表示名）も知っている（Docs/AuroraLoginIdServer.md 1.6）
 		LoginName: true,
+		// ID 鯖のログイン画面へ飛んで戻る形（証明の ret）を受ける。ID 鯖だけ（AURORA_LOGIN_REDIRECT=1。Docs/AuroraLoginIdServer.md 1.5.1）
+		LoginRedirect: n.cfg.LoginRedirect,
 	})
 }
 

@@ -536,6 +536,9 @@ func startHTTP() {
 		authRoutes.POST("/aurora/cancel", cancelHandler)
 		authRoutes.POST("/aurora/approve/lookup", authMiddleware(), approveLookupHandler)
 		authRoutes.POST("/aurora/approve", authMiddleware(), approveHandler)
+		// ID 鯖のログイン画面へ飛んで戻る形（Docs/AuroraLoginIdServer.md 1.5）：continue は ID 鯖、finish は作品鯖
+		authRoutes.POST("/aurora/continue", authMiddleware(), continueHandler)
+		authRoutes.POST("/aurora/finish", finishHandler)
 		authRoutes.GET("/aurora/grants", authMiddleware(), listGrantsHandler)
 		// 表示名（Docs/AuroraLoginIdServer.md 1.6）：ID 鯖での変更と、管理者の札（D-2）
 		authRoutes.PUT("/display-name", authMiddleware(), displayNameHandler)

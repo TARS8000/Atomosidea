@@ -33,6 +33,9 @@ type homeSite struct {
 	srv   testServer
 	name  string
 	peers []loginPeer
+	web   string // 相手の login/key に載せる画面のオリジン（空なら載せない）
+	// keyFail は login/key に返す失敗の状態（先頭から 1 回ずつ使う。空ならふつうに答える）
+	keyFail []int
 }
 
 func (rc *relayCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +69,22 @@ func (rc *relayCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if tail == "key" {
-		_ = json.NewEncoder(w).Encode(map[string]string{"kid": target.srv.kid(), "pub": target.srv.b64()})
+		rc.mu.Lock()
+		fail := 0
+		if len(target.keyFail) > 0 {
+			fail, target.keyFail = target.keyFail[0], target.keyFail[1:]
+		}
+		rc.mu.Unlock()
+		if fail != 0 {
+			w.WriteHeader(fail)
+			_, _ = w.Write([]byte(`{"error":"x"}`))
+			return
+		}
+		key := map[string]string{"kid": target.srv.kid(), "pub": target.srv.b64()}
+		if target.web != "" {
+			key["web_origin"] = target.web
+		}
+		_ = json.NewEncoder(w).Encode(key)
 		return
 	}
 	req := httptest.NewRequest(r.Method, "/", r.Body)

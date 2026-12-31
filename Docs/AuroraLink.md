@@ -168,6 +168,7 @@ frontend/
 | `AURORA_HEARTBEAT` | edge | `30s` | 心拍の間隔（5 秒〜10 分） |
 | `AURORA_TRIPWIRES` | edge | `internal_auth,core_violation,file` | 有効にするトリップワイヤー（カンマ区切り。`none` で全部無効。知らない名前なら起動しない） |
 | `AURORA_MTU` | edge | `1280` | トンネルの MTU（1280〜9000） |
+| `AURORA_LOGIN_REDIRECT` | edge | 空 | **ID 鯖だけ**（`compose.id.yml` が `1` を書く）。`1` で hello・心拍に `login_redirect` を載せ、作品鯖の「ログイン」から ID 鯖のログイン画面へ飛んで戻る形を受けると名乗る（[AuroraLoginIdServer.md](AuroraLoginIdServer.md) 1.5.1）。ふつうの鯖は名乗らないので、既定のホームをふつうの鯖にした作品鯖はコードの形になる。空と `0` は無効、ほかの値なら起動しない |
 | `AURORA_ALLOW_LOOPBACK_ENDPOINTS` | edge | 空 | **試験だけ**。`1` で相手の接続先にループバック（127.0.0.0/8・::1）を許す（起動時に警告を出す。招待の取り込みでも送るときでも）。リンクローカル・未指定・マルチキャストはこれでも断る。空と `0` は無効、ほかの値なら起動しない。本番の compose には書いていない |
 | `AURORA_INTERNAL_CLIENTS` | edge | 空（compose は `aurora-core`） | 内部 API に依頼してよい接続元（ホスト名・IP・CIDR、カンマ区切り、16 個まで）。ほかからの依頼は鍵を見る前に 403 で、`internal_auth` に数えない。ホスト名は 30 秒ごとに引き直す（見つからない接続元が来たら 5 秒に 1 回まで引き直す）。`healthz` は誰でも。空なら接続元を問わない（起動時に警告） |
 | `AURORA_PEER_MAX_BYTES_PER_SEC` | edge | `8388608`（8 MiB/s） | 1 つの相手へ送るメディア（TS・サムネイル）の速さの上限（バイト/秒）。0 で上限なし、ほかは 65536 以上 |

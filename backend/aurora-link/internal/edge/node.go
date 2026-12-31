@@ -179,6 +179,9 @@ type peerRuntime struct {
 	// remoteLoginName は相手が最後の心拍・hello で「許可の確かめの name を知っている」と名乗ったか
 	// （Docs/AuroraLoginIdServer.md 1.6。メモリだけ）。false の相手には、許可の確かめの応答から name を落とす
 	remoteLoginName bool
+	// remoteLoginRedirect は相手が最後の心拍・hello で「ID 鯖のログイン画面へ飛んで戻る形を知っている」と名乗ったか
+	// （Docs/AuroraLoginIdServer.md 1.5。メモリだけ）。auth-service に見せるだけで、edge は中継の形を変えない
+	remoteLoginRedirect bool
 	// card は相手の公開カード（確かめたもの。紹介で相手に渡す。メモリだけ）と、その期限（Unix 秒）
 	card    string
 	cardExp int64
@@ -353,6 +356,7 @@ func (n *Node) logStartup() {
 		"endpoints", n.cfg.PublicEndpoints,
 		"udp_port", n.cfg.UDPPort,
 		"tcp_port", n.cfg.TCPPort,
+		"login_redirect", n.cfg.LoginRedirect,
 		"internal_listen", n.cfg.InternalListen,
 		"tripwires", n.cfg.Tripwires,
 		"enabled", snap.Settings.Enabled,
@@ -580,7 +584,7 @@ func (n *Node) forgetRemoteShares(nodeID string) {
 	n.mu.Lock()
 	r := n.rtLocked(nodeID)
 	r.remoteApps, r.remoteTeams, r.remoteMusic, r.remoteLogin, r.remoteLoginMove, r.remoteLoginClose = false, false, false, false, false, false
-	r.remoteLoginMultiHome, r.remoteLoginName = false, false
+	r.remoteLoginMultiHome, r.remoteLoginName, r.remoteLoginRedirect = false, false, false
 	// 版も忘れる（次の hello・心拍までは「版を知らない」として、ログインの結果・許可の確かめを 503 にする。
 	// 版だけ残ると、login_move・login_close を名乗らない古い版として項目を落とした答えを返してしまう。M5 の見直し M-1）
 	r.remoteVersion = ""
@@ -626,6 +630,14 @@ func (n *Node) remoteLoginName(nodeID string) bool {
 	defer n.mu.Unlock()
 	r := n.rt[nodeID]
 	return r != nil && r.remoteLoginName
+}
+
+// remoteLoginRedirect は相手が最後の hello・心拍で login_redirect（ID 鯖のログイン画面へ飛んで戻る形を知っている）を名乗ったか。
+func (n *Node) remoteLoginRedirect(nodeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r := n.rt[nodeID]
+	return r != nil && r.remoteLoginRedirect
 }
 
 // remoteLoginMultiHome は相手が最後の hello・心拍で login_multihome（ホームを増やすの形を知っている）を名乗ったか。

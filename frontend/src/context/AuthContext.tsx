@@ -1,4 +1,5 @@
 import { createContext, useState, useContext, useEffect, useRef, ReactNode, useCallback } from 'react';
+import { markLoggedOut } from '../api/idLoginFlow';
 import { Alert, Snackbar } from '@mui/material';
 import { jwtDecode } from 'jwt-decode';
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
@@ -185,6 +186,9 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   // ログアウト API でサーバー側のセッション（更新用 Cookie）とトークンを無効化し（失敗しても続行）、
   // ローカルの認証状態を破棄してログイン画面へ遷移する。トークンが切れていても Cookie でログアウトできる。
   const logout = useCallback(async () => {
+    // 自分からログアウトした：次の「ログイン」では、ID 鯖でも黙って入らずログイン画面を出す（どのログアウトの道でも。
+    // Docs/AuroraLoginIdServer.md 1.5.1。期限切れは別の道なので付けない）
+    markLoggedOut();
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -195,7 +199,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       console.error('Logout API call failed:', error);
     }
     clearSession();
-    navigate('/login', { replace: true });
+    // loggedOut：ID 鯖へ黙って移らない印（IdRedirectLogin）
+    navigate('/login', { replace: true, state: { loggedOut: true } });
   }, [navigate, clearSession]);
 
   // 更新もできず、ログインが切れたとき（別の端末からログアウトさせられた、パスワードが変わった、など）

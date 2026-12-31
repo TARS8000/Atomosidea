@@ -276,6 +276,8 @@ type loginPeer struct {
 	RemoteLoginMove bool `json:"remote_login_move"`
 	// RemoteLoginMultiHome は相手がホームを増やすの形を知っているか（login_move も名乗ったときだけ true。Docs/AuroraLoginMultiHome.md 7.7）
 	RemoteLoginMultiHome bool `json:"remote_login_multihome"`
+	// RemoteLoginRedirect は相手が「ID 鯖のログイン画面へ飛んで戻る」形を知っているか（Docs/AuroraLoginIdServer.md 1.5）
+	RemoteLoginRedirect bool `json:"remote_login_redirect"`
 }
 
 // heldLoginPeer は、ログイン共有をオンにしているが、いま隔離している相手（Docs/AuroraLoginMove.md 7.1）。
@@ -339,6 +341,7 @@ func (n *Node) handleLoginPeers(w http.ResponseWriter) {
 			RemoteLogin:          n.remoteLogin(p.NodeID),
 			RemoteLoginMove:      n.remoteLoginMove(p.NodeID),
 			RemoteLoginMultiHome: n.remoteLoginMultiHome(p.NodeID),
+			RemoteLoginRedirect:  n.remoteLoginRedirect(p.NodeID),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

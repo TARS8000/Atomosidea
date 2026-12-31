@@ -45,6 +45,9 @@ type Config struct {
 	// AllowLoopbackEndpoints は相手の接続先にループバック（127.0.0.1・::1）を許す（AURORA_ALLOW_LOOPBACK_ENDPOINTS=1、試験だけ）。
 	// 既定ではループバック・未指定・マルチキャスト・リンクローカルの宛先には送らない（tunnel・tcpbind が確かめる）
 	AllowLoopbackEndpoints bool
+	// LoginRedirect はこの鯖が「ID 鯖のログイン画面へ飛んで戻る形」を受ける（AURORA_LOGIN_REDIRECT=1。ID 鯖だけ。
+	// Docs/AuroraLoginIdServer.md 1.5.1）。hello で login_redirect を名乗り、作品鯖はそのときだけこの形を使う
+	LoginRedirect bool
 	// InternalClients は内部 API を使ってよい接続元（AURORA_INTERNAL_CLIENTS、カンマ区切りの IP・CIDR・ホスト名。
 	// 空ならどこからでも）。ほかの接続元の依頼は鍵を見ずに 403 で断り、トリップワイヤーにも数えない
 	// （aurora-edge-net の側から鍵なしの依頼を 5 回送るだけで孤立させられないように）。compose は aurora-core
@@ -80,6 +83,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Any("tripwires", c.Tripwires),
 		slog.Int("mtu", c.MTU),
 		slog.Bool("allow_loopback_endpoints", c.AllowLoopbackEndpoints),
+		slog.Bool("login_redirect", c.LoginRedirect),
 		slog.Any("internal_clients", c.InternalClients),
 		slog.Int64("peer_max_bytes_per_sec", c.PeerMaxBytesPerSec),
 		slog.String("ws_listen", c.WSListen),

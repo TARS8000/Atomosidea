@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { AppBar, Toolbar, Typography, Button, Box, Avatar, Menu, MenuItem, ListItemText, IconButton, Divider, useTheme } from '@mui/material';
-import { Link as RouterLink, useNavigate } from 'react-router-dom';
+import { Link as RouterLink, useLocation, useNavigate } from 'react-router-dom';
+import { markLoggedOut } from '../api/idLoginFlow';
 import { useAuth } from '../context/AuthContext';
 import UploadIcon from '@mui/icons-material/Upload';
 import GroupIcon from '@mui/icons-material/Group';
@@ -15,6 +16,7 @@ import { isAdminOnly, isIdServer, useAuthConfig } from '../api/authConfig';
 const Header = () => {
   const { isAuthenticated, user, logout, token } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const theme = useTheme();
   const [userMenuAnchorEl, setUserMenuAnchorEl] = useState<null | HTMLElement>(null);
   const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
@@ -38,6 +40,8 @@ const Header = () => {
   // 注意: AuthContext の logout() もログアウト API を呼ぶため API が 2 回呼ばれ、logout() 内の navigate('/login') が後から実行される。
   const handleLogout = async () => {
     handleClose();
+    // 自分からログアウトした印は logout() が付ける（呼ぶ前に付けるのは、すぐ下の API の途中でほかへ移っても残すため）
+    markLoggedOut();
     try {
       await axios.post('/api/auth/logout', {}, {
         headers: { Authorization: `Bearer ${token}` },
@@ -215,7 +219,7 @@ const Header = () => {
           </Box>
         ) : (
           <Box sx={{ display: 'flex', flexShrink: 0 }}>
-            <Button component={RouterLink} to="/login" sx={{ color: 'text.primary', minWidth: 0 }}>ログイン</Button>
+            <Button component={RouterLink} to="/login" state={{ from: location.pathname + location.search }} sx={{ color: 'text.primary', minWidth: 0 }}>ログイン</Button>
             {!adminOnly && <Button component={RouterLink} to="/register" sx={{ color: 'text.primary', minWidth: 0 }}>新規登録</Button>}
           </Box>
         )}

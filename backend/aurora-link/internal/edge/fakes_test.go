@@ -588,6 +588,7 @@ type nodeOpt struct {
 	realLimiter     bool
 	internalClients []string
 	allowLoopback   bool
+	loginRedirect   bool // AURORA_LOGIN_REDIRECT（ID 鯖）
 	peerBytes       int64
 	endpoints       []string // AURORA_PUBLIC_ENDPOINTS（nil なら udp://198.51.100.1:51820）
 	seeds           []string // AURORA_PUBLIC_SEEDS
@@ -654,6 +655,7 @@ func newTestNode(t *testing.T, fn *fakeNet, o nodeOpt) *testNode {
 
 		InternalClients:        o.internalClients,
 		AllowLoopbackEndpoints: o.allowLoopback,
+		LoginRedirect:          o.loginRedirect,
 		PeerMaxBytesPerSec:     o.peerBytes,
 	}
 	if o.endpoints != nil {

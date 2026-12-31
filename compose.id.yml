@@ -291,6 +291,8 @@ services:
     environment:
       AURORA_LINK_KEY: ${AURORA_LINK_KEY:-}
       AURORA_NODE_NAME: ${AURORA_NODE_NAME:-Atomosidea ID}
+      # ID 鯖だけ：作品鯖の「ログイン」から飛んで戻る形を受ける（hello で login_redirect を名乗る。Docs/AuroraLoginIdServer.md 1.5.1）
+      AURORA_LOGIN_REDIRECT: "1"
       AURORA_PUBLIC_ENDPOINTS: ${AURORA_PUBLIC_ENDPOINTS:-}
       AURORA_PUBLIC_SEEDS: ${AURORA_PUBLIC_SEEDS:-}
       AURORA_UDP_PORT: ${AURORA_UDP_PORT:-51820}

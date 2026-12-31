@@ -56,6 +56,8 @@ func (n *Node) handleSignal(peer store.Peer, sig protocol.Signal) {
 	r.remoteLoginMultiHome = sig.LoginMultiHome
 	// 許可の確かめの name を知っているか（Docs/AuroraLoginIdServer.md 1.6。同じく版の印）
 	r.remoteLoginName = sig.LoginName
+	// ID 鯖のログイン画面へ飛んで戻る形を知っているか（Docs/AuroraLoginIdServer.md 1.5。同じく版の印）
+	r.remoteLoginRedirect = sig.LoginRedirect
 	n.mu.Unlock()
 
 	switch sig.Type {

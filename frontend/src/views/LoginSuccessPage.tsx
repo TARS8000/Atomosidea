@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { afterLoginPath } from '../api/idLoginFlow';
 import { useAuth } from '../context/AuthContext';
 import axios from 'axios';
 import { fetchAuthConfig, isIdServer } from '../api/authConfig';
@@ -50,7 +51,8 @@ const LoginSuccessPage = () => {
 
       // ID 鯖にはプロフィールが無い。トップ（コードの欄）へ（Docs/AuroraLoginIdServer.md 1.4）
       if (isIdServer(await fetchAuthConfig().catch(() => null))) {
-        navigate('/', { replace: true });
+        // 作品鯖から飛んできた人は、作品鯖へ戻る（Docs/AuroraLoginIdServer.md 1.5）
+        navigate(afterLoginPath('/'), { replace: true });
         return;
       }
 

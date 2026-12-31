@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -281,5 +282,66 @@ func TestLoginNameOnlyToNewPeers(t *testing.T) {
 	}
 	if ks := scored(b, a.id.NodeID); len(ks) != 0 {
 		t.Fatalf("scored: %v", ks)
+	}
+}
+
+// login_redirect（Docs/AuroraLoginIdServer.md 1.5）：心拍の名乗りを覚え、core への login/peers に載せる。忘れたら false。
+func TestLoginRedirectRemembered(t *testing.T) {
+	fn := newFakeNet()
+	a := newTestNode(t, fn, nodeOpt{name: "A"})
+	b := newTestNode(t, fn, nodeOpt{name: "B", threshold: 1e9})
+	link(a, b)
+	b.updatePeer(a.id.NodeID, func(p *store.Peer) { p.AllowLogin = true })
+	hb := func(on bool) {
+		b.n.handleSignal(b.peer(a.id.NodeID), protocol.Signal{Type: protocol.SignalHeartbeat, NodeID: a.id.NodeID, Status: "ok", Version: "v",
+			Login: true, LoginMove: true, LoginClose: true, LoginMultiHome: true, LoginName: true, LoginRedirect: on})
+	}
+	peers := func() string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		b.n.handleLoginPeers(rec)
+		return rec.Body.String()
+	}
+	hb(false)
+	if b.n.remoteLoginRedirect(a.id.NodeID) || !strings.Contains(peers(), `"remote_login_redirect":false`) {
+		t.Fatalf("old peer: %s", peers())
+	}
+	hb(true)
+	if !b.n.remoteLoginRedirect(a.id.NodeID) || !strings.Contains(peers(), `"remote_login_redirect":true`) {
+		t.Fatalf("new peer: %s", peers())
+	}
+	b.n.forgetRemoteShares(a.id.NodeID)
+	if b.n.remoteLoginRedirect(a.id.NodeID) {
+		t.Fatal("login_redirect kept after forgetting the peer")
+	}
+}
+
+// login_redirect を名乗るのは AURORA_LOGIN_REDIRECT=1 の鯖（ID 鯖）だけ（Docs/AuroraLoginIdServer.md 1.5.1）。
+// ふつうの鯖は名乗らないので、既定のホームをふつうの鯖にした作品鯖はコードの形に落ちる。hello と心拍の両方で見る。
+func TestLoginRedirectOnlyIDServer(t *testing.T) {
+	fn := newFakeNet()
+	id := newTestNode(t, fn, nodeOpt{name: "ID", loginRedirect: true})
+	plain := newTestNode(t, fn, nodeOpt{name: "H"})
+	w := newTestNode(t, fn, nodeOpt{name: "W", threshold: 1e9})
+	link(id, w)
+	link(plain, w)
+	for _, x := range []*testNode{id, plain, w} {
+		for _, y := range []*testNode{id, plain, w} {
+			if x != y {
+				x.updatePeer(y.id.NodeID, func(p *store.Peer) { p.AllowLogin = true })
+			}
+		}
+	}
+	for _, src := range []*testNode{id, plain} {
+		_, body, err := peerRaw(t, fn, w.id.TunnelIP, certOf(t, w.id), src, "GET /aurora/v1/hello HTTP/1.1\r\nHost: x\r\n\r\n")
+		want := src == id
+		if err != nil || strings.Contains(string(body), `"login_redirect":true`) != want {
+			t.Fatalf("hello from %s: %v %s", src.n.cfg.NodeName, err, body)
+		}
+	}
+	id.n.sendHeartbeats(t.Context())
+	plain.n.sendHeartbeats(t.Context())
+	if !w.n.remoteLoginRedirect(id.id.NodeID) || w.n.remoteLoginRedirect(plain.id.NodeID) {
+		t.Fatalf("heartbeat: id=%v plain=%v", w.n.remoteLoginRedirect(id.id.NodeID), w.n.remoteLoginRedirect(plain.id.NodeID))
 	}
 }

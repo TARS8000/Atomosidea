@@ -46,6 +46,21 @@ func TestConfigFromEnvAllowLoopback(t *testing.T) {
 	}
 }
 
+// AURORA_LOGIN_REDIRECT は 1 のときだけ有効（ID 鯖だけ。Docs/AuroraLoginIdServer.md 1.5.1）。ほかの値は起動しない。
+func TestConfigFromEnvLoginRedirect(t *testing.T) {
+	for v, want := range map[string]bool{"": false, "0": false, "1": true, " 1 ": true} {
+		cfg, err := ConfigFromEnv(envFrom(map[string]string{"AURORA_LINK_KEY": testKey, "AURORA_LOGIN_REDIRECT": v}))
+		if err != nil || cfg.LoginRedirect != want {
+			t.Fatalf("%q: login_redirect=%v err=%v", v, cfg.LoginRedirect, err)
+		}
+	}
+	for _, v := range []string{"true", "yes", "2"} {
+		if _, err := ConfigFromEnv(envFrom(map[string]string{"AURORA_LINK_KEY": testKey, "AURORA_LOGIN_REDIRECT": v})); err == nil {
+			t.Fatalf("%q accepted", v)
+		}
+	}
+}
+
 func TestConfigFromEnvValues(t *testing.T) {
 	cfg, err := ConfigFromEnv(envFrom(map[string]string{
 		"AURORA_LINK_KEY":         testKey,

@@ -44,7 +44,7 @@ func googleCreateAccounts() bool {
 // aCodeFailIPKey は接続元 IP ごとのコードの間違いの数（ID 鯖だけ使う）。ipHash は IP のハッシュ。
 func aCodeFailIPKey(ipHash string) string { return "aurora_code_fail_ip:" + ipHash }
 
-// siteURLCache は作品鯖の画面の URL（相手の login/key の web_origin）を覚える（10 分）。
+// siteURLCache は作品鯖の画面の URL（相手の login/key の web_origin）を覚える（10 分。200 で空でないときだけ）。
 var siteURLCache struct {
 	sync.Mutex
 	m map[string]siteURLEntry
@@ -65,17 +65,19 @@ func peerWebOrigin(ctx context.Context, node string) string {
 		return e.url
 	}
 	siteURLCache.Unlock()
-	u := ""
 	st, data, err := auroraCore(ctx, http.MethodGet, node+"/key", nil)
-	if err == nil && st == http.StatusOK {
-		var resp struct {
-			WebOrigin string `json:"web_origin"`
-		}
-		if json.Unmarshal(data, &resp) == nil {
-			u = cleanOrigin(resp.WebOrigin)
-		}
-	} else if err != nil || st >= 500 {
-		// 届かなかったときは覚えない（次に開いたときに聞き直す）
+	if err != nil || st != http.StatusOK {
+		// 聞けなかった（届かない・429・403・404 など）ときは覚えない（次に聞き直す。空を覚えると、そのあいだ全員が戻れない）
+		return ""
+	}
+	var resp struct {
+		WebOrigin string `json:"web_origin"`
+	}
+	u := ""
+	if json.Unmarshal(data, &resp) == nil {
+		u = cleanOrigin(resp.WebOrigin)
+	}
+	if u == "" {
 		return ""
 	}
 	siteURLCache.Lock()
