@@ -356,6 +356,7 @@ func (n *Node) logStartup() {
 		"endpoints", n.cfg.PublicEndpoints,
 		"udp_port", n.cfg.UDPPort,
 		"tcp_port", n.cfg.TCPPort,
+		"login_redirect", n.cfg.LoginRedirect,
 		"internal_listen", n.cfg.InternalListen,
 		"tripwires", n.cfg.Tripwires,
 		"enabled", snap.Settings.Enabled,

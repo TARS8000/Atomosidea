@@ -246,6 +246,11 @@ func startHandler(c *gin.Context) {
 	busy := func() {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは受け付けられません。しばらくしてからお試しください。"})
 	}
+	// 同じブラウザーで始め直した（ログインの画面を開き直した・「もう一度」）：前の要求を消して、待ちの枠を空ける
+	if rid, v, ok := loadBReq(c); ok {
+		dropBReq(ctx, rid, v)
+		cancelAtHome(ctx, v.Home, rid)
+	}
 	// 回数の上限：接続元ごと・ホーム鯖ごと・待ちの数
 	now := time.Now()
 	if msg, err := startAllowed(ctx, fmt.Sprintf("%x", hashSecret(clientIP(c))), req.Home, now); err != nil {
@@ -405,26 +410,44 @@ func claimAssertionJTI(ctx context.Context, jti string, exp time.Time) (bool, er
 
 // loadBReq は Cookie から待ちの要求を引く（Cookie の乱数を確かめる）。
 func loadBReq(c *gin.Context) (string, bReq, bool) {
+	rid, v, ok, _ := loadBReqChecked(c)
+	return rid, v, ok
+}
+
+// loadBReqChecked は loadBReq と同じだが、Redis に届かないとき err を返す（無いのとは分ける。finish が 503 にする）。
+func loadBReqChecked(c *gin.Context) (string, bReq, bool, error) {
 	raw, err := c.Cookie(auroraLoginCookie)
 	if err != nil || len(raw) > 200 {
-		return "", bReq{}, false
+		return "", bReq{}, false, nil
 	}
 	rid, secret, ok := strings.Cut(raw, ".")
 	if !ok || !uuidRe.MatchString(rid) || secret == "" {
-		return "", bReq{}, false
+		return "", bReq{}, false, nil
 	}
 	data, err := redisClient.Get(c.Request.Context(), bReqKey(rid)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return "", bReq{}, false, nil
+	}
 	if err != nil {
-		return "", bReq{}, false
+		return "", bReq{}, false, err
 	}
 	var v bReq
 	if json.Unmarshal(data, &v) != nil {
-		return "", bReq{}, false
+		return "", bReq{}, false, nil
 	}
 	if subtle.ConstantTimeCompare([]byte(v.CookieHash), []byte(fmt.Sprintf("%x", hashSecret(secret)))) != 1 {
-		return "", bReq{}, false
+		return "", bReq{}, false, nil
 	}
-	return rid, v, true
+	return rid, v, true, nil
+}
+
+// cancelAtHome はホーム鯖に要求の取り消しを伝える（届かなくても要求は期限で消える）。
+func cancelAtHome(parent context.Context, home, rid string) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	if _, _, err := auroraCore(ctx, http.MethodDelete, home+"/requests/"+rid, nil); err != nil {
+		log.Printf("INFO: aurora cancel: home unreachable (the request expires by itself)")
+	}
 }
 
 func dropBReq(ctx context.Context, rid string, v bReq) {
@@ -590,13 +613,24 @@ func finishHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "ログインの続きの値が正しくありません。もう一度ログインしてください。"})
 		return
 	}
-	rid, v, ok := loadBReq(c)
+	busy := func() {
+		// Redis に届かない：期限切れとは言わず、Cookie も消さない（直れば続けられる）
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは受け付けられません。少し待ってから、もう一度お試しください。"})
+	}
+	rid, v, ok, err := loadBReqChecked(c)
+	if err != nil {
+		busy()
+		return
+	}
 	if !ok || v.Mode != bModeRedirect {
 		gone()
 		return
 	}
 	// このブラウザーからは 1 秒に 1 回
-	if ok, err := redisClient.SetNX(ctx, bPollRLKey(rid), 1, aurora.pollInterval).Result(); err != nil || !ok {
+	if ok, err := redisClient.SetNX(ctx, bPollRLKey(rid), 1, aurora.pollInterval).Result(); err != nil {
+		busy()
+		return
+	} else if !ok {
 		c.JSON(http.StatusTooManyRequests, gin.H{"state": "pending"})
 		return
 	}
@@ -994,9 +1028,7 @@ func cancelHandler(c *gin.Context) {
 	if aurora.enabled {
 		if rid, v, ok := loadBReq(c); ok {
 			dropBReq(ctx, rid, v)
-			if _, _, err := auroraCore(ctx, http.MethodDelete, v.Home+"/requests/"+rid, nil); err != nil {
-				log.Printf("INFO: aurora cancel: home unreachable (the request expires by itself)")
-			}
+			cancelAtHome(ctx, v.Home, rid)
 		}
 	}
 	clearAuroraLoginCookie(c)

@@ -102,12 +102,16 @@ const LoginPage = () => {
     }
     setMustChangePassword(!!data.must_change_password);
     login(data.token);
+    // 作品鯖へ戻る途中なら、このログイン画面を履歴に残さない（戻るボタンでログイン済みのままこの画面が出ないように）
+    const next = afterLoginPath(idServer ? '/' : '/mypage');
+    const replace = next === '/aurora/continue';
     if (data.must_change_password) {
-      navigate('/settings/security?force=1');
+      // 設定の画面で「作品鯖へ戻る」を出す（Docs/AuroraLoginIdServer.md 1.5.1）
+      navigate('/settings/security?force=1', { replace });
     } else if (data.used_recovery_code) {
-      navigate('/settings/security?recovery=1');
+      navigate('/settings/security?recovery=1', { replace });
     } else {
-      navigate(afterLoginPath(idServer ? '/' : '/mypage'));
+      navigate(next, { replace });
     }
   };
 

@@ -11,7 +11,9 @@ import { useAuth } from '../context/AuthContext';
  * ID 鯖：作品鯖の「ログイン」から飛んできたところ（/aurora/continue#h=...。Docs/AuroraLoginIdServer.md 1.5）。
  *  - ログインしていなければ、前からのログイン画面へ（登録の画面から来て登録を開けていれば登録の画面へ）。ログインできたらここへ戻る。
  *  - ログインしていれば、画面を挟まずに作品鯖へ戻す（許可は自動。ログイン共有をオンにした相手だけ）。
- *  - 作品鯖で自分からログアウトした直後（p=login）は、黙って入らず、いったんログアウトしてログイン画面を出す。
+ *  - 作品鯖で自分からログアウトした直後（p=login）・登録の画面から（p=register）は、黙って入らず、いったんログアウトして
+ *    ログイン（登録）の画面を出す。ログアウトの前に行きの値が生きているかを確かめる（他人のリンクだけではログアウトさせない）。
+ *  - 行きの値はアプリの入口でも読む（ID 鯖のログインが期限切れで、この画面が描かれずにログイン画面へ移る場合のため）。
  */
 const AuroraContinuePage = () => {
   const navigate = useNavigate();
@@ -31,21 +33,35 @@ const AuroraContinuePage = () => {
       return;
     }
     (async () => {
-      if (p.p === 'login' && isAuthenticated) {
-        // ログイン画面を必ず出す（ID 鯖でもいったんログアウトする。ログインできたらここへ戻る）
+      const registerOpen = async () => {
+        try {
+          return !!(await fetchAuthConfig()).local_registration;
+        } catch {
+          return false;
+        }
+      };
+      if ((p.p === 'login' || p.p === 'register') && isAuthenticated) {
+        // ログイン（登録）の画面を必ず出す：ID 鯖でもいったんログアウトする。ログインできたらここへ戻る。
+        // 先に行きの値が生きているかを確かめる（他人のでたらめなリンクだけではログアウトさせない）
+        let live = false;
+        try {
+          live = await auroraLoginApi.continueLive(p.h);
+        } catch {
+          live = false;
+        }
+        if (!live) {
+          clearPendingContinue();
+          setError('作品鯖からのログインの期限が切れました。作品鯖で、もう一度「ログイン」を押してください。');
+          return;
+        }
+        const toRegister = p.p === 'register' && (await registerOpen());
         updatePendingContinue({ p: '' });
         await logout();
+        if (toRegister) navigate('/register', { replace: true });
         return;
       }
       if (!isAuthenticated) {
-        let toRegister = false;
-        if (p.p === 'register') {
-          try {
-            toRegister = !!(await fetchAuthConfig()).local_registration;
-          } catch {
-            toRegister = false;
-          }
-        }
+        const toRegister = p.p === 'register' && (await registerOpen());
         updatePendingContinue({ p: '' });
         navigate(toRegister ? '/register' : '/login', { replace: true });
         return;

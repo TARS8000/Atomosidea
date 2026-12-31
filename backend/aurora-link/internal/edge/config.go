@@ -142,6 +142,13 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	default:
 		return Config{}, errors.New("edge: AURORA_ALLOW_LOOPBACK_ENDPOINTS must be 0 or 1")
 	}
+	switch v := strings.TrimSpace(getenv("AURORA_LOGIN_REDIRECT")); v {
+	case "", "0":
+	case "1":
+		cfg.LoginRedirect = true
+	default:
+		return Config{}, errors.New("edge: AURORA_LOGIN_REDIRECT must be 0 or 1")
+	}
 	return cfg.normalized()
 }
 

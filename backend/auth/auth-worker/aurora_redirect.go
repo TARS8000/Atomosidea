@@ -23,6 +23,7 @@ package main
 // コードの形の要求とは、ハッシュの頭を変えて分けている（打ち込んだコードで飛んで戻る形の要求は引けず、逆もできない）。
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -37,11 +38,32 @@ import (
 // continueHandler: POST /api/auth/aurora/continue {h}（ID 鯖。JWT）→ 200 {return_url, name}
 func continueHandler(c *gin.Context) {
 	ctx := c.Request.Context()
+	// 自動の許可は ID 鯖だけ（オーナーが決めたのは ID 鯖での自動の許可。ふつうの鯖どうしは今までどおりコードと「許可する」）。
+	// edge も ID 鯖だけが login_redirect を名乗るので、作品鯖はふつうの鯖をこの形に飛ばさない（AURORA_LOGIN_REDIRECT）
+	if !idServer() {
+		c.JSON(http.StatusForbidden, gin.H{"error": "この鯖では、この形のログインは使えません。作品鯖で、もう一度ログインを押してください。"})
+		return
+	}
 	var req struct {
 		H string `json:"h"`
+		// Check は、許可を書かずに行きの値がまだ生きているかだけを答える（画面が「ログイン画面を必ず出す」ためにログアウトする前。
+		// 他人のリンクだけでログアウトさせられないように）
+		Check bool `json:"check"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || !handleRe.MatchString(req.H) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "作品鯖からのログインの値が正しくありません。作品鯖で、もう一度ログインを押してください。"})
+		return
+	}
+	if req.Check {
+		_, found, err := peekRedirect(ctx, req.H)
+		switch {
+		case err != nil:
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは受け付けられません。しばらくしてからお試しください。"})
+		case !found:
+			c.JSON(http.StatusNotFound, gin.H{"error": redirectGoneText})
+		default:
+			c.JSON(http.StatusOK, gin.H{"live": true})
+		}
 		return
 	}
 	userID := c.MustGet("userUUID").(uuid.UUID)
@@ -123,6 +145,11 @@ func lookupRedirect(c *gin.Context, userID uuid.UUID, handle string) (approveTar
 		c.JSON(http.StatusForbidden, gin.H{"error": "ほかの鯖のアカウントで入っているときは、ほかの鯖に入れません。"})
 		return t, false
 	}
+	// 仮パスワードのままの人には許可を出さない（画面はパスワードの設定へ移し、終わったら続きへ戻る）
+	if mustChangePassword(ctx, userID) {
+		c.JSON(http.StatusForbidden, gin.H{"error": mustChangeText, "must_change_password": true})
+		return t, false
+	}
 	if st, err := loadMoveOut(ctx, dbAuth, userID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "処理に失敗しました。"})
 		return t, false
@@ -138,38 +165,13 @@ func lookupRedirect(c *gin.Context, userID uuid.UUID, handle string) (approveTar
 	if !requireCurrentBackup(c, self.Self) {
 		return t, false
 	}
-	notFound := func() {
-		c.JSON(http.StatusNotFound, gin.H{"error": "このログインは期限が切れたか、もう使われています。作品鯖で、もう一度ログインを押してください。"})
-	}
-	data, err := redisClient.Get(ctx, aCodeKey(redirectHandleHash(handle))).Bytes()
-	if errors.Is(err, redis.Nil) {
-		notFound()
-		return t, false
-	}
+	req, found, err := peekRedirect(ctx, handle)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは受け付けられません。しばらくしてからお試しください。"})
 		return t, false
 	}
-	var ref struct {
-		Peer string `json:"peer"`
-		RID  string `json:"rid"`
-	}
-	if json.Unmarshal(data, &ref) != nil {
-		notFound()
-		return t, false
-	}
-	req, found, err := loadAReq(ctx, ref.Peer, ref.RID)
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "いまは受け付けられません。"})
-		return t, false
-	}
-	// 引っ越し・ホームを増やす要求は、飛んで戻る形では決めない（今までどおりコードと確かめ直しで）
-	if !found || time.Now().Unix() >= req.Exp || req.Purpose != "" || req.CodeHash != redirectHandleHash(handle) {
-		notFound()
-		return t, false
-	}
-	if req.State != "pending" {
-		notFound()
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": redirectGoneText})
 		return t, false
 	}
 	p, ok := self.find(req.Peer)
@@ -180,4 +182,35 @@ func lookupRedirect(c *gin.Context, userID uuid.UUID, handle string) (approveTar
 	}
 	t.req, t.peer, t.self = req, p, self
 	return t, true
+}
+
+// redirectGoneText は、行きの値が期限切れ・使用済み・でたらめのときの文。
+const redirectGoneText = "このログインは期限が切れたか、もう使われています。作品鯖で、もう一度ログインを押してください。"
+
+// peekRedirect は行きの値から、まだ決まっていない飛んで戻る形の要求を引く（許可は書かない）。
+// 無い・期限切れ・決まった・引っ越しなどの要求・ハッシュが合わないときは found=false。Redis に届かなければ err。
+func peekRedirect(ctx context.Context, handle string) (aReq, bool, error) {
+	data, err := redisClient.Get(ctx, aCodeKey(redirectHandleHash(handle))).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return aReq{}, false, nil
+	}
+	if err != nil {
+		return aReq{}, false, err
+	}
+	var ref struct {
+		Peer string `json:"peer"`
+		RID  string `json:"rid"`
+	}
+	if json.Unmarshal(data, &ref) != nil {
+		return aReq{}, false, nil
+	}
+	req, found, err := loadAReq(ctx, ref.Peer, ref.RID)
+	if err != nil {
+		return aReq{}, false, err
+	}
+	// 引っ越し・ホームを増やす要求は、飛んで戻る形では決めない（今までどおりコードと確かめ直しで）
+	if !found || time.Now().Unix() >= req.Exp || req.Purpose != "" || req.CodeHash != redirectHandleHash(handle) || req.State != "pending" {
+		return aReq{}, false, nil
+	}
+	return req, true, nil
 }

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Alert, Box, Button, CircularProgress, Container, Paper, Typography } from '@mui/material';
 import { auroraLoginApi, loginErrorText } from '../api/auroraLogin';
-import { clearLoggedOut, returnPathFrom } from '../api/idLoginFlow';
+import { clearLoggedOut, resetAutoStarts, returnPathFrom } from '../api/idLoginFlow';
 import { setMustChangePassword } from '../api/session';
 import { useAuth } from '../context/AuthContext';
 
@@ -36,6 +36,7 @@ const AuroraLoginReturnPage = () => {
           const res = await auroraLoginApi.finish(r);
           if (res.state === 'done') {
             clearLoggedOut();
+            resetAutoStarts();
             setMustChangePassword(!!res.must_change_password);
             login(res.token);
             navigate(returnPathFrom(res.return_to), { replace: true });

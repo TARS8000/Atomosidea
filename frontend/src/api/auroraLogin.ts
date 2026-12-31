@@ -516,6 +516,15 @@ export const auroraLoginApi = {
   finish: async (r: string): Promise<AuroraFinishResult> => (await axios.post('/api/auth/aurora/finish', { r })).data,
   /** ID 鯖：作品鯖から飛んできた人を、ログインしたまま作品鯖へ戻す（許可は自動） */
   continueTo: async (h: string): Promise<{ return_url: string; name: string }> => (await axios.post('/api/auth/aurora/continue', { h })).data,
+  /** ID 鯖：行きの値がまだ生きているかだけを聞く（許可は書かない。ログアウトする前に確かめる） */
+  continueLive: async (h: string): Promise<boolean> => {
+    try {
+      return !!(await axios.post('/api/auth/aurora/continue', { h, check: true })).data?.live;
+    } catch (err) {
+      if (axios.isAxiosError(err) && err.response?.status === 404) return false;
+      throw err;
+    }
+  },
   poll: async (): Promise<AuroraPollResult> => (await axios.post('/api/auth/aurora/poll')).data,
   cancel: async (): Promise<void> => {
     await axios.post('/api/auth/aurora/cancel');

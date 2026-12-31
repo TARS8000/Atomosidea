@@ -72,8 +72,54 @@ export const clearPendingContinue = () => {
   }
 };
 
-/** ログインできたあとに開くページ：作品鯖へ戻る途中なら /aurora/continue、そうでなければ fallback。 */
-export const afterLoginPath = (fallback: string): string => (pendingContinue() ? '/aurora/continue' : fallback);
+/**
+ * ログインできたあとに開くページ：作品鯖へ戻る途中なら /aurora/continue、そうでなければ fallback。
+ * ここで呼ぶのはログイン・登録の画面を通ったあとなので、「ログイン画面を必ず出す」（p=login）の印はもう済んだことにする
+ * （ID 鯖のログインが期限切れで、/aurora/continue を通らずにログイン画面へ来た場合も、戻ってからまたログアウトしない）。
+ */
+export const afterLoginPath = (fallback: string): string => {
+  if (!pendingContinue()) return fallback;
+  updatePendingContinue({ p: '' });
+  return '/aurora/continue';
+};
+
+/** 作品鯖へ戻る途中か（ID 鯖の設定の画面などで「作品鯖へ戻る」を出す） */
+export const continuing = (): boolean => !!pendingContinue();
+
+/** アプリの入口（ログインの読み込みより前）で 1 回：/aurora/continue#h=... の値を覚えて URL から消す。 */
+export const takeContinueAtEntry = () => {
+  if (typeof window === 'undefined' || window.location.pathname !== '/aurora/continue') return;
+  takeContinueFromHash();
+};
+
+// ---- 作品鯖：続けて飛びすぎないように（戻った作品鯖がすぐまたログイン画面へ送る、をくり返さない） ----
+
+const AUTO_KEY = 'aurora_id_auto_starts';
+const AUTO_WINDOW_MS = 60 * 1000;
+const AUTO_MAX = 3;
+
+/** 自動で ID 鯖へ移ってよいか（60 秒に 3 回まで）。よければ数える。 */
+export const allowAutoStart = (): boolean => {
+  try {
+    const now = Date.now();
+    const list = (JSON.parse(sessionStorage.getItem(AUTO_KEY) || '[]') as number[]).filter((t) => typeof t === 'number' && now - t < AUTO_WINDOW_MS);
+    if (list.length >= AUTO_MAX) return false;
+    list.push(now);
+    sessionStorage.setItem(AUTO_KEY, JSON.stringify(list));
+    return true;
+  } catch {
+    return true;
+  }
+};
+
+/** ログインできた（作品鯖）：数え直す */
+export const resetAutoStarts = () => {
+  try {
+    sessionStorage.removeItem(AUTO_KEY);
+  } catch {
+    // 何もしない
+  }
+};
 
 /** 作品鯖：自分からログアウトした（次の「ログイン」は ID 鯖のログイン画面を必ず出す）。 */
 export const markLoggedOut = () => {

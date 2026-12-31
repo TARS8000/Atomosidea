@@ -82,7 +82,8 @@ const RegisterPage = () => {
       });
       login(res.data.token);
       // 作品鯖から飛んできた人は、作品鯖へ戻る（Docs/AuroraLoginIdServer.md 1.5）
-      navigate(afterLoginPath(idServer ? '/' : '/mypage'));
+      const next = afterLoginPath(idServer ? '/' : '/mypage');
+      navigate(next, { replace: next === '/aurora/continue' });
     } catch (err) {
       setError(serverError(err));
     } finally {

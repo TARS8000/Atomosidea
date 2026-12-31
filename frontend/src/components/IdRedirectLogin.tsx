@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { Alert, Box, Button, CircularProgress, Paper, Typography } from '@mui/material';
 import { AuroraStartResult, auroraLoginApi, loginErrorText } from '../api/auroraLogin';
-import { loggedOutRecently } from '../api/idLoginFlow';
+import { allowAutoStart, loggedOutRecently } from '../api/idLoginFlow';
 
 /**
  * 作品鯖のログイン（既定のホーム＝ID 鯖。Docs/AuroraLoginIdServer.md 1.5）。
@@ -47,7 +47,8 @@ const IdRedirectLogin = ({
       const r = await auroraLoginApi.startRedirect({
         home,
         return_to: returnTo,
-        prompt: loggedOutRecently() ? 'login' : prompt,
+        // 登録の画面から来たら登録を出す（ログアウトの直後でも。ID 鯖がログイン中ならそこでいったんログアウトする）
+        prompt: prompt === 'register' ? 'register' : loggedOutRecently() ? 'login' : undefined,
       });
       if (!alive.current) return;
       if (r.mode === 'redirect') {
@@ -73,6 +74,11 @@ const IdRedirectLogin = ({
   useEffect(() => {
     if (waitForClick || started.current) return;
     started.current = true;
+    // 戻った作品鯖がすぐまたこの画面へ送る、をくり返さない（60 秒に 3 回まで。そのあとは押してもらう）
+    if (!allowAutoStart()) {
+      setError('うまくログインできませんでした。少し待ってから、もう一度お試しください。');
+      return;
+    }
     go();
   }, [waitForClick, go]);
 

@@ -40,7 +40,7 @@ const Header = () => {
   // 注意: AuthContext の logout() もログアウト API を呼ぶため API が 2 回呼ばれ、logout() 内の navigate('/login') が後から実行される。
   const handleLogout = async () => {
     handleClose();
-    // 自分からログアウトした：次の「ログイン」では、ID 鯖でも黙って入らずログイン画面を出す（Docs/AuroraLoginIdServer.md 1.5）
+    // 自分からログアウトした印は logout() が付ける（呼ぶ前に付けるのは、すぐ下の API の途中でほかへ移っても残すため）
     markLoggedOut();
     try {
       await axios.post('/api/auth/logout', {}, {

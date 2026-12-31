@@ -213,8 +213,8 @@ func (n *Node) sendHeartbeats(ctx context.Context) {
 		LoginMultiHome: true,
 		// 許可の確かめの name（ホームでの表示名）も知っている（Docs/AuroraLoginIdServer.md 1.6）
 		LoginName: true,
-		// ID 鯖のログイン画面へ飛んで戻る形（証明の ret）も知っている（Docs/AuroraLoginIdServer.md 1.5）
-		LoginRedirect: true,
+		// ID 鯖のログイン画面へ飛んで戻る形（証明の ret）を受ける。ID 鯖だけ（AURORA_LOGIN_REDIRECT=1。Docs/AuroraLoginIdServer.md 1.5.1）
+		LoginRedirect: n.cfg.LoginRedirect,
 	}
 	// アプリ・チーム・音楽を見せる相手には apps・teams・music を付けた心拍（相手ごとに違う。4.13.1・4.15.1・4.16.1）。
 	// ログイン共有（login。Docs/AuroraLogin.md）も相手ごと。bodies[apps][teams][music][login] の 16 通りを先に作る

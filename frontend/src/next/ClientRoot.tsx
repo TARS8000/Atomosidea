@@ -19,9 +19,13 @@
  */
 import { useEffect, useState, type ComponentType } from 'react';
 import { installNextHistoryGuard } from './nextHistory';
+import { takeContinueAtEntry } from '../api/idLoginFlow';
 
 let appModule: Promise<{ default: ComponentType }> | null = null;
 if (typeof window !== 'undefined') {
+  // ID 鯖の /aurora/continue#h=...：ログインの読み込み（期限切れならログイン画面へ移す）より前に、行きの値を覚えて URL から消す
+  // （Docs/AuroraLoginIdServer.md 1.5.1）
+  takeContinueAtEntry();
   installNextHistoryGuard();
   appModule = import('../App');
 }

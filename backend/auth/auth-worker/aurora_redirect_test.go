@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 )
@@ -116,6 +117,8 @@ func newRedirEnv(t *testing.T) *redirEnv {
 		peerPollEvery: time.Millisecond, pollInterval: time.Millisecond, maxAccts: 1 << 30, newDay: 1 << 30, sessMax: 24 * time.Hour,
 		grace: 7 * 24 * time.Hour, cacheOK: time.Minute}
 	t.Setenv("AURORA_LOGIN_DEFAULT_HOME", e.a.node)
+	// 鯖A は ID 鯖（自動の許可は ID 鯖だけ）。continue を呼ぶあいだだけ効く（鯖B の口は ID_SERVER を見ない）
+	t.Setenv("ID_SERVER", "true")
 	if _, err := dbAuth.Exec(ctx, `INSERT INTO site_backups (kind, node_id, login_kid) VALUES ('backup', $1, $2)`, e.a.node, e.a.kid()); err != nil {
 		t.Fatal(err)
 	}
@@ -411,6 +414,150 @@ func TestRedirectLoginReturnOrigin(t *testing.T) {
 	siteURLCache.Unlock()
 	if w := e.cont(taro, e.start(&browser{}, "/")); w.Code != http.StatusBadGateway {
 		t.Fatalf("no web origin: %d %s", w.Code, w.Body)
+	}
+}
+
+// 自動の許可は ID 鯖だけ：ID_SERVER の無いふつうの鯖では、相手が作った要求でも continue は断り、許可も証明も出さない。
+func TestRedirectLoginOnlyIDServer(t *testing.T) {
+	e := newRedirEnv(t)
+	taro := newIDUser(t, false)
+	h := e.start(&browser{}, "/")
+	t.Setenv("ID_SERVER", "")
+	if w := e.cont(taro, h); w.Code != http.StatusForbidden {
+		t.Fatalf("plain server: %d %s", w.Code, w.Body)
+	}
+	if n := scalar[int](t, t.Context(), "SELECT count(*) FROM auth_aurora_grants WHERE user_id = $1", taro); n != 0 {
+		t.Fatalf("a grant was written on a plain server: %d", n)
+	}
+	// ID 鯖に戻せば同じ要求で入れる（断っても要求は消さない）
+	t.Setenv("ID_SERVER", "true")
+	if w := e.cont(taro, h); w.Code != 200 {
+		t.Fatalf("id server: %d %s", w.Code, w.Body)
+	}
+}
+
+// 作品鯖の URL を聞きそこねた（429・403・404）ときは覚えない：次の continue で聞き直して戻れる。
+func TestRedirectLoginWebOriginNotCachedOnError(t *testing.T) {
+	e := newRedirEnv(t)
+	taro := newIDUser(t, false)
+	for _, st := range []int{http.StatusTooManyRequests, http.StatusForbidden, http.StatusNotFound} {
+		siteURLCache.Lock()
+		siteURLCache.m = nil
+		siteURLCache.Unlock()
+		e.core.mu.Lock()
+		e.core.sites[e.b.node].keyFail = []int{st}
+		e.core.mu.Unlock()
+		if w := e.cont(taro, e.start(&browser{}, "/")); w.Code != http.StatusBadGateway {
+			t.Fatalf("%d: first: %d %s", st, w.Code, w.Body)
+		}
+		br := &browser{}
+		if who, _ := e.loggedInAs(e.finish(br, e.ret(e.cont(taro, e.start(br, "/"))))); who != taro {
+			t.Fatalf("%d: the failed lookup was remembered", st)
+		}
+	}
+}
+
+// 仮パスワードのままの人には、サーバーでも許可を出さない（飛んで戻る形の continue と、コードの形の approve の両方）。
+func TestRedirectLoginMustChangePassword(t *testing.T) {
+	e := newRedirEnv(t)
+	taro := newIDUser(t, false)
+	if _, err := dbAuth.Exec(t.Context(), `INSERT INTO auth_password_state (user_id, must_change, changed_at) VALUES ($1, TRUE, now())`, taro); err != nil {
+		t.Fatal(err)
+	}
+	h := e.start(&browser{}, "/")
+	if w := e.cont(taro, h); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `"must_change_password":true`) {
+		t.Fatalf("continue: %d %s", w.Code, w.Body)
+	}
+	w := e.callB(&browser{}, startHandler, map[string]any{"home": e.a.node})
+	var cr struct{ Code string }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &cr) != nil || cr.Code == "" {
+		t.Fatalf("code start: %d %s", w.Code, w.Body)
+	}
+	e.as(e.a)
+	if w := callH(approveHandler, taro, map[string]string{"code": cr.Code, "decision": "allow"}); w.Code != http.StatusForbidden ||
+		!strings.Contains(w.Body.String(), `"must_change_password":true`) {
+		t.Fatalf("approve: %d %s", w.Code, w.Body)
+	}
+	if n := scalar[int](t, t.Context(), "SELECT count(*) FROM auth_aurora_grants WHERE user_id = $1", taro); n != 0 {
+		t.Fatalf("grants: %d", n)
+	}
+	// パスワードを変えたら、同じ要求で入れる
+	if _, err := dbAuth.Exec(t.Context(), `UPDATE auth_password_state SET must_change = FALSE WHERE user_id = $1`, taro); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.cont(taro, h); w.Code != 200 {
+		t.Fatalf("after change: %d %s", w.Code, w.Body)
+	}
+}
+
+// 同じブラウザー（同じ Cookie）で始め直すと前の要求は消え、待ちの枠を使い続けない。
+func TestRedirectLoginRestartDropsOld(t *testing.T) {
+	e := newRedirEnv(t)
+	taro := newIDUser(t, false)
+	aurora.pendingHome = 3
+	br := &browser{}
+	var first string
+	for i := 0; i < 10; i++ {
+		h := e.start(br, "/")
+		if i == 0 {
+			first = h
+		}
+	}
+	if n, err := countPending(t.Context(), bPendingKey(e.a.node), time.Now()); err != nil || n != 1 {
+		t.Fatalf("pending: %d %v", n, err)
+	}
+	// 前の要求は ID 鯖でも消えている
+	if w := e.cont(taro, first); w.Code != http.StatusNotFound {
+		t.Fatalf("old handle: %d %s", w.Code, w.Body)
+	}
+	// 別のブラウザーは、今までどおり枠の分だけ数える
+	for i := 0; i < 2; i++ {
+		e.start(&browser{}, "/")
+	}
+	if w := e.callB(&browser{}, startHandler, map[string]any{"home": e.a.node, "redirect": true}); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("limit: %d %s", w.Code, w.Body)
+	}
+}
+
+// finish で Redis に届かないときは 503（期限切れとは言わず、Cookie も消さない）。直れば続けられる。
+func TestRedirectFinishRedisDown(t *testing.T) {
+	e := newRedirEnv(t)
+	taro := newIDUser(t, false)
+	br := &browser{}
+	r := e.ret(e.cont(taro, e.start(br, "/")))
+	saved := redisClient
+	redisClient = redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, DialTimeout: 200 * time.Millisecond})
+	w := e.finish(br, r)
+	redisClient.Close()
+	redisClient = saved
+	if w.Code != http.StatusServiceUnavailable || br.cookie == "" {
+		t.Fatalf("redis down: %d %s cookie=%q", w.Code, w.Body, br.cookie)
+	}
+	if who, _ := e.loggedInAs(e.finish(br, r)); who != taro {
+		t.Fatal("could not finish after redis came back")
+	}
+}
+
+// check は許可を書かずに行きの値が生きているかだけを答える（画面がログアウトする前に確かめる。他人のでたらめなリンクでは 404）。
+func TestRedirectLoginCheck(t *testing.T) {
+	e := newRedirEnv(t)
+	taro := newIDUser(t, false)
+	h := e.start(&browser{}, "/")
+	e.as(e.a)
+	if w := callH(continueHandler, taro, map[string]any{"h": h, "check": true}); w.Code != 200 || !strings.Contains(w.Body.String(), `"live":true`) {
+		t.Fatalf("live: %d %s", w.Code, w.Body)
+	}
+	if n := scalar[int](t, t.Context(), "SELECT count(*) FROM auth_aurora_grants WHERE user_id = $1", taro); n != 0 {
+		t.Fatalf("check wrote a grant: %d", n)
+	}
+	if w := callH(continueHandler, taro, map[string]any{"h": strings.Repeat("B", 43), "check": true}); w.Code != http.StatusNotFound {
+		t.Fatalf("junk: %d %s", w.Code, w.Body)
+	}
+	// 確かめたあとも、同じ値で入れる。使ったあとは 404
+	e.ret(e.cont(taro, h))
+	e.as(e.a)
+	if w := callH(continueHandler, taro, map[string]any{"h": h, "check": true}); w.Code != http.StatusNotFound {
+		t.Fatalf("used: %d %s", w.Code, w.Body)
 	}
 }
 

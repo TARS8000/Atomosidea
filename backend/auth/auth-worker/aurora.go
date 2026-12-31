@@ -877,6 +877,9 @@ type approveTarget struct {
 }
 
 // lookupApprove はコードから要求を引く（間違いは数える）。ok=false ならレスポンスを書き終えている。
+// mustChangeText は、仮パスワードのままの人に見せる断り。
+const mustChangeText = "仮のパスワードのままです。パスワードを変えてから、もう一度お試しください。"
+
 func lookupApprove(c *gin.Context, userID uuid.UUID, rawCode string) (approveTarget, bool) {
 	ctx := c.Request.Context()
 	var t approveTarget
@@ -900,6 +903,11 @@ func lookupApprove(c *gin.Context, userID uuid.UUID, rawCode string) (approveTar
 	}
 	if !userIsHomeAccount(ctx, userID) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "ほかの鯖のアカウントで入っているときは、許可できません。"})
+		return t, false
+	}
+	// 仮パスワードのままの人は、パスワードを変えるまで許可できない（画面は設定へ移すが、サーバーでも断る）
+	if mustChangePassword(ctx, userID) {
+		c.JSON(http.StatusForbidden, gin.H{"error": mustChangeText, "must_change_password": true})
 		return t, false
 	}
 	// 引っ越したあとは、ほかの鯖へのログインも、もう一度の引っ越しも許可できない（Docs/AuroraLoginMove.md 4.6）
